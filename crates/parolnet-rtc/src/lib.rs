@@ -1405,6 +1405,17 @@ impl Driver {
             self.release_acks();
 
             let now = self.now();
+            // The engine's timers, also while commands keep coming (the select below takes
+            // a command first, and `step` runs them only when it gets to wait).
+            if self
+                .driver
+                .pc_mut()
+                .poll_timeout()
+                .is_some_and(|t| t <= now)
+            {
+                self.driver.pc_mut().handle_timeout(now)?;
+                continue;
+            }
             if self.describing.as_ref().is_some_and(|d| d.deadline <= now) {
                 self.describe().await?;
                 continue;

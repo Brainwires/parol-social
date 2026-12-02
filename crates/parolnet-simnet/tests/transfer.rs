@@ -110,6 +110,8 @@ impl Pair {
     /// came within `wait`.
     async fn step(&mut self, wait: Duration) -> bool {
         let (from_a, event) = tokio::select! {
+            // Without a tokio runtime: no random branch order.
+            biased;
             e = self.a.events.recv() => (true, e),
             e = self.b.events.recv() => (false, e),
             _ = self.net.sleep(wait) => return false,
