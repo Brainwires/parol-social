@@ -945,6 +945,7 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         next_quality: None,
         quality_base: QualityBase::default(),
         rekey_warned: false,
+        mdns_received: 0,
     };
     let task = runtime.spawn(Box::pin(driver.run(cmd_rx)));
     Ok((
@@ -1349,6 +1350,8 @@ struct Driver {
     /// An SRTP key of the current association neared its lifetime: the next negotiation-needed
     /// is the engine asking for a new association.
     rekey_warned: bool,
+    /// mDNS datagrams the driver had handed to the engine when last looked at.
+    mdns_received: u64,
 }
 
 /// The longest the loop sleeps when nothing names a deadline.
@@ -1494,6 +1497,7 @@ impl Driver {
 
     /// Returns true when the connection failed or closed.
     async fn drain_events(&mut self) -> Result<bool, RtcError> {
+        self.note_mdns();
         while let Some(event) = self.driver.poll_driver_event() {
             match event {
                 PeerDriverEvent::MdnsUnavailable(failure) => {
@@ -2045,6 +2049,27 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Logs the first mDNS datagram the driver received on its mDNS sockets (bound at the
+    /// connection's first query for a peer's `.local` name, RFC 6762 section 5.1; the engine
+    /// resolves the name from the answers, draft-ietf-mmusic-mdns-ice-candidates section
+    /// 3.2), and how many came since, at debug. The desktop interop check reads the first line.
+    fn note_mdns(&mut self) {
+        let received = self.driver.mdns_datagrams_received();
+        if received == self.mdns_received {
+            return;
+        }
+        if self.mdns_received == 0 {
+            tracing::info!(
+                received,
+                sent = self.driver.mdns_datagrams_sent(),
+                "mDNS traffic received"
+            );
+        } else {
+            tracing::debug!(received, "mDNS datagrams received");
+        }
+        self.mdns_received = received;
     }
 
     /// The relayed candidates' addresses of the current gathering.
