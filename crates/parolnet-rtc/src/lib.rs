@@ -89,7 +89,7 @@ use rtci::statistics::StatsSelector;
 use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig, PeerDriverEvent};
 use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
-use rtci_stream_driver::sockets::{AddressSelection, PortRange};
+use rtci_stream_driver::sockets::{AddressFilter, AddressSelection, PortRange};
 use tokio::sync::{mpsc, oneshot};
 
 pub use rtci;
@@ -335,6 +335,11 @@ pub struct RtcConfig {
     /// network. Off: such candidates are dropped (the connection can still succeed through a
     /// server-reflexive or peer-reflexive candidate).
     pub mdns: bool,
+    /// Also gather on loopback addresses with [`Gather::Interfaces`]: for tests that connect
+    /// two clients on one machine over its loopback interface only. Off by default and never
+    /// on in an application: RFC 8445 section 5.1.1.1 says "Addresses from a loopback interface
+    /// MUST NOT be included in the candidate addresses" (PNP-011-MUST-018).
+    pub loopback_for_tests: bool,
     /// Report [`RtcEvent::Quality`] this often once connected (`None`: never).
     pub quality_interval: Option<Duration>,
     /// How many packets an SRTP master key protects before the connection re-keys (`None`:
@@ -366,6 +371,7 @@ impl Default for RtcConfig {
             polite: false,
             event_capacity: 4096,
             mdns: true,
+            loopback_for_tests: false,
             quality_interval: None,
             srtp_key_lifetime: None,
         }
@@ -867,7 +873,10 @@ fn driver_config(config: &RtcConfig) -> Result<PeerDriverConfig, RtcError> {
             driver
         }
         Gather::Interfaces => {
-            let selection = interface_selection();
+            let mut selection = interface_selection();
+            if config.loopback_for_tests {
+                selection = selection.with_filter(AddressFilter::new().with_include_loopback(true));
+            }
             if selection
                 .select(config.runtime.as_ref(), &[])
                 .unwrap_or_default()

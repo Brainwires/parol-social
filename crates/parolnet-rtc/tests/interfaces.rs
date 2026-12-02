@@ -122,6 +122,8 @@ fn config(network: &Arc<Loopbacks>, offerer: bool) -> RtcConfig {
         runtime: network.clone(),
         data_channel: offerer.then(|| "pn-test".to_owned()),
         polite: !offerer,
+        // The test machine has loopback interfaces only (see the module comment).
+        loopback_for_tests: true,
         ..Default::default()
     }
 }
