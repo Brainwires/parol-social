@@ -127,18 +127,16 @@ pub async fn sleep_until(deadline: Option<Instant>) {
 /// section 5.1.1.1's rules (no loopback, no deprecated IPv6 forms, a temporary IPv6 address
 /// hides the trackable ones of its prefix), one IPv6 address per interface and prefix, the
 /// default route's first, IPv6 before IPv4; every interface (RFC 8828 Mode 1: the user placed
-/// or accepted the call, or added the contact, which is the consent section 5.1 names). Two
-/// departures from the driver's defaults, both ParolNet's behaviour before the driver: at most
+/// or accepted the call, or added the contact, which is the consent section 5.1 names). One
+/// departure from the driver's defaults, ParolNet's behaviour before the driver: at most
 /// eight addresses (each one adds a candidate to every description, and the signalling
-/// envelope is bounded), and loopback when nothing else is usable (a machine with no network
-/// still reaches another process on itself). The second departs from RFC 8445 section
-/// 5.1.1.1 ("Addresses from a loopback interface MUST NOT be included") only on a host that
-/// has no other address, where a loopback candidate can reach nobody else anyway.
+/// envelope is bounded). Loopback is never gathered here (RFC 8445 section 5.1.1.1:
+/// "Addresses from a loopback interface MUST NOT be included"); a test between two processes
+/// on one machine binds `127.0.0.1:0` with [`Gather::Bind`].
 pub fn interface_selection() -> AddressSelection {
     AddressSelection::new()
         .with_user_consent(true)
         .with_max_addresses(MAX_ADDRESSES)
-        .with_loopback_when_alone(true)
 }
 
 /// At most this many local addresses get a socket ([`interface_selection`]).
