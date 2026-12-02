@@ -162,7 +162,7 @@ A description is sent once candidate gathering for it has finished, and MUST con
 
 Which candidates a peer may have at all is fixed by PNP-001 section 10.5: STUN servers come from the peer's own relay and from nowhere else, a TURN server only from the user's own settings, and with "relay only" selected nothing but relay candidates is signalled or used. This section adds which local addresses become host candidates.
 
-A peer MUST NOT signal a host candidate for a loopback, link-local (IPv4 `169.254.0.0/16`, IPv6 `fe80::/10`), unspecified or multicast address, with one exception: a machine with no other address signals its loopback addresses, so that two clients on it can connect. **PNP-011-MUST-018**
+A peer MUST NOT signal a host candidate for a loopback, link-local (IPv4 `169.254.0.0/16`, IPv6 `fe80::/10`), unspecified or multicast address, also on a machine with no other address (RFC 8445 section 5.1.1.1: "Addresses from a loopback interface MUST NOT be included in the candidate addresses"). Two clients on one machine that need to reach each other without a network bind a loopback address explicitly; that is a test setup, not address selection. **PNP-011-MUST-018**
 
 An interface with IPv6 privacy extensions (RFC 8981) holds a temporary and a stable address in the same prefix. For each interface and each /64 a peer MUST signal at most one IPv6 address: the one the system uses as its source address towards the internet when it is in that prefix, otherwise one that is not derived from the hardware address (modified EUI-64), and a hardware-derived address only when the interface has no other in that prefix. **PNP-011-MUST-019** A stable address signalled next to a temporary one would identify the device to every contact across networks.
 

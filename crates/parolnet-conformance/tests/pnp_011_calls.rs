@@ -799,16 +799,13 @@ fn loopback_and_link_local_addresses_are_not_host_candidates() {
         select_addresses(&machine, [None, None]),
         ips(&["192.168.1.20"])
     );
-    // The exception: nothing but loopback.
+    // No exception for a machine with nothing but loopback (RFC 8445 section 5.1.1.1).
     let alone = [
         address("lo0", "127.0.0.1", 8),
         address("lo0", "::1", 128),
         address("lo0", "fe80::1", 64),
     ];
-    assert_eq!(
-        select_addresses(&alone, [None, None]),
-        ips(&["::1", "127.0.0.1"])
-    );
+    assert_eq!(select_addresses(&alone, [None, None]), ips(&[]));
 }
 
 #[clause("PNP-011-MUST-019")]
