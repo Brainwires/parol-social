@@ -36,8 +36,10 @@ use parolnet_rtc::{
     CongestionConfig, ConnectionQuality, Gather, MediaConfig, MediaKind, RtcConfig, RtcEvent,
     RtcHandle,
 };
+use std::time::Instant;
+
+use parolnet_rtc::rtci_stream_driver::runtime::JoinHandle;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 
 use crate::{SimHost, SimNet};
 
@@ -404,7 +406,7 @@ pub struct SimPeer {
     pub handle: Arc<RtcHandle>,
     metrics: Arc<Mutex<Metrics>>,
     control: Arc<Control>,
-    task: tokio::task::JoinHandle<()>,
+    task: Box<dyn JoinHandle>,
 }
 
 impl SimPeer {
@@ -447,7 +449,7 @@ pub struct SimCall {
 
 impl SimCall {
     /// Build the network and both peers and send the caller's offer. Run it with
-    /// [`SimCall::run_for`] / [`SimCall::until`].
+    /// [`SimCall::run_for`] / [`SimCall::until`], inside [`crate::run`].
     pub async fn start(config: CallConfig) -> SimCall {
         let net = SimNet::new(config.seed);
         let hosts = [
@@ -459,12 +461,30 @@ impl SimCall {
 
     /// The same on hosts the test prepared (their link profiles set).
     pub async fn start_on(net: SimNet, hosts: [SimHost; 2], config: CallConfig) -> SimCall {
-        let started = Instant::now();
+        let started = net.now();
         let (to_caller, caller_inbox) = mpsc::unbounded_channel();
         let (to_callee, callee_inbox) = mpsc::unbounded_channel();
         let [caller_host, callee_host] = hosts;
-        let caller = spawn_peer(&config, 0, caller_host, started, caller_inbox, to_callee).await;
-        let callee = spawn_peer(&config, 1, callee_host, started, callee_inbox, to_caller).await;
+        let caller = spawn_peer(
+            &net,
+            &config,
+            0,
+            caller_host,
+            started,
+            caller_inbox,
+            to_callee,
+        )
+        .await;
+        let callee = spawn_peer(
+            &net,
+            &config,
+            1,
+            callee_host,
+            started,
+            callee_inbox,
+            to_caller,
+        )
+        .await;
         caller.handle.create_offer().expect("offer");
         SimCall {
             net,
@@ -476,25 +496,25 @@ impl SimCall {
 
     /// Time since the call started.
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        self.net.now() - self.started
     }
 
-    /// Let the call run for `time` (virtual time on a paused runtime).
+    /// Let the call run for `time` (virtual time).
     pub async fn run_for(&self, time: Duration) {
-        tokio::time::sleep(time).await;
+        self.net.sleep(time).await;
     }
 
     /// Run until `done` holds, checking every 10 ms; panics after `limit`.
     pub async fn until(&self, what: &str, limit: Duration, mut done: impl FnMut(&SimCall) -> bool) {
-        let deadline = Instant::now() + limit;
+        let deadline = self.net.now() + limit;
         while !done(self) {
             assert!(
-                Instant::now() < deadline,
+                self.net.now() < deadline,
                 "{what}: not within {limit:?} (caller {:?}, callee {:?})",
                 self.caller.metrics().states.last(),
                 self.callee.metrics().states.last(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.net.sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -509,9 +529,9 @@ impl SimCall {
 
     /// Stop both peers.
     pub async fn close(self) {
-        for peer in [self.caller, self.callee] {
+        for mut peer in [self.caller, self.callee] {
             peer.task.abort();
-            let _ = peer.task.await;
+            peer.task.join().await;
             if let Ok(handle) = Arc::try_unwrap(peer.handle) {
                 handle.close().await;
             }
@@ -520,6 +540,7 @@ impl SimCall {
 }
 
 async fn spawn_peer(
+    net: &SimNet,
     config: &CallConfig,
     index: usize,
     host: SimHost,
@@ -531,7 +552,7 @@ async fn spawn_peer(
     let rtc_config = RtcConfig {
         bind: "0.0.0.0:0".parse().expect("an address"),
         gather: Gather::Interfaces,
-        network: host.network(),
+        runtime: host.runtime(),
         media: MediaConfig {
             recv_opus: true,
             send_opus: true,
@@ -566,8 +587,9 @@ async fn spawn_peer(
         control: control.clone(),
         started,
         source: config.video_source,
+        net: net.clone(),
     };
-    let task = tokio::spawn(peer.run());
+    let task = net.spawn(peer.run());
     SimPeer {
         host,
         handle,
@@ -587,6 +609,8 @@ struct PeerTask {
     control: Arc<Control>,
     started: Instant,
     source: VideoSourceKind,
+    /// The clock and the tasks.
+    net: SimNet,
 }
 
 /// The sending side's video encoder.
@@ -716,8 +740,8 @@ impl PeerTask {
     /// Takes every frame the builder has ready at `now` (after a packet, or at its
     /// `poll_timeout`), judges it, moves the NACK horizon on and asks for a key frame when
     /// the builder gave a gap up or the decoder lost its reference.
-    fn drain_video(&self, video: &mut VideoReceive, now: std::time::Instant) {
-        let at = self.started.elapsed();
+    fn drain_video(&self, video: &mut VideoReceive, now: Instant) {
+        let at = now - self.started;
         while let Some(sample) = video.builder.pop(now) {
             let Some(usable) = video.decoder.accept(&sample.data) else {
                 continue;
@@ -748,22 +772,22 @@ impl PeerTask {
             || !video.decoder.has_reference()
                 && video
                     .last_keyframe_request
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    .is_none_or(|t| now - t >= Duration::from_secs(1))
         {
-            video.last_keyframe_request = Some(Instant::now());
+            video.last_keyframe_request = Some(now);
             self.metrics().video.keyframes_requested += 1;
             let _ = self.handle.frame_sender().request_keyframes();
         }
     }
 
     async fn run(mut self) {
-        let mut audio_tick = tokio::time::interval(Duration::from_millis(20));
-        let mut video_tick =
-            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(VIDEO_FPS)));
-        let mut playout_tick = tokio::time::interval(Duration::from_millis(10));
-        for tick in [&mut audio_tick, &mut video_tick, &mut playout_tick] {
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-        }
+        let start = self.net.now();
+        let mut audio_tick = Ticker::new(start, Duration::from_millis(20));
+        let mut video_tick = Ticker::new(
+            start,
+            Duration::from_micros(1_000_000 / u64::from(VIDEO_FPS)),
+        );
+        let mut playout_tick = Ticker::new(start, Duration::from_millis(10));
 
         let mut tone = Tone::new(SAMPLE_RATE, TONE_HZ, TONE_AMPLITUDE);
         let mut pcm = Vec::with_capacity(FRAME_20MS);
@@ -785,20 +809,22 @@ impl PeerTask {
 
         loop {
             let gap_deadline = video.builder.poll_timeout();
+            let net = self.net.clone();
             tokio::select! {
                 biased;
                 event = self.events.recv() => {
                     let Some(event) = event else { return };
-                    let at = self.started.elapsed();
+                    let at = self.net.now() - self.started;
                     match event {
                         RtcEvent::LocalDescription(desc) => {
                             self.metrics().descriptions.push((at, desc.sdp_type, desc.sdp.clone()));
                             if self.control.signaling.load(Ordering::Relaxed) {
                                 let (outbox, delay) = (self.outbox.clone(), self.signaling_delay);
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(delay).await;
+                                let clock = self.net.clone();
+                                drop(self.net.spawn(async move {
+                                    clock.sleep(delay).await;
                                     let _ = outbox.send(*desc);
-                                });
+                                }));
                             }
                         }
                         RtcEvent::ConnectionState(state) => {
@@ -823,7 +849,7 @@ impl PeerTask {
                             Some(MediaKind::Video) => {
                                 self.metrics().video.packets_received += 1;
                                 video.ssrc = Some(packet.header.ssrc);
-                                let now = parolnet_rtc::now();
+                                let now = self.net.now();
                                 video.builder.push(now, packet);
                                 self.drain_video(&mut video, now);
                             }
@@ -861,13 +887,13 @@ impl PeerTask {
                 }
                 // A gap reaches the builder's time bound while nothing arrives (a stall
                 // after a loss): give it up now, not on the next packet.
-                _ = parolnet_rtc::sleep_until(gap_deadline) => {
-                    self.drain_video(&mut video, parolnet_rtc::now());
+                _ = net.sleep_until(gap_deadline) => {
+                    self.drain_video(&mut video, self.net.now());
                 }
                 Some(desc) = self.inbox.recv() => {
                     let _ = self.handle.set_remote_description(desc);
                 }
-                _ = audio_tick.tick() => {
+                _ = audio_tick.tick(&net) => {
                     if connected {
                         pcm.clear();
                         tone.generate(FRAME_20MS, &mut pcm);
@@ -881,7 +907,7 @@ impl PeerTask {
                         }
                     }
                 }
-                _ = video_tick.tick() => {
+                _ = video_tick.tick(&net) => {
                     if connected && self.control.video_source.load(Ordering::Relaxed) {
                         let key = self.control.force_key.swap(false, Ordering::Relaxed);
                         let bitrate =
@@ -901,7 +927,7 @@ impl PeerTask {
                         }
                     }
                 }
-                _ = playout_tick.tick() => {
+                _ = playout_tick.tick(&net) => {
                     // The sound card's pull: 10 ms at a time, judged in 20 ms windows from
                     // the moment audio first played.
                     let mut frame = [0.0f32; FRAME_10MS];
@@ -915,13 +941,36 @@ impl PeerTask {
                         if played.len() >= FRAME_20MS {
                             let good = is_the_tone(&played[..FRAME_20MS]);
                             played.clear();
-                            let at = self.started.elapsed();
+                            let at = self.net.now() - self.started;
                             self.metrics().audio.windows.push((at, good));
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// A periodic timer on the simulation's clock that catches up on missed ticks at once (what
+/// tokio's `interval` with `MissedTickBehavior::Burst` does); the first tick is at once.
+struct Ticker {
+    next: Instant,
+    period: Duration,
+}
+
+impl Ticker {
+    fn new(start: Instant, period: Duration) -> Ticker {
+        Ticker {
+            next: start,
+            period,
+        }
+    }
+
+    /// Completes at the next tick. Dropped before it completes (another `select!` arm won),
+    /// the tick is still due.
+    async fn tick(&mut self, net: &SimNet) {
+        net.sleep_until(Some(self.next)).await;
+        self.next += self.period;
     }
 }
 

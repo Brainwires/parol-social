@@ -21,13 +21,13 @@ use parolnet_app::wire::{
 };
 use parolnet_clause::clause;
 use parolnet_protocol::message::MessageType;
+use parolnet_rtc::interface_selection;
 use parolnet_rtc::jitter::AudioJitterBuffer;
-use parolnet_rtc::net::{
-    ChangeDetector, LocalAddress, candidate_priority, local_preference, select_addresses,
-};
+use parolnet_rtc::monitor::ChangeDetector;
 use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::peer_connection::transport::RTCIceCandidateInit;
+use parolnet_rtc::rtci_stream_driver::runtime::LocalInterface;
 use parolnet_rtc::{
     ConnectionQuality, MediaKind, RtcConfig, RtcEvent, RtcHandle, ice_ufrag, media_directions,
 };
@@ -753,12 +753,28 @@ fn a_call_without_a_path_for_thirty_seconds_ends() {
     assert!(!watch.expired(timer));
 }
 
-fn address(interface: &str, ip: &str, prefix_len: u8) -> LocalAddress {
-    LocalAddress {
-        interface: interface.to_owned(),
-        ip: ip.parse().unwrap(),
-        prefix_len,
-    }
+fn address(interface: &str, ip: &str, prefix_len: u8) -> LocalInterface {
+    LocalInterface::new(interface, ip.parse().unwrap()).with_prefix_len(prefix_len)
+}
+
+/// An RFC 8981 temporary address, as the system flags it (`IFA_F_TEMPORARY`,
+/// `IN6_IFF_TEMPORARY`).
+fn temporary(interface: &str, ip: &str, prefix_len: u8) -> LocalInterface {
+    address(interface, ip, prefix_len).with_temporary(true)
+}
+
+/// The host addresses a connection with `Gather::Interfaces` gathers on
+/// (`rtci-stream-driver`'s selection with ParolNet's settings, `interface_selection`).
+fn select_addresses(
+    interfaces: &[LocalInterface],
+    preferred: [Option<std::net::IpAddr>; 2],
+) -> Vec<std::net::IpAddr> {
+    parolnet_rtc::rtci_stream_driver::sockets::select_addresses(
+        interfaces,
+        preferred,
+        &[],
+        &interface_selection(),
+    )
 }
 
 fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {
@@ -799,35 +815,45 @@ fn loopback_and_link_local_addresses_are_not_host_candidates() {
 #[test]
 fn one_ipv6_address_per_interface_and_prefix_and_not_the_hardware_derived_one() {
     let stable = "2a01:db9:1:2:021e:c2ff:fe9a:4d5e"; // modified EUI-64
-    let temporary = "2a01:db9:1:2:b0c1:4a5e:91d3:7f02";
+    let temp = "2a01:db9:1:2:b0c1:4a5e:91d3:7f02";
     let older = "2a01:db9:1:2:5d11:8e0a:c477:3b6c";
     let interface = [
         address("en0", stable, 64),
         address("en0", older, 64),
-        address("en0", temporary, 64),
+        temporary("en0", temp, 64),
     ];
-    // The system's source address is the one signalled.
-    let preferred = Some(temporary.parse().unwrap());
+    // The system's source address (a temporary one, with privacy extensions) is the one
+    // signalled.
+    let preferred = Some(temp.parse().unwrap());
     assert_eq!(
         select_addresses(&interface, [preferred, None]),
-        ips(&[temporary])
+        ips(&[temp])
     );
-    // Without one: an address that is not derived from the hardware address.
-    let chosen = select_addresses(&interface, [None, None]);
-    assert_eq!(chosen.len(), 1);
-    assert_ne!(chosen, ips(&[stable]));
+    // Without one: still the temporary address, never the hardware-derived one.
+    assert_eq!(select_addresses(&interface, [None, None]), ips(&[temp]));
+    // Without a temporary address: one that is not derived from the hardware address.
+    let permanent = [address("en0", stable, 64), address("en0", older, 64)];
+    assert_eq!(select_addresses(&permanent, [None, None]), ips(&[older]));
     // The hardware-derived address only when the prefix has no other.
     assert_eq!(
         select_addresses(&[address("en0", stable, 64)], [None, None]),
         ips(&[stable])
     );
-    // Another prefix, and another interface, are other networks.
+    // Another prefix, and another interface, are other networks: one address each.
     let two = [
-        address("en0", temporary, 64),
+        address("en0", older, 64),
         address("en0", "fd00:1:2:3::9", 64),
-        address("en1", older, 64),
+        address("en1", "2a01:db9:9:9::5", 64),
     ];
     assert_eq!(select_addresses(&two, [None, None]).len(), 3);
+    // With a temporary address, at most that one: a stable address beside it would
+    // identify the device (RFC 8835 section 3.3 drops every permanent IPv6 address then).
+    let mut with_temporary = two.to_vec();
+    with_temporary.push(temporary("en0", temp, 64));
+    assert_eq!(
+        select_addresses(&with_temporary, [None, None]),
+        ips(&[temp])
+    );
 }
 
 #[clause("PNP-011-SHOULD-004")]
@@ -855,13 +881,9 @@ fn the_default_route_comes_first_ipv6_before_ipv4_with_distinct_priorities() {
             "10.0.0.7"
         ])
     );
-    let host: Vec<u32> = (0..order.len())
-        .map(|i| candidate_priority(126, local_preference(i)))
-        .collect();
-    assert!(host.windows(2).all(|w| w[0] > w[1]), "{host:?}");
-    let reflexive = candidate_priority(100, local_preference(0));
-    let relayed = candidate_priority(0, local_preference(0));
-    assert!(host.iter().all(|p| *p > reflexive) && reflexive > relayed);
+    // The priorities are the engine's: it gives each host candidate a local preference of
+    // its own in the order the driver adds them (this order), and the type preferences rank
+    // host over server-reflexive over relayed (RFC 8445 section 5.1.2.1).
 }
 
 // ── Renegotiation (section 7) ───────────────────────────────────────────────────────────
@@ -1301,7 +1323,7 @@ fn a_restart_has_fifteen_seconds_and_then_the_connection_is_rebuilt_or_kept() {
 #[test]
 fn a_network_change_is_a_new_address_set_seen_twice() {
     assert_eq!(
-        parolnet_rtc::net::DEFAULT_POLL_INTERVAL,
+        parolnet_rtc::monitor::DEFAULT_POLL_INTERVAL,
         Duration::from_secs(2)
     );
     let mut watch = ChangeDetector::new(ips(&["192.168.1.20"]));

@@ -1,5 +1,7 @@
 //! Relay candidates from a user-supplied TURN server: two drivers through the in-process
-//! test TURN server (`parolnet_rtc::test_turn`), and the failure modes of relay-only.
+//! test TURN server (`parolnet_rtc::test_turn`), and the failure modes of relay-only. The
+//! TURN client is the engine's (`RelayGathering::Engine`): it allocates when a description
+//! gathers, from the driver's host socket, and releases when the connection closes.
 //!
 //! `relay_only_through_an_external_turn_server` runs the same exchange against a real TURN
 //! server (coturn in the CI job `turn-coturn`) when `PAROLNET_TEST_TURN_URI`,
@@ -108,6 +110,15 @@ async fn exchange(
     (offer_sdp, answer_sdp)
 }
 
+/// The error the connection closed with, once it closes.
+async fn closed(events: &mut Receiver<RtcEvent>) -> Option<String> {
+    loop {
+        if let RtcEvent::Closed { error } = events.recv().await.expect("events") {
+            return error;
+        }
+    }
+}
+
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {
@@ -123,8 +134,8 @@ async fn relay_only_on_both_sides_goes_through_the_turn_server() {
     let server = TestTurnServer::start(USER, PASS).await.unwrap();
     let (a, mut a_events) = spawn(relay_only(turn(&server), true)).await.expect("a");
     let (b, mut b_events) = spawn(relay_only(turn(&server), false)).await.expect("b");
-    assert_eq!(server.live_allocations(), 2);
-    let (a_relayed, b_relayed) = (a.relayed_addr().unwrap(), b.relayed_addr().unwrap());
+    // The engine allocates when the first description gathers, not before.
+    assert_eq!(server.live_allocations(), 0);
 
     let (offer, answer) = timeout(
         Duration::from_secs(30),
@@ -132,6 +143,9 @@ async fn relay_only_on_both_sides_goes_through_the_turn_server() {
     )
     .await
     .expect("relayed exchange timed out");
+    assert_eq!(server.live_allocations(), 2);
+    let a_relayed = a.relayed_addrs().await.unwrap()[0];
+    let b_relayed = b.relayed_addrs().await.unwrap()[0];
 
     // Each description names the relayed address and nothing else: no host or
     // server-reflexive candidate, no socket port, no related address.
@@ -142,10 +156,12 @@ async fn relay_only_on_both_sides_goes_through_the_turn_server() {
             vec![(relayed.ip().to_string(), relayed.port(), "relay".to_owned())],
             "{sdp}"
         );
-        assert!(
-            !sdp.contains(&format!(" {} ", handle.local_addr().port())),
-            "the socket's port is in the description: {sdp}"
-        );
+        for local in handle.local_addrs().await.unwrap() {
+            assert!(
+                !sdp.contains(&format!(" {} ", local.port())),
+                "the socket's port is in the description: {sdp}"
+            );
+        }
         // The related address is hidden: since engine v0.22.0+brainwires.6 the relay policy
         // signals it as `raddr 0.0.0.0 rport 9` (RFC 8827 section 6.4), where it was rport 0.
         assert!(sdp.contains("raddr 0.0.0.0 rport 9"), "{sdp}");
@@ -154,8 +170,8 @@ async fn relay_only_on_both_sides_goes_through_the_turn_server() {
         server.relayed_datagrams() > 20,
         "ICE, DTLS and SCTP went through the relay"
     );
-    // No implementation fingerprint (THREAT_MODEL.md): neither our TURN client's requests
-    // nor the engine's ICE checks and responses relayed through it carry SOFTWARE.
+    // No implementation fingerprint (THREAT_MODEL.md): neither the engine's TURN requests
+    // nor its ICE checks and responses relayed through it carry SOFTWARE.
     assert_eq!(server.stun_with_software(), 0);
 
     // Closing releases the allocations on the server.
@@ -232,8 +248,9 @@ async fn policy_all_adds_the_relay_candidate_to_the_direct_ones() {
         .await
         .unwrap();
     let found = candidates(&offer.sdp);
-    let relayed = a.relayed_addr().unwrap();
-    assert!(found.contains(&("127.0.0.1".into(), a.local_addr().port(), "host".into())));
+    let relayed = a.relayed_addrs().await.unwrap()[0];
+    let local = a.local_addrs().await.unwrap()[0];
+    assert!(found.contains(&("127.0.0.1".into(), local.port(), "host".into())));
     assert!(found.contains(&(relayed.ip().to_string(), relayed.port(), "relay".into())));
     a.close().await;
     wait_until("release", || server.live_allocations() == 0).await;
@@ -244,12 +261,17 @@ async fn a_wrong_password_fails_relay_only_and_only_costs_the_candidate_otherwis
     let server = TestTurnServer::start(USER, PASS).await.unwrap();
     let mut wrong = turn(&server);
     wrong.password = "not the password".into();
-    let err = match spawn(relay_only(wrong.clone(), true)).await {
-        Err(e) => e,
-        Ok(_) => panic!("relay-only started without an allocation"),
-    };
-    assert!(matches!(err, RtcError::Turn(_)), "{err:?}");
-    assert!(!err.to_string().contains("not the password"), "{err}");
+    // The allocation is the engine's, at the first gathering: the connection starts, and
+    // ends before it describes anything.
+    let (a, mut a_events) = spawn(relay_only(wrong.clone(), true)).await.expect("a");
+    a.create_offer().unwrap();
+    let err = timeout(Duration::from_secs(10), closed(&mut a_events))
+        .await
+        .unwrap()
+        .expect("relay-only ended without an allocation");
+    assert!(err.contains("TURN"), "{err}");
+    assert!(!err.contains("not the password"), "{err}");
+    a.close().await;
     assert_eq!(server.live_allocations(), 0);
     assert!(server.refused_requests() >= 2);
 
@@ -259,10 +281,10 @@ async fn a_wrong_password_fails_relay_only_and_only_costs_the_candidate_otherwis
         ..Default::default()
     })
     .await
-    .expect("policy `all` starts without the relay candidate");
-    assert_eq!(a.relayed_addr(), None);
+    .expect("policy `all` starts");
     a.create_offer().unwrap();
     let offer = description(&mut a_events).await;
+    assert!(a.relayed_addrs().await.unwrap().is_empty());
     assert!(
         candidates(&offer.sdp)
             .iter()
@@ -294,10 +316,14 @@ async fn relay_only_without_a_reachable_turn_server_does_not_start() {
         true,
     );
     config.turn_timeout = Duration::from_millis(700);
+    config.stun_timeout = Duration::from_millis(700);
     let started = std::time::Instant::now();
-    let err = spawn(config).await.err().expect("no allocation");
-    assert!(matches!(err, RtcError::Turn(_)), "{err:?}");
+    let (a, mut a_events) = spawn(config).await.expect("starts");
+    a.create_offer().unwrap();
+    let err = closed(&mut a_events).await.expect("no allocation");
+    assert!(err.contains("TURN"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(5));
+    a.close().await;
 
     // TCP and TLS are refused by name, not attempted.
     for uri in ["turn:127.0.0.1:3478?transport=tcp", "turns:127.0.0.1:5349"] {
@@ -341,8 +367,8 @@ async fn relay_only_through_an_external_turn_server() {
         bind: SocketAddr::new(bind_ip, 0),
         ..relay_only(server.clone(), data_channel)
     };
-    let (a, mut a_events) = spawn(config(true)).await.expect("a: allocation");
-    let (b, mut b_events) = spawn(config(false)).await.expect("b: allocation");
+    let (a, mut a_events) = spawn(config(true)).await.expect("a");
+    let (b, mut b_events) = spawn(config(false)).await.expect("b");
     let (offer, answer) = timeout(
         Duration::from_secs(40),
         exchange(&a, &mut a_events, &b, &mut b_events),

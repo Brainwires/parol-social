@@ -1,59 +1,113 @@
 //! Several sockets per connection, on real loopback sockets: with `Gather::Interfaces` a
-//! connection binds every address the network lists, IPv4 and IPv6, asks the STUN servers of
-//! each family, and an ICE restart moves it to the addresses the machine has then.
+//! connection binds every address the runtime lists, IPv4 and IPv6, the engine asks the STUN
+//! servers of each family, and an ICE restart moves it to the addresses the machine has then.
 //!
-//! The machine's interface list is a test double (loopback only, changed by the test); the
-//! sockets are the operating system's. Hosts without IPv6 loopback skip the dual-stack parts.
+//! The machine's interface list is a test double (a tokio runtime whose interfaces are
+//! loopback only, changed by the test); the sockets are the operating system's. Hosts without
+//! IPv6 loopback skip the dual-stack parts.
 
 mod support;
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use parolnet_rtc::net::{DatagramSocket, LocalAddress, Network, SystemNetwork};
+use parolnet_rtc::rtci::shared::stream::{DnsRecord, RecordKind};
 use parolnet_rtc::rtci::stun::message::{BINDING_SUCCESS, Message, TransactionId};
 use parolnet_rtc::rtci::stun::xoraddr::XorMappedAddress;
-use parolnet_rtc::{Gather, RtcConfig};
+use parolnet_rtc::rtci_stream_driver::runtime::{
+    AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, BoxFuture, JoinHandle, LocalInterface,
+    MulticastConfig, Runtime, TokioRuntime,
+};
+use parolnet_rtc::{Gather, RtcConfig, RtcEvent};
 use support::{Pair, host_addresses, ufrag};
 use tokio::net::UdpSocket;
 
-/// A machine whose interface list the test controls; its sockets are real.
+/// A machine whose interface list the test controls; its sockets and clock are tokio's.
 #[derive(Debug)]
-struct Loopbacks(Mutex<Vec<IpAddr>>);
+struct Loopbacks {
+    addresses: Mutex<Vec<IpAddr>>,
+    tokio: TokioRuntime,
+}
 
 impl Loopbacks {
     fn new(addrs: &[&str]) -> Arc<Loopbacks> {
-        let list = Loopbacks(Mutex::new(Vec::new()));
+        let list = Loopbacks {
+            addresses: Mutex::new(Vec::new()),
+            tokio: TokioRuntime::new(),
+        };
         list.set(addrs);
         Arc::new(list)
     }
 
     fn set(&self, addrs: &[&str]) {
-        *self.0.lock().unwrap() = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        *self.addresses.lock().unwrap() = addrs.iter().map(|a| a.parse().unwrap()).collect();
     }
 }
 
-impl Network for Loopbacks {
-    fn addresses(&self) -> Vec<LocalAddress> {
-        self.0
+impl Runtime for Loopbacks {
+    fn spawn(&self, future: BoxFuture<'static, ()>) -> Box<dyn JoinHandle> {
+        self.tokio.spawn(future)
+    }
+    fn now(&self) -> Instant {
+        self.tokio.now()
+    }
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture<'static, ()> {
+        self.tokio.sleep_until(deadline)
+    }
+    fn bind_udp(&self, local: SocketAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.tokio.bind_udp(local)
+    }
+    fn bind_udp_multicast(&self, config: &MulticastConfig) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.tokio.bind_udp_multicast(config)
+    }
+    fn listen_tcp(
+        &self,
+        local: SocketAddr,
+        reuse_address: bool,
+    ) -> io::Result<Arc<dyn AsyncTcpListener>> {
+        self.tokio.listen_tcp(local, reuse_address)
+    }
+    fn connect_tcp(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        reuse_address: bool,
+    ) -> BoxFuture<'static, io::Result<Arc<dyn AsyncTcpStream>>> {
+        self.tokio.connect_tcp(local, remote, reuse_address)
+    }
+    fn resolve_host(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> BoxFuture<'static, io::Result<Vec<SocketAddr>>> {
+        self.tokio.resolve_host(host, port)
+    }
+    fn resolve_records(&self, name: &str, kind: RecordKind) -> BoxFuture<'static, Vec<DnsRecord>> {
+        self.tokio.resolve_records(name, kind)
+    }
+    fn block_on(&self, future: Pin<Box<dyn Future<Output = ()> + '_>>) {
+        self.tokio.block_on(future)
+    }
+    fn interfaces(&self) -> io::Result<Vec<LocalInterface>> {
+        Ok(self
+            .addresses
             .lock()
             .unwrap()
             .iter()
-            .map(|ip| LocalAddress {
-                interface: "lo0".into(),
-                ip: *ip,
-                prefix_len: if ip.is_ipv4() { 8 } else { 128 },
+            .map(|ip| {
+                LocalInterface::new("lo0", *ip).with_prefix_len(if ip.is_ipv4() { 8 } else { 128 })
             })
-            .collect()
+            .collect())
     }
-
-    fn preferred_source(&self, _v6: bool) -> Option<IpAddr> {
+    fn preferred_source(&self, _ipv6: bool) -> Option<IpAddr> {
         None
     }
-
-    fn bind(&self, addr: SocketAddr) -> io::Result<Box<dyn DatagramSocket>> {
-        SystemNetwork.bind(addr)
+    fn route_source(&self, _destination: IpAddr) -> Option<IpAddr> {
+        None
     }
 }
 
@@ -65,7 +119,7 @@ fn config(network: &Arc<Loopbacks>, offerer: bool) -> RtcConfig {
     RtcConfig {
         gather: Gather::Interfaces,
         bind: "0.0.0.0:0".parse().unwrap(),
-        network: network.clone(),
+        runtime: network.clone(),
         data_channel: offerer.then(|| "pn-test".to_owned()),
         polite: !offerer,
         ..Default::default()
@@ -135,23 +189,24 @@ async fn host_candidates_of_both_families_and_dual_stack_stun() {
         format!("stun:[::1]:{}", stun6.port()),
     ];
     let mut pair = Pair::new(a, config(&net_b, false)).await;
+    // Sockets are bound when the first description gathers.
+    assert!(pair.a.handle.local_addrs().await.unwrap().is_empty());
+
+    pair.connect().await;
     let locals = pair.a.handle.local_addrs().await.unwrap();
     assert_eq!(locals.len(), 2, "{locals:?}");
     assert!(
         locals[0].is_ipv6() && locals[1].is_ipv4(),
         "IPv6 first: {locals:?}"
     );
-    assert_eq!(pair.a.handle.local_addr(), locals[0]);
-
-    pair.connect().await;
     let offer = &pair.a.seen.descriptions[0].sdp;
     assert_eq!(host_addresses(offer), ["127.0.0.1", "::1"], "{offer}");
     assert_eq!(
         host_addresses(&pair.b.seen.descriptions[0].sdp),
         ["127.0.0.1", "::1"]
     );
-    // Each socket asked the server of its own family, and each answer became a candidate
-    // related to that socket.
+    // Each socket asked the server of its own family (the engine's Binding requests from the
+    // driver's sockets), and each answer became a candidate related to that socket.
     let srflx: Vec<&str> = offer.lines().filter(|l| l.contains("typ srflx")).collect();
     assert!(
         srflx
@@ -191,10 +246,11 @@ async fn host_candidates_of_both_families_and_dual_stack_stun() {
     pair.close().await;
 }
 
-/// A socket that gets no STUN answer (its interface has no route to the servers) does not
-/// cost the connection the whole STUN timeout once another socket was answered.
+/// A STUN server that never answers costs a description at most the STUN timeout: it goes
+/// out then with what the other server's answer gave. (The engine's Binding transactions take
+/// 39.5 s to give up, RFC 8489 section 6.2.1; the description does not wait for them.)
 #[tokio::test]
-async fn gathering_does_not_wait_out_the_timeout_for_a_socket_without_an_answer() {
+async fn a_silent_stun_server_costs_a_description_at_most_the_stun_timeout() {
     if !ipv6_loopback() {
         eprintln!("skipped: no IPv6 loopback on this host");
         return;
@@ -208,17 +264,17 @@ async fn gathering_does_not_wait_out_the_timeout_for_a_socket_without_an_answer(
         format!("stun:{stun4}"),
         format!("stun:[::1]:{}", silent.local_addr().unwrap().port()),
     ];
-    config.stun_timeout = std::time::Duration::from_secs(5);
-    let started = std::time::Instant::now();
+    config.stun_timeout = Duration::from_secs(1);
     let mut pair = Pair::new(config, self::config(&net, false)).await;
-    let took = started.elapsed();
-    assert!(
-        took < std::time::Duration::from_secs(2),
-        "gathering took {took:?}"
-    );
+    let started = Instant::now();
     pair.a.handle.create_offer().unwrap();
     pair.until("the offer", 10, |p| !p.a.seen.descriptions.is_empty())
         .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        "the offer took {took:?}"
+    );
     let offer = &pair.a.seen.descriptions[0].sdp;
     assert!(
         offer
@@ -226,6 +282,9 @@ async fn gathering_does_not_wait_out_the_timeout_for_a_socket_without_an_answer(
             .any(|l| l.contains("typ srflx") && l.contains(" 127.0.0.1 40000 ")),
         "{offer}"
     );
+    // Gathering is not complete (a transaction is still running), so the description does
+    // not end it.
+    assert!(!offer.contains("a=end-of-candidates"), "{offer}");
     pair.close().await;
 }
 
@@ -268,14 +327,26 @@ async fn an_ice_restart_moves_to_the_addresses_the_machine_has_now() {
     assert_eq!(host_addresses(&offer.sdp), ["::1"], "{}", offer.sdp);
     assert_eq!(host_addresses(&answer.sdp), ["::1"], "{}", answer.sdp);
     let after = pair.a.handle.local_addrs().await.unwrap();
-    assert!(after.iter().all(SocketAddr::is_ipv6), "{after:?}");
-    assert!(!after.contains(&before[0]), "the old socket is closed");
+    assert!(after.iter().any(SocketAddr::is_ipv6), "{after:?}");
 
     pair.until("connected on the new network", 15, |p| {
         p.a.seen.connected() && p.b.seen.connected()
     })
     .await;
     ping_pong(&mut pair, "on the second network").await;
+    // The old socket closes once the new pair is selected and its linger (5 s) has passed.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        pair.settle(250).await;
+        let now = pair.a.handle.local_addrs().await.unwrap();
+        if now.iter().all(SocketAddr::is_ipv6) && !now.contains(&before[0]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old socket is still open: {now:?}"
+        );
+    }
     // The same SCTP association and channel throughout.
     let quality = pair.a.handle.quality().await.unwrap();
     assert!(quality.local_candidate.is_some());
@@ -291,11 +362,22 @@ async fn a_machine_without_any_address_does_not_start() {
         matches!(err, Some(parolnet_rtc::RtcError::NoInterface)),
         "{err:?}"
     );
-    // One whose only listed address cannot be bound reports the socket error.
-    let unbindable = Loopbacks::new(&["127.0.0.1"]);
-    let mut cfg = config(&unbindable, true);
-    cfg.bind = "0.0.0.0:1".parse().unwrap(); // a privileged port
-    if let Err(err) = parolnet_rtc::spawn(cfg).await {
-        assert!(matches!(err, parolnet_rtc::RtcError::Io(_)), "{err:?}");
+    // One whose address cannot be bound ends at its first gathering with the socket error
+    // (unless the test runs with the privilege to bind port 1).
+    let mut cfg = config(&Loopbacks::new(&["127.0.0.1"]), true);
+    cfg.gather = Gather::Bound;
+    cfg.bind = "127.0.0.1:1".parse().unwrap(); // a privileged port
+    let (handle, mut events) = parolnet_rtc::spawn(cfg).await.expect("starts");
+    handle.create_offer().unwrap();
+    loop {
+        match events.recv().await.expect("events") {
+            RtcEvent::LocalDescription(_) => break,
+            RtcEvent::Closed { error } => {
+                assert!(error.is_some(), "closed without the socket error");
+                break;
+            }
+            _ => {}
+        }
     }
+    handle.close().await;
 }

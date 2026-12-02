@@ -22,9 +22,10 @@ use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::peer_connection::transport::RTCIceCandidateInit;
 use parolnet_rtc::rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
+use parolnet_rtc::rtci_stream_driver::runtime::TokioRuntime;
 use parolnet_rtc::{
     Gather, IcePolicy, MediaKind, NetworkMonitor, RtcConfig, RtcError, RtcEvent, RtcHandle,
-    SystemNetwork, TurnServer,
+    TurnServer,
 };
 use rand::Rng as _;
 use tokio::sync::mpsc;
@@ -549,8 +550,8 @@ pub(crate) async fn start(
         let input = input_tx.clone();
         tokio::spawn(async move {
             let mut monitor = NetworkMonitor::start(
-                Arc::new(SystemNetwork),
-                parolnet_rtc::net::DEFAULT_POLL_INTERVAL,
+                Arc::new(TokioRuntime::new()),
+                parolnet_rtc::monitor::DEFAULT_POLL_INTERVAL,
             );
             while monitor.changed().await.is_some() {
                 if input.send(Input::NetworkChanged).is_err() {
@@ -2029,10 +2030,15 @@ impl Engine {
             }
             RtcEvent::Closed { error } => {
                 tracing::debug!(peer = %crate::short_id(peer), ?error, "connection task ended");
-                let reason = if error.is_some() {
-                    FailReason::Error
-                } else {
-                    FailReason::Closed
+                let reason = match error.as_deref() {
+                    // Relay-only without an allocation: the engine allocates when the first
+                    // description gathers, so this comes as the task's end, not from spawn.
+                    Some(e) if parolnet_rtc::is_relay_failure(e) => {
+                        self.notice_no_relay(e);
+                        FailReason::NoRelay
+                    }
+                    Some(_) => FailReason::Error,
+                    None => FailReason::Closed,
                 };
                 self.conn_failed(peer, reason);
             }

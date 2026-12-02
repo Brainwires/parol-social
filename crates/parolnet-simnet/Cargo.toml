@@ -14,14 +14,17 @@ vpx = ["parolnet-media/vpx"]
 
 [dependencies]
 parolnet-rtc.workspace = true
+# The virtual-time runtime and in-memory network (`MockRuntime`) the simulation runs on.
+rtci-stream-driver = { workspace = true, features = ["runtime-mock"] }
 # Default features only (pure Rust): the tone, Opus, the playout buffer.
 parolnet-media = { workspace = true, features = ["opus"] }
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "test-util"] }
+# Channels and `select!` only: the simulation's clock and tasks are the mock runtime's.
+tokio = { workspace = true, features = ["sync", "macros"] }
 bytes = "1.12"
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["sync", "macros"] }
 # The record stream of PNP-010, for the transfer that crosses an ICE restart.
 parolnet-transfer.workspace = true
 # The app's call rules checked on the simulated network in virtual time: how long a call may

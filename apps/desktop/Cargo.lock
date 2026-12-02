@@ -3791,16 +3791,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "if-addrs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "ignore"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5759,8 +5749,8 @@ name = "parolnet-rtc"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "if-addrs",
  "rtci",
+ "rtci-stream-driver",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7136,6 +7126,22 @@ dependencies = [
  "rtci-rtp",
  "rtci-shared",
  "zeroize",
+]
+
+[[package]]
+name = "rtci-stream-driver"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f9331a591c5a3b54be8c777efcb702ad28863a582980205f0aad96bf770dfd2"
+dependencies = [
+ "async-channel",
+ "bytes",
+ "libc",
+ "log",
+ "rtci",
+ "rtci-shared",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]
