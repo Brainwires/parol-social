@@ -37,6 +37,8 @@ struct Seen {
     connected: bool,
     kinds: HashMap<String, RtpCodecKind>,
     packets: HashMap<RtpCodecKind, usize>,
+    /// The peer's Opus parameters, as reported.
+    opus: Vec<String>,
 }
 
 fn note(seen: &mut Seen, ev: RtcEvent) {
@@ -52,6 +54,7 @@ fn note(seen: &mut Seen, ev: RtcEvent) {
                 *seen.packets.entry(RtpCodecKind::Unspecified).or_default() += 1;
             }
         }
+        RtcEvent::RemoteOpusParameters { fmtp } => seen.opus.push(fmtp),
         RtcEvent::Closed { error } => panic!("connection closed: {error:?}"),
         _ => {}
     }
@@ -71,8 +74,11 @@ async fn vp8_and_opus_flow_both_ways() {
     assert_eq!(offer.sdp_type, RTCSdpType::Offer);
     assert!(offer.sdp.contains("m=audio") && offer.sdp.contains("m=video"));
     assert!(offer.sdp.contains("a=sendrecv"));
+    // The audio section states the longest packet we take (RFC 9429 sections 5.2.1, 5.3.1).
+    assert!(offer.sdp.contains("a=maxptime:120"), "{}", offer.sdp);
     b.set_remote_description(offer).unwrap();
     let answer = description(&mut b_rx).await;
+    assert!(answer.sdp.contains("a=maxptime:120"), "{}", answer.sdp);
     a.set_remote_description(answer).unwrap();
 
     let (mut sa, mut sb) = (Seen::default(), Seen::default());
@@ -102,6 +108,12 @@ async fn vp8_and_opus_flow_both_ways() {
             sb.packets,
             sb.connected
         );
+    }
+    // Each side was told the other's Opus parameters once (RFC 7587 section 7.1: the encoder
+    // keeps within them): ParolNet's own, from the offer and from the answer.
+    for seen in [&sa, &sb] {
+        assert_eq!(seen.opus.len(), 1, "{:?}", seen.opus);
+        assert!(seen.opus[0].contains("useinbandfec=1"), "{:?}", seen.opus);
     }
     a.close().await;
     b.close().await;

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use parolnet_media::duplex::PlayoutBuffer;
-use parolnet_media::opus::{OpusDecoder, OpusEncoder};
+use parolnet_media::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
 use parolnet_media::source::Tone;
 use parolnet_media::{FRAME_10MS, FRAME_20MS, SAMPLE_RATE};
 use parolnet_rtc::rtci::media::io::sample_builder::SampleBuilder;
@@ -864,6 +864,11 @@ impl PeerTask {
                         }
                         RtcEvent::RemoteMedia { kind, sending } => {
                             self.metrics().remote_media.push((at, kind, sending));
+                        }
+                        // The peer's Opus parameters (RFC 7587 section 7.1), as a client's
+                        // encoder follows them.
+                        RtcEvent::RemoteOpusParameters { fmtp } => {
+                            opus_encoder.apply_limits(OpusSendLimits::from_fmtp(&fmtp));
                         }
                         RtcEvent::LocalMedia { kind, sending } => {
                             self.metrics().local_media.push((at, kind, sending));

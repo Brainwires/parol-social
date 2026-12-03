@@ -57,7 +57,7 @@ use rtci::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only,
 };
 use rtci::peer_connection::configuration::media_engine::{
-    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
+    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine, RTCPacketTime,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
@@ -272,8 +272,18 @@ impl Default for CongestionConfig {
 
 /// Payload size of an outgoing RTP packet (headers and SRTP stay under a 1280-byte path MTU).
 const RTP_OUTBOUND_MTU: usize = 1200;
+/// The longest Opus packet, in milliseconds (RFC 6716 section 3.2.5: 120 ms), stated as our
+/// `a=maxptime`.
+const OPUS_MAX_PTIME_MS: u32 = 120;
 /// How often the congestion controller's estimate is read.
 const ESTIMATE_INTERVAL: Duration = Duration::from_millis(100);
+/// The peer's keyframe requests (PLI, FIR) reach the encoder at most this often: a keyframe
+/// is several times the size of other frames, and a sender reacting to them has to consider
+/// congestion control (RFC 4585 section 6.3.1.1, RFC 5104 sections 4.3.1.2 and 5). A
+/// request within this time of the last one delivered is dropped; a receiver still without
+/// a picture asks again. libwebrtc's interval (`video/encoder_rtcp_feedback.cc`,
+/// `min_keyframe_send_interval`, 300 ms).
+pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
 /// One connection's configuration.
 #[derive(Debug, Clone)]
@@ -473,12 +483,18 @@ pub enum RtcEvent {
     /// A data channel's buffered amount fell to its low threshold
     /// ([`DataSender::set_buffered_low`]): the sender may continue.
     DataChannelBufferedLow { id: usize },
-    /// The peer asked for a keyframe of our video track (RTCP PLI or FIR).
+    /// The peer asked for a keyframe of our video track (RTCP PLI or FIR): at most once per
+    /// [`KEYFRAME_REQUEST_INTERVAL`], however often it asks.
     KeyframeRequested,
     /// The peer's description changed whether it sends media of `kind` (a video section was
     /// added, or its direction changed): reported after each remote description that changes
     /// it, and for every kind the first one offers.
     RemoteMedia { kind: MediaKind, sending: bool },
+    /// The Opus parameters of the peer's description ([`opus_fmtp`]: its `a=fmtp` for Opus,
+    /// such as `minptime=10;useinbandfec=1`), which the audio encoder has to keep within (RFC
+    /// 7587 section 7.1: `maxaveragebitrate`, `maxplaybackrate`, `stereo`): reported after the
+    /// first remote description with an Opus format and whenever a later one changes them.
+    RemoteOpusParameters { fmtp: String },
     /// The negotiated state of a local track changed: whether the peer accepts our media of
     /// `kind` (false after it was turned off, or when the peer answered without receiving).
     LocalMedia { kind: MediaKind, sending: bool },
@@ -945,6 +961,7 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         polite: config.polite,
         negotiation: Negotiation::default(),
         remote_sending: HashMap::new(),
+        remote_opus: None,
         local_sending: HashMap::new(),
         congestion: config.congestion,
         estimate: built.estimate,
@@ -955,6 +972,7 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         quality_base: QualityBase::default(),
         rekey_warned: false,
         mdns_received: 0,
+        last_keyframe_request: None,
     };
     let task = runtime.spawn(Box::pin(driver.run(cmd_rx)));
     Ok((
@@ -1116,6 +1134,15 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         },
         RtpCodecKind::Audio,
     )?;
+    // Each audio section states the longest packet we take, `a=maxptime` (RFC 9429 sections
+    // 5.2.1 and 5.3.1: an offer's and an answer's audio sections carry one; the engine
+    // states none unless told). The Opus decoder takes every frame length up to Opus's
+    // longest packet, 120 ms (RFC 7587 section 7.1 maps Opus's `maxptime` to it). No
+    // `a=ptime`: what we send is 20 ms, and any length is welcome.
+    media_engine.set_audio_packet_time(RTCPacketTime {
+        ptime: None,
+        maxptime: Some(OPUS_MAX_PTIME_MS),
+    });
     // The engine's default set (`register_default_interceptors`), spelled out so that the
     // transport-wide feedback half can be the receiver alone or, with congestion control,
     // both halves under the congestion controller.
@@ -1346,6 +1373,8 @@ struct Driver {
     negotiation: Negotiation,
     /// Whether the peer's description sends each kind, as last reported.
     remote_sending: HashMap<MediaKind, bool>,
+    /// The peer's Opus parameters, as last reported.
+    remote_opus: Option<String>,
     /// Whether our tracks are negotiated to send, as last reported.
     local_sending: HashMap<MediaKind, bool>,
     congestion: Option<CongestionConfig>,
@@ -1361,6 +1390,8 @@ struct Driver {
     rekey_warned: bool,
     /// mDNS datagrams the driver had handed to the engine when last looked at.
     mdns_received: u64,
+    /// When the peer's last keyframe request was delivered ([`KEYFRAME_REQUEST_INTERVAL`]).
+    last_keyframe_request: Option<Instant>,
 }
 
 /// The longest the loop sleeps when nothing names a deadline.
@@ -1544,6 +1575,13 @@ impl Driver {
                     self.emit(RtcEvent::IceConnectionState(state)).await;
                 }
                 RTCPeerConnectionEvent::OnSelectedCandidatePairChange(_) => {
+                    // RTP now comes from another address, over a path of another delay: the
+                    // jitter buffers measure "on time" afresh (RFC 8445 section 12.2).
+                    if let Some(buffers) = self.audio_jitter.as_mut() {
+                        buffers
+                            .values_mut()
+                            .for_each(jitter::AudioJitterBuffer::rebase);
+                    }
                     self.emit(RtcEvent::SelectedCandidatePairChanged).await;
                 }
                 // RFC 8842 section 5.1: a new DTLS association on a new 3-tuple. The driver
@@ -1660,7 +1698,12 @@ impl Driver {
                         p.as_any().is::<PictureLossIndication>()
                             || p.as_any().is::<FullIntraRequest>()
                     });
-                    if wants_keyframe && self.senders.contains_key(&MediaKind::Video) {
+                    let now = self.runtime.now();
+                    if wants_keyframe
+                        && self.senders.contains_key(&MediaKind::Video)
+                        && keyframe_request_due(self.last_keyframe_request, now)
+                    {
+                        self.last_keyframe_request = Some(now);
                         self.emit(RtcEvent::KeyframeRequested).await;
                     }
                 }
@@ -2229,12 +2272,22 @@ impl Driver {
         }
     }
 
-    /// Report which kinds the peer's description sends, when that changed.
+    /// Report which kinds the peer's description sends, and its Opus parameters, when that
+    /// changed.
     async fn report_remote_media(&mut self, sdp: &str) {
         for (kind, sending) in media_directions(sdp) {
             if self.remote_sending.insert(kind, sending) != Some(sending) {
                 self.emit(RtcEvent::RemoteMedia { kind, sending }).await;
             }
+        }
+        if let Some(fmtp) = opus_fmtp(sdp)
+            && self.remote_opus.as_deref() != Some(fmtp)
+        {
+            self.remote_opus = Some(fmtp.to_owned());
+            self.emit(RtcEvent::RemoteOpusParameters {
+                fmtp: fmtp.to_owned(),
+            })
+            .await;
         }
     }
 
@@ -2438,6 +2491,12 @@ fn selected_pair(
     }
 }
 
+/// Whether a keyframe request of the peer that arrives at `now` reaches the encoder, the last
+/// one having been delivered at `last` ([`KEYFRAME_REQUEST_INTERVAL`]).
+fn keyframe_request_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_REQUEST_INTERVAL)
+}
+
 /// The `a=ice-ufrag` of a description (the first one: every section carries the same under
 /// BUNDLE).
 pub fn ice_ufrag(sdp: &str) -> Option<&str> {
@@ -2493,6 +2552,56 @@ pub fn media_directions(sdp: &str) -> Vec<(MediaKind, bool)> {
     }
     close(section.take(), &mut out);
     out
+}
+
+/// The parameters (`a=fmtp:<pt> <parameters>`) of the Opus format of a description's audio
+/// section: of the first payload type of its `m=audio` line whose `a=rtpmap` is Opus. `""`
+/// for an Opus format without an `a=fmtp` line, `None` when there is no Opus format.
+pub fn opus_fmtp(sdp: &str) -> Option<&str> {
+    let mut formats: Vec<&str> = Vec::new();
+    let mut rtpmaps: Vec<(&str, &str)> = Vec::new();
+    let mut fmtps: Vec<(&str, &str)> = Vec::new();
+    let mut in_audio = false;
+    for line in sdp.lines() {
+        let line = line.trim();
+        if let Some(media) = line.strip_prefix("m=") {
+            if in_audio {
+                break; // the first audio section is the one we send on
+            }
+            let mut parts = media.split_ascii_whitespace();
+            in_audio = parts.next() == Some("audio");
+            if in_audio {
+                formats = parts.skip(2).collect();
+            }
+        } else if in_audio {
+            if let Some((pt, encoding)) = line
+                .strip_prefix("a=rtpmap:")
+                .and_then(|rest| rest.split_once(' '))
+            {
+                rtpmaps.push((pt, encoding.trim()));
+            } else if let Some((pt, parameters)) = line
+                .strip_prefix("a=fmtp:")
+                .and_then(|rest| rest.split_once(' '))
+            {
+                fmtps.push((pt, parameters.trim()));
+            }
+        }
+    }
+    let opus = formats.into_iter().find(|pt| {
+        rtpmaps.iter().any(|(p, encoding)| {
+            p == pt
+                && encoding
+                    .split('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("opus"))
+        })
+    })?;
+    Some(
+        fmtps
+            .iter()
+            .find(|(pt, _)| *pt == opus)
+            .map_or("", |(_, parameters)| parameters),
+    )
 }
 
 /// True when an SDP blob or a single candidate line names an mDNS (`*.local`) host
@@ -2643,6 +2752,66 @@ mod tests {
         let servers = ice_servers(&config).unwrap();
         assert_eq!(servers.len(), 1);
         assert!(servers[0].urls[0].starts_with("turn:"));
+    }
+
+    /// A burst of keyframe requests reaches the encoder once per interval (RFC 4585 section
+    /// 6.3.1.1, RFC 5104 section 4.3.1.2: the reaction considers congestion control).
+    #[test]
+    fn keyframe_requests_reach_the_encoder_at_most_once_per_interval() {
+        let start = Instant::now();
+        assert!(keyframe_request_due(None, start));
+        let mut last = None;
+        let mut delivered = Vec::new();
+        // One request every 20 ms for a second (a receiver asking on every packet).
+        for i in 0..50u64 {
+            let now = start + Duration::from_millis(20 * i);
+            if keyframe_request_due(last, now) {
+                last = Some(now);
+                delivered.push(now - start);
+            }
+        }
+        let interval = KEYFRAME_REQUEST_INTERVAL;
+        assert_eq!(
+            delivered,
+            vec![Duration::ZERO, interval, 2 * interval, 3 * interval],
+            "{delivered:?}"
+        );
+        // A request once the interval has passed is delivered at once.
+        assert!(keyframe_request_due(Some(start), start + interval));
+        assert!(!keyframe_request_due(
+            Some(start),
+            start + interval - Duration::from_millis(1)
+        ));
+    }
+
+    /// The peer's Opus parameters are those of the first Opus format of its audio section,
+    /// not of another format (RED, which carries Opus) or another section.
+    #[test]
+    fn the_opus_parameters_are_read_from_the_audio_section() {
+        let browser = "v=0\r\n\
+                       m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0\r\n\
+                       a=rtpmap:63 red/48000/2\r\n\
+                       a=fmtp:63 111/111\r\n\
+                       a=rtpmap:111 opus/48000/2\r\n\
+                       a=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=20000\r\n\
+                       a=rtpmap:0 PCMU/8000\r\n\
+                       m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                       a=rtpmap:96 VP8/90000\r\n\
+                       a=fmtp:111 maxplaybackrate=8000\r\n";
+        assert_eq!(
+            opus_fmtp(browser),
+            Some("minptime=10;useinbandfec=1;maxaveragebitrate=20000")
+        );
+        // An Opus format without parameters, and a description without Opus.
+        assert_eq!(
+            opus_fmtp("m=audio 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 OPUS/48000/2\r\n"),
+            Some("")
+        );
+        assert_eq!(
+            opus_fmtp("m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n"),
+            None
+        );
+        assert_eq!(opus_fmtp("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
     }
 
     #[test]
