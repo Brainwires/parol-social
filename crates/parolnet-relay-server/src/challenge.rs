@@ -83,6 +83,10 @@ pub enum RegisterError {
     WrongRelayKey,
     /// The signature does not verify over the register message.
     BadSignature,
+    /// The device certificate does not verify under its account key (PNP-014-MUST-054).
+    BadCertificate,
+    /// The device id is not the hash of the device key (PNP-014-MUST-054).
+    DeviceIdMismatch,
 }
 
 impl RegisterError {
@@ -96,6 +100,8 @@ impl RegisterError {
             }
             RegisterError::WrongRelayKey => "the pinned relay key is not this relay's key".into(),
             RegisterError::BadSignature => "signature verification failed".into(),
+            RegisterError::BadCertificate => "device certificate does not verify".into(),
+            RegisterError::DeviceIdMismatch => "device_id does not match pubkey".into(),
         }
     }
 }
@@ -149,29 +155,7 @@ pub fn verify_register(
         return Err(RegisterError::PeerIdMismatch);
     }
 
-    let relay = answer
-        .relay
-        .ok_or(RegisterError::Malformed("relay is missing"))?;
-    let relay = RelayName::parse(relay)
-        .map_err(|_| RegisterError::Malformed("relay is not a canonical relay name"))?;
-    if !names.accepts(&relay) {
-        return Err(RegisterError::WrongRelay);
-    }
-
-    let pinned = match answer.relay_key_hex {
-        None => None,
-        Some(h) => {
-            let pinned: [u8; 32] = hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or(
-                RegisterError::Malformed("relay_key must be 32 bytes of hex"),
-            )?;
-            if pinned != *relay_key {
-                return Err(RegisterError::WrongRelayKey);
-            }
-            // The message is built from this relay's own key, not the
-            // client's copy.
-            Some(relay_key)
-        }
-    };
+    let (relay, pinned) = check_relay(answer.relay, answer.relay_key_hex, names, relay_key)?;
 
     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pubkey)
         .map_err(|_| RegisterError::Malformed("pubkey is not an Ed25519 key"))?;
@@ -181,6 +165,156 @@ pub fn verify_register(
             &ed25519_dalek::Signature::from_bytes(&signature),
         )
         .map_err(|_| RegisterError::BadSignature)
+}
+
+/// The relay name and pin of a register answer, checked against this relay (PNP-001-MUST-086,
+/// MUST-087): the name is canonical and one this relay serves, and a pinned key is this
+/// relay's own. The pinned key returned is the relay's own copy.
+fn check_relay<'k>(
+    relay: Option<&str>,
+    relay_key_hex: Option<&str>,
+    names: &RelayNames,
+    relay_key: &'k [u8; 32],
+) -> Result<(RelayName, Option<&'k [u8; 32]>), RegisterError> {
+    let relay = relay.ok_or(RegisterError::Malformed("relay is missing"))?;
+    let relay = RelayName::parse(relay)
+        .map_err(|_| RegisterError::Malformed("relay is not a canonical relay name"))?;
+    if !names.accepts(&relay) {
+        return Err(RegisterError::WrongRelay);
+    }
+    let pinned = match relay_key_hex {
+        None => None,
+        Some(h) => {
+            let pinned: [u8; 32] = hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or(
+                RegisterError::Malformed("relay_key must be 32 bytes of hex"),
+            )?;
+            if pinned != *relay_key {
+                return Err(RegisterError::WrongRelayKey);
+            }
+            // The message is built from this relay's own key, not the client's copy.
+            Some(relay_key)
+        }
+    };
+    Ok((relay, pinned))
+}
+
+/// A device certificate as it arrives in a `register` frame (PNP-014 §8.1): the account
+/// key, the creation time and the account key's signature, hex encoded. The device key is
+/// the frame's `pubkey`.
+#[derive(Debug, Clone, Copy)]
+pub struct CertAnswer<'a> {
+    /// The account key (hex).
+    pub ak_hex: &'a str,
+    /// Unix seconds at signing.
+    pub created: u64,
+    /// The account key's signature (hex).
+    pub sig_hex: &'a str,
+}
+
+/// The credentials of a per-device `register` answer (PNP-014 §8.1).
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceRegisterAnswer<'a> {
+    /// The account's PeerId (64 lowercase hex characters).
+    pub peer_id: &'a str,
+    /// The device id (64 lowercase hex characters).
+    pub device_id: &'a str,
+    /// The device key (hex).
+    pub pubkey_hex: &'a str,
+    /// The device key's signature over the device register message (hex).
+    pub signature_hex: &'a str,
+    /// The canonical name of the relay the client dialed.
+    pub relay: Option<&'a str>,
+    /// The relay identity key the client pins (hex), if it pins one.
+    pub relay_key_hex: Option<&'a str>,
+    /// The device certificate; `None` when the frame carried none.
+    pub cert: Option<CertAnswer<'a>>,
+}
+
+/// A per-device registration that verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedDevice {
+    /// The account's PeerId.
+    pub peer_id: [u8; 32],
+    /// The device id.
+    pub device_id: [u8; 32],
+    /// The account key the certificate names: what a `device_revoke` on this socket must
+    /// verify under (PNP-014-MUST-062).
+    pub account_key: [u8; 32],
+}
+
+fn hex32(s: &str, what: &'static str) -> Result<[u8; 32], RegisterError> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(RegisterError::Malformed(what))
+}
+
+/// Verify a per-device register answer (PNP-014-MUST-054): the relay name and pin as for
+/// [`verify_register`]; `peer_id` = SHA-256(`cert.ak`) and `cert.sig` verifies under
+/// `cert.ak` over the certificate input of `pubkey` and `cert.created`; `device_id` is the
+/// device id of `pubkey`; and `signature` verifies under `pubkey` over the device register
+/// message built from **this relay's** nonce, name and key. Whether the device is revoked is
+/// the caller's check, made after this one passed.
+///
+/// `peer_id` and `device_id` must be lowercase hex, so that one device has one spelling in
+/// the relay's tables.
+pub fn verify_device_register(
+    answer: DeviceRegisterAnswer<'_>,
+    nonce: &[u8; CHALLENGE_NONCE_LEN],
+    names: &RelayNames,
+    relay_key: &[u8; 32],
+) -> Result<VerifiedDevice, RegisterError> {
+    use parolnet_crypto::device::DeviceCertificate;
+    use parolnet_protocol::device::{RegisterError as DevErr, verify_device_register as verify};
+
+    let peer_id = hex32(answer.peer_id, "peer_id must be 32 bytes of hex")?;
+    let device_id = hex32(answer.device_id, "device_id must be 32 bytes of hex")?;
+    if hex::encode(peer_id) != answer.peer_id || hex::encode(device_id) != answer.device_id {
+        return Err(RegisterError::Malformed(
+            "peer_id and device_id must be lowercase hex",
+        ));
+    }
+    let pubkey = hex32(answer.pubkey_hex, "pubkey must be 32 bytes of hex")?;
+    let signature: [u8; 64] = hex::decode(answer.signature_hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(RegisterError::Malformed(
+            "signature must be 64 bytes of hex",
+        ))?;
+    let cert = answer
+        .cert
+        .ok_or(RegisterError::Malformed("cert is missing"))?;
+    let cert = DeviceCertificate {
+        ak: hex32(cert.ak_hex, "cert.ak must be 32 bytes of hex")?,
+        dk: pubkey,
+        created: cert.created,
+        sig: hex::decode(cert.sig_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or(RegisterError::Malformed("cert.sig must be 64 bytes of hex"))?,
+    };
+
+    let (relay, pinned) = check_relay(answer.relay, answer.relay_key_hex, names, relay_key)?;
+
+    // The certificate binds the device key to the account the PeerId names.
+    if cert.peer_id() != peer_id {
+        return Err(RegisterError::PeerIdMismatch);
+    }
+    cert.verify(&peer_id)
+        .map_err(|_| RegisterError::BadCertificate)?;
+    verify(
+        &pubkey, &peer_id, &device_id, nonce, &relay, pinned, &signature,
+    )
+    .map_err(|e| match e {
+        DevErr::DeviceId => RegisterError::DeviceIdMismatch,
+        DevErr::BadKey => RegisterError::Malformed("pubkey is not an Ed25519 key"),
+        DevErr::PeerId | DevErr::BadSignature => RegisterError::BadSignature,
+    })?;
+    Ok(VerifiedDevice {
+        peer_id,
+        device_id,
+        account_key: cert.ak,
+    })
 }
 
 /// Why a credentialed `register` was refused before its signature was looked at.

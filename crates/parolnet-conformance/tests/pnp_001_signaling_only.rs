@@ -67,6 +67,8 @@ fn signaling_only_accepts_only_signaling_frames() {
     assert_eq!(
         allowed,
         vec![
+            // PNP-014 §8.4 adds the revocation to both profiles.
+            "device_revoke",
             "ping",
             "register",
             "rtc_answer",

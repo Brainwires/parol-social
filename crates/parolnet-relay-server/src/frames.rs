@@ -38,6 +38,23 @@ pub struct IncomingMessage {
     /// previous set; presence is pushed only between mutual watchers.
     #[serde(default)]
     pub peer_ids: Vec<String>,
+    /// The device a `register` is for, or a `device_revoke` revokes (PNP-014 §8.1, §8.4).
+    /// A `register` without it is the single, unnamed device of its PeerId.
+    pub device_id: Option<String>,
+    /// The device certificate of a per-device `register` (PNP-014 §8.1).
+    pub cert: Option<CertJson>,
+    /// The one device of `to` a frame is for (PNP-014 §8.2); without it a frame goes to
+    /// every registered device of `to`.
+    pub to_device: Option<String>,
+}
+
+/// A device certificate in a `register` frame (PNP-014 §8.1): `ak` (hex), `created` (Unix
+/// seconds) and `sig` (hex). The device key is the frame's `pubkey`.
+#[derive(Deserialize)]
+pub struct CertJson {
+    pub ak: String,
+    pub created: u64,
+    pub sig: String,
 }
 
 #[derive(Default, Serialize)]
@@ -67,6 +84,18 @@ pub struct OutgoingMessage {
     /// Presence state on `presence` frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// The device a `challenge`, `registered`, `revoked` or `peer_offline` frame is about
+    /// (PNP-014 §8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// The sender's registered device on forwarded signaling, set by the relay and never
+    /// taken from the client (PNP-014-MUST-059).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    /// The registered devices of `peer_id` on an `online:true` `presence` frame
+    /// (PNP-014-MUST-061).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<String>>,
 }
 
 impl OutgoingMessage {
