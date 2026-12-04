@@ -13,6 +13,7 @@
 - One account, several devices, without a server that holds anything about the account: the identity key of PNP-002 becomes the *account key*, each device gets a key of its own, the account key certifies devices and signs a versioned device list that contacts verify against the PeerId they already trust. Sessions are per pair of devices (the Sesame model); a message is encrypted once per device of the recipient and once per other device of the sender. Linking is a PNP-003-style exchange between the new device and a device that holds the account key, with its own labels and a short authentication string the user compares. Unlinking is a new list without the device. The relay registers devices, not accounts, and learns no more than it needs to route.
 - Allocates message types `0x16 DEVICE_LIST`, `0x17 DEVICE_LINK` and `0x18 DEVICE_SYNC` in the PNP-001 §3.4 registry, handshake sub-types `0x20`–`0x22` in the HANDSHAKE (`0x05`) payload, the call signals `answeredElsewhere`, `startedElsewhere` and `endedElsewhere` (PNP-011 §3.2), the file-transfer cancel reason `5 elsewhere` (PNP-010 §4.4), the optional eighth cleartext-header field `dest_device_id` and the optional plaintext-map key `dlv` (PNP-001 §3.2, §3.3), and the relay frames and fields of section 8.
 - Forks: two link-capable devices can issue the same version at once, and a removal must never be lost to that race. A receiver that holds two lists of one version encrypts only to the devices on every one of them until a merge arrives, and forwards the conflict; a link-capable device issues the merge (removal wins), which names the branches it supersedes (`supersedes`, section 3.3, section 5.6; PNP-014-MUST-089 to MUST-092, SHOULD-010). A merge that would leave no link-capable device, or none of the merging device, is issued only after the user confirms on that device, receivers with an empty intersection send nothing new and say so, and a merge never exceeds eight devices (MUST-093 to MUST-095).
+- No login: the only credentials of an account are its keys on its devices (MUST-096). The link code has a text form, `pnlink:` + base45, for copy / share / paste like a contact code, with the same lifetime, one use and "only while shown" (MUST-097, MUST-098, SHOULD-011, SHOULD-012).
 - Test vectors in `specs/vectors/PNP-014/`.
 
 ---
@@ -32,6 +33,8 @@ What changes is that an account can have up to eight **devices**. Each device ho
 The account key is not on every device. It lives on the first device and on the devices the user marks **link-capable**, and only those can add or remove devices. A device that does not hold the account key cannot put itself back on the list once removed, which is what makes remote unlink mean something when the removed device was stolen.
 
 Nothing about the account lives on a server. The relay registers devices (so that it can route to them) and learns the device count and each device's presence; it never sees a device list, a label or any key but the public ones it needs to check a registration. Contacts learn the list from the account's own devices, inside their end-to-end encrypted sessions.
+
+**There is no login.** An account has no password, username, PIN, recovery phrase held by a server, account server or session token, and adding a device is not signing in: it is the same act as adding a contact today (a code shown on one screen and scanned or pasted on another, good for a few minutes, working once), authenticated by the keys the devices hold and by the user comparing a short string on both screens. The only credentials of an account are the account key and the device keys, held on the devices and nowhere else, plus the link secret of an attempt while the new device shows it; an implementation MUST NOT create, store, transmit or accept any other credential for an account (section 6). **PNP-014-MUST-096**
 
 Groups are out of scope; they move to MLS (PNP-012) later without changing the account and device layer defined here (section 14).
 
@@ -317,10 +320,10 @@ The vector `vectors/PNP-014/device_list_merge.json` gives a fork at version 3 (o
 
 ### 6.1 Roles and the link payload
 
-The new device N shows a QR code; a link-capable device L of the account scans it. (The QR direction is fixed so that a stolen or lost link-capable device cannot be made to display something that adds an attacker; what L scans, L chose to scan, in a screen that says what it does.)
+The new device N shows a **link code**, as a QR code and as text; a link-capable device L of the account scans it or takes its text by paste. (The direction is fixed so that a stolen or lost link-capable device cannot be made to display something that adds an attacker; what L scans or pastes, L chose to, in a screen that says what it does.) The flow is the one the user already knows from adding a contact (`docs/ux/web-app.md`, "Add a contact"): the code, "Good for {n} minutes. Works once.", [Copy code] and [Share], [Scan theirs] / [Paste theirs] on the other side, and a code that lives only while its screen is open. There is no login (MUST-096): this code and the SAS of section 6.4 are the whole of it.
 
 ```
-LinkPayload = CBOR Map (keys in this order), base45-encoded for the QR as PNP-003 §3.1:
+LinkPayload = CBOR Map (keys in this order), carried as the link code below:
   {
     "v"     : uint8,        -- 1
     "dk"    : bstr(32),     -- N's device public key
@@ -336,7 +339,18 @@ LinkPayload = CBOR Map (keys in this order), base45-encoded for the QR as PNP-00
 3. L MUST reject a payload whose `ts` is more than 30 minutes before the current coarsened time. **PNP-014-MUST-029**
 4. The link-a-device screen on L MUST say, in one sentence, that the device being linked will read the account's messages and that the user should link only a device they hold. **PNP-014-MUST-030**
 
-The vector `vectors/PNP-014/link_exchange.json` gives a payload's CBOR.
+**The link code.** The code is one string, used for both the QR and the text:
+
+```
+link_code = "pnlink:" || base45(CBOR(LinkPayload))        -- base45 as RFC 9285, PNP-003-MUST-007
+```
+
+For copying and sharing, every blank of the base45 text is written as `_` (the form PNP-003's pairing code uses for the same reason: blanks are what messengers and text fields eat), and a decoder takes both forms, after removing the white space, line breaks and quotes that copying adds. The prefix is lowercase ASCII, which the base45 alphabet (`0-9 A-Z space $%*+-./:`) does not contain, so a PNP-003 contact-code decoder refuses a link code at its first character, and a contact code, which starts with a base45 character, has no prefix to satisfy a link-code decoder. The QR carries the same string (in byte mode where the prefix forces it; a link payload is some 180 characters, far inside one QR code).
+
+5. N MUST render the link code exactly as above, as a QR code and, behind [Copy code] / [Share] and a "show as text" disclosure, as its copy form; L MUST accept the code from its camera or from pasted text alike, MUST refuse text that does not begin with `pnlink:` or whose remainder is not valid base45 of a LinkPayload, and a PNP-003 contact flow MUST refuse any text that begins with `pnlink:` (MUST-028 restated for the text). **PNP-014-MUST-097**
+6. The text form is the same code as the QR, not a second one: it carries the same `ls`, is good for the same 30 minutes (MUST-029), works once (MUST-035; N accepts one authenticating LINK_INIT per `ls` and then no other), and is valid only while N's link screen is open — copying or sharing it MUST NOT extend its life or keep it valid once N leaves the screen (MUST-027), and N MUST make a new code when it returns, when one expires and after one was used. **PNP-014-MUST-098** N SHOULD show the code's remaining lifetime and that it works once, in the words the contact code uses ("Good for {n} minutes. Works once."), and SHOULD offer [Copy code] and, where the platform allows, [Share]. **PNP-014-SHOULD-011**
+
+The vectors `vectors/PNP-014/link_exchange.json` and `link_code_text.json` give a payload's CBOR and its link code in both forms.
 
 ### 6.2 Reaching the new device
 
@@ -683,6 +697,10 @@ This specification covers one account's devices and the 1:1 sessions between dev
 
 **Linking phishing.** The attack is: make the victim scan, on their link-capable device, a link payload shown by the attacker's device. Three things stand in the way. The payload is of a kind the victim's client refuses outside the "link a new device" screen (MUST-028), which says what it does (MUST-030); the SAS must be confirmed on both screens (MUST-038), so the victim must be reading digits off a device they do not hold and be told they match by the attacker, in a flow that told them not to; and the result is announced to every contact and shown on every device (MUST-020). A remote attacker can still talk a determined victim through it, as with any pairing; the flow is designed so that doing it by accident is not possible.
 
+**An intercepted link code.** The text form exists so that a user can carry the code from the new device to the linker by [Copy code] / [Share] and [Paste theirs]; a user who sends it over another channel instead (a message to themselves, an e-mail, a cloud clipboard) exposes it to whoever reads that channel. The code alone never suffices. An interceptor who uses it first can run the exchange with the new device — as a would-be linker, offering the new device a place in the *interceptor's* account, since the interceptor has no key of the victim's — and the exchange then stops at the SAS: the user's own linker took no part, shows no SAS (or, having lost the race, a failure), and the comparison on both screens (MUST-038) cannot succeed, so the user does not confirm and the attempt is erased (MUST-040). The code gives the interceptor nothing about the victim's account: it carries a fresh device key and a one-time secret, not the account key, and it was shown by a device that has nothing yet. What the interceptor can do is spend the code (it works once), which the user notices as a link that did not happen and starts again from a fresh code. A client SHOULD say, next to [Share], that the code is for the user's own other device and should not be sent to anyone else. **PNP-014-SHOULD-012**
+
+**No credential to steal or phish.** There is no password, server account or token for an account (MUST-096), so there is nothing a server breach, a phishing page or a reused password can yield. What an attacker has to obtain is a device key with its certificate, or the account key — key material that never leaves a device except the account key's one crossing inside a SAS-verified link session (MUST-042) and the user's own encrypted backup.
+
 **Replay and reflection in linking.** Proofs and confirmations carry role bytes (MUST-034, MUST-039), nonces are refused when seen (MUST-036), one LINK_RESP per link secret is accepted (MUST-035), LS is derived with labels of its own (section 6.3) so that nothing computed in a PNP-003 pairing is valid in a link exchange or the reverse, and every secret of a failed attempt is erased (MUST-037, MUST-040).
 
 **The account key in transit.** The key crosses between devices once per link-capable device, inside the session that the link exchange produced and the user confirmed by SAS (MUST-042). It is never in a certificate, a list, a relay frame or a contact's session.
@@ -714,7 +732,8 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | label length | 1–64 bytes UTF-8 | §3.3 |
 | `supersedes` entries on a merge | 2–8 | §3.3, §5.6 |
 | wait for the lowest-id link-capable device to merge a fork | 10 min (SHOULD) | §5.6 |
-| link payload freshness | 30 min | §6.1 |
+| link payload freshness (QR and text alike) | 30 min | §6.1 |
+| link code text prefix | `pnlink:` | §6.1 |
 | link exchange to SAS_PENDING | 5 min | §6.3 |
 | SAS_PENDING, AWAITING_GRANT, GRANTING | 10 min | §6.4, §6.5, §6.7 |
 | LinkHandshake nonce memory | 60 min | §6.3 |
@@ -755,6 +774,7 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | `device_list_merge.json` | A fork at version 3 (one branch removes a device, the other adds one), the intersection a receiver sends to meanwhile, and the merge at version 4 with its `supersedes` (§5.6) |
 | `device_list_mutual_removal.json` | Two link-capable devices removing each other: the empty intersection, the automatic merge that is not issued, and the merge issued after the user confirms on one device (§5.6 rules 5 and 6) |
 | `link_exchange.json` | A LinkPayload's CBOR, LS, both proofs, the SAS (digits and emoji indices) and both confirmations (§6) |
+| `link_code_text.json` | The link code of that payload: `pnlink:` + base45, and its copy form with `_` for blanks (§6.1) |
 | `device_register.json` | A device register message with and without a pinned relay key, its certificate, and a revocation (§8.1, §8.4) |
 
 The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32, `0x03`×32 and `0x04`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value.
