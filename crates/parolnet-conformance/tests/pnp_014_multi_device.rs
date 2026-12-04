@@ -7,6 +7,7 @@
 //! in `specs/vectors/PNP-014/` where one exists. Nothing here opens a session, sends a frame
 //! or shows a screen: those rules are later phases'.
 
+use ed25519_dalek::Signer;
 use parolnet_clause::clause;
 use parolnet_conformance::vectors;
 use parolnet_crypto::device::{
@@ -23,6 +24,7 @@ use parolnet_crypto::x3dh::{DeviceX3dhKeyAgreement, X3dhKeyAgreement};
 use parolnet_crypto::{IdentityKeyPair, KeyAgreement, OneTimePreKey, PreKeyBundle};
 use parolnet_protocol::PeerId;
 use parolnet_protocol::codec::{decode_header, encode_header};
+use parolnet_protocol::device::merge_entries;
 use parolnet_protocol::device::{
     AccountKeySecret, AccountLists, DeviceEntry, DeviceLinkGrant, DeviceLinkMessage, DeviceList,
     DeviceListError, DeviceListMessage, DeviceSyncSent, GrantError, LinkCodeError, LinkPayload,
@@ -856,45 +858,58 @@ fn mutual_removal_leaves_an_empty_intersection_and_needs_the_user() {
         Some("Studio desktop"),
         "D1's entry as branch A has it"
     );
-    // The issuer installs it, and so does the contact (it is the merge MUST-093 prescribes).
+    // The issuer installs it, and so does a checking receiver (MUST-092 allowance (a): the
+    // one device added back is link-capable on the branch prev_hash names).
+    assert_eq!(str_at(e, &["checking_receiver"]), "accepted");
     assert!(matches!(on_d1.receive(merge.clone()), Outcome::Accepted(_)));
     let Outcome::Accepted(acc) = contact.receive(merge.clone()) else {
         panic!("the confirmed merge is a merge; a checker accepts the issuer added back")
     };
     assert!(acc.resolved_fork);
     assert_eq!(contact.sending_set(), Some(BTreeSet::from([d1(0).id])));
-    // What the user did not confirm is still refused: a merge that keeps the other device,
-    // or both.
-    let mut other = AccountLists::new(ak.public_key_bytes());
-    other.receive(parent.clone());
-    other.receive(a.clone());
-    other.receive(b.clone());
-    let keeps_d3 = DeviceList::issue(
-        &ak,
-        4,
-        created[3],
-        Some(a.hash().unwrap()),
-        merge.supersedes.clone(),
-        vec![d3(created[1])],
-    )
-    .unwrap();
-    assert!(matches!(
-        other.receive(keeps_d3),
-        Outcome::Refused(Refusal::MergeMismatch { .. })
-    ));
-    let keeps_both = DeviceList::issue(
-        &ak,
-        4,
-        created[3],
-        Some(a.hash().unwrap()),
-        merge.supersedes.clone(),
-        vec![d1(created[0]), d3(created[1])],
-    )
-    .unwrap();
-    assert!(matches!(
-        other.receive(keeps_both),
-        Outcome::Refused(Refusal::MergeMismatch { .. })
-    ));
+
+    // What the user did not confirm is refused by a checking receiver although validly
+    // signed: a merge that keeps D3 (not on branch A), or both devices (two added back).
+    for (key, devices) in [
+        ("refused_merge_adding_d3", vec![d3(created[1])]),
+        ("refused_merge_both", vec![d1(created[0]), d3(created[1])]),
+    ] {
+        let e = &v["expected"][key];
+        assert_eq!(str_at(e, &["checking_receiver"]), "refused");
+        let refused = DeviceList::issue(
+            &ak,
+            4,
+            created[3],
+            Some(a.hash().unwrap()),
+            merge.supersedes.clone(),
+            devices,
+        )
+        .unwrap();
+        assert_list_matches(&refused, e, key);
+        assert_eq!(
+            hex::encode(refused.prev_hash.unwrap()),
+            str_at(e, &["prev_hash"])
+        );
+        refused.verify(&ak.public_key_bytes()).unwrap();
+        let mut checker = AccountLists::new(ak.public_key_bytes());
+        checker.receive(parent.clone());
+        checker.receive(a.clone());
+        checker.receive(b.clone());
+        assert!(
+            matches!(
+                checker.receive(refused.clone()),
+                Outcome::Refused(Refusal::MergeMismatch { .. })
+            ),
+            "{key}: {}",
+            str_at(e, &["why"])
+        );
+        assert!(checker.is_forked(), "{key}: the fork stands");
+        // A receiver that cannot check (no parent) accepts it as signed.
+        let mut blind = AccountLists::new(ak.public_key_bytes());
+        blind.receive(a.clone());
+        blind.receive(b.clone());
+        assert!(matches!(blind.receive(refused), Outcome::Accepted(_)));
+    }
 }
 
 #[clause("PNP-014-MUST-095")]
@@ -956,6 +971,178 @@ fn a_merge_over_the_limit_keeps_the_common_devices_and_asks_the_user() {
     let merge = unattended.with_devices(chosen).issue(&ak, 3).unwrap();
     assert!(matches!(held.clone().receive(merge), Outcome::Accepted(_)));
     assert!(matches!(held.clone().receive(issued), Outcome::Accepted(_)));
+}
+
+#[clause("PNP-014-MUST-092", "PNP-014-MUST-095")]
+#[test]
+fn the_over_limit_merge_vector_is_reproduced_and_checked() {
+    let v = vector("device_list_merge_limit.json");
+    let ak = account(&v);
+    let created: Vec<u64> = (1..=4)
+        .map(|i| u64_at(&v, &["input", &format!("created_{i}")]))
+        .collect();
+    let additions = |key: &str, prefix: char| -> Vec<DeviceEntry> {
+        v["input"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let secret: [u8; 32] = hex::decode(s.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let dk = DeviceKeyPair::from_secret_bytes(&secret);
+                DeviceEntry::new(
+                    dk.public_key_bytes(),
+                    Some(format!("{prefix}{}", i + 1)),
+                    created[2],
+                    false,
+                )
+            })
+            .collect()
+    };
+
+    // The parent is version 2 of device_list.json: {D1 link, D2}.
+    let v1 = DeviceList::first(&ak, created[0], d1(created[0])).unwrap();
+    let parent = v1.adding(&ak, created[1], d2(created[1])).unwrap();
+    assert_list_matches(&parent, &v["expected"]["parent"], "parent");
+    // Branch A adds X1..X4; branch B adds Y1..Y4.
+    let mut a_devices = parent.devices.clone();
+    a_devices.extend(additions("x_secrets", 'X'));
+    let a = parent.next(&ak, created[2], a_devices).unwrap();
+    assert_list_matches(&a, &v["expected"]["branch_a"], "branch A");
+    let mut b_devices = parent.devices.clone();
+    b_devices.extend(additions("y_secrets", 'Y'));
+    let b = parent.next(&ak, created[2], b_devices).unwrap();
+    assert_list_matches(&b, &v["expected"]["branch_b"], "branch B");
+
+    // The rule-2 set has 10 devices.
+    let rule_set: BTreeSet<[u8; 32]> = merge_entries(Some(&parent), &a, &[&b])
+        .iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(rule_set, ids_at(&v, &["expected", "rule_set"]));
+    assert_eq!(
+        rule_set.len() as u64,
+        u64_at(&v, &["expected", "rule_set_size"])
+    );
+
+    // The holder of A with no user issues the parent's devices and A's additions.
+    let mut on_a = AccountLists::new(ak.public_key_bytes());
+    on_a.receive(parent.clone());
+    on_a.receive(a.clone());
+    assert!(matches!(on_a.receive(b.clone()), Outcome::ForkRecorded(_)));
+    let MergeOutcome::OverLimit {
+        kept, unattended, ..
+    } = on_a.plan_merge(&d1(0).id).unwrap()
+    else {
+        panic!("ten devices MUST NOT be issued")
+    };
+    assert_eq!(
+        kept.iter().map(|d| d.id).collect::<BTreeSet<_>>(),
+        parent.device_ids()
+    );
+    let merge = unattended.issue(&ak, created[3]).unwrap();
+    let e = &v["expected"]["unattended_merge_by_a_holder"];
+    assert_list_matches(&merge, e, "unattended merge");
+    assert_eq!(
+        hex::encode(merge.prev_hash.unwrap()),
+        str_at(e, &["prev_hash"])
+    );
+    assert_eq!(
+        merge
+            .supersedes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(hex::encode)
+            .collect::<Vec<_>>(),
+        e["supersedes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    );
+    // A checking receiver accepts it under allowance (b) ...
+    assert_eq!(str_at(e, &["checking_receiver"]), "accepted");
+    let checker = || {
+        let mut c = AccountLists::new(ak.public_key_bytes());
+        c.receive(parent.clone());
+        c.receive(a.clone());
+        c.receive(b.clone());
+        c
+    };
+    assert!(matches!(
+        checker().receive(merge.clone()),
+        Outcome::Accepted(_)
+    ));
+    assert!(matches!(on_a.receive(merge.clone()), Outcome::Accepted(_)));
+
+    // ... refuses one that drops D2 (in c ∩ A ∩ B) ...
+    let e = &v["expected"]["refused_drops_d2"];
+    assert_eq!(str_at(e, &["checking_receiver"]), "refused");
+    let mut without_d2 = merge.devices.clone();
+    without_d2.retain(|d| d.id != d2(0).id);
+    let drops_d2 = unattended
+        .with_devices(without_d2)
+        .issue(&ak, created[3])
+        .unwrap();
+    assert_list_matches(&drops_d2, e, "refused_drops_d2");
+    assert!(
+        matches!(
+            checker().receive(drops_d2),
+            Outcome::Refused(Refusal::MergeMismatch { .. })
+        ),
+        "{}",
+        str_at(e, &["why"])
+    );
+
+    // ... and one of nine devices, which no list may have (MUST-005). It cannot be issued
+    // here, so the vector's bytes are rebuilt and signed directly.
+    let e = &v["expected"]["refused_nine"];
+    assert_eq!(str_at(e, &["checking_receiver"]), "refused");
+    let nine_ids = ids_at(e, &["devices"]);
+    assert_eq!(nine_ids.len(), 9);
+    let mut nine: Vec<DeviceEntry> = a
+        .devices
+        .iter()
+        .chain(b.devices.iter())
+        .filter(|d| nine_ids.contains(&d.id))
+        .cloned()
+        .collect();
+    nine.sort_by(|x, y| x.id.cmp(&y.id));
+    nine.dedup_by(|x, y| x.id == y.id);
+    assert_eq!(nine.len(), 9);
+    let mut refused_nine = DeviceList {
+        peer_id: ak.peer_id(),
+        version: 4,
+        created: created[3],
+        prev_hash: Some(a.hash().unwrap()),
+        supersedes: merge.supersedes.clone(),
+        devices: nine,
+        sig: [0; 64],
+    };
+    assert_eq!(
+        hex::encode(refused_nine.signing_input().unwrap()),
+        str_at(e, &["input"])
+    );
+    refused_nine.sig = ak
+        .signing_key
+        .sign(&refused_nine.signing_input().unwrap())
+        .to_bytes();
+    assert_eq!(hex::encode(refused_nine.sig), str_at(e, &["sig"]));
+    assert_eq!(
+        refused_nine.validate(),
+        Err(DeviceListError::DeviceCount(9)),
+        "{}",
+        str_at(e, &["why"])
+    );
+    assert_eq!(
+        checker().receive(refused_nine),
+        Outcome::Refused(Refusal::Invalid(DeviceListError::DeviceCount(9)))
+    );
 }
 
 #[clause("PNP-014-SHOULD-010")]
@@ -1394,12 +1581,18 @@ fn the_text_form_is_the_same_code_with_the_same_secret_and_lifetime() {
         payload.relay.as_deref(),
         Some(str_at(&exchange, &["input", "relay"]))
     );
-    // Good for the same 30 minutes (MUST-029): accepted up to 30 minutes after its bucket,
-    // refused once the current coarsened time is more than 30 minutes past ts.
+    // Good for the same 30 minutes (MUST-029): accepted while the current coarsened time is
+    // within 30 minutes of ts either way, refused once it is more than 30 minutes past ts,
+    // and refused when ts is more than 30 minutes in the future (PNP-003-MUST-011's bound).
     payload.check_freshness(payload.ts).unwrap();
     payload.check_freshness(payload.ts + 30 * 60 + 299).unwrap();
     assert_eq!(
         payload.check_freshness(payload.ts + 30 * 60 + 300),
+        Err(LinkCodeError::Expired)
+    );
+    payload.check_freshness(payload.ts - 30 * 60).unwrap();
+    assert_eq!(
+        payload.check_freshness(payload.ts - 30 * 60 - 300),
         Err(LinkCodeError::Expired)
     );
     // The QR string and the text string are one string.
