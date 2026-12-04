@@ -9,7 +9,7 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | Spec | Title | Version | Status | MUST | SHOULD | MAY | Total | Coverage |
 |------|-------|---------|--------|------|--------|-----|-------|----------|
 | PNP-001 | Wire Protocol & Message Format | 0.21 | CANDIDATE | 89 | 19 | 6 | 114 | M 86/89 · S 18/19 · MAY 2/6 |
-| PNP-002 | Handshake Protocol | 0.9 | CANDIDATE | 62 | 15 | 5 | 82 | M 62/62 · S 13/15 · MAY 1/5 |
+| PNP-002 | Handshake Protocol | 0.9 | CANDIDATE | 62 | 15 | 5 | 82 | M 62/62 · S 14/15 · MAY 1/5 |
 | PNP-003 | Bootstrap Protocol | 0.4 | CANDIDATE | 52 | 8 | 3 | 63 | M 41/52 · S 5/8 · MAY 3/3 |
 | PNP-004 | Relay Circuit Construction | 0.3 | CANDIDATE | 59 | 7 | 1 | 67 | M 59/59 · S 7/7 · MAY 0/1 |
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
@@ -19,9 +19,9 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.5 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
-| PNP-014 | Multi-Device Accounts | 0.2 | DRAFT | 111 | 13 | 4 | 128 | M 75/111 · S 3/13 · MAY 2/4 |
-| PNP-015 | Post-Quantum Ratchet | 0.1 | DRAFT | 24 | 1 | 2 | 27 | M 22/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **839** | **141** | **42** | **1022** | **M 781/839 · S 117/141 · MAY 13/42** |
+| PNP-014 | Multi-Device Accounts | 0.2 | DRAFT | 111 | 13 | 4 | 128 | M 76/111 · S 4/13 · MAY 2/4 |
+| PNP-015 | Post-Quantum Ratchet | 0.1 | DRAFT | 24 | 1 | 2 | 27 | M 23/24 · S 1/1 · MAY 2/2 |
+| **Totals** | — | — | — | **839** | **141** | **42** | **1022** | **M 783/839 · S 119/141 · MAY 13/42** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 

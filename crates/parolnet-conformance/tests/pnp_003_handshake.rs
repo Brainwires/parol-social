@@ -6,16 +6,19 @@
 use hmac::{Hmac, KeyInit, Mac};
 use parolnet_clause::clause;
 use parolnet_core::bootstrap::pairing::{
-    BOOTSTRAP_INIT, BOOTSTRAP_RESP, BootstrapHandshake, BootstrapKey, HANDSHAKE_INIT,
-    HANDSHAKE_RESPONSE, HANDSHAKE_TIMEOUT_MS, Pairing, PairingError, PairingOutput, PairingState,
-    SAS_CONFIRM, SAS_TIMEOUT_MS, SECRET_SHARED_TIMEOUT_MS, SasVerify, message_type, sas_mac,
+    BOOTSTRAP_INIT, BOOTSTRAP_RESP, BootstrapBundle, BootstrapHandshake, BootstrapKey,
+    HANDSHAKE_INIT, HANDSHAKE_RESPONSE, HANDSHAKE_TIMEOUT_MS, Pairing, PairingError, PairingOutput,
+    PairingState, SAS_CONFIRM, SAS_TIMEOUT_MS, SECRET_SHARED_TIMEOUT_MS, SasVerify, message_type,
+    sas_mac,
 };
 use parolnet_core::bootstrap::{
     self, NONCE_WINDOW_SECS, NonceTracker, SAS_EMOJI, compute_bootstrap_proof, compute_sas,
     sas_digits, sas_emoji, sas_material,
 };
+use parolnet_core::session::{EnvelopeSession as _, Ratchet, RatchetReceipt};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
-use parolnet_crypto::{IdentityKeyPair, RatchetSession as _};
+use parolnet_crypto::pqxdh::{PreKeyBundleKind, prekeys_v2_input};
+use parolnet_crypto::{IdentityKeyPair, RatchetHeader};
 use sha2::Sha256;
 
 const NOW: u64 = 1_800_000_000_000;
@@ -50,11 +53,23 @@ fn sends(outputs: &[PairingOutput]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn session(outputs: Vec<PairingOutput>) -> Option<DoubleRatchetSession> {
+fn session(outputs: Vec<PairingOutput>) -> Option<Ratchet> {
     outputs.into_iter().find_map(|o| match o {
         PairingOutput::Session(s) => Some(*s),
         _ => None,
     })
+}
+
+/// One message under a session of either kind, at `NOW`.
+fn encrypt(s: &mut Ratchet, plaintext: &[u8], aad: &[u8]) -> (RatchetHeader, Vec<u8>) {
+    s.encrypt_at(plaintext, aad, NOW / 1000).unwrap()
+}
+
+fn decrypt(s: &mut Ratchet, header: &RatchetHeader, ct: &[u8], aad: &[u8]) -> Vec<u8> {
+    match s.decrypt_at(header, ct, aad, NOW / 1000).unwrap() {
+        RatchetReceipt::Plaintext { plaintext, .. } => plaintext,
+        RatchetReceipt::Held => panic!("held"),
+    }
 }
 
 fn established(outputs: &[PairingOutput]) -> Option<bool> {
@@ -275,7 +290,7 @@ fn a_proof_that_does_not_verify_aborts_the_bootstrap_and_erases_bs() {
 // -- §5.4 step 4 -------------------------------------------------------------------
 
 /// The whole exchange with no SAS: returns each side's PNP-002 session and pairing.
-fn establish(pair: &mut Pair) -> (Pairing, Pairing, DoubleRatchetSession, DoubleRatchetSession) {
+fn establish(pair: &mut Pair) -> (Pairing, Pairing, Ratchet, Ratchet) {
     let (mut alice, mut bob, _alice_out, bob_out) = pair.authenticated(false, false);
     // No SAS requested: Bob is in the PNP-002 handshake at once and sends its HandshakeInit.
     assert_eq!(bob.state(), PairingState::Handshaking);
@@ -307,26 +322,43 @@ fn prekey_bundles_are_exchanged_and_the_pnp002_handshake_follows() {
     let (_alice, out) = pair.respond(&init, false).unwrap();
     let resp = sends(&out).remove(0);
 
-    // Both BootstrapHandshakes carry the sender's PreKeyBundle (PNP-002 §3.1): its identity
-    // key, and a signed pre-key whose signature over (spk || spk_id) verifies under it.
+    // Both BootstrapHandshakes carry the sender's PreKeyBundle (PNP-002 §3.1 with the
+    // post-quantum fields of §11.1, PNP-003 v0.4): its identity key, a signed pre-key whose
+    // signature over `prekeys_v2_input` verifies under it (PNP-002-MUST-050), the last-resort
+    // PQ pre-key and one signed one-time PQ pre-key (SHOULD-013).
     for (bytes, sender) in [(&init, &pair.bob), (&resp, &pair.alice)] {
         let msg: BootstrapHandshake = from_cbor(bytes);
-        let bundle = &msg.prekey_bundle;
-        assert_eq!(bundle.ik, sender.public_key_bytes());
-        assert_eq!(bundle.spk.len(), 32);
-        let mut signed = bundle.spk.clone();
-        signed.extend_from_slice(&bundle.spk_id.to_be_bytes());
-        let sig = ed25519_dalek::Signature::from_slice(&bundle.spk_sig).unwrap();
+        let bundle = msg
+            .prekey_bundle
+            .verified(&sender.public_key_bytes())
+            .unwrap();
+        let PreKeyBundleKind::PostQuantum(bundle) = bundle else {
+            panic!("the bundle of a bootstrap is post-quantum (PNP-002 §11.8)");
+        };
+        assert_eq!(bundle.identity_key, sender.public_key_bytes());
+        let signed = prekeys_v2_input(
+            &bundle.signed_prekey,
+            bundle.signed_prekey_id,
+            bundle.pq.pqspk_id,
+            &bundle.pq.pqspk,
+        );
+        let sig = ed25519_dalek::Signature::from_bytes(&bundle.signed_prekey_sig);
         sender.verifying_key().verify(&signed, &sig).unwrap();
-        assert!(bundle.opks.iter().all(|o| o.key.len() == 32));
+        assert_eq!(bundle.one_time_prekeys.len(), 1);
+        assert_eq!(bundle.pq.pqopks.len(), 1);
     }
 
     // A bundle the sender's identity key did not sign is refused, valid proof or not.
-    let mut bad: BootstrapHandshake = from_cbor(&init);
-    bad.prekey_bundle.spk[0] ^= 1;
+    let bad: BootstrapHandshake = from_cbor(&init);
+    let BootstrapBundle::Single(bad_bundle) = bad.prekey_bundle else {
+        panic!("a single-device bundle");
+    };
     let (_b, fresh_init) = pair.initiate(false);
     let mut bad_fresh: BootstrapHandshake = from_cbor(&fresh_init);
-    bad_fresh.prekey_bundle.spk = bad.prekey_bundle.spk;
+    let BootstrapBundle::Single(fresh_bundle) = &mut bad_fresh.prekey_bundle else {
+        panic!("a single-device bundle");
+    };
+    fresh_bundle.spk = bad_bundle.spk;
     assert_eq!(
         pair.respond(&to_cbor(&bad_fresh), false).err(),
         Some(PairingError::BadPreKeyBundle)
@@ -336,24 +368,35 @@ fn prekey_bundles_are_exchanged_and_the_pnp002_handshake_follows() {
     // a Double Ratchet keyed by X3DH, not by the Bootstrap Secret.
     let mut pair = Pair::new();
     let (mut alice, _bob, mut alice_session, mut bob_session) = establish(&mut pair);
-    let (header, ciphertext) = bob_session.encrypt(b"first message", b"aad").unwrap();
+    let (header, ciphertext) = encrypt(&mut bob_session, b"first message", b"aad");
     assert_eq!(
-        alice_session.decrypt(&header, &ciphertext, b"aad").unwrap(),
+        decrypt(&mut alice_session, &header, &ciphertext, b"aad"),
         b"first message"
     );
-    let (header, ciphertext) = alice_session.encrypt(b"and back", b"").unwrap();
+    let (header, ciphertext) = encrypt(&mut alice_session, b"and back", b"");
     assert_eq!(
-        bob_session.decrypt(&header, &ciphertext, b"").unwrap(),
+        decrypt(&mut bob_session, &header, &ciphertext, b""),
         b"and back"
     );
+    // PNP-002 §11.8, PNP-015-MUST-020: the session is post-quantum, at epoch 0 on both sides.
+    assert!(alice_session.is_post_quantum() && bob_session.is_post_quantum());
+    assert_eq!(
+        (alice_session.pq_epoch(), bob_session.pq_epoch()),
+        (Some(0), Some(0))
+    );
     // A session keyed by BS (what the bootstrap session of PNP-001 §5.3.1 is) cannot read it.
-    let (header, ciphertext) = bob_session.encrypt(b"x", b"").unwrap();
-    let mut bs_keyed = DoubleRatchetSession::initialize_responder(
+    let (header, ciphertext) = encrypt(&mut bob_session, b"x", b"");
+    let mut bs_keyed: Ratchet = DoubleRatchetSession::initialize_responder(
         pair.bs,
         x25519_dalek::StaticSecret::from([7u8; 32]),
     )
-    .unwrap();
-    assert!(bs_keyed.decrypt(&header, &ciphertext, b"").is_err());
+    .unwrap()
+    .into();
+    assert!(
+        bs_keyed
+            .decrypt_at(&header, &ciphertext, b"", NOW / 1000)
+            .is_err()
+    );
     // Alice reaches ESTABLISHED with the session's first message.
     assert_eq!(established(&alice.on_first_message()), Some(false));
     assert_eq!(alice.state(), PairingState::Established);

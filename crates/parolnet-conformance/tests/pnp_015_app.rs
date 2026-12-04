@@ -1,0 +1,690 @@
+//! Post-quantum conformance in the native client (`parolnet-app`), end to end on the real
+//! relay: PQXDH at pairing (PNP-002 §11, PNP-003 v0.4), the PNP-015 ratchet in the sessions
+//! that follow, the `pq_policy` of PNP-002 §11.7 against a peer that publishes classical
+//! bundles, and the `pq` flag of the device list (PNP-014 §3.3).
+//!
+//! A scripted peer ([`RawPeer`]) runs the core's own `Pairing` and `Ratchet`, as the web
+//! client does (single device, sessions keyed by PeerId), so what it sees of the epochs is
+//! checked directly; two real clients are checked through what they show their users.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{App, RawPeer, Relay, unique_dir};
+use parolnet_app::store::KeyStorage;
+use parolnet_app::{AppEvent, PqPolicy, PqSchedule};
+use parolnet_clause::clause;
+use parolnet_core::device::{DeviceEngine, OwnDevice};
+use parolnet_core::envelope::EnvelopeReceipt;
+use parolnet_crypto::IdentityKeyPair;
+use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
+use parolnet_protocol::BUCKET_SIZES;
+use parolnet_protocol::device::DeviceEntry;
+use parolnet_store::{Database, DeviceListsRecord, MemoryKeyProvider, Op, OwnDeviceRecord};
+use zeroize::Zeroizing;
+
+const TEXT: u8 = 0x01;
+const CONTROL: u8 = 0x03;
+const CHANNEL_BINDING: u8 = 0x14;
+
+fn is_text(ev: &AppEvent, text: &str) -> bool {
+    matches!(ev, AppEvent::Message(m) if m.text == text)
+}
+
+fn is_complete(ev: &AppEvent) -> bool {
+    matches!(ev, AppEvent::PairingComplete { .. })
+}
+
+/// The envelope sizes of PNP-001 §3.6: every envelope is exactly one bucket (MUST-013).
+fn assert_bucket(bytes: &[u8], at_least: usize, what: &str) {
+    assert!(
+        BUCKET_SIZES.contains(&bytes.len()),
+        "{what}: {} bytes is not a bucket size (PNP-001-MUST-010)",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() >= at_least,
+        "{what}: {} bytes, expected the {at_least} bucket or above",
+        bytes.len()
+    );
+}
+
+/// A peer that showed its code to `app` and carried the pairing through; the two hold a
+/// verified channel and a PNP-002 session. `classical`: the peer publishes a classical bundle
+/// (a client of an earlier revision).
+async fn paired_single_device_peer(
+    relay: &Relay,
+    app: &mut App,
+    classical: bool,
+) -> (RawPeer, Vec<u8>) {
+    let (mut peer, seed, first) = RawPeer::presented_legacy(relay, app).await;
+    assert!(
+        first.msg_type == parolnet_core::bootstrap::pairing::MSG_TYPE_HANDSHAKE,
+        "the app's first envelope is its BootstrapHandshake"
+    );
+    peer.pairing_options.classical_bundle = classical;
+    peer.respond(&seed, &first.plaintext, false);
+    // The app's HandshakeInit, raw first: its size says what it carries.
+    let init_bytes = peer
+        .next_raw(Duration::from_secs(20))
+        .await
+        .expect("the app's HandshakeInit");
+    let d = match parolnet_core::envelope::receive_envelope(
+        &mut peer.session,
+        &init_bytes,
+        common::now_secs(),
+    )
+    .expect("decrypts under the bootstrap session")
+    {
+        EnvelopeReceipt::Decrypted { envelope, .. } => envelope,
+        EnvelopeReceipt::Held => panic!("the bootstrap session is classical"),
+    };
+    assert_eq!(
+        d.msg_type,
+        parolnet_core::bootstrap::pairing::MSG_TYPE_HANDSHAKE
+    );
+    peer.on_handshake(&d.plaintext);
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    assert!(
+        got.iter().any(|d| d.msg_type == CHANNEL_BINDING),
+        "the app sends its channel binding"
+    );
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    (peer, init_bytes)
+}
+
+/// The app's contact view of `peer`.
+async fn contact_view(app: &App, peer: &str) -> parolnet_app::ContactView {
+    app.handle
+        .snapshot()
+        .await
+        .unwrap()
+        .contacts
+        .into_iter()
+        .find(|c| c.contact.peer_id == peer)
+        .expect("the contact")
+}
+
+// A native client and a single-device peer (the web client's path, PNP-014 §9.7) pair over
+// PQXDH: the bundle in the BootstrapHandshake carries the PQ pre-keys, the HandshakeInit the
+// ciphertext (one 4096-byte envelope), the session is post-quantum on both sides and shown
+// so. Then the PNP-015 ratchet: epochs advance on the client's short schedule and on the
+// peer's request; a lost first message of an epoch is repaired by the repeat the peer's next
+// message provokes, carried by an empty CONTROL when nothing else is queued; a message that
+// arrives before its epoch key is held, nudged for with an empty CONTROL after
+// `PQ_HOLD_NUDGE`, and released when the key arrives.
+#[clause(
+    "PNP-002-MUST-049",
+    "PNP-002-MUST-053",
+    "PNP-002-MUST-055",
+    "PNP-002-MUST-056",
+    "PNP-002-MUST-059",
+    "PNP-002-SHOULD-013",
+    "PNP-002-SHOULD-015",
+    "PNP-014-MUST-107",
+    "PNP-015-MUST-008",
+    "PNP-015-MUST-012",
+    "PNP-015-MUST-013",
+    "PNP-015-MUST-014",
+    "PNP-015-MUST-015",
+    "PNP-015-MUST-019",
+    "PNP-015-MUST-020",
+    "PNP-015-MUST-024",
+    "PNP-015-SHOULD-001",
+    "PNP-015-MAY-001",
+    "PNP-001-MUST-010",
+    "PNP-001-MUST-013"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet() {
+    let relay = Relay::start(&[]).await;
+    // PNP-015-MAY-001: an epoch every two messages, so that several pass in one test.
+    let mut app = App::start_with(&relay, |cfg| {
+        cfg.pq_schedule = PqSchedule::shorter(2, 24 * 60 * 60);
+    })
+    .await;
+    let (mut peer, init_bytes) = paired_single_device_peer(&relay, &mut app, false).await;
+    let peer_hex = peer.id.peer_id.clone();
+    // PNP-002-MUST-056: the post-quantum init is 1121 bytes above the classical one, in the
+    // 4096 bucket (PNP-001-MUST-010, MUST-013).
+    assert_bucket(&init_bytes, 4096, "the HandshakeInit");
+    app.wait("the pairing to complete", 30, is_complete).await;
+
+    // PNP-002 §11.8, PNP-015-MUST-020: both sides are post-quantum at epoch 0.
+    assert_eq!(
+        peer.pq_epoch(),
+        Some(0),
+        "the peer's session is post-quantum"
+    );
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(view.sessions.len(), 1);
+    assert!(
+        view.sessions[0].post_quantum,
+        "PNP-002-SHOULD-015: shown post-quantum"
+    );
+    assert_eq!(view.sessions[0].pq_epoch, Some(0));
+    assert!(!view.classical_session);
+    assert_eq!(
+        view.sessions[0].device_id, None,
+        "a single-device peer (PNP-014 §9.7)"
+    );
+
+    // The app initiated, so it holds epoch 1 (MUST-020). On its schedule the third message
+    // carries the encapsulation key (MUST-008); the peer encapsulates, moves to 1 and puts the
+    // ciphertext in its next message (MUST-012); the app decapsulates (MUST-013).
+    for n in 1..=3 {
+        app.handle
+            .send_text(&peer_hex, &format!("m{n}"))
+            .await
+            .unwrap();
+    }
+    let mut ek_seen = false;
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        let bytes = peer
+            .next_raw(Duration::from_secs(20))
+            .await
+            .expect("a text");
+        let before = peer.pq_epoch();
+        match parolnet_core::envelope::receive_envelope(
+            &mut peer.session,
+            &bytes,
+            common::now_secs(),
+        )
+        .expect("decrypts")
+        {
+            EnvelopeReceipt::Decrypted { envelope, .. } if envelope.msg_type == TEXT => {
+                if peer.pq_epoch() != before {
+                    // The message that carried the encapsulation key: a 1184-byte key fits
+                    // the 4096 bucket.
+                    assert_bucket(&bytes, 4096, "the envelope with pq_ek");
+                    ek_seen = true;
+                }
+                got.push(String::from_utf8(envelope.plaintext).unwrap());
+            }
+            EnvelopeReceipt::Decrypted { .. } => {}
+            EnvelopeReceipt::Held => panic!("nothing is ahead of the peer here"),
+        }
+    }
+    assert_eq!(got, ["m1", "m2", "m3"]);
+    assert!(ek_seen, "PNP-015-MUST-008: the schedule started an epoch");
+    assert_eq!(
+        peer.pq_epoch(),
+        Some(1),
+        "PNP-015-MUST-012: the encapsulator moved to 1"
+    );
+    assert!(
+        peer.pq_repeat_due(),
+        "the ciphertext goes in the peer's next message"
+    );
+    peer.send(TEXT, b"p1");
+    app.wait("p1", 20, |e| is_text(e, "p1")).await;
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(
+        view.sessions[0].pq_epoch,
+        Some(1),
+        "PNP-015-MUST-013: the holder completed epoch 1"
+    );
+
+    // PNP-015-MUST-024: the client persisted the epoch state with the session: a message
+    // sent after the epoch moved decrypts on the peer under epoch 1's key (the state the
+    // app saved is the one it keeps using; a mismatch would fail authentication).
+    app.handle
+        .send_text(&peer_hex, "under epoch 1")
+        .await
+        .unwrap();
+    let d = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(d.last().unwrap().plaintext, b"under epoch 1");
+
+    // The peer holds epoch 2 (MUST-020: even epochs). It starts it with its next message
+    // (MAY-001); the app encapsulates, moves to 2, and puts pq_ct in the first message it
+    // sends after that (MUST-012, MUST-014 (a)): with nothing queued, an empty CONTROL at
+    // once (SHOULD-001). That message is lost. The peer's next message, still at epoch 1,
+    // shows the app the peer lacks the ciphertext (MUST-014 (b)); the app repeats it, again
+    // in an empty CONTROL, and the peer completes epoch 2 (MUST-013).
+    peer.request_pq_epoch();
+    peer.send(TEXT, b"p2 with ek");
+    app.wait("p2", 20, |e| is_text(e, "p2 with ek")).await;
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(
+        view.sessions[0].pq_epoch,
+        Some(2),
+        "PNP-015-MUST-012: the app moved to 2"
+    );
+    let lost = peer
+        .next_raw(Duration::from_secs(20))
+        .await
+        .expect("the first message of epoch 2, with pq_ct");
+    assert_bucket(&lost, 4096, "the envelope with pq_ct");
+    drop(lost); // never processed: the first message of the epoch is lost
+    assert_eq!(peer.pq_epoch(), Some(1));
+    peer.send(TEXT, b"p3 still at 1");
+    app.wait("p3", 20, |e| is_text(e, "p3 still at 1")).await;
+    let repeat = peer
+        .next_receipt(Duration::from_secs(20))
+        .await
+        .expect("the app repeats the ciphertext");
+    match repeat {
+        EnvelopeReceipt::Decrypted { envelope, .. } => {
+            assert_eq!(
+                envelope.msg_type, CONTROL,
+                "the repeat rides an empty CONTROL when nothing else is queued"
+            );
+            assert!(envelope.plaintext.is_empty());
+        }
+        EnvelopeReceipt::Held => panic!("the repeated ciphertext completes the epoch"),
+    }
+    assert_eq!(
+        peer.pq_epoch(),
+        Some(2),
+        "PNP-015-MUST-013, MUST-014: epoch 2 completed"
+    );
+
+    // The app holds epoch 3. Its count under epoch 2 is two (the lost message, the repeat),
+    // so its next message carries the key (MUST-008); the peer encapsulates and moves to 3. The peer
+    // then sends two messages under 3 and only the second reaches the app: it is held
+    // (MUST-019, no state change), and after PQ_HOLD_NUDGE the app, holder of 3 with the key
+    // pending, sends an empty CONTROL (SHOULD-001). The peer's reply starts a new sending
+    // chain and repeats the ciphertext (MUST-014 (a)); the app completes the epoch and
+    // releases the held message after it.
+    app.handle.send_text(&peer_hex, "m4 with ek").await.unwrap();
+    let d = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(d.last().unwrap().plaintext, b"m4 with ek");
+    assert_eq!(peer.pq_epoch(), Some(3), "the peer encapsulated epoch 3");
+    let dropped = peer.seal(TEXT, b"p4 lost", None);
+    assert_bucket(&dropped, 4096, "the first message of epoch 3");
+    drop(dropped);
+    peer.send(TEXT, b"p5 held");
+    let nudge = peer
+        .next_receipt(Duration::from_secs(30))
+        .await
+        .expect("PNP-015-SHOULD-001: the holder nudges after PQ_HOLD_NUDGE");
+    match nudge {
+        EnvelopeReceipt::Decrypted { envelope, .. } => {
+            assert_eq!(envelope.msg_type, CONTROL, "an empty CONTROL message");
+            assert!(envelope.plaintext.is_empty());
+        }
+        EnvelopeReceipt::Held => panic!("the nudge is under epoch 2, which the peer has"),
+    }
+    assert!(
+        peer.pq_repeat_due(),
+        "the nudge started a chain: the ciphertext goes again"
+    );
+    peer.send(TEXT, b"p6 with ct");
+    // The held message is released with the one that completed the epoch, in that order.
+    let mut texts = Vec::new();
+    app.wait_seeing(
+        "the held message released",
+        20,
+        |e| is_text(e, "p5 held"),
+        |e| {
+            if let AppEvent::Message(m) = e {
+                texts.push(m.text.clone());
+            }
+        },
+    )
+    .await;
+    texts.push("p5 held".into());
+    assert_eq!(texts, ["p6 with ct", "p5 held"]);
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(view.sessions[0].pq_epoch, Some(3));
+}
+
+// `pq_policy` `required` (the default): a peer whose bundle carries no post-quantum key gets
+// no session; the pairing fails, the user is told, no contact is kept (PNP-002-MUST-060).
+#[clause("PNP-002-MUST-060")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_required_refuses_a_peer_without_a_post_quantum_key() {
+    let relay = Relay::start(&[]).await;
+    let mut app = App::start(&relay).await;
+    assert_eq!(
+        app.handle.snapshot().await.unwrap().pq_policy,
+        PqPolicy::Required,
+        "the RECOMMENDED default"
+    );
+    let (mut peer, seed, first) = RawPeer::presented_legacy(&relay, &app).await;
+    peer.pairing_options.classical_bundle = true;
+    peer.respond(&seed, &first.plaintext, false);
+    let peer_hex = peer.id.peer_id.clone();
+    let mut told = false;
+    let failed = app
+        .wait_seeing(
+            "the pairing to fail",
+            30,
+            |e| matches!(e, AppEvent::PairingFailed { .. }),
+            |e| {
+                if matches!(e, AppEvent::NoPostQuantumKey { peer_id, device_id: None } if *peer_id == peer_hex) {
+                    told = true;
+                }
+            },
+        )
+        .await;
+    let AppEvent::PairingFailed { peer_id, reason } = failed else {
+        unreachable!()
+    };
+    assert_eq!(peer_id, peer_hex);
+    assert!(
+        reason.contains("post-quantum"),
+        "the user is told why: {reason}"
+    );
+    assert!(told, "AppEvent::NoPostQuantumKey names the contact");
+    assert!(
+        app.handle.snapshot().await.unwrap().contacts.is_empty(),
+        "no contact is kept"
+    );
+    // Nothing of the PNP-002 handshake reached the peer.
+    assert!(
+        peer.next_raw(Duration::from_secs(3)).await.is_none(),
+        "no HandshakeInit"
+    );
+}
+
+// `pq_policy` `allowed`: the same peer gets a classical session (X3DH, no PNP-015 ratchet),
+// recorded and shown as classical on the contact's screen (PNP-002-MUST-060, SHOULD-015), and
+// messages flow under it.
+#[clause("PNP-002-MUST-060", "PNP-002-SHOULD-015", "PNP-015-MUST-021")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_allowed_makes_a_classical_session_and_shows_it() {
+    let relay = Relay::start(&[]).await;
+    let mut app = App::start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed).await;
+    let (mut peer, init_bytes) = paired_single_device_peer(&relay, &mut app, true).await;
+    let peer_hex = peer.id.peer_id.clone();
+    // A classical HandshakeInit is a small envelope.
+    assert_eq!(
+        init_bytes.len(),
+        1024,
+        "the classical init stays in the 1024 bucket"
+    );
+    let mut marked = false;
+    app.wait_seeing(
+        "the pairing to complete",
+        30,
+        is_complete,
+        |e| {
+            if matches!(e, AppEvent::ClassicalSession { peer_id, device_id: None } if *peer_id == peer_hex) {
+                marked = true;
+            }
+        },
+    )
+    .await;
+    assert!(marked, "AppEvent::ClassicalSession for the contact");
+    assert_eq!(
+        peer.pq_epoch(),
+        None,
+        "PNP-015-MUST-021: no epochs in a classical session"
+    );
+    let view = contact_view(&app, &peer_hex).await;
+    assert!(view.classical_session, "shown as classical (MUST-060)");
+    assert_eq!(view.sessions.len(), 1);
+    assert!(!view.sessions[0].post_quantum);
+    assert_eq!(view.sessions[0].pq_epoch, None);
+
+    app.handle.send_text(&peer_hex, "classical").await.unwrap();
+    let d = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(d.last().unwrap().plaintext, b"classical");
+    peer.send(TEXT, b"and back");
+    app.wait("and back", 20, |e| is_text(e, "and back")).await;
+    assert!(
+        contact_view(&app, &peer_hex).await.classical_session,
+        "the kind never changes (MUST-060)"
+    );
+}
+
+// ── Two native devices and the device list's `pq` flag ─────────────────────
+
+/// A seeded data directory and the key of its store.
+struct Seed {
+    dir: PathBuf,
+    provider: Arc<MemoryKeyProvider>,
+}
+
+impl Seed {
+    fn new(tag: &str) -> Seed {
+        Seed {
+            dir: unique_dir(tag).join("data"),
+            provider: Arc::new(MemoryKeyProvider::new()),
+        }
+    }
+
+    fn open(&self) -> Database {
+        Database::open(&self.dir, self.provider.clone()).expect("open the seeded store")
+    }
+
+    async fn start(&self, relay: &Relay) -> App {
+        let (dir, provider) = (self.dir.clone(), self.provider.clone());
+        App::start_with(relay, move |cfg| {
+            cfg.data_dir = dir;
+            cfg.key_storage = KeyStorage::Provider(provider);
+            cfg.pq_schedule = PqSchedule::shorter(2, 24 * 60 * 60);
+        })
+        .await
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if let Some(parent) = self.dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+fn seed_device(seed: &Seed, ak: Option<&IdentityKeyPair>, engine: &DeviceEngine) {
+    let mut db = seed.open();
+    if let Some(ak) = ak {
+        db.set_identity_secret(&ak.secret_bytes()).unwrap();
+    }
+    let stored = engine.own().to_stored().unwrap();
+    let lists = engine.lists_state(None).unwrap().expect("the own list");
+    db.apply(&[
+        Op::PutOwnDevice(OwnDeviceRecord {
+            device_secret: Zeroizing::new(stored.device_secret),
+            account_public: stored.account_public,
+            certificate: stored.certificate.clone(),
+            prekeys: Zeroizing::new(stored.prekeys.clone()),
+        }),
+        Op::PutDeviceLists(DeviceListsRecord {
+            peer_id: hex::encode(engine.peer_id().0),
+            state: lists,
+        }),
+    ])
+    .unwrap();
+}
+
+/// An account of two link-capable devices with seeded stores: `(peer id hex, [(seed, device
+/// id hex); 2])`. With `second_listed_pq` the second device's list entry says what it
+/// publishes (PNP-014-MUST-111, as a link does); without, the entry says `pq` false although
+/// the device publishes post-quantum bundles (what a list issued before the device went
+/// post-quantum says).
+fn two_device_account(second_listed_pq: bool) -> (String, Vec<(Seed, String)>) {
+    let now = common::now_secs();
+    let (first, list) = OwnDevice::create_account(now, Some("one".into())).unwrap();
+    let ak = first.account_key_copy().unwrap();
+    let dk2 = DeviceKeyPair::generate();
+    let cert2 = DeviceCertificate::sign(&ak, &dk2.public_key_bytes(), now);
+    let secret = ak.secret_bytes();
+    let second = OwnDevice::from_grant(dk2, cert2, Some(&secret)).unwrap();
+    assert!(second.publishes_post_quantum());
+    let entry = if second_listed_pq {
+        // PNP-014-MUST-111: the issuer sets `pq` from what the device publishes.
+        second.entry(Some("two".into()), now, true)
+    } else {
+        DeviceEntry::new(
+            second.device_key().public_key_bytes(),
+            Some("two".into()),
+            now,
+            true,
+        )
+    };
+    assert_eq!(entry.pq, second_listed_pq);
+    let list = list.adding(&ak, now, entry).unwrap();
+    assert!(
+        list.devices[0].pq,
+        "the first device's entry says pq (MUST-111)"
+    );
+    let peer = hex::encode(first.peer_id().0);
+    let mut out = Vec::new();
+    for (i, own) in [first, second].into_iter().enumerate() {
+        let device = hex::encode(own.device_id());
+        let engine = DeviceEngine::new(own, list.clone()).unwrap();
+        let seed = Seed::new(&format!("pqdevice{i}"));
+        seed_device(&seed, Some(&ak), &engine);
+        out.push((seed, device));
+    }
+    (peer, out)
+}
+
+// Two native devices of one account, both post-quantum on the list (the second as a link
+// grants it, with PQ pre-keys of its own), and a contact that pairs with device one over
+// PQXDH: the contact's view of the account marks both devices `pq`, its message is fanned
+// out under two post-quantum sessions, each with its own epoch state (PNP-015-MUST-022), and
+// the sibling session that carries the copy is post-quantum too; several epochs pass on the
+// short schedule.
+#[clause(
+    "PNP-014-MUST-111",
+    "PNP-015-MUST-022",
+    "PNP-002-MUST-049",
+    "PNP-002-MUST-059",
+    "PNP-015-MUST-008",
+    "PNP-015-MUST-020"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_and_a_contact_run_post_quantum_sessions_per_device() {
+    let relay = Relay::start(&[]).await;
+    let (account, seeds) = two_device_account(true);
+    let mut one = seeds[0].0.start(&relay).await;
+    let mut two = seeds[1].0.start(&relay).await;
+    let snap = one.handle.snapshot().await.unwrap();
+    assert_eq!(snap.devices.len(), 2);
+    assert!(
+        snap.devices.iter().all(|d| d.post_quantum),
+        "PNP-014-MUST-111: both entries say pq"
+    );
+
+    let mut contact = App::start_with(&relay, |cfg| {
+        cfg.pq_schedule = PqSchedule::shorter(2, 24 * 60 * 60);
+    })
+    .await;
+    let contact_id = contact.handle.peer_id().to_owned();
+    let code = one.handle.create_pairing_code().await.unwrap();
+    contact.handle.pair_with_code(&code).await.unwrap();
+    one.wait("the pairing on device one", 30, is_complete).await;
+    contact
+        .wait("the pairing on the contact", 30, is_complete)
+        .await;
+    let view = contact_view(&contact, &account).await;
+    assert_eq!(
+        view.devices.len(),
+        2,
+        "the contact holds the account's list"
+    );
+    assert!(view.devices.iter().all(|d| d.post_quantum));
+    assert!(!view.classical_session);
+    assert!(
+        view.sessions.iter().all(|s| s.post_quantum),
+        "every session with the account is post-quantum (PQXDH on device bundles)"
+    );
+
+    // The contact's messages reach both devices: a session per device, each post-quantum.
+    for n in 1..=4 {
+        contact
+            .handle
+            .send_text(&account, &format!("to both {n}"))
+            .await
+            .unwrap();
+    }
+    one.wait("the fourth message on device one", 60, |e| {
+        is_text(e, "to both 4")
+    })
+    .await;
+    two.wait("the fourth message on device two", 120, |e| {
+        is_text(e, "to both 4")
+    })
+    .await;
+    let view = contact_view(&contact, &account).await;
+    assert_eq!(
+        view.sessions.len(),
+        2,
+        "one session per device of the account"
+    );
+    assert!(view.sessions.iter().all(|s| s.post_quantum));
+    let devices: Vec<Option<String>> = view.sessions.iter().map(|s| s.device_id.clone()).collect();
+    assert!(devices.contains(&Some(seeds[0].1.clone())));
+    assert!(devices.contains(&Some(seeds[1].1.clone())));
+
+    // Back from device two: its session with the contact is its own ratchet.
+    two.handle.send_text(&contact_id, "from two").await.unwrap();
+    contact
+        .wait("the message from device two", 60, |e| {
+            is_text(e, "from two")
+        })
+        .await;
+    // The copy to the sibling travels in the own-device session, post-quantum as well.
+    one.wait("the synced copy on device one", 60, |e| {
+        is_text(e, "from two")
+    })
+    .await;
+    for (dev, app) in [(&seeds[0].1, &one), (&seeds[1].1, &two)] {
+        let view = contact_view(app, &contact_id).await;
+        assert_eq!(
+            view.sessions.len(),
+            1,
+            "device {dev}: one session with the contact"
+        );
+        assert!(view.sessions[0].post_quantum);
+    }
+    // Several messages each way on a two-message schedule: the epochs moved on at least one
+    // of the sessions (MUST-008), independently per session (MUST-022: they need not agree).
+    for n in 1..=4 {
+        one.handle
+            .send_text(&contact_id, &format!("from one {n}"))
+            .await
+            .unwrap();
+        contact
+            .wait("from one", 60, |e| is_text(e, &format!("from one {n}")))
+            .await;
+    }
+    let view = contact_view(&contact, &account).await;
+    assert!(
+        view.sessions.iter().any(|s| s.pq_epoch.unwrap_or(0) >= 1),
+        "an epoch passed: {:?}",
+        view.sessions
+    );
+}
+
+// A list issued before a device went post-quantum says `pq` false of it; when its sibling's
+// identity frame shows a post-quantum bundle, the link-capable device issues a new list with
+// the flag set (PNP-014-SHOULD-013, MUST-111), and both devices show it.
+#[clause("PNP-014-SHOULD-013", "PNP-014-MUST-111")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_that_turns_out_post_quantum_gets_a_new_list() {
+    let relay = Relay::start(&[]).await;
+    let (_account, seeds) = two_device_account(false);
+    let mut one = seeds[0].0.start(&relay).await;
+    let before = one.handle.snapshot().await.unwrap();
+    assert_eq!(before.devices.len(), 2);
+    assert!(
+        before.devices.iter().any(|d| !d.post_quantum),
+        "the seeded list says device two is not pq"
+    );
+    let mut two = seeds[1].0.start(&relay).await;
+    let all_pq = |e: &AppEvent| {
+        matches!(e, AppEvent::OwnDevices { version, devices }
+            if *version >= 2 && devices.len() == 2 && devices.iter().all(|d| d.post_quantum))
+    };
+    one.wait("the list with pq set on both devices", 60, all_pq)
+        .await;
+    two.wait("the new list on device two", 60, all_pq).await;
+}

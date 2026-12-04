@@ -35,9 +35,14 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use parolnet_app::{AppConfig, AppEvent, AppHandle, RelayState};
 use parolnet_core::bootstrap::NonceTracker;
 use parolnet_core::bootstrap::pairing::{
-    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingDevice, PairingOutput, PairingState, Sas,
+    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingDevice, PairingOptions, PairingOutput,
+    PairingState, Sas,
 };
-use parolnet_core::envelope::{DecryptedEnvelope, decrypt_from_envelope, encrypt_into_envelope};
+use parolnet_core::envelope::{
+    DecryptedEnvelope, EnvelopeReceipt, decrypt_from_envelope, encrypt_into_envelope,
+    receive_envelope,
+};
+use parolnet_core::session::Ratchet;
 use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
@@ -567,9 +572,12 @@ pub struct RawPeer {
     /// The device lists the app sent in the session (PNP-014 §5.3), newest last.
     pub lists: Vec<DeviceList>,
     pub app_peer: PeerId,
-    /// The Double Ratchet session with the app: the bootstrap session of PNP-001 §5.3.1
-    /// first, the PNP-002 session once the pairing is through.
-    pub session: DoubleRatchetSession,
+    /// The session with the app: the bootstrap session of PNP-001 §5.3.1 first (classical),
+    /// the PNP-002 session once the pairing is through (post-quantum under PQXDH).
+    pub session: Ratchet,
+    /// The options this peer pairs with (SAS, `pq_policy`, a classical bundle for a peer of
+    /// an earlier revision).
+    pub pairing_options: PairingOptions,
     /// The app's identity key and the Bootstrap Secret of the pairing.
     pub app_ik: [u8; 32],
     pub bs: [u8; 32],
@@ -621,7 +629,9 @@ impl RawPeer {
         let app_peer = PeerId::from_public_key(&app_ik);
         let bs =
             parolnet_core::bootstrap::derive_bootstrap_secret(&seed, &id.public, &app_ik).unwrap();
-        let session = DoubleRatchetSession::initialize_initiator(bs, &rk).unwrap();
+        let session = DoubleRatchetSession::initialize_initiator(bs, &rk)
+            .unwrap()
+            .into();
 
         let mut ws = relay.ws().await;
         let r = match &device {
@@ -637,6 +647,7 @@ impl RawPeer {
             lists: Vec::new(),
             app_peer,
             session,
+            pairing_options: PairingOptions::default(),
             app_ik,
             bs,
             pairing: None,
@@ -673,7 +684,8 @@ impl RawPeer {
             device: None,
             lists: Vec::new(),
             app_peer,
-            session,
+            session: session.into(),
+            pairing_options: PairingOptions::default(),
             app_ik,
             bs: [0u8; 32],
             pairing: None,
@@ -756,6 +768,10 @@ impl RawPeer {
 
     pub fn send_bootstrap_requesting_sas(&mut self, request_sas: bool) {
         let mut bs = self.bs;
+        let options = PairingOptions {
+            request_sas,
+            ..self.pairing_options
+        };
         let (pairing, init) = match &self.device {
             // PNP-014 §9.6: the bundle is the device's, the proof the account's.
             Some(device) => Pairing::initiate_as_device(
@@ -763,14 +779,14 @@ impl RawPeer {
                 device.pairing_device(),
                 &mut bs,
                 self.app_ik,
-                request_sas,
+                options,
                 now_secs() * 1000,
             ),
-            None => Pairing::initiate(
+            None => Pairing::initiate_with_options(
                 &self.id.keypair(),
                 &mut bs,
                 self.app_ik,
-                request_sas,
+                options,
                 now_secs() * 1000,
             ),
         }
@@ -844,13 +860,51 @@ impl RawPeer {
         None
     }
 
-    /// The next envelope the app sends within `window`, decrypted, whatever its type.
+    /// The next envelope the app sends within `window`, decrypted, whatever its type. One a
+    /// post-quantum session holds for its epoch key (PNP-015 §6.3) is waited past; the
+    /// envelopes it releases later go to the backlog.
     pub async fn next_envelope(&mut self, window: Duration) -> Option<DecryptedEnvelope> {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let bytes = self.next_raw(left).await?;
+            match receive_envelope(&mut self.session, &bytes, now_secs())
+                .expect("an envelope from the app decrypts under the session")
+            {
+                EnvelopeReceipt::Decrypted { envelope, released } => {
+                    self.backlog.extend(released);
+                    return Some(envelope);
+                }
+                EnvelopeReceipt::Held => continue,
+            }
+        }
+    }
+
+    /// The next envelope the app sends within `window`, as the session took it: decrypted
+    /// (with what it released), or held for its post-quantum epoch key.
+    pub async fn next_receipt(&mut self, window: Duration) -> Option<EnvelopeReceipt> {
         let bytes = self.next_raw(window).await?;
         Some(
-            decrypt_from_envelope(&mut self.session, &bytes)
+            receive_envelope(&mut self.session, &bytes, now_secs())
                 .expect("an envelope from the app decrypts under the session"),
         )
+    }
+
+    /// The post-quantum epoch of our session with the app, `None` for a classical one.
+    pub fn pq_epoch(&self) -> Option<u32> {
+        self.session.pq_epoch()
+    }
+
+    /// Start a PNP-015 epoch with our next message, if we hold the next one (MAY-001).
+    pub fn request_pq_epoch(&mut self) {
+        if let Ratchet::PostQuantum(s) = &mut self.session {
+            s.request_epoch();
+        }
+    }
+
+    /// Whether our session owes the app a repeat of its pending ciphertext (PNP-015-MUST-014).
+    pub fn pq_repeat_due(&self) -> bool {
+        self.session.pq_repeat_due()
     }
 
     /// Carry the pairing through: answer the app's handshake messages until the PNP-002
@@ -1005,11 +1059,12 @@ impl RawPeer {
         );
         let bs = parolnet_core::bootstrap::derive_bootstrap_secret(&qr.seed, &id.public, &app_ik)
             .unwrap();
-        let mut session = DoubleRatchetSession::initialize_responder(
+        let mut session: Ratchet = DoubleRatchetSession::initialize_responder(
             bs,
             x25519_dalek::StaticSecret::from(qr.ratchet_secret),
         )
-        .unwrap();
+        .unwrap()
+        .into();
         let first = decrypt_from_envelope(&mut session, &bytes)
             .expect("the app's bootstrap envelope decrypts under the code's session");
         let peer = RawPeer {
@@ -1018,6 +1073,7 @@ impl RawPeer {
             lists: Vec::new(),
             app_peer: PeerId::from_public_key(&app_ik),
             session,
+            pairing_options: PairingOptions::default(),
             app_ik,
             bs,
             pairing: None,
@@ -1038,6 +1094,10 @@ impl RawPeer {
 
     /// Answer the app's BootstrapHandshake `init` as the presenter of the code with `seed`.
     pub fn respond(&mut self, seed: &[u8; 32], init: &[u8], request_sas: bool) {
+        let options = PairingOptions {
+            request_sas,
+            ..self.pairing_options
+        };
         let (pairing, outputs) = match &self.device {
             Some(device) => Pairing::respond_as_device(
                 self.id.public,
@@ -1046,16 +1106,16 @@ impl RawPeer {
                 init,
                 Some(&self.app_ik),
                 &mut self.nonces,
-                request_sas,
+                options,
                 now_secs() * 1000,
             ),
-            None => Pairing::respond(
+            None => Pairing::respond_with_options(
                 &self.id.keypair(),
                 &BootstrapKey::Seed(seed),
                 init,
                 Some(&self.app_ik),
                 &mut self.nonces,
-                request_sas,
+                options,
                 now_secs() * 1000,
             ),
         }
