@@ -53,8 +53,45 @@ pub(super) struct PairingSlot {
     pub(super) started: bool,
     /// This pairing added the contact (it goes again if the pairing fails).
     created_contact: bool,
+    /// The connection (by epoch) the handshake runs over, from its first message out or in:
+    /// every later message goes on it and on no other connection to the account. A scanner
+    /// that learns the presenter's siblings mid-pairing (the presence push the presenter's
+    /// `watch` causes) connects to them too, and the pairing must not move to one of those.
+    conn: Option<u64>,
     /// Texts sent meanwhile: message id and plaintext. Erased when dropped.
     deferred: Vec<(u64, String)>,
+}
+
+impl PairingSlot {
+    /// Whether losing the connection of `epoch` ends this pairing: it does once a handshake
+    /// message has gone out or come in on that connection (another connection to the
+    /// account, such as one to a sibling of the presenter, does not).
+    pub(super) fn lost_with(&self, epoch: u64) -> bool {
+        lost_with(self.started, self.conn, epoch)
+    }
+}
+
+/// [`PairingSlot::lost_with`] on the slot's `started` and `conn`.
+fn lost_with(started: bool, conn: Option<u64>, epoch: u64) -> bool {
+    started && conn.is_none_or(|c| c == epoch)
+}
+
+/// The route a pairing's messages go on, among `conns` (every route to the peer that has a
+/// connection, with its epoch): the pinned connection's once the handshake has one (and
+/// none when it is gone), else a device route before the legacy one.
+fn pick_pairing_route<'a>(
+    conns: impl IntoIterator<Item = (&'a Route, u64)>,
+    pinned: Option<u64>,
+) -> Option<Route> {
+    let mut routes: Vec<(&Route, u64)> = conns.into_iter().collect();
+    if let Some(epoch) = pinned {
+        return routes
+            .into_iter()
+            .find(|(_, e)| *e == epoch)
+            .map(|(r, _)| r.clone());
+    }
+    routes.sort_by_key(|(r, _)| r.device.is_none());
+    routes.first().map(|(r, _)| (*r).clone())
 }
 
 impl Drop for PairingSlot {
@@ -88,18 +125,18 @@ impl Engine {
         }
     }
 
-    /// The connection a pairing with `peer` runs over: the one to its device (known once it
-    /// answered or offered), else the one offered to the account.
+    /// The connection a pairing with `peer` runs over: the one its handshake started on
+    /// (wherever `adopt_route` moved it), else the one to its device (known once it answered
+    /// or offered), else the one offered to the account.
     fn pairing_route(&self, peer: &str) -> Option<Route> {
-        let mut routes: Vec<&Route> = self
-            .peers
-            .iter()
-            .filter(|(r, p)| r.peer == peer && p.conn.is_some())
-            .map(|(r, _)| r)
-            .collect();
-        // A device route before the legacy one.
-        routes.sort_by_key(|r| r.device.is_none());
-        routes.first().cloned().cloned()
+        let pinned = self.pairings.get(peer).and_then(|slot| slot.conn);
+        pick_pairing_route(
+            self.peers
+                .iter()
+                .filter(|(r, _)| r.peer == peer)
+                .filter_map(|(r, p)| p.conn.as_ref().map(|c| (r, c.epoch))),
+            pinned,
+        )
     }
 
     /// The pairing code on display: present from `create_pairing_code` until a contact
@@ -223,6 +260,7 @@ impl Engine {
                 hint: true,
                 started: false,
                 created_contact: contact.pairing == Some(PairingMark::New),
+                conn: None,
                 deferred: Vec::new(),
             },
         );
@@ -330,18 +368,26 @@ impl Engine {
         };
         let mut sent = false;
         loop {
-            let open = self
+            let Some(epoch) = self
                 .peers
                 .get(route)
                 .and_then(|p| p.conn.as_ref())
-                .is_some_and(Conn::is_open);
+                .filter(|c| c.is_open())
+                .map(|c| c.epoch)
+            else {
+                break;
+            };
             let Some(slot) = self.pairings.get(peer) else {
                 break;
             };
+            // Only on the connection the handshake runs over.
+            if slot.conn.is_some_and(|c| c != epoch) {
+                break;
+            }
             let Some(payload) = slot.outbox.front() else {
                 break;
             };
-            if !open || !self.client.sessions().has_session(&pid) {
+            if !self.client.sessions().has_session(&pid) {
                 break;
             }
             let hint = slot.hint.then_some(PeerId(self.my_pk));
@@ -367,6 +413,7 @@ impl Engine {
                 slot.outbox.pop_front();
                 slot.hint = false;
                 slot.started = true;
+                slot.conn = Some(epoch);
             }
         }
         if sent {
@@ -419,6 +466,12 @@ impl Engine {
                 let (_, new) = self.upsert_contact(peer, Some(hex::encode(ik)));
                 let contact = self.mark_pairing(peer, new);
                 tracing::info!(peer = %route, "bootstrap authenticated (presenter side)");
+                // The handshake runs over the connection this envelope came in on.
+                let conn = self
+                    .peers
+                    .get(route)
+                    .and_then(|p| p.conn.as_ref())
+                    .map(|c| c.epoch);
                 self.pairings.insert(
                     peer.to_owned(),
                     PairingSlot {
@@ -427,6 +480,7 @@ impl Engine {
                         hint: false,
                         started: true,
                         created_contact: contact.pairing == Some(PairingMark::New),
+                        conn,
                         deferred: Vec::new(),
                     },
                 );
@@ -627,6 +681,8 @@ impl Engine {
         let Some(pid) = peer_id_of(peer) else {
             return;
         };
+        // The pairing's own connection, looked up while its slot still pins it.
+        let pairing_route = self.pairing_route(peer);
         let Some(mut slot) = self.pairings.remove(peer) else {
             return;
         };
@@ -645,9 +701,9 @@ impl Engine {
             ) {
                 Ok(e) => {
                     let envelope = hex::encode(e);
-                    let sent = self
-                        .pairing_route(peer)
-                        .is_some_and(|route| self.send_raw(&route, &envelope));
+                    let sent = pairing_route
+                        .as_ref()
+                        .is_some_and(|route| self.send_raw(route, &envelope));
                     if !sent {
                         self.state.enqueue_front(crate::store::QueuedEnvelope {
                             peer_id: peer.to_owned(),
@@ -777,5 +833,56 @@ impl Engine {
         for peer in timed_out {
             self.abort_pairing(&peer, "the pairing timed out");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACCOUNT: &str = "aa";
+
+    // The scanner's view of the failing run: its connection to the presenting device (epoch
+    // 1, adopted from the offer to the account) and one to the presenter's sibling (epoch 2)
+    // that the presence push started mid-pairing. The handshake goes on its own connection
+    // whichever order the routes come in (the map they live in has none).
+    #[test]
+    fn a_pinned_pairing_keeps_its_connection_whatever_else_is_connected() {
+        let one = Route::device(ACCOUNT, "01");
+        let two = Route::device(ACCOUNT, "02");
+        for conns in [[(&one, 1), (&two, 2)], [(&two, 2), (&one, 1)]] {
+            assert_eq!(pick_pairing_route(conns, Some(1)), Some(one.clone()));
+        }
+        // Its connection gone, a pairing has no route: nothing of it goes to a sibling.
+        assert_eq!(pick_pairing_route([(&two, 2)], Some(1)), None);
+    }
+
+    #[test]
+    fn an_unpinned_pairing_takes_the_device_route_before_the_legacy_one() {
+        let legacy = Route::legacy(ACCOUNT);
+        let one = Route::device(ACCOUNT, "01");
+        assert_eq!(
+            pick_pairing_route([(&legacy, 1), (&one, 2)], None),
+            Some(one.clone())
+        );
+        assert_eq!(
+            pick_pairing_route([(&legacy, 1)], None),
+            Some(legacy.clone())
+        );
+        assert_eq!(pick_pairing_route([], None), None);
+    }
+
+    #[test]
+    fn only_the_pairings_own_connection_ends_it() {
+        assert!(lost_with(true, Some(1), 1));
+        assert!(
+            !lost_with(true, Some(1), 2),
+            "a sibling's connection failing"
+        );
+        assert!(
+            !lost_with(false, None, 2),
+            "nothing of the handshake went out yet"
+        );
+        assert!(lost_with(true, None, 2));
     }
 }
