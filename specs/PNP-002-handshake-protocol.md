@@ -12,6 +12,7 @@
 
 - No clause changes. Under PNP-014 (DRAFT) the identity key is the *account key* and is not on every device; each device has a device key that takes the identity key's place in X3DH (§5.1) and in the pre-key bundle (§3.1), which then carries a device certificate signed by the account key. Sessions are keyed by `(PeerId, device_id)` (§8.5). Identity rotation (§8) re-certifies every device under the new key (PNP-014 §13). Safety numbers (§10) are unchanged: they compare account keys. Forward references at each place; nothing a v0.7 implementation does changes.
 - §8.5 and §8.6 referred to "§7.4" and "§7" for the rotation rules, the section's number before v0.3 renumbered it; they now say §8.4 and §8.
+- §5.2 (MUST-009): forward reference to PNP-014 §9.2 for how a handshake between two devices without a session is carried (a `handshake` data-channel frame, or an envelope with `dest_device_id`).
 
 **v0.7 (2026-11-21) — Counter limits**
 
@@ -277,7 +278,7 @@ The leading 32 bytes of 0xFF serve as a domain separator (consistent with the Si
    ```
    **PNP-002-MUST-007**
 4. Alice MUST encrypt her initial payload (which MAY include an initial text message, or MAY be empty) using the negotiated AEAD with `init_key` and `init_iv`. **PNP-002-MUST-008**
-5. Alice MUST send the HandshakeInit in a PNP-001 envelope with `msg_type = 0x05`. **PNP-002-MUST-009**
+5. Alice MUST send the HandshakeInit in a PNP-001 envelope with `msg_type = 0x05`. **PNP-002-MUST-009** Under PNP-014 §9.2 (MUST-103) a handshake between two devices that have no session yet travels on a direct data channel as a `handshake` frame, and over a relay as such an envelope with `dest_device_id` set, processed as the bootstrap-completing envelope of PNP-001 §5.3.1 (see PNP-014).
 6. Alice MUST transition to the OFFERED state and start a 60-second timeout. **PNP-002-MUST-010**
 7. Alice MUST retain `EK_a` private key material only until the session is ESTABLISHED. Alice MUST delete it upon ESTABLISHED or on handshake failure, whichever comes first. **PNP-002-MUST-011**
 

@@ -19,8 +19,8 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.4 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
-| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 102 | 12 | 2 | 116 | M 69/102 · S 3/12 · MAY 2/2 |
-| **Totals** | — | — | — | **792** | **136** | **37** | **965** | **M 739/792 · S 115/136 · MAY 11/37** |
+| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 110 | 12 | 4 | 126 | M 69/110 · S 3/12 · MAY 2/4 |
+| **Totals** | — | — | — | **800** | **136** | **39** | **975** | **M 739/800 · S 115/136 · MAY 11/39** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -63,3 +63,4 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-11-21** — Counter limits: PNP-002 v0.7 (MUST-045 to MUST-048), PNP-009 v0.3 (MUST-078 to MUST-083), PNP-004 v0.3 (MUST-059), PNP-001 v0.16 (nonce catalog corrected). The Version and clause-count columns of every row were brought up to the specifications as they stand; several had not been updated since v0.2.
 - **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 99 MUST, 12 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
 - **2026-12-04** — PNP-014 clarifications from the core implementation: MUST-100 (`Recert` after an identity rotation), MUST-101 (receiving during a fork), MUST-102 (a rotated contact's old-key devices stay known); MUST-020, MUST-089, MUST-094 and §4.4 amended. 102 MUST.
+- **2026-12-04** — PNP-014 clarifications from the app wiring: MUST-103 (carrying a device-to-device handshake), MAY-003 / MUST-104 (`State{contacts}` to siblings outside linking), MUST-105 (an account watching its own PeerId), MUST-106 (`Recert` carries the new account key to link-capable siblings), MUST-107 (a link-capable device still pairs with a single-device peer), MUST-109 / MUST-110 (a device without the account key is read-only towards such a peer; DEVICE_SYNC `Received`), MUST-108 / MAY-004 (a fanned-out message counts as sent on the first acknowledgment); forward references at PNP-002-MUST-009 and PNP-001-MUST-076. 110 MUST, 12 SHOULD, 4 MAY.
