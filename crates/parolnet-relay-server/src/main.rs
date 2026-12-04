@@ -2891,10 +2891,25 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     revoke_failed("signature does not verify under the account key");
                     continue;
                 }
-                revocations
-                    .lock()
-                    .await
-                    .revoke(&me_pid, &device_id, unix_now());
+                // A revocation of an account with a registered device is never
+                // evicted for room (PNP-014-MUST-062); when the store holds only
+                // such, the new one is refused and the revoker retries later.
+                // Lock order: registry, then revocations (nothing takes them the
+                // other way round).
+                let stored = {
+                    let reg = peers.lock().await;
+                    revocations
+                        .lock()
+                        .await
+                        .revoke(&me_pid, &device_id, unix_now(), |p| reg.is_online(p))
+                };
+                if stored.is_err() {
+                    tracing::warn!(
+                        "device revocation store is full of revocations of online accounts; refused"
+                    );
+                    send_error(&tx, "revoke_failed", "revocations_full");
+                    continue;
+                }
                 send_json(
                     &tx,
                     &OutgoingMessage {

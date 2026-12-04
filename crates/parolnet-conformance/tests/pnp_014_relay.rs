@@ -17,7 +17,7 @@ use parolnet_protocol::device::{sign_device_register, sign_device_revoke};
 use parolnet_protocol::relay_auth::RelayName;
 use parolnet_relay_server::devices::{
     DeviceSlot, MAX_DEVICES_PER_PEER, MAX_REVOCATIONS_PER_PEER, MAX_REVOCATIONS_TOTAL, Registry,
-    RegistryError, RevocationStore,
+    RegistryError, RevocationStore, RevokeError,
 };
 use parolnet_relay_server::storage::{MAX_STORED_MESSAGES_PER_PEER, RelayMessageStore};
 use serde_json::{Value, json};
@@ -734,28 +734,96 @@ fn the_revocation_store_is_bounded() {
     };
     let mut s = RevocationStore::new();
     for n in 0..65 {
-        s.revoke("a", &id(n), 0);
+        s.revoke("a", &id(n), 0, |_| true).unwrap();
     }
     assert_eq!(s.count_for("a"), 64);
     assert!(!s.is_revoked("a", &id(0)));
     assert!(s.is_revoked("a", &id(64)));
 
+    // An account with a registered device: here none has one.
+    let offline = |_: &str| false;
     let mut s = RevocationStore::with_limits(64, 100, Duration::from_secs(30 * 24 * 3600));
     for n in 0..100 {
-        s.revoke(&format!("p{}", n / 10), &id(n), n as u64);
+        s.revoke(&format!("p{}", n / 10), &id(n), n as u64, offline)
+            .unwrap();
     }
-    s.revoke("late", &id(1000), 100);
+    s.revoke("late", &id(1000), 100, offline).unwrap();
     assert_eq!(s.len(), 100);
     assert!(!s.is_revoked("p0", &id(0)), "the oldest in all goes first");
     assert!(s.is_revoked("late", &id(1000)));
     // A replay changes nothing.
-    s.revoke("late", &id(1000), 200);
+    s.revoke("late", &id(1000), 200, offline).unwrap();
     assert_eq!(s.count_for("late"), 1);
     // Past the TTL, kept only for PeerIds with a registered device.
     let month = 30 * 24 * 3600;
     let forgotten = s.expire(month + 1000, |p| p == "p5");
     assert_eq!(forgotten, 100 - 10);
     assert_eq!(s.count_for("p5"), 10);
+}
+
+// At the total cap a revocation of an account with a registered device is never the one
+// dropped (MUST-062 over MUST-063): the oldest revocation of an account with none goes, and
+// when every stored revocation is an online account's, the new one is refused.
+#[clause("PNP-014-MUST-062", "PNP-014-MUST-063")]
+#[test]
+fn an_online_accounts_revocation_is_never_dropped_for_room() {
+    let id = |n: u32| {
+        let mut d = [0u8; 32];
+        d[..4].copy_from_slice(&n.to_be_bytes());
+        d
+    };
+    let online = |p: &str| p.starts_with("on");
+    let mut s = RevocationStore::with_limits(64, 4, Duration::from_secs(30 * 24 * 3600));
+    s.revoke("on-a", &id(1), 0, online).unwrap();
+    s.revoke("on-b", &id(2), 1, online).unwrap();
+    s.revoke("off", &id(3), 2, online).unwrap();
+    s.revoke("on-a", &id(4), 3, online).unwrap();
+    // Full; the oldest two are online accounts' and stay, "off"'s goes.
+    s.revoke("on-c", &id(5), 4, online).unwrap();
+    assert!(s.is_revoked("on-a", &id(1)));
+    assert!(s.is_revoked("on-b", &id(2)));
+    assert!(!s.is_revoked("off", &id(3)));
+    assert!(s.is_revoked("on-c", &id(5)));
+    // Full of online accounts' revocations: refused, nothing dropped.
+    assert_eq!(s.revoke("on-d", &id(6), 5, online), Err(RevokeError::Full));
+    assert_eq!(s.len(), 4);
+    for (p, n) in [("on-a", 1), ("on-b", 2), ("on-a", 4), ("on-c", 5)] {
+        assert!(s.is_revoked(p, &id(n)), "{p} {n}");
+    }
+    // Once an account has no registered device its revocations can make room again.
+    let only_b_c = |p: &str| p == "on-b" || p == "on-c";
+    s.revoke("on-d", &id(6), 6, only_b_c).unwrap();
+    assert!(!s.is_revoked("on-a", &id(1)));
+    assert!(s.is_revoked("on-b", &id(2)));
+}
+
+// On the relay binary: with room for one revocation in all, a second revocation while the
+// first account is online is refused (`revoke_failed`, `revocations_full`) and the first
+// stays in force.
+#[clause("PNP-014-MUST-062", "PNP-014-MUST-063")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_revocation_store_refuses_rather_than_forget_an_online_accounts() {
+    let relay = Relay::start(&[("RELAY_MAX_REVOCATIONS", "1")]).await;
+    let a = Account::new();
+    let (d1, d2, d3) = (a.device(), a.device(), a.device());
+    let mut w1 = online(&relay, &a, &d1).await;
+    ws_send(&mut w1, a.revoke_frame(&d2.dk.device_id())).await;
+    assert!(ws_recv_type(&mut w1, "revoked", T).await.is_some());
+    ws_send(&mut w1, a.revoke_frame(&d3.dk.device_id())).await;
+    let e = ws_recv_type(&mut w1, "error", T).await.expect("refusal");
+    assert_eq!(e["code"], "revoke_failed");
+    assert_eq!(e["message"], "revocations_full");
+    let mut ws = relay.ws().await;
+    assert_eq!(
+        register_device(&mut ws, &a, &d2).await["code"],
+        "device_revoked"
+    );
+    // The refused one was not recorded.
+    let mut ws = relay.ws().await;
+    assert_eq!(
+        register_device(&mut ws, &a, &d3).await["type"],
+        "registered"
+    );
 }
 
 // ---- §8.5 caps and store-and-forward --------------------------------------------------

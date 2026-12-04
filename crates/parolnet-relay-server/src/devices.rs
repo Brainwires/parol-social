@@ -204,6 +204,14 @@ impl<T> Registry<T> {
     }
 }
 
+/// Why [`RevocationStore::revoke`] refused a revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeError {
+    /// The store is at its total cap and every revocation in it belongs to an account with
+    /// a registered device, which must not be forgotten (PNP-014-MUST-062).
+    Full,
+}
+
 /// The revoked devices a relay remembers (PNP-014 §8.4), bounded per PeerId and in all,
 /// oldest dropped first (PNP-014-MUST-063).
 ///
@@ -255,9 +263,41 @@ impl RevocationStore {
 
     /// Remember that `device_id` of `peer` is revoked, at time `now`. A revocation already
     /// remembered is kept as it is (a replay says nothing new, PNP-014 §8.4).
-    pub fn revoke(&mut self, peer: &str, device_id: &[u8; 32], now: u64) {
+    ///
+    /// `registered` says whether a PeerId has a registered device. A revocation of such an
+    /// account must be kept (PNP-014-MUST-062: a removed device must not register again), so
+    /// at the total cap the oldest revocation of an account with **no** registered device is
+    /// dropped, and when every stored revocation belongs to an account with one, the new
+    /// revocation is refused ([`RevokeError::Full`]) and the revoker retries later. A
+    /// security property beats a memory cap.
+    ///
+    /// Within one account the per-PeerId cap drops that account's oldest revocation
+    /// whatever its state: all of an account's revocations matter equally to it, and the
+    /// account's own device list still excludes the device, so a link-capable device can
+    /// revoke it again should it come back.
+    pub fn revoke(
+        &mut self,
+        peer: &str,
+        device_id: &[u8; 32],
+        now: u64,
+        registered: impl Fn(&str) -> bool,
+    ) -> Result<(), RevokeError> {
         if self.is_revoked(peer, device_id) {
-            return;
+            return Ok(());
+        }
+        let at_peer_cap = self.count_for(peer) >= self.max_per_peer;
+        // A new entry that does not replace one of this account's own needs room in all.
+        if !at_peer_cap && self.order.len() >= self.max_total {
+            let victim = self
+                .order
+                .iter()
+                .find(|(_, p)| p.as_str() != peer && !registered(p))
+                .map(|(seq, p)| (*seq, p.clone()));
+            let Some((seq, victim_peer)) = victim else {
+                return Err(RevokeError::Full);
+            };
+            self.order.remove(&seq);
+            self.drop_seq(&victim_peer, seq);
         }
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -273,12 +313,7 @@ impl RevocationStore {
         {
             self.order.remove(&old.seq);
         }
-        while self.order.len() > self.max_total {
-            let Some((seq, peer)) = self.order.pop_first() else {
-                break;
-            };
-            self.drop_seq(&peer, seq);
-        }
+        Ok(())
     }
 
     fn drop_seq(&mut self, peer: &str, seq: u64) {
@@ -375,15 +410,16 @@ mod tests {
 
     #[test]
     fn revocations_are_capped_per_peer_and_in_all() {
+        let offline = |_: &str| false;
         let mut s = RevocationStore::with_limits(3, 5, Duration::from_secs(10));
         for n in 0..4u8 {
-            s.revoke("p", &id(n), 0);
+            s.revoke("p", &id(n), 0, offline).unwrap();
         }
         assert_eq!(s.count_for("p"), 3);
         assert!(!s.is_revoked("p", &id(0)), "the oldest of p is dropped");
         assert!(s.is_revoked("p", &id(3)));
         for n in 0..3u8 {
-            s.revoke("q", &id(n), 1);
+            s.revoke("q", &id(n), 1, offline).unwrap();
         }
         assert_eq!(s.len(), 5);
         assert!(!s.is_revoked("p", &id(1)), "the oldest in all is dropped");
@@ -391,5 +427,29 @@ mod tests {
         assert_eq!(s.expire(100, |peer| peer == "q"), 2);
         assert_eq!(s.count_for("q"), 3);
         assert_eq!(s.count_for("p"), 0);
+    }
+
+    #[test]
+    fn an_online_accounts_revocation_is_never_evicted_and_a_full_store_refuses() {
+        let mut s = RevocationStore::with_limits(64, 3, Duration::from_secs(10));
+        let online = |p: &str| p == "on";
+        s.revoke("on", &id(1), 0, online).unwrap();
+        s.revoke("off", &id(2), 1, online).unwrap();
+        s.revoke("on", &id(3), 2, online).unwrap();
+        // Full: the oldest is "on"'s, which stays; "off"'s goes.
+        s.revoke("new", &id(4), 3, online).unwrap();
+        assert!(s.is_revoked("on", &id(1)));
+        assert!(!s.is_revoked("off", &id(2)));
+        // Now full of "on" and "new"; with both online nothing can go.
+        let all = |_: &str| true;
+        assert_eq!(s.revoke("x", &id(5), 4, all), Err(RevokeError::Full));
+        assert_eq!(s.len(), 3);
+        // An account at its own cap still replaces its own oldest without needing room.
+        let mut s = RevocationStore::with_limits(2, 2, Duration::from_secs(10));
+        s.revoke("on", &id(1), 0, all).unwrap();
+        s.revoke("on", &id(2), 0, all).unwrap();
+        s.revoke("on", &id(3), 0, all).unwrap();
+        assert!(!s.is_revoked("on", &id(1)));
+        assert_eq!(s.len(), 2);
     }
 }
