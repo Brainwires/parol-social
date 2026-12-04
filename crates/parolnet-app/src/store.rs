@@ -272,33 +272,29 @@ impl State {
     }
 
     /// How many messages wait for the contact: each queued message once, however many of
-    /// the contact's devices still owe it a copy, plus envelopes that carry no message.
+    /// the contact's devices still owe it a copy. Envelopes that carry no message (the
+    /// device layer's lists and syncs, a session's first message) are not messages and are
+    /// not counted; [`State::waits_for`] still waits for them.
     pub fn queued_for(&self, peer_id: &str) -> usize {
-        let mut ids = BTreeSet::new();
-        let mut other = 0;
-        for e in self.queue.iter().filter(|e| e.peer_id == peer_id) {
-            match e.message_id {
-                Some(id) => {
-                    ids.insert(id);
-                }
-                None => other += 1,
-            }
-        }
-        for p in self.pending.iter().filter(|p| p.peer_id == peer_id) {
-            match p.message_id {
-                Some(id) => {
-                    ids.insert(id);
-                }
-                None => other += 1,
-            }
-        }
-        ids.len() + other
+        let ids: BTreeSet<u64> = self
+            .queue
+            .iter()
+            .filter(|e| e.peer_id == peer_id)
+            .filter_map(|e| e.message_id)
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(|p| p.peer_id == peer_id)
+                    .filter_map(|p| p.message_id),
+            )
+            .collect();
+        ids.len()
     }
 
     /// Something waits on this device for a verified connection to the contact: queued
     /// messages, or a file transfer that has a message to deliver or records to move.
     pub fn waits_for(&self, peer_id: &str) -> bool {
-        self.queued_for(peer_id) > 0
+        self.queue.iter().any(|e| e.peer_id == peer_id)
             || self
                 .pending
                 .iter()

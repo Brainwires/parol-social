@@ -865,7 +865,19 @@ impl RawPeer {
                 .expect("the app carries the pairing on");
             if d.msg_type == MSG_TYPE_HANDSHAKE {
                 self.on_handshake(&d.plaintext);
-            } else if !self.take_list(&d) {
+                continue;
+            }
+            // Any other envelope under the new session is its first message: the
+            // responder's PNP-002 ACCEPTED → ESTABLISHED (PNP-002-MUST-021), as a client does.
+            if self
+                .pairing
+                .as_ref()
+                .is_some_and(|p| p.state() == PairingState::Accepted)
+            {
+                let outputs = self.pairing.as_mut().unwrap().on_first_message();
+                self.apply(outputs);
+            }
+            if !self.take_list(&d) {
                 self.backlog.push_back(d);
             }
         }

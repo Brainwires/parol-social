@@ -1415,11 +1415,23 @@ fn a_single_device_contacts_message_is_copied_to_the_siblings_as_received() {
         DoubleRatchetSession::initialize_initiator([0x42; 32], &carol_pk).unwrap(),
     );
     let mut carol_end = DoubleRatchetSession::initialize_responder([0x42; 32], carol_sk).unwrap();
-    // Alice's first device sends first (it initiated the ratchet), then Carol's reply.
-    let _ = alice[0]
+    // Alice's first device sends first (it initiated the ratchet); once that reached Carol
+    // she has a sending chain for her reply.
+    let first = alice[0]
         .engine
         .send_content(&alice[0].sessions, carol, TEXT, b"hello carol", NOW)
         .unwrap();
+    let to_carol = first
+        .envelopes
+        .iter()
+        .find(|o| o.to == SessionKey::legacy(carol))
+        .unwrap();
+    assert_eq!(
+        decrypt_from_envelope(&mut carol_end, &to_carol.envelope)
+            .unwrap()
+            .plaintext,
+        b"hello carol"
+    );
     let env = encrypt_into_envelope(&mut carol_end, &alice[0].peer, TEXT, b"hi alice", NOW, None)
         .unwrap();
     let r = alice[0].receive(SessionKey::legacy(carol), &env, NOW);

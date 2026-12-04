@@ -447,6 +447,26 @@ impl Engine {
 
     // ── The engine's actions and events ───────────────────────────
 
+    /// [`Self::apply_actions`], with the envelopes for the device at `route` written to its
+    /// open channel at once, verified or not: a session's first message (PNP-002-MUST-021),
+    /// which the other side's session cannot do without. Anything that cannot be written
+    /// now is queued as usual.
+    pub(super) fn deliver_now(&mut self, route: &Route, actions: Vec<Action>) {
+        let mut rest = Vec::new();
+        for action in actions {
+            match action {
+                Action::Send(out) if Route::from_key(&out.to) == *route => {
+                    let hex = hex::encode(&out.envelope);
+                    if !self.send_raw(route, &hex) {
+                        self.enqueue_outbound(out, None, now_ms());
+                    }
+                }
+                other => rest.push(other),
+            }
+        }
+        self.apply_actions(rest);
+    }
+
     pub(super) fn apply_actions(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {

@@ -555,7 +555,10 @@ impl Engine {
                         self.on_contact_known(route);
                     }
                     // The initiator's first message is this account's list (MUST-073;
-                    // PNP-002-MUST-021); the responder sends its lists when it arrives.
+                    // PNP-002-MUST-021): it leaves now, on the open channel, as the empty
+                    // first message did (the responder's session has no sending chain until
+                    // it arrives, so nothing of the contact's can wait on the binding for
+                    // it); the responder sends its lists when it arrives.
                     match self.devices.session_opened(
                         self.client.sessions(),
                         key,
@@ -563,7 +566,10 @@ impl Engine {
                         initiator,
                         now_secs(),
                     ) {
-                        Ok(actions) => self.apply_actions(actions),
+                        Ok(actions) => match &route {
+                            Some(route) => self.deliver_now(route, actions),
+                            None => self.apply_actions(actions),
+                        },
                         Err(e) => {
                             tracing::warn!(peer = %crate::short_id(peer), %e, "session_opened failed")
                         }
