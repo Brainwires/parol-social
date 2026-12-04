@@ -19,6 +19,7 @@ import type {
   IdentityRow,
   MessageRow,
   OutboxRow,
+  SessionsRow,
   SettingRow,
 } from "./storage.ts";
 import {
@@ -71,6 +72,8 @@ export interface BackupContents {
   /** The identity's PeerId, so a restore can say whose backup this is. */
   peerId: string;
   identity: { secretHex: string };
+  /** MUTANT: the wasm core's export_sessions() JSON, carried in format 2. */
+  sessions?: string;
   contacts: ContactRow[];
   settings: SettingRow[];
   /** Null unless the person asked for the history. */
@@ -112,8 +115,9 @@ export function collectBackup(
 ): BackupContents {
   const identity = (rows.identity as IdentityRow[]).find((row) => row.id === "self");
   if (!identity) throw new BackupError("Empty", "there is no identity on this device");
-  // The `sessions` store is not read: no session goes into a backup (PNP-015-MUST-023).
+  const sessions = (rows.sessions as SessionsRow[]).find((row) => row.id === "blob");
   return {
+    sessions: sessions?.json ?? "",
     version: BACKUP_VERSION,
     createdMs: options.now,
     peerId: options.peerId,
@@ -146,8 +150,9 @@ export function restoredRows(
   );
   return {
     identity: [{ id: "self", secretHex: contents.identity.secretHex } satisfies IdentityRow],
-    // Whatever was on the device goes, and nothing comes from the file (MUST-023, MUST-084).
-    sessions: [],
+    sessions: !contents.sessions
+      ? []
+      : [{ id: "blob", json: contents.sessions } satisfies SessionsRow],
     contacts,
     contactState: contacts.map((row) =>
       state.get(row.peerId) ??
@@ -195,6 +200,7 @@ export async function encodeBackup(
       createdMs: contents.createdMs,
       peerId: contents.peerId,
       identity: contents.identity,
+      sessions: contents.sessions ?? "",
       contacts: contents.contacts,
       settings: contents.settings,
       history: contents.history,
@@ -246,8 +252,6 @@ function checkContents(value: unknown, version: number): BackupContents {
   if (version === 1) {
     // Format 1 had them; they are not read, only their shape is checked as it was.
     if (typeof value.sessions !== "string") return bad("sessions");
-  } else if ("sessions" in value) {
-    return bad("sessions");
   }
   if (!Array.isArray(value.contacts) || !Array.isArray(value.settings)) return bad("contacts");
   for (const row of value.contacts) {
@@ -268,6 +272,7 @@ function checkContents(value: unknown, version: number): BackupContents {
     createdMs: value.createdMs as number,
     peerId: value.peerId as string,
     identity: { secretHex: (identity as { secretHex: string }).secretHex },
+    sessions: typeof value.sessions === "string" ? value.sessions : "",
     contacts: value.contacts as ContactRow[],
     settings: value.settings as SettingRow[],
     history: value.history as BackupContents["history"],
