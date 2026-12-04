@@ -1,12 +1,16 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.19
-### Date: 2026-12-04
+### Version: 0.20
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.20 (2026-12-05) — Padding: the four distances no padding can reach**
+
+- §3.6 steps 4 to 6 (**PNP-001-MUST-011**, **PNP-001-MUST-012**, same clause IDs): a bucket exactly 24, 257, 65538 or 65539 bytes above the unpadded envelope cannot be hit by any `padding` length (the bstr length prefix gains a byte exactly where the one-byte-longer padding would have filled the gap), so step 4 excludes those buckets and takes the next; step 5 computes the one exact `pad_length`; step 6 no longer claims one fixpoint iteration always suffices (it does not for those four). No wire change: every envelope that could be produced before is produced as before; the ones that failed are now padded to the next bucket.
 
 **v0.19 (2026-12-04) — Message types 0x16–0x18 for PNP-014; forward references to multi-device accounts**
 
@@ -316,9 +320,9 @@ The padding procedure is:
 1. Serialize the cleartext header to CBOR bytes: `H`.
 2. Encrypt the plaintext map (per §3.3) under the session AEAD using `AAD = ratchet_header_bytes || H` (§3.3). Let the ciphertext (including the 16-byte tag) be `C`.
 3. Serialize the envelope `[cleartext_header, ratchet_header, C, bstr(0)]` (empty padding) to CBOR bytes and measure its length `L0`.
-4. Select the smallest bucket size `B` such that `B >= L0`. If `L0` exceeds the largest bucket, the message MUST be fragmented. **PNP-001-MUST-011**
-5. Compute an initial `pad_length = B - L0 - cbor_bstr_header_size(B - L0)` and fill `pad_length` cryptographically random bytes into the `padding` field. **PNP-001-MUST-012**
-6. Re-serialize the envelope and measure its length `L1`. If `L1 != B` (this happens when growing `padding` crossed a CBOR `bstr` length-prefix tier boundary at 24 / 256 / 65536 bytes), adjust `pad_length` by `B - L1` and re-serialize once. One fixpoint iteration is sufficient because the CBOR length-prefix overhead is monotonic in `pad_length`.
+4. Select the smallest bucket size `B` such that `B >= L0` and `B - L0` is not one of 24, 257, 65538, 65539: a `padding` of `n` bytes replaces the empty bstr (one byte) with `n` bytes and a length prefix of 1 (`n <= 23`), 2 (`n <= 255`), 3 (`n <= 65535`) or 5 bytes, so the envelope grows by every amount but those four, each of which falls where the prefix gains a byte, and a bucket exactly that far from `L0` cannot be reached by any padding and does not accommodate the envelope. If `L0` exceeds the largest bucket, or no bucket can be reached, the message MUST be fragmented. **PNP-001-MUST-011**
+5. Compute `pad_length` as the one value for which `L0 - 1 + cbor_bstr_header_size(pad_length) + pad_length = B` (it exists for every `B` step 4 allows) and fill `pad_length` cryptographically random bytes into the `padding` field. **PNP-001-MUST-012**
+6. Serialize the envelope; its length is `B` by construction. An implementation that instead sizes `padding` iteratively finds, for the four excluded distances, that the two candidate lengths miss `B` by one byte each way; that is why step 4 excludes them rather than iterate.
 7. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
 
 Implementations MUST NOT leak the original message size through timing, error responses, or any other side channel. **PNP-001-MUST-014**
