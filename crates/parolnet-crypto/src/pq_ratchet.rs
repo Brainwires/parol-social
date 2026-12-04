@@ -274,9 +274,9 @@ pub struct PqRatchetSession {
     pending_ek: Option<MlKemEncapsulationKey>,
     /// Encapsulator of `e`: the ciphertext to repeat until the holder has shown it has it.
     pending_ct: Option<MlKemCiphertext>,
-    /// The ciphertext goes in the next message whatever its message number: the first message
-    /// after encapsulating (MUST-014), and the first message after a message from the peer
-    /// that shows it still lacks the ciphertext (see [`Self::decrypt`] on the repeat rule).
+    /// The ciphertext goes in the next message: the first after encapsulating (MUST-014 (a))
+    /// and the first after an authenticated message from the peer whose `pq_epoch` is below
+    /// ours (MUST-014 (b): the peer shows it still lacks the ciphertext).
     ct_due: bool,
     /// The highest `pq_epoch` of a message from the peer that authenticated.
     peer_epoch: u32,
@@ -398,10 +398,9 @@ impl PqRatchetSession {
         self.pending_ct.is_some()
     }
 
-    /// Whether the next message this side sends will carry the pending ciphertext: after
-    /// encapsulating, and after a message from the peer that shows it still lacks it. When the
-    /// layer above has nothing to send, an empty CONTROL message carries the repeat (the
-    /// counterpart of PNP-015-SHOULD-001's nudge).
+    /// Whether the next message this side sends will carry the pending ciphertext (MUST-014
+    /// (a) and (b)). An encapsulator with a repeat due and nothing queued SHOULD send an empty
+    /// CONTROL message at once to carry it (PNP-015-SHOULD-001).
     pub fn repeat_due(&self) -> bool {
         self.pending_ct.is_some() && self.ct_due
     }
@@ -528,9 +527,10 @@ impl PqRatchetSession {
             }
             None => None,
         };
-        // The ciphertext: the first message after encapsulating, then the start of every chain.
+        // The ciphertext: the first message after encapsulating, and the first after a message
+        // from the peer showed it still lacks it (MUST-014 (a) and (b)); `ct_due` is both.
         let ct = match &self.pending_ct {
-            Some(ct) if self.ct_due || chain_start => Some(ct.clone()),
+            Some(ct) if self.ct_due => Some(ct.clone()),
             _ => None,
         };
         let pq = PqHeader {
@@ -586,18 +586,13 @@ impl PqRatchetSession {
     /// (MUST-018); an encapsulation key in an authenticated message is answered (MUST-010 to
     /// MUST-012), and one that fails the FIPS 203 check closes the session (MUST-011).
     ///
-    /// **The repeat rule, extended.** MUST-014 repeats a pending ciphertext at the start of
-    /// every later sending chain, on the reasoning that a sending chain starts only after a
-    /// message from the peer arrived. In the Double Ratchet a new sending chain starts only
-    /// when the peer's *ratchet key* changed, and the holder's key changes only when it
-    /// decrypts a message of ours, which, lacking the ciphertext, it cannot: after a lost
-    /// first message of an epoch the holder's messages (its nudge included) carry the same
-    /// ratchet key, our chain never restarts, and the epoch would never complete. So a
-    /// pending ciphertext is also put in the first message sent after any authenticated
-    /// message from the peer whose `pq_epoch` is below ours (the peer shows it has not
-    /// reached the epoch). In the flows of §5.5 and §6.3 this adds no repeat; it adds one only
-    /// when the peer's message crossed the ciphertext in flight. The specification's wording
-    /// ("MUST NOT put `pq_ct` in any other message") is to be amended to say so.
+    /// **The repeat rule.** A pending ciphertext is repeated in the first message after an
+    /// authenticated message from the peer whose `pq_epoch` is below ours (MUST-014 (b)):
+    /// in the Double Ratchet a new sending chain starts only when the peer's ratchet key
+    /// changed, and a holder that lacks the ciphertext never changes it, so "the start of the
+    /// next sending chain" (v0.1) could never come after a lost first message of an epoch;
+    /// the holder's nudge under its epoch (SHOULD-001) is what triggers the repeat, and
+    /// [`Self::repeat_due`] tells the layer above to send it at once.
     pub fn decrypt(
         &mut self,
         header: &RatchetHeader,
@@ -666,9 +661,17 @@ impl PqRatchetSession {
                 hybrid_message_key(mk, &k_p)
             })?;
         self.after_authenticated(pq, now)?;
+        // Answering a key moved this side to e+1, which commits the epoch anything held was
+        // waiting for: it is processed now (MUST-019). From an honest peer nothing is held
+        // here, since the holder reaches e+1 only after us; a held forgery is tried and dropped.
+        let released = if self.epoch != e {
+            self.release_held(now)
+        } else {
+            Vec::new()
+        };
         Ok(PqReceive::Plaintext {
             plaintext,
-            released: Vec::new(),
+            released,
         })
     }
 

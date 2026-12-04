@@ -508,12 +508,18 @@ fn an_epoch_is_one_round_trip_in_the_order_of_section_5_5() {
         pq(&h).ek.is_none(),
         "not at a chain start: no repeat, and no second key"
     );
-    assert!(
-        matches!(a.decrypt(&h, &ct, AAD, T0 + 6), Ok(PqReceive::Held)),
-        "A is at 2, B at 1"
-    );
+    // A is at 2, B at 1: a message from the epoch before decrypts under the kept K_1
+    // (MUST-017), and, being below A's epoch while A's ciphertext is pending, makes A's
+    // repeat due (MUST-014 (b)).
+    match a.decrypt(&h, &ct, AAD, T0 + 6).unwrap() {
+        PqReceive::Plaintext { plaintext, .. } => assert_eq!(plaintext, b"still waiting"),
+        PqReceive::Held => panic!("e - 1 is a kept epoch"),
+    }
+    assert!(a.has_pending_ciphertext(), "B has not reached 2");
+    assert!(a.repeat_due());
     let h = send(&mut a, &mut b, b"ct2", T0 + 7);
     assert!(pq(&h).ct.is_some());
+    assert!(!a.repeat_due());
     assert_eq!(b.epoch(), 2);
     assert_eq!(b.peer_epoch(), 2);
 }
@@ -809,9 +815,9 @@ fn a_lost_first_message_of_an_epoch_is_covered_by_the_repeat_and_the_held_messag
     assert!(!a.nudge_due(T0 + 1 + PQ_HOLD_NUDGE_SECS - 1));
     assert!(a.nudge_due(T0 + 1 + PQ_HOLD_NUDGE_SECS));
     // The nudge shows B that A is still at epoch 0: B's next message repeats the ciphertext
-    // (MUST-014 as the implementation extends it; see `PqRatchetSession::decrypt`). A new
-    // sending chain cannot start here: A's ratchet key has not changed, since A decrypted
-    // nothing of B's, so B's chain goes on and the repeat is in its next message.
+    // (MUST-014 (b)). A new sending chain cannot start here: A's ratchet key has not changed,
+    // since A decrypted nothing of B's, so B's chain goes on and the repeat is in its next
+    // message; `repeat_due` is what tells B's layer above to send one (SHOULD-001).
     send(&mut a, &mut b, b"nudge", T0 + 6);
     assert!(b.repeat_due());
     let (h3, c3) = b.encrypt(b"third", AAD, T0 + 7).unwrap();
