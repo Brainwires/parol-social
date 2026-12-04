@@ -1,12 +1,16 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.20
+### Version: 0.21
 ### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.21 (2026-12-05) — Forward references to the post-quantum handshake (PNP-002 §11) and ratchet (PNP-015)**
+
+- No clause changes. In a post-quantum session (one PQXDH established, PNP-002 §11) the ratchet header of §3.1 has six elements instead of three (`pq_epoch`, `pq_ek`, `pq_ct`; PNP-015 §3.1) and the ratchet-header part of the AAD of §3.3 grows with them (PNP-015 §3.2); a classical session is byte for byte what v0.20 describes. §3.6 notes what the new material does to bucket sizes: a bundle or a `HandshakeInit` with ML-KEM-768 keys moves up one bucket, and an envelope carrying an encapsulation key or a ciphertext lands in the 4096 bucket about twice per 50 messages (PNP-015 §8). Nothing implements either yet.
 
 **v0.20 (2026-12-05) — Padding: the four distances no padding can reach**
 
@@ -175,6 +179,8 @@ The total envelope (the serialized CBOR array, including its own outer length pr
 
 Using an array (rather than a map) at the outer level keeps the envelope compact enough that small messages still fit in the 256-byte bucket after accounting for the cleartext header, the ratchet header, and AEAD overhead. The ratchet header is carried on the wire so the receiver can advance the Double Ratchet state before AEAD decryption; it is not encrypted, but every field of it is authenticated: the encoded ratchet header is the first component of the AEAD AAD (see §3.3 / MUST-007).
 
+PNP-015 §3.1 gives the ratchet header of a post-quantum session (PNP-002 §11) three more elements, `[3] pq_epoch`, `[4] pq_ek / null` and `[5] pq_ct / null`, all of them in the AAD (PNP-015 §3.2); a classical session's header is the three-element array above (see PNP-015).
+
 ### 3.2 Cleartext Header
 
 The cleartext header is the only portion of the envelope visible to intermediary relays. It is CBOR-encoded (RFC 8949) as a definite-length CBOR array. **PNP-001-MUST-002**
@@ -266,6 +272,8 @@ AAD = ratchet_header_bytes || CBOR(cleartext_header)
 
 This construction makes the AEAD tag tamper-evident with respect to (a) every relay-visible field in the cleartext header, and (b) the Double Ratchet identity of the sending state. A relay cannot rewrite `dest_peer_id`, `msg_type`, `message_id`, `timestamp`, `ttl_and_hops`, or `source_hint` without causing AEAD tag verification to fail on the receiver. An attacker cannot attach a stolen ciphertext to a different ratchet public key without the same tag failure. The `ratchet_header` fields `prev_chain_len` and `msg_number` are part of the AAD as well (**PNP-002-MUST-042**): the receiver acts on both before it can verify the tag, and `prev_chain_len` in particular selects no key of the message it travels in, so only the AAD binds it. A relay that rewrites any ratchet header field causes AEAD tag verification to fail, and the receiver's session is left unchanged (**PNP-002-MUST-041**).
 
+In a post-quantum session (PNP-002 §11) the ratchet-header part of the AAD is the 40 bytes above followed by `pq_header_bytes` (the epoch, a flags byte, and the encapsulation key or ciphertext the header carries, PNP-015 §3.2), then the cleartext header as here (see PNP-015).
+
 ### 3.4 Message Types
 
 Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0B are allocated by PNP-007 (Media & File Transfer). Codes 0x0C–0x12 are allocated by PNP-009 (Group Communication). Code 0x13 is allocated by PNP-002 (Handshake Protocol) for identity rotation. Code 0x15 is allocated by PNP-010 (File Transfer). Codes 0x16–0x18 are allocated by PNP-014 (Multi-Device Accounts). PNP-001 is the canonical registry — new message types MUST be assigned here in future revisions.
@@ -326,6 +334,8 @@ The padding procedure is:
 7. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
 
 Implementations MUST NOT leak the original message size through timing, error responses, or any other side channel. **PNP-001-MUST-014**
+
+**Post-quantum sizes.** ML-KEM-768 keys are 1184 bytes and ciphertexts 1088 (FIPS 203 Table 3), so the material of PNP-002 §11 and PNP-015 moves some envelopes up a bucket: a pre-key bundle with a last-resort PQ pre-key and one one-time PQ pre-key is 2684 bytes against 207 for the classical one, and a `HandshakeInit` 1288 against 167 (`vectors/PNP-002/pq_bundle.json`), so a bootstrap handshake or a handshake init that was in the 1024 bucket is in the 4096 one; a ratchet header carrying `pq_ek` or `pq_ct` adds 1189 or 1093 bytes, which puts that envelope in the 4096 bucket (or 16384 when the classical envelope exceeded about 2900 bytes), about twice per 50 messages; every other envelope of a post-quantum session grows by 3 bytes (PNP-015 §8). The buckets are unchanged.
 
 ### 3.7 Decoy Messages
 
@@ -526,6 +536,7 @@ QR-code freshness (30 minutes) is defined in PNP-003 §5.1.6 and is unrelated to
 | PNP-002 (Handshake Protocol) | Allocates message-type code 0x13 IDENTITY_ROTATE (§3.4) for H5 identity rotation. |
 | PNP-010 (File Transfer) | Allocates message-type code 0x15 FILE_TRANSFER (§3.4); reserves data-channel labels under `pn-` on the direct connection of §10.5. |
 | PNP-014 (Multi-Device Accounts, DRAFT) | Allocates message-type codes 0x16–0x18 (§3.4); adds the OPTIONAL `dest_device_id` header element (§3.2) and `dlv` plaintext key (§3.3); registration, routing, presence and caps per device (§10.1, §10.5, §10.6, §10.7). |
+| PNP-002 §11 (PQXDH), PNP-015 (Post-Quantum Ratchet, DRAFT) | In a post-quantum session the ratchet header has six elements (§3.1) and the AAD's ratchet-header part grows with them (§3.3); the bucket consequences are noted in §3.6. No code, header field or plaintext key is allocated. |
 
 ## 9. Nonce Construction Catalog
 

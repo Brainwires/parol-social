@@ -1,12 +1,19 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.8
+### Version: 0.9
 ### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.9 (2026-12-04) — PQXDH: post-quantum key agreement (§11)**
+
+- Added §11 "Post-Quantum Key Agreement (PQXDH)", after Signal's PQXDH [PQXDH]. Every pre-key bundle (§3.1, and PNP-014's `DevicePreKeyBundle`) gains a signed ML-KEM-768 last-resort pre-key and optional signed one-time ML-KEM-768 pre-keys; the initiator encapsulates to the one-time key if there is one, else to the last-resort key, and the shared secret becomes `SK = HKDF(0xFF*32 || DH1 || DH2 || DH3 [|| DH4] || SS)` under the new label `ParolNet_PQXDH_v1`, so the session resists an attacker who records today and breaks X25519 later while its classical security is exactly X3DH's. The `HandshakeInit` carries the KEM ciphertext and the id of the pre-key used; the associated data of the handshake ciphertexts binds both identity keys and the PQ pre-key. The `spk_sig` of a post-quantum bundle covers the last-resort PQ pre-key, so a bundle whose PQ keys were stripped in transit fails verification; PNP-014's device list says which devices publish PQ pre-keys. A bundle without PQ keys yields a classical session only where the local policy allows it, and such a session is shown to the user as classical. New clauses **PNP-002-MUST-049** to **PNP-002-MUST-062**, **PNP-002-SHOULD-013** to **PNP-002-SHOULD-015**, **PNP-002-MAY-005**. MUST count: 62.
+- Nothing before §11 changes: every clause of §3 to §10 keeps its text and its identifier; a classical handshake is byte for byte what v0.8 produces. The handshake AD that implementations have used (`IK_a || IK_b`) is now written down in §11.5 as the classical AD.
+- Nothing is implemented yet (the Implementation Note of §11). The post-quantum ratchet that continues from here within a session is PNP-015.
+- Vectors: `vectors/PNP-002/pqxdh.json`, `pq_prekey_signatures.json`, `pq_bundle.json`.
 
 **v0.8 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
 
@@ -65,7 +72,9 @@ All RFC 2119 keywords apply as defined in PNP-001 Section 2. Additional terms:
 - **SPK**: Signed Pre-Key. A medium-term X25519 keypair, signed by the IK. Rotated periodically (RECOMMENDED: every 7-30 days).
 - **OPK**: One-Time Pre-Key. An ephemeral X25519 keypair, used once and discarded. Peers SHOULD maintain a pool of 20-100 OPKs.
 - **EK**: Ephemeral Key. A single-use X25519 keypair generated at handshake initiation time.
-- **Pre-Key Bundle**: The set {IK_pub, SPK_pub, SPK_sig, [OPK_pub]} published by a peer.
+- **Pre-Key Bundle**: The set {IK_pub, SPK_pub, SPK_sig, [OPK_pub]} published by a peer. Under §11 it also holds {PQSPK_pub, [PQOPK_pub]}.
+- **PQSPK**: Last-resort post-quantum pre-key. A medium-term ML-KEM-768 key pair whose encapsulation key is published in the bundle, signed by the IK together with the SPK (§11.2). Rotated with the SPK.
+- **PQOPK**: One-time post-quantum pre-key. An ML-KEM-768 key pair used once and discarded, signed by the IK (§11.2).
 - **KDF**: Key Derivation Function. HKDF-SHA-256 (RFC 5869).
 
 ## 3. Message Format
@@ -94,6 +103,8 @@ A peer SHOULD publish a new pre-key bundle whenever its OPK pool is depleted or 
 
 Under PNP-014 §3.4 the bundle is per device (`DevicePreKeyBundle`): `ik` is the device key, `spk_sig` is made with it, and a device certificate signed by the account key is added (see PNP-014).
 
+§11.1 adds the post-quantum pre-keys `pqspk`, `pqspk_id` and `pqopks` after `opks`, and §11.2 changes what `spk_sig` covers when they are present. A bundle without them is a classical bundle, and `spk_sig` is as above.
+
 ### 3.2 Handshake Initiation Message (Alice -> Bob)
 
 ```
@@ -112,6 +123,8 @@ HandshakeInit = CBOR Map:
                                       0x00 / absent = ChaCha20-Poly1305 (implicit).
   }
 ```
+
+§11.3 adds `pqspk_id_b`, `pqopk_id_b` and `pq_ct` after `aead_algo` in a post-quantum handshake.
 
 The `aead_algo` field selects the **session-layer AEAD cipher only** (PNP-001 §3.3). It does NOT affect the PNP-004 onion-layer AEAD, which is fixed to ChaCha20-Poly1305. If the field is absent or set to 0x00, ChaCha20-Poly1305 MUST be used. **PNP-002-MUST-001** An implementation MUST refuse to negotiate any value other than 0x01 or 0x02. **PNP-002-MUST-002**
 
@@ -266,6 +279,8 @@ If no OPK:
 ```
 
 The leading 32 bytes of 0xFF serve as a domain separator (consistent with the Signal X3DH specification).
+
+When Bob's bundle carries post-quantum pre-keys, §11.4 replaces this derivation: one more secret, the ML-KEM-768 shared secret, goes at the end of `ikm`, under the label `ParolNet_PQXDH_v1`. The DH values are unchanged.
 
 ### 5.2 Handshake Initiation (Alice)
 
@@ -494,7 +509,8 @@ The X3DH handshake is NOT re-run. The session's forward/future secrecy guarantee
 | PNP-004 (Relay Circuit) | Onion-layer AEAD is independent of the session-layer AEAD negotiated here (ChaCha20-Poly1305 only, no negotiation). |
 | PNP-005 (Gossip Mesh) | Pre-key bundles MAY be distributed via gossip. |
 | PNP-009 (Group Communication) | Group sender-key setup reuses the pairwise session established here. |
-| PNP-014 (Multi-Device Accounts, DRAFT) | IK is the account key; the device key takes its place in X3DH and in the bundle, which carries a device certificate (§3.1, §5.1); sessions are per device (§8.5); rotation re-certifies devices (PNP-014 §13); safety numbers are unchanged (§10). |
+| PNP-014 (Multi-Device Accounts, DRAFT) | IK is the account key; the device key takes its place in X3DH and in the bundle, which carries a device certificate (§3.1, §5.1); sessions are per device (§8.5); rotation re-certifies devices (PNP-014 §13); safety numbers are unchanged (§10). The device list says which devices publish post-quantum pre-keys (§11.7, PNP-014 §3.3). |
+| PNP-015 (Post-Quantum Ratchet, DRAFT) | Continues from the PQXDH secret of §11 within the session: epoch keys from `SK`, hybrid message keys, ML-KEM-768 freshness every epoch. Runs only in a session §11 established. |
 
 ## 10. Safety Numbers
 
@@ -507,3 +523,143 @@ Test vector: PeerIds `11…11` (32 bytes of 0x11) and `22…22` (32 bytes of 0x2
 A client SHOULD show the safety number on the contact's screen and SHOULD prompt to compare it again after the contact's identity rotates (§8.5, **PNP-002-SHOULD-012**).
 
 Under PNP-014 the PeerIds are those of the two account keys, so one safety number covers all of a contact's devices and does not change when a device is added or removed (PNP-014 §1, §9.6).
+
+## 11. Post-Quantum Key Agreement (PQXDH)
+
+### 11.0 Implementation Note
+
+Nothing in this section is implemented yet. `parolnet-crypto` implements X3DH (§5.1) and the Double Ratchet; the PQXDH computation, the bundle fields and the policy of this section are the design target, together with the ratchet of PNP-015. ML-KEM-768 is to come from RustCrypto `ml-kem` (pure Rust, WASM-compatible; CLAUDE.md invariant 6), its secrets zeroized (invariant 2). Until it is implemented every session is classical, and every bundle a classical bundle.
+
+### 11.1 Motivation and the bundle
+
+X3DH (§5.1) rests on X25519. An attacker who records a handshake and the session that follows and later runs a quantum computer solves the four Diffie-Hellman problems, derives `SK`, and reads everything: *harvest now, decrypt later*. PQXDH, as Signal specifies it [PQXDH], adds one key-encapsulation to X3DH: the responder publishes an ML-KEM-768 encapsulation key in its bundle, the initiator encapsulates to it, and the KEM's shared secret goes into the KDF with the DH values. The classical attacker is where it was (X3DH's four DH values are still in the KDF); the quantum attacker must also break ML-KEM-768, a lattice problem it is not known to solve. Signatures (the identity key, the SPK signature, PNP-014's certificates and lists) stay Ed25519: an attacker who breaks Ed25519 in the future cannot retroactively have impersonated anyone, so authentication is not where harvest-now-decrypt-later bites; THREAT_MODEL §8 says so, and ML-DSA is future work.
+
+The bundle of §3.1 (and the `DevicePreKeyBundle` of PNP-014 §3.4) gains three fields after `opks` (before `cert` in a device bundle):
+
+```
+  "pqspk"    : bstr(1184),    -- ML-KEM-768 encapsulation key: the last-resort PQ pre-key (PQSPK).
+  "pqspk_id" : uint32,        -- Its identifier.
+  "pqopks"   : [              -- One-time PQ pre-keys (PQOPK). MAY be empty; at most MAX_PQOPKS_PER_BUNDLE.
+                 {
+                   "id"  : uint32,
+                   "key" : bstr(1184),   -- ML-KEM-768 encapsulation key.
+                   "sig" : bstr(64)      -- Ed25519 signature by IK (or DK) over pqopk_signature_input (§11.2).
+                 }
+               ]
+```
+
+1. A post-quantum bundle MUST carry all three fields, `pqspk` being an ML-KEM-768 encapsulation key of exactly 1184 bytes, `pqopks` holding at most `MAX_PQOPKS_PER_BUNDLE` = 4 entries each with a 1184-byte key and a 64-byte signature; a bundle with some but not all of the three fields, or with more entries, or with a key of another length, is malformed and MUST be rejected. A bundle without the three fields is a **classical bundle**. **PNP-002-MUST-049** A device bundle (PNP-014 §3.4) carries them in the same place, signed by the device key where this section says IK.
+
+The limit keeps a bundle inside the 16384-byte bucket of PNP-001 §3.6 wherever it travels as an envelope: a bundle with one classical OPK, the PQSPK and one PQOPK is 2684 bytes (a classical one 207; `vectors/PNP-002/pq_bundle.json`), each further PQOPK adds 1266, and the largest bundle (four PQOPKs, a pool of classical OPKs) stays under 8 KiB. One-time keys are consumed per handshake, and ParolNet hands a bundle to one initiator at a time (a bootstrap, the `identity` frame of a direct channel, PNP-014 §6): a bundle delivered that way SHOULD carry at least one PQOPK, so that the handshake it serves has a one-time key, and a bundle published for many initiators (a relay, gossip) carries the last-resort key and as many PQOPKs as fit. **PNP-002-SHOULD-013** Both pre-keys are KEM keys, so a one-time key is not needed for the session to be post-quantum; it is needed so that compromise of the last-resort decapsulation key later does not expose this handshake's `SS` (§11.9), as the classical OPK is for DH4 (§6.3).
+
+### 11.2 Signatures
+
+A bundle's `spk_sig` (§3.1) is over `spk || spk_id`. In a post-quantum bundle it is over more: the last-resort PQ pre-key is signed together with the SPK, under a label, so that one signature attests both keys and a bundle whose PQ keys were removed does not verify as a classical one.
+
+```
+kem_id = 0x01                                   -- ML-KEM-768; the only value this version defines
+
+prekeys_v2_input =
+    label      (19 bytes)  ASCII "ParolNet-PreKeys-v2"
+ || spk        (32 bytes)
+ || spk_id     ( 4 bytes, big-endian)
+ || kem_id     ( 1 byte )
+ || pqspk_id   ( 4 bytes, big-endian)
+ || pqspk      (1184 bytes)
+
+pqopk_signature_input =
+    label      (17 bytes)  ASCII "ParolNet-PQOPK-v1"
+ || kem_id     ( 1 byte )
+ || id         ( 4 bytes, big-endian)
+ || key        (1184 bytes)
+```
+
+2. In a post-quantum bundle `spk_sig` MUST be the Ed25519 signature by IK (by DK in a device bundle) over exactly `prekeys_v2_input`. **PNP-002-MUST-050**
+3. Each one-time PQ pre-key's `sig` MUST be the Ed25519 signature by the same key over exactly `pqopk_signature_input` for that key and id. **PNP-002-MUST-051**
+4. A verifier MUST verify `spk_sig` over `prekeys_v2_input` when the bundle carries the three PQ fields and over `spk || spk_id` when it carries none, MUST verify every `pqopks[i].sig`, and MUST reject the bundle (PNP-002-MUST-004) when any signature fails. **PNP-002-MUST-052** Every field of both inputs has a fixed length, so no two bundles share an input; the labels keep the signatures apart from every other statement the identity key makes (PNP-014 §3.2, §8.3 here). A one-time PQ pre-key is signed, unlike a classical OPK, because without a signature whoever delivers the bundle could put its own KEM key in the place of the real one and so learn `SS`: the session would still have X3DH's classical security and would *look* post-quantum, and nobody would know. [PQXDH §3.2] signs them for the same reason.
+
+**Stripping.** A bundle travels inside an authenticated channel in ParolNet's usual paths (the bootstrap handshake is under the bootstrap secret, PNP-001 §5.3.1; the `identity` frame is on a bound data channel, PNP-001 §10.5.1), but a bundle published through a relay or gossip (§5.1) is handled by parties who could remove its PQ fields to force a classical handshake. Rule 4 is what makes that fail: the stripped bundle carries a `spk_sig` over `prekeys_v2_input`, which does not verify over `spk || spk_id`, so the initiator rejects it. A bundle that verifies as classical is one whose owner signed it as classical; what the initiator does with that is §11.7. Under PNP-014 the device list adds a second check (§11.7).
+
+### 11.3 Handshake Initiation
+
+The `HandshakeInit` of §3.2 gains three fields after `aead_algo`:
+
+```
+  "pqspk_id_b" : uint32 / null,   -- id of Bob's last-resort PQ pre-key Alice encapsulated to, or null
+  "pqopk_id_b" : uint32 / null,   -- id of Bob's one-time PQ pre-key Alice encapsulated to, or null
+  "pq_ct"      : bstr(1088)       -- the ML-KEM-768 ciphertext
+```
+
+5. A post-quantum `HandshakeInit` MUST carry all three, with exactly one of `pqspk_id_b` and `pqopk_id_b` non-null, naming the pre-key `pq_ct` was made for, and `pq_ct` of exactly 1088 bytes; a `HandshakeInit` with some but not all of the three fields, with both ids null or both set, or with a ciphertext of another length, is malformed and MUST be rejected. A `HandshakeInit` without the three fields is a classical one. **PNP-002-MUST-056** The post-quantum init is 1121 bytes larger than the classical one (`vectors/PNP-002/pq_bundle.json`); as an envelope it moves from the 1024 bucket to the 4096 one. The `HandshakeResponse` (§3.3) is unchanged.
+
+### 11.4 The shared secret
+
+Alice has Bob's post-quantum bundle, verified (§11.2). She chooses the PQ pre-key `PQPK_b`: a one-time key from `pqopks` if the bundle has one, else the last-resort key `pqspk` [PQXDH §3.3]. She computes DH1 to DH4 as §5.1 says, and
+
+```
+(CT, SS) = ML-KEM-768.Encaps(PQPK_b)              -- FIPS 203 Algorithm 20, fresh randomness
+
+SK = HKDF-SHA-256(
+    salt = 32 zero bytes,
+    ikm  = 0xFF repeated 32 bytes || DH1 || DH2 || DH3 [|| DH4] || SS,
+    info = "ParolNet_PQXDH_v1",
+    len  = 32)
+```
+
+with `DH4` present exactly when a classical OPK was used, as in §5.1. Bob, from `pq_ct` and the decapsulation key of the pre-key the init names, computes `SS = ML-KEM-768.Decaps(dk, CT)` (Algorithm 21) and the same `SK`.
+
+6. In a post-quantum handshake both sides MUST derive `SK` exactly so, and MUST NOT use the `ParolNet_X3DH_v1` derivation of §5.1 for it. **PNP-002-MUST-053** This is [PQXDH §3.3]'s `SK = KDF(DH1 || DH2 || DH3 [|| DH4] || SS)` with ParolNet's prefix and label; the label differs from §5.1's so that no classical `SK` equals a post-quantum one even if the KEM secret were known. `init_key` and `init_iv` (§5.2 step 3), the Double Ratchet's root key (§5.4) and PNP-015's `K_0` are all derived from this `SK`.
+7. Before encapsulating, Alice MUST run the encapsulation key check of FIPS 203 §7.2 (1184 bytes; modulus check) on `PQPK_b`, MUST encapsulate with fresh randomness from a cryptographically secure generator, and MUST erase `SS` as soon as `SK` is derived; Bob MUST run the decapsulation input check of FIPS 203 §7.3 on `pq_ct` and erase `SS` likewise. **PNP-002-MUST-054** ML-KEM decapsulation never reports failure: a ciphertext made for another key yields an unrelated `SS` by implicit rejection (FIPS 203 Algorithm 18), and the handshake then fails at step 4 of §5.3 (the AEAD), which is the check.
+
+### 11.5 Associated data
+
+The handshake ciphertexts (the initial payload of §5.2 step 4, the response of §3.3) are AEAD ciphertexts and have associated data. In a classical handshake it is `IK_a || IK_b` (64 bytes; under PNP-014, `DK_a || DK_b`), followed for the response by Bob's `ratchet_key`; this is what implementations of v0.8 do and is written here for the record. In a post-quantum handshake the PQ pre-key is bound too:
+
+```
+AD_init     = IK_a (32) || IK_b (32) || kem_id (1) || PQPK_b (1184)
+AD_response = AD_init || ratchet_key (32)
+```
+
+8. In a post-quantum handshake Alice and Bob MUST use `AD_init` as the associated data of the initial payload's AEAD and `AD_response` for the response's, with `PQPK_b` the encapsulation key named by the init's id. **PNP-002-MUST-055** [PQXDH §3.3] requires the PQ pre-key in the associated data whenever the KEM does not itself bind its public key into the shared secret, and [PQXDH §4.12] explains the attack otherwise: a party that can re-encapsulate (make a ciphertext for another key that decapsulates to the same secret) could move the handshake onto a key of its choice without either side noticing. ML-KEM does hash the encapsulation key into its shared secret (FIPS 203 Algorithm 17: `K` from `G(m || H(ek))`), so the attack does not apply to it as a generic KEM attack would; the key is bound anyway, as [PQXDH] recommends for the generic case, because it costs 1185 bytes of associated data and no bytes on the wire, and because it ties the init to one key by a mechanism that does not depend on a property of this particular KEM. The 1-byte `kem_id` keeps the AD of this version apart from any later KEM's.
+
+### 11.6 Responder processing
+
+Bob processes a post-quantum `HandshakeInit` as §5.3 says, with these additions at step 2:
+
+9. If `pqopk_id_b` is set, Bob MUST verify it names an unused one-time PQ pre-key of his, and MUST delete that pre-key's decapsulation key after the handshake, used once like a classical OPK (§5.3 step 2); if `pqspk_id_b` is set, Bob MUST verify it names his current last-resort PQ pre-key or the one of the previous rotation period (§5.3 step 1, SHOULD-002); an init naming no such key MUST be rejected. **PNP-002-MUST-057**
+10. Bob MUST NOT accept a classical `HandshakeInit` (one without the three fields of §11.3) for a bundle generation he published with PQ pre-keys: a `HandshakeInit` whose `spk_id_b` names an SPK that was signed under `prekeys_v2_input` and which carries no `pq_ct` MUST be rejected. **PNP-002-MUST-058** An honest initiator that saw the PQ fields used them (rule 11); one that did not see them saw a bundle that does not verify (§11.2). So a classical init against a post-quantum bundle is either a downgrade attempt or a bug, and it is refused either way.
+
+### 11.7 Policy: when a session is classical
+
+11. An initiator that holds a verified post-quantum bundle MUST run PQXDH; it MUST NOT fall back to X3DH for a bundle that carries PQ pre-keys. **PNP-002-MUST-059**
+12. An initiator that holds a verified **classical** bundle MUST consult the local setting `pq_policy`: with `required` it MUST NOT establish the session and MUST report to the user that the contact's device offers no post-quantum key; with `allowed` it MAY establish a classical session (§5.1), and then MUST record the session as classical and MUST show the user, on the contact's screen, that the session with that device is not post-quantum. The RECOMMENDED default is `required`. Which kind a session is MUST be decided at establishment and MUST NOT change for the session's lifetime. **PNP-002-MUST-060** A classical session is the Double Ratchet of §5 as it stands; a post-quantum session also runs PNP-015. `allowed` exists for the transition (peers of earlier revisions, PNP-014 §9.7) and for deployments that want it; nothing deployed today has to be reached, which is why the default is `required`.
+13. Under PNP-014, a device list entry whose `pq` flag is set (PNP-014 §3.3) says that the device publishes post-quantum bundles; a classical bundle from such a device MUST be rejected, whatever `pq_policy` says, and the handshake MUST be PQXDH. **PNP-002-MUST-061** The list is signed by the account key the user verified, travels inside sessions, and is what a relay cannot touch; with it, stripping is detectable even for a bundle delivered by an untrusted path, and a device that has gone post-quantum cannot be made to look classical by anyone but its own account.
+
+A client SHOULD, when it holds a classical session with a device and later obtains a post-quantum bundle from it, close the session (§5.6) and establish a post-quantum one, telling the user. **PNP-002-SHOULD-014** A client SHOULD let the user see, per contact and per device, whether the session is post-quantum. **PNP-002-SHOULD-015** A client MAY apply a stricter policy than `pq_policy` for particular contacts (refuse classical sessions with them while allowing them in general). **PNP-002-MAY-005**
+
+### 11.8 Bootstrap and devices
+
+The bundle inside a `BootstrapHandshake` (PNP-003 §3.3) is a post-quantum bundle under this section, and the scanner's handshake after the proof (PNP-003 §5.4 step 4) is PQXDH. Under PNP-014 a device's `DevicePreKeyBundle` carries the PQ fields (PNP-014 §3.4), the device key signs them, and a session between devices (PNP-014 §9.2) is established by PQXDH with the device keys in the identity keys' place, exactly as §5.1's substitutions apply to X3DH. Each device publishes its own PQSPK and PQOPKs; the account key signs no pre-key (PNP-014 §3.4).
+
+### 11.9 Key handling
+
+14. The decapsulation keys of PQSPK and PQOPKs, or the 64-byte seeds `d || z` that stand for them (FIPS 203 §7.1), and every `SS` are key material: held zeroized, never logged, never in a backup. A PQOPK's decapsulation key MUST be deleted when the key is used (rule 9) and the PQSPK of a rotation period MUST be deleted when the SPK of that period is (§6.4, MUST-031); an implementation MUST generate PQ pre-keys with `ML-KEM.KeyGen` (FIPS 203 Algorithm 19) from a cryptographically secure generator and MUST NOT reuse a PQOPK. **PNP-002-MUST-062** The PQSPK rotates with the SPK (§6.4: every 7 to 30 days, the previous one kept one more period), since the two are signed together.
+
+### 11.10 Security Considerations
+
+**What is gained.** Against an attacker who records the handshake and the session and later breaks X25519, `SK` is as secret as `SS`, which is as secret as ML-KEM-768 (IND-CCA, security category 3) and as the decapsulation key of the pre-key used. Everything derived from `SK` (the handshake AEAD, the root key, PNP-015's epochs) inherits that. Against an attacker who breaks ML-KEM-768 but not X25519, `SK` is as secret as X3DH's; the two secrets are concatenated into one HKDF input, the construction RFC 10024 §4.3 uses for the same purpose in TLS 1.3 and [PQXDH §3.3] in Signal, and the combined key is pseudorandom if either input is.
+
+**What is not gained.** Authentication is Ed25519 throughout (identity keys, `spk_sig`, PQOPK signatures, PNP-014 certificates and lists). A future attacker who can forge Ed25519 could impersonate from then on; it cannot have impersonated in the past, so recorded sessions are not at risk from it, and the session's secrecy does not rest on the signatures (they bind keys to identities; `SK` comes from DH and the KEM). Forward secrecy and post-compromise security *within* a session against the quantum attacker are PNP-015's job; without it a post-quantum session is protected as a whole by `SK` and heals only classically.
+
+**The last-resort key.** A handshake that used the PQSPK (no PQOPK was in the bundle) is post-quantum, but a later compromise of the PQSPK's decapsulation key, while it is still held (two rotation periods, rule 14), lets the attacker decapsulate the recorded `pq_ct` and, with X25519 broken, derive `SK`. A one-time key leaves nothing to compromise. This is the PQ counterpart of §6.3 and the reason for SHOULD-013. Rotating the PQSPK (rule 14) bounds the exposure to two periods.
+
+**Deniability.** PQXDH adds signatures only on pre-keys, as X3DH already has on the SPK; the handshake transcript is still not signed (MUST-035). The KEM ciphertext is made by the initiator alone and proves nothing to a third party about who sent it.
+
+**Downgrade.** §11.2 (a stripped bundle fails verification), §11.6 (a classical init against a post-quantum bundle is refused), §11.7 (a classical bundle yields a session only under an explicit policy, visibly, and never for a device the account's list marks post-quantum). What remains is a peer that honestly publishes classical bundles: that is the peer's choice, shown to the user.
+
+**Randomness.** `ML-KEM.Encaps` and `ML-KEM.KeyGen` need fresh randomness (FIPS 203 §3.3). A failed generator on the initiator makes `SS` predictable from `PQPK_b` and the ciphertext; the DH values still depend on `EK_a`, which depends on the same generator (MUST-033). Nothing here changes what a broken generator costs.
+
+### 11.11 Test Vectors
+
+`vectors/PNP-002/pqxdh.json` gives, for fixed identity and pre-keys (Ed25519 and X25519 from fixed seeds; the ML-KEM-768 keys from fixed `d || z` seeds through `ML-KEM.KeyGen_internal`, FIPS 203 Algorithm 16; the encapsulation with a fixed `m` through `ML-KEM.Encaps_internal`, Algorithm 17): the DH values, and for each of the four cases (one-time or last-resort PQ pre-key, with or without a classical OPK) the ciphertext, `SS`, `ikm`, `SK`, `init_key`, `init_iv`, the associated data and the AEAD tag of an empty initial payload. `pq_prekey_signatures.json` gives `prekeys_v2_input` and `pqopk_signature_input` with their signatures. `pq_bundle.json` gives the CBOR of a post-quantum bundle and `HandshakeInit` next to the classical ones, with sizes. The ML-KEM values are those of FIPS 203 for those seeds, as RustCrypto `ml-kem` 0.3.4 computes them.
+

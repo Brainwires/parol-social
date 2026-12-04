@@ -8,6 +8,8 @@
 
 ## Changelog
 
+**v0.3 (2026-12-04)** — Forward references to the post-quantum session (PNP-002 §11, PNP-015, DRAFT): the file key travels in the `offer`, a Double Ratchet envelope of the session, so it has whatever the session has: in a post-quantum session (PQXDH, PNP-002 §11; the PNP-015 ratchet) the key, and so the file, is protected against an attacker who records the traffic now and breaks X25519 later; in a classical session it is not (§9 "Keys"). The record stream is keyed by the file key alone and changes in no way. No clause changes.
+
 **v0.2 (2026-12-04)** — Forward references to multi-device accounts (PNP-014, DRAFT): a transfer is offered to an account and received by one of its devices; the first `accept` wins and the other devices receive `cancel` with the new reason `5 elsewhere` (§4.4, allocated here); resume stays with the accepting device (PNP-014 §11). No clause changes; a receiver of v0.1 treats reason 5 as "cancelled", as §4.4 already says.
 
 **v0.1 (2026-11-21)** — Initial specification. Replaces PNP-007 §7 (file transfer as Double Ratchet envelopes of 4096-byte chunks through relay circuits), which nothing deployed implements end to end. Allocates message-type code `0x15 FILE_TRANSFER` in the PNP-001 §3.4 registry and reserves data-channel labels under `pn-`.
@@ -217,7 +219,7 @@ Let `CHUNK = 65519` (so that a RECORD frame is at most 65536 bytes: one type byt
 
 **STREAM.** The nonce carries the record index and a last-record flag, and the key is unique to the attempt. A record moved to another position, repeated, or taken from another attempt fails authentication; a stream cut after any record cannot be passed off as complete, because only the record sealed with the flag ends it (MUST-021), and the record count follows from `size`, which is authenticated by the session. The final SHA-256 check additionally covers what was stored across attempts and restarts, including storage that was corrupted or altered at rest in between.
 
-**Keys.** The file key is independent of the ratchet: compromise of a file key reveals one file. It is erased when the transfer ends (MUST-009). Because offers are ratchet messages, they have the session's forward secrecy; the stored offer of an unfinished transfer does not, and is as safe as the client's storage (the native store is encrypted with a key in the OS keychain; the web client's storage is described in its own documentation).
+**Keys.** The file key is independent of the ratchet: compromise of a file key reveals one file. It is erased when the transfer ends (MUST-009). Because offers are ratchet messages, they have the session's forward secrecy; the stored offer of an unfinished transfer does not, and is as safe as the client's storage (the native store is encrypted with a key in the OS keychain; the web client's storage is described in its own documentation). The offer also has the session's post-quantum protection, or lack of it: in a session established by PQXDH (PNP-002 §11) and ratcheted by PNP-015, an attacker who records the offer and the records and later breaks X25519 learns neither the file key nor the file; in a classical session (PNP-002 §11.7) it learns both, since the records' ChaCha20-Poly1305 is only as secret as the key the session carried (THREAT_MODEL §8). Nothing about the record stream itself needs to change for this: its key is 256 random bits, which no quantum attack on a symmetric cipher recovers.
 
 **Nonce reuse.** Resume means the same record index is sealed more than once. Deriving the record key from fresh contributions of both sides (MUST-017, MUST-026) keeps every (key, nonce) pair unique even when the sender's file changed between attempts, which with a fixed key would expose the XOR of two plaintexts and the Poly1305 key.
 
@@ -236,7 +238,7 @@ Let `CHUNK = 65519` (so that a RECORD frame is at most 65536 bytes: one type byt
 | Spec | Relation |
 |------|----------|
 | PNP-001 (Wire Protocol) | `FILE_TRANSFER` is message type `0x15` in the §3.4 registry; control messages are ordinary padded envelopes (§3.6). The channel runs on the direct connection of §10.5 and requires its binding (§10.5.1). |
-| PNP-002 (Handshake) | The Double Ratchet session that carries the control messages. |
+| PNP-002 (Handshake) | The Double Ratchet session that carries the control messages. Under §11 (PQXDH) and PNP-015 the session, and so the file key in the offer, is post-quantum. |
 | PNP-007 (Media & File Transfer) | §7 of PNP-007 (FILE_OFFER / FILE_CHUNK / FILE_CONTROL as envelopes, codes 0x02, 0x09, 0x0A) is superseded by this specification. Its codes stay allocated and unused. |
 | PNP-009 (Group Communication) | Group files (0x0E–0x10) are not changed by this version. A later revision fans a group file out as one PNP-010 transfer per member. |
 | PNP-014 (Multi-Device Accounts, DRAFT) | The offer is fanned out to every device of the receiver; the first `accept` wins, the others get `cancel` reason 5; resume stays with the accepting device (PNP-014 §11). |

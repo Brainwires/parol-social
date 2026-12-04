@@ -33,6 +33,12 @@ relying on it.
 - **Identity.** An identity is an Ed25519 key; its `PeerId` is the SHA-256 of the public key. You
   add contacts by QR code or a pairing code, compare a short verification code with them while you
   do, and can compare safety numbers later. There is nothing to register.
+- **Post-quantum (specified, not yet built).** Sessions are to be established by PQXDH
+  ([PNP-002 §11](specs/PNP-002-handshake-protocol.md): an ML-KEM-768 secret in the handshake
+  next to X25519) and kept fresh by a sparse ML-KEM ratchet ([PNP-015](specs/PNP-015-post-quantum-ratchet.md)),
+  so that traffic recorded today cannot be read by a quantum computer later; call media is keyed by
+  DTLS with `X25519MLKEM768` between ParolNet clients. Signatures stay Ed25519 for now; the
+  per-path statement is [THREAT_MODEL.md §8](THREAT_MODEL.md).
 - **Servers anyone can run.** Relays federate; you choose your home relay or run your own.
 - **Signaling-only public relay.** By default a relay only helps contacts set up direct connections
   (registration, WebRTC offer / answer / ICE between two online contacts, presence, STUN URIs); no
@@ -94,7 +100,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | Spec | Name | Notes |
 |------|------|-------|
 | [PNP-001](specs/PNP-001-wire-protocol.md) | Wire Protocol | Envelopes, padding of messages |
-| [PNP-002](specs/PNP-002-handshake-protocol.md) | Handshake Protocol | X3DH + Double Ratchet (1:1 until MLS replaces it in M4) |
+| [PNP-002](specs/PNP-002-handshake-protocol.md) | Handshake Protocol | X3DH + Double Ratchet (1:1 until MLS replaces it in M4); §11 PQXDH: ML-KEM-768 pre-keys in every bundle (spec only) |
 | [PNP-003](specs/PNP-003-bootstrap-protocol.md) | Bootstrap Protocol | QR / passphrase pairing |
 | [PNP-004](specs/PNP-004-relay-circuit.md) | Relay Circuit Protocol | Onion circuits: experimental, `hardened` only |
 | [PNP-005](specs/PNP-005-gossip-mesh.md) | Gossip/Mesh Protocol | Store-and-forward, LAN discovery: optional (`mesh`) |
@@ -105,6 +111,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | [PNP-010](specs/PNP-010-file-transfer.md) | File Transfer | Sealed records on a data channel of their own, resume |
 | [PNP-011](specs/PNP-011-calls.md) | 1:1 Calls | Signals inside the session, DTLS-SRTP, Opus and VP8 |
 | [PNP-014](specs/PNP-014-multi-device.md) | Multi-Device Accounts | Draft (M2): the identity key is the account key, each device has its own key, a signed device list, a session per pair of devices |
+| [PNP-015](specs/PNP-015-post-quantum-ratchet.md) | Post-Quantum Ratchet | Draft (spec only): a sparse ML-KEM-768 ratchet beside the Double Ratchet; hybrid message keys, an epoch per round trip |
 
 ## Building
 
