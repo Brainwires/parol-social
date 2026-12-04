@@ -2,6 +2,8 @@
 //! network, in virtual time.
 //!
 //! - call setup;
+//! - the call's DTLS: version 1.3 with the X25519MLKEM768 key exchange between two ParolNet
+//!   peers;
 //! - renegotiation (an audio call that gains and loses video) on a lossy link;
 //! - a stall that follows a loss: the receiver gives the gap up on its timer, asks for a key
 //!   frame and stops asking for retransmissions it can no longer use, and video resumes;
@@ -205,6 +207,56 @@ fn call_setup() {
         // Six virtual seconds, a fraction of that in real time.
         assert!(call.elapsed() >= secs(5));
         assert!(real.elapsed() < secs(60));
+        call.close().await;
+    });
+}
+
+/// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768 and X25519 together.
+const X25519MLKEM768: u16 = 0x11ec;
+
+/// Two ParolNet peers negotiate DTLS 1.3 (the engine's default range is 1.2 to 1.3, with 1.3
+/// preferred) and its key exchange is the hybrid X25519MLKEM768, which both offer first: the
+/// SRTP keys the handshake exports do not rest on X25519 alone. The version is the engine's
+/// webrtc-stats `tlsVersion` ("FEFC", RFC 9147 section 5.3); the group the engine reports
+/// nowhere, so it is read off the wire, from the `key_share` of the ServerHello the DTLS
+/// server sent (`LinkStats::last_dtls_key_share_group`), with no HelloRetryRequest before it.
+#[test]
+fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
+    parolnet_simnet::run(async {
+        let (call, connected) = call_on(LinkProfile::default(), CallConfig::default()).await;
+        figure("dtls", "-", "connected", connected);
+        call.run_for(secs(1)).await;
+        let mut server_hellos = 0;
+        for (who, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
+            let (report, _) = peer.handle.stats().await.expect("stats");
+            let transport = report
+                .iter()
+                .find_map(|entry| match entry {
+                    RTCStatsReportEntry::Transport(t) => Some(t),
+                    _ => None,
+                })
+                .expect("a transport");
+            figure("dtls", who, "tls_version", &transport.tls_version);
+            figure("dtls", who, "dtls_cipher", &transport.dtls_cipher);
+            figure("dtls", who, "srtp_cipher", &transport.srtp_cipher);
+            assert_eq!(transport.tls_version, "FEFC", "{who}: DTLS 1.3");
+            assert!(!transport.srtp_cipher.is_empty(), "{who}: DTLS-SRTP");
+            let link = peer.host.stats();
+            figure("dtls", who, "link", link);
+            assert_eq!(link.sent_dtls_hello_retry_requests, 0, "{who}: {link:?}");
+            if link.sent_dtls_server_hellos > 0 {
+                server_hellos += 1;
+                assert_eq!(
+                    link.last_dtls_key_share_group,
+                    Some(X25519MLKEM768),
+                    "{who}: {link:?}"
+                );
+            } else {
+                assert_eq!(link.last_dtls_key_share_group, None, "{who}: {link:?}");
+            }
+        }
+        // One DTLS server, one handshake.
+        assert_eq!(server_hellos, 1, "one side is the DTLS server");
         call.close().await;
     });
 }

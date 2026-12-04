@@ -38,8 +38,10 @@ relying on it.
   next to X25519) and kept fresh by a sparse ML-KEM ratchet ([PNP-015](specs/PNP-015-post-quantum-ratchet.md)),
   so that messages and files recorded today cannot be read by a quantum computer later; signed
   pre-keys rotate weekly, `pq_policy` (default `required`) is a stored setting, and no session is
-  ever in a backup. Not post-quantum: signatures (Ed25519) and call media (its DTLS key exchange is
-  classical with the engine's ring provider). The per-path statement is
+  ever in a backup. Calls between two native clients are keyed post-quantum too: DTLS 1.3 with
+  the hybrid `X25519MLKEM768`, which the engine (`rtci` 0.6.5) offers first. Not post-quantum:
+  signatures (Ed25519); a call with a browser peer is as the browser's DTLS is, and is not
+  claimed. The per-path statement is
   [THREAT_MODEL.md §8](THREAT_MODEL.md).
 - **Servers anyone can run.** Relays federate; you choose your home relay or run your own.
 - **Signaling-only public relay.** By default a relay only helps contacts set up direct connections
