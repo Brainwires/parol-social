@@ -616,7 +616,8 @@ fn pqxdh_secret(
     mut dh_ikm: zeroize::Zeroizing<Vec<u8>>,
     ss: KemSharedSecret,
 ) -> Result<SharedSecret, CryptoError> {
-    dh_ikm.extend_from_slice(&ss.0);
+    // MUTANT (feat/pq-p1-mutant-kdf): the KEM shared secret is not mixed into SK.
+    dh_ikm.extend_from_slice(&[]);
     drop(ss);
     let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &dh_ikm, PQXDH_INFO)?;
     Ok(SharedSecret(sk))
