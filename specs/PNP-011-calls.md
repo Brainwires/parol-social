@@ -1,12 +1,16 @@
 # PNP-011: ParolNet 1:1 Calls
 
 ### Status: CANDIDATE
-### Version: 0.3
-### Date: 2026-11-28
+### Version: 0.4
+### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.4 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
+
+- No clause changes. Under PNP-014 (DRAFT) an `offer` goes to every device of the callee, every device rings, the first `answer` wins, busy (PNP-011-MUST-009) is per account, and the 60-second timeout (PNP-011-MUST-010) is the caller's towards all of them. Three signals are allocated in section 3.2 for it: `answeredElsewhere`, `startedElsewhere`, `endedElsewhere` (PNP-014 §10). The designated initiator (section 2) stays per account pair; between two devices of one account the lower device id offers (PNP-014 §9.5). A peer of this revision ignores the new signals (PNP-011-MUST-004).
 
 **v0.3 (2026-11-28) — The end of candidates; a call without a path ends**
 
@@ -47,7 +51,7 @@ The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT" and "MAY" in this docum
 - **Set up**: a call is set up on a peer once that peer has applied both the call's `offer` and its `answer`.
 - **Renegotiation**: an offer / answer exchange on a call connection that is set up.
 - **ICE restart**: a renegotiation that replaces the ICE credentials and candidates of a connection (RFC 8445 section 9) and keeps everything else, the DTLS session included.
-- **Designated initiator**: of two peers, the one whose PeerId is lower; the peer that offers the data connection (PNP-001 section 10.5).
+- **Designated initiator**: of two peers, the one whose PeerId is lower; the peer that offers the data connection (PNP-001 section 10.5). Under PNP-014 §9.5 the rule holds per account pair for each pair of devices, and between two devices of one account the lower device id offers.
 
 ## 3. Call Signals
 
@@ -70,6 +74,9 @@ The caller chooses the `callId` of a new call: 16 bytes from a cryptographically
 | `hangup` | none | either | End the call. |
 | `reoffer` | `sdp` | either | Renegotiate a call that is set up; `sdp` is an offer (section 7). |
 | `reanswer` | `sdp` | the receiver of a `reoffer` | `sdp` is the answer to it. |
+| `answeredElsewhere` | `deviceId` | the callee device that accepted, to its own devices; the caller, to the callee's other devices | Another device of the callee took the call (PNP-014 §10). |
+| `startedElsewhere` | `deviceId`, `peerId` | a device, to its own devices | This device placed a call; the account is busy (PNP-014 §10). |
+| `endedElsewhere` | none | a device, to its own devices | The call it held has ended (PNP-014 §10). |
 
 `sdp` is a string holding the description. `withVideo` is a boolean saying whether the call was started as a video call; an absent `withVideo` means false. An `offer` or `answer` without a string `sdp` MUST be ignored. **PNP-011-MUST-003**
 
@@ -106,11 +113,11 @@ A signal that names a call held with another peer than its sender is ignored: a 
 
 An `offer` whose `callId` names a call the receiver already holds MUST be ignored. **PNP-011-MUST-008**
 
-A peer that holds a call that has not ended (ringing, connecting or active, in either direction) is busy. A busy peer MUST answer the `offer` of another call with `reject` and MUST NOT ring for it. **PNP-011-MUST-009** Two peers that call each other at the same moment therefore reject each other's call, and both calls end.
+A peer that holds a call that has not ended (ringing, connecting or active, in either direction) is busy. A busy peer MUST answer the `offer` of another call with `reject` and MUST NOT ring for it. **PNP-011-MUST-009** Two peers that call each other at the same moment therefore reject each other's call, and both calls end. Under PNP-014 §10 busy is per account: a device is busy while it or any sibling holds a call (see PNP-014).
 
 ### 4.3 Timeouts
 
-A call that is not answered within 60 seconds MUST end: the caller sends `hangup` and reports that nobody answered, the callee stops ringing and reports a missed call. **PNP-011-MUST-010**
+A call that is not answered within 60 seconds MUST end: the caller sends `hangup` and reports that nobody answered, the callee stops ringing and reports a missed call. **PNP-011-MUST-010** Under PNP-014 §10 the offer went to every device of the callee, the first `answer` wins and the caller's `hangup` on timeout goes to each of them (see PNP-014).
 
 After the answer (sent or applied), the call connection MUST connect within 30 seconds; a peer whose connection has not connected by then sends `hangup` and reports the call as failed. **PNP-011-MUST-011**
 
@@ -291,3 +298,4 @@ The measurements come from the peer's RTCP receiver reports (loss of what was se
 | PNP-002 | The session that encrypts and authenticates call signals. |
 | PNP-007 sections 4, 5, 6 and 8 | Superseded for 1:1 calls by this document. Their clauses stay registered (identifiers are never reused) and describe the earlier design: media carried in relay cells with application-level SRTP keys. |
 | PNP-009 | Group calls are out of scope here. |
+| PNP-014 (DRAFT) | Every device of the callee rings; the first answer wins; busy is per account; `answeredElsewhere`, `startedElsewhere`, `endedElsewhere` (section 3.2; PNP-014 §10). |

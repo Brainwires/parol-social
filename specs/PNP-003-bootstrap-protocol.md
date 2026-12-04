@@ -1,12 +1,16 @@
 # PNP-003: ParolNet Bootstrap Protocol
 
 ### Status: CANDIDATE
-### Version: 0.2
-### Date: 2026-04-17
+### Version: 0.3
+### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.3 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
+
+- No clause changes. PNP-014 (DRAFT) reuses this protocol's QR, handshake and SAS machinery, with labels of its own, to link a new device to an account: its `LinkPayload` (§3.1) is deliberately not a `QRPayload` and a scanner refuses the one it was not asked for; handshake `type` codes `0x20`–`0x22` in the HANDSHAKE payload are allocated to it (§3.3). Under PNP-014 pairing runs between one device of each account: `ik` stays the account key, `prekey_bundle` is a `DevicePreKeyBundle` and the resulting session is keyed by `(PeerId, device_id)` (PNP-014 §9.6).
 
 **v0.2 (2026-04-17) — Harmonization pass**
 
@@ -83,6 +87,8 @@ A6                          -- CBOR map(6)
 
 Total CBOR size: approximately 82 bytes (without relay hint), well within QR capacity.
 
+PNP-014 §6.1 defines a `LinkPayload` (keys `dk`, `ls` in place of `ik`, `seed`) for linking a device to an account. It is not a QRPayload: a scanner in this protocol's contact flow refuses it, and a scanner in the link flow refuses a QRPayload (PNP-014-MUST-028). The validation of MUST-010 covers the refusal (see PNP-014).
+
 ### 3.2 Passphrase-Based Bootstrap
 
 When QR scanning is not feasible (e.g., phone call, text message), peers MAY use a passphrase instead:
@@ -113,6 +119,8 @@ BootstrapHandshake = CBOR Map:
     "prekey_bundle" : PreKeyBundle   -- Sender's pre-key bundle (Section 3.1 of PNP-002).
   }
 ```
+
+`type` codes `0x20 LINK_INIT`, `0x21 LINK_RESP` and `0x22 LINK_SAS_CONFIRM` are allocated to PNP-014 (§6.3, §6.4) for the link exchange between two devices of one account; under PNP-014 `prekey_bundle` is a `DevicePreKeyBundle` and `ik` stays the account key (PNP-014 §9.6).
 
 ### 3.4 SAS Verification Message
 
@@ -345,6 +353,7 @@ State transition table:
 | PNP-002 (Handshake) | PBP produces an authenticated IK binding + BS that feeds PNP-002. After PNP-002 ESTABLISHED, BS is erased. |
 | PNP-004 (Relay Circuit) | Relay hints in QR payloads may reference PNP-004 relays. |
 | PNP-005 (Gossip Mesh) | Pre-key bundles exchanged during bootstrap may subsequently be republished via gossip. |
+| PNP-014 (Multi-Device Accounts, DRAFT) | Reuses the QR, handshake and SAS machinery, with its own labels, to link a device (`LinkPayload`, types 0x20–0x22); pairing runs between one device of each account with a `DevicePreKeyBundle` (PNP-014 §6, §9.6). |
 
 ## 9. Cross-Protocol Dependencies
 

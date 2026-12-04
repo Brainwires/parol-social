@@ -1,0 +1,54 @@
+{
+  "clauses": [
+    "PNP-014-MUST-027",
+    "PNP-014-MUST-034",
+    "PNP-014-MUST-038",
+    "PNP-014-MUST-039"
+  ],
+  "description": "The link exchange (PNP-014 §6). The new device is DK2 (seed 0x03*32), the linker DK1 (seed 0x02*32). `qr_cbor` is the LinkPayload (keys v, dk, ls, relay, ts, net). LS = HKDF-SHA-256(salt \"ParolNet_link_v1\", ikm = link secret, info = dk_new || dk_linker). Proofs are HMAC-SHA-256(LS, \"PNP-014-link-proof-v1\" || role || dk || ek || nonce) with role 0x02 for the linker's LINK_INIT and 0x01 for the new device's LINK_RESP. SAS material = HKDF-SHA-256(salt LS, ikm dk_new || dk_linker || ek_new || ek_linker, info \"ParolNet_link_SAS_v1\", 5 bytes); digits = uint40 mod 10^6; emoji indices are the five bytes. Confirmations are HMAC-SHA-256(LS, \"PNP-014-link-sas-confirm-v1\" || role || the six ASCII digits). EK secrets are X25519 scalars 0x05*32 (new) and 0x06*32 (linker) as x25519-dalek clamps them.",
+  "input": {
+    "dk_linker_secret": "0202020202020202020202020202020202020202020202020202020202020202",
+    "dk_new_secret": "0303030303030303030303030303030303030303030303030303030303030303",
+    "ek_linker_secret": "0606060606060606060606060606060606060606060606060606060606060606",
+    "ek_new_secret": "0505050505050505050505050505050505050505050505050505050505050505",
+    "link_secret": "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+    "net": 1,
+    "nonce_linker": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "nonce_new": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "relay": "parol.social:443",
+    "ts": 1796342400
+  },
+  "expected": {
+    "dk_linker": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    "dk_new": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+    "ek_linker": "f5b2d6e60f9477e310c2982daaa6c9136c108a1777c5947e448fa37d68174557",
+    "ek_new": "50a61409b1ddd0325e9b16b700e719e9772c07000b1bd7786e907c653d20495d",
+    "link_init_proof": {
+      "message": "504e502d3031342d6c696e6b2d70726f6f662d7631028139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394f5b2d6e60f9477e310c2982daaa6c9136c108a1777c5947e448fa37d681745570a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "proof": "c2fcc80740fcc55a2231053843c66ea9703d65573269e310ae81b3065c7b05d4"
+    },
+    "link_resp_proof": {
+      "message": "504e502d3031342d6c696e6b2d70726f6f662d763101ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d150a61409b1ddd0325e9b16b700e719e9772c07000b1bd7786e907c653d20495d0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "proof": "2cd3bc488a26368afa15302211047386fecd08a4c91cfc59f8197012de622a98"
+    },
+    "ls": "a8a7cd8d64808963cae1c1955242afba78773c64b4037b4c64285b853f021c95",
+    "qr_cbor": "a661760162646b5820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1626c7358204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c6572656c6179707061726f6c2e736f6369616c3a3434336274731a6b120280636e657401",
+    "sas_confirm_linker": {
+      "message": "504e502d3031342d6c696e6b2d7361732d636f6e6669726d2d763102333533393731",
+      "sas_mac": "5bf5d58c535cbaf8b21586d3151341514f3637991e10d9c18cfb2a85caa0b492"
+    },
+    "sas_confirm_new": {
+      "message": "504e502d3031342d6c696e6b2d7361732d636f6e6669726d2d763101333533393731",
+      "sas_mac": "a5671d690ae1c7886cdf20b16a3086cf5ba421ab33f1a2de5537ead017dfaca9"
+    },
+    "sas_digits": "353971",
+    "sas_emoji_indices": [
+      39,
+      195,
+      199,
+      119,
+      179
+    ],
+    "sas_material": "27c3c777b3"
+  }
+}

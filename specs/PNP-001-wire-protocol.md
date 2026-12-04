@@ -1,12 +1,17 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.18
-### Date: 2026-11-28
+### Version: 0.19
+### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.19 (2026-12-04) — Message types 0x16–0x18 for PNP-014; forward references to multi-device accounts**
+
+- §3.4: codes `0x16 DEVICE_LIST`, `0x17 DEVICE_LINK` and `0x18 DEVICE_SYNC` are allocated to PNP-014 (Multi-Device Accounts, DRAFT). The reserved range is now `0x19–0xFF`.
+- Forward references, without any change of clause text or identifier: §3.2 (PNP-014 §4.6 adds an OPTIONAL eighth cleartext-header element `dest_device_id`), §3.3 (an OPTIONAL plaintext key `dlv`), §5.3.1 (MUST-064: under PNP-014 a session is keyed by `(PeerId, device_id)`), §10.1.1 (MUST-068), §10.5 (MUST-071: a signaling-only relay also accepts `device_revoke`; MUST-073; MUST-074: signaling caps are per account; MUST-076), §10.6 (MUST-075, MUST-077) and §10.7 (registration is per device under PNP-014 §8). Nothing in this revision changes what a client or relay built to v0.18 does; PNP-014 is a draft and nothing implements it.
 
 **v0.18 (2026-11-28) — The end of candidates on the data connection**
 
@@ -197,6 +202,8 @@ Field details:
 | ttl_and_hops | 0 (unsigned int) | 2 byte value | TTL in bits [15:8], hops in bits [7:0] |
 | source_hint | 2 (byte string) / 7 (simple: null) | 32 bytes or 1 byte | OPTIONAL sender identity hint |
 
+PNP-014 §4.6 adds an OPTIONAL eighth element, `[7] dest_device_id : bstr(32) / null`, naming the device of the destination account the envelope is for; it is covered by the AAD like every other header field (see PNP-014).
+
 ### 3.3 Encrypted Payload
 
 The encrypted payload carries the actual message content. It is encrypted using the session AEAD (ChaCha20-Poly1305 or AES-256-GCM) derived from the Double Ratchet session state. **PNP-001-MUST-004**
@@ -218,6 +225,8 @@ Plaintext (before encryption) = CBOR Map (keys in lexicographic order):
 ```
 
 The plaintext CBOR map MUST NOT contain a `pad` field. Wire-level padding is carried as a sibling of `encrypted_payload` at the envelope level (see §3.1 and §3.6); it is NOT inside the AEAD ciphertext.
+
+PNP-014 §4.6 adds an OPTIONAL key `"dlv"` (uint), the version of the recipient account's device list the sender used; it sorts between `"chain"` and `"flags"` (see PNP-014).
 
 Flags bitfield:
 
@@ -255,7 +264,7 @@ This construction makes the AEAD tag tamper-evident with respect to (a) every re
 
 ### 3.4 Message Types
 
-Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0B are allocated by PNP-007 (Media & File Transfer). Codes 0x0C–0x12 are allocated by PNP-009 (Group Communication). Code 0x13 is allocated by PNP-002 (Handshake Protocol) for identity rotation. Code 0x15 is allocated by PNP-010 (File Transfer). PNP-001 is the canonical registry — new message types MUST be assigned here in future revisions.
+Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0B are allocated by PNP-007 (Media & File Transfer). Codes 0x0C–0x12 are allocated by PNP-009 (Group Communication). Code 0x13 is allocated by PNP-002 (Handshake Protocol) for identity rotation. Code 0x15 is allocated by PNP-010 (File Transfer). Codes 0x16–0x18 are allocated by PNP-014 (Multi-Device Accounts). PNP-001 is the canonical registry — new message types MUST be assigned here in future revisions.
 
 | Code | Name | Allocated By | Description |
 |------|------|-------------|-------------|
@@ -280,8 +289,11 @@ Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0
 | 0x13 | IDENTITY_ROTATE | PNP-002 | Signed identity rotation notification (see PNP-002 §7) |
 | 0x14 | CHANNEL_BINDING | PNP-001 | DTLS fingerprints of a direct data channel (§10.5.1) |
 | 0x15 | FILE_TRANSFER | PNP-010 | File transfer offer and control (accept, decline, cancel, complete); the records flow on the transfer's own data channel |
+| 0x16 | DEVICE_LIST | PNP-014 | A signed device list of an account, or a request for one (PNP-014 §4.2) |
+| 0x17 | DEVICE_LINK | PNP-014 | Linking and unlinking between devices of one account (PNP-014 §4.3) |
+| 0x18 | DEVICE_SYNC | PNP-014 | A copy, for the sender's own devices, of a message the sender sent (PNP-014 §4.4) |
 
-Codes 0x16–0xFF are reserved for future assignment.
+Codes 0x19–0xFF are reserved for future assignment.
 
 Implementations MUST treat unrecognized message type codes as DECOY and silently discard them after decryption. **PNP-001-MUST-008**
 
@@ -449,7 +461,7 @@ A receiver in the QR-presenter role (holding a pending bootstrap: `seed` + `ratc
 3. Derive `BS = HKDF-SHA-256(salt="ParolNet_bootstrap_v1", ikm=seed, info=sorted_concat(our_IK, candidate_IK))` (PNP-003 §5.1 step 7).
 4. Construct a **candidate** responder Double Ratchet session from `BS` + `ratchet_secret`. This session MUST NOT yet be committed to the session manager.
 5. Attempt AEAD decryption of the envelope under the candidate session.
-6. **On AEAD success**: commit the candidate session to the session manager keyed by `SHA-256(candidate_IK)` (the scanner's PeerId), erase the pending bootstrap, and deliver the plaintext. **PNP-001-MUST-064**
+6. **On AEAD success**: commit the candidate session to the session manager keyed by `SHA-256(candidate_IK)` (the scanner's PeerId), erase the pending bootstrap, and deliver the plaintext. **PNP-001-MUST-064** Under PNP-014 §9.1 the key is `(SHA-256(candidate_IK), device_id)`, the device id taken from the bundle in the handshake; the atomicity rule is unchanged (see PNP-014).
 7. **On AEAD failure**: discard the candidate session without committing and drop the envelope silently. The pending bootstrap MUST remain intact so a subsequent legitimate first-envelope can still be processed.
 
 The atomicity of step 6 (commit-on-AEAD-success) is the security property of MUST-064: an attacker cannot poison the session manager by shipping a frame with a `source_hint` they control, because the AEAD tag verifies only under the `BS` that requires knowledge of `seed` (which was transferred out-of-band via QR). A forged `source_hint` produces a candidate session that fails AEAD immediately.
@@ -509,6 +521,7 @@ QR-code freshness (30 minutes) is defined in PNP-003 §5.1.6 and is unrelated to
 | PNP-009 (Group Communication) | Allocates message-type codes 0x0C–0x12 (§3.4). |
 | PNP-002 (Handshake Protocol) | Allocates message-type code 0x13 IDENTITY_ROTATE (§3.4) for H5 identity rotation. |
 | PNP-010 (File Transfer) | Allocates message-type code 0x15 FILE_TRANSFER (§3.4); reserves data-channel labels under `pn-` on the direct connection of §10.5. |
+| PNP-014 (Multi-Device Accounts, DRAFT) | Allocates message-type codes 0x16–0x18 (§3.4); adds the OPTIONAL `dest_device_id` header element (§3.2) and `dlv` plaintext key (§3.3); registration, routing, presence and caps per device (§10.1, §10.5, §10.6, §10.7). |
 
 ## 9. Nonce Construction Catalog
 
@@ -557,7 +570,7 @@ QueuedResponse = {
 }
 ```
 
-The relay MUST emit `{type:"queued"}` on the sender's WebSocket IFF: (a) the outer frame passed token auth, AND (b) the recipient was not in the local `peers` map, AND (c) the relay successfully enqueued the frame into store-and-forward for later delivery. **PNP-001-MUST-068** `queued` is a **provisional-delivery signal**, not a failure. If any of (a)(b)(c) fails, the relay MUST NOT emit `queued`.
+The relay MUST emit `{type:"queued"}` on the sender's WebSocket IFF: (a) the outer frame passed token auth, AND (b) the recipient was not in the local `peers` map, AND (c) the relay successfully enqueued the frame into store-and-forward for later delivery. **PNP-001-MUST-068** `queued` is a **provisional-delivery signal**, not a failure. If any of (a)(b)(c) fails, the relay MUST NOT emit `queued`. Under PNP-014 §8.2 a frame with `to_device` is queued for that device, and one without for the account when none of its devices is online (see PNP-014).
 
 Clients SHOULD render the `queued` state on a per-message basis as a visible provisional indicator (e.g. a clock icon or single tick) distinct from both "sending" (local-in-flight, not yet at the relay) and "delivered" (peer has end-to-end acknowledged). Clients MUST NOT render `queued` as an error, MUST NOT display a modal toast for it, and MUST NOT re-queue the message locally — the relay already owns the retry. **PNP-001-SHOULD-015**
 
@@ -693,13 +706,13 @@ A relay operates in exactly one of two profiles:
 
 **Profile announcement.** The relay MUST include `profile` in every `registered` frame, with the value `"signaling-only"` or `"relay"`, and MUST include the same `profile` field in its `GET /turn-credentials` response. **PNP-001-MUST-070** A client that receives no `profile` field MUST treat the relay as `"relay"` (pre-v0.11 relays). The reference relay MUST default to `"signaling-only"` when no profile is configured.
 
-**What a signaling-only relay accepts.** On the client WebSocket a signaling-only relay MUST accept only the text frame types `register`, `ping`, `rtc_offer`, `rtc_answer`, `rtc_ice` and `watch`, MUST answer any other type with `{type:"error", code:"signaling_only"}` without acting on it, and MUST close the socket (close code 1003) on a binary frame. **PNP-001-MUST-071** It MUST NOT keep a store-and-forward buffer, MUST NOT serve `POST /tokens/issue`, `POST /telemetry`, `POST /endorse`, `POST /directory/push`, the federation link, `GET /peers/presence` or `GET /peers/lookup` (each is answered 404, whatever the request carries), and MUST NOT issue TURN credentials: `GET /turn-credentials` returns only STUN URIs with empty `username` / `credential`. `GET /directory` stays readable.
+**What a signaling-only relay accepts.** On the client WebSocket a signaling-only relay MUST accept only the text frame types `register`, `ping`, `rtc_offer`, `rtc_answer`, `rtc_ice` and `watch`, MUST answer any other type with `{type:"error", code:"signaling_only"}` without acting on it, and MUST close the socket (close code 1003) on a binary frame. **PNP-001-MUST-071** Under PNP-014 §8.4 the list gains `device_revoke`, answered `revoked` or `error` with code `revoke_failed`, in both profiles (see PNP-014). It MUST NOT keep a store-and-forward buffer, MUST NOT serve `POST /tokens/issue`, `POST /telemetry`, `POST /endorse`, `POST /directory/push`, the federation link, `GET /peers/presence` or `GET /peers/lookup` (each is answered 404, whatever the request carries), and MUST NOT issue TURN credentials: `GET /turn-credentials` returns only STUN URIs with empty `username` / `credential`. `GET /directory` stays readable.
 
 **Who learns that a peer is online.** A signaling-only relay tells nobody over HTTP which PeerIds are connected to it: it does not serve the presence and lookup endpoints of PNP-008 §10.5 – §10.6 (MUST-071 above), `GET /bootstrap` returns an empty list, and `GET /peers` is the operator's (an admin token). Whether a peer is online is learned only over a socket that has registered per §10.7: by the `presence` push between mutual watchers (MUST-076) and by the `peer_offline` answer to a signaling frame (MUST-073), both within the caps of MUST-074. Registration is free, so this does not hide presence from a determined party that knows a PeerId; it makes asking cost a registered, rate-limited socket where it used to cost one anonymous HTTP request.
 
-**Signaling frames.** `rtc_offer` / `rtc_answer` / `rtc_ice` MUST be forwarded only from a registered socket to a peer that is registered and online at that moment, with `from` set to the sender's registered PeerId; they MUST NOT be queued for a peer that is offline. When the recipient is not online the relay MUST answer `{type:"error", code:"peer_offline", peer_id:<to>}`. **PNP-001-MUST-073** The `payload` of an `rtc_offer` or `rtc_answer` MUST NOT exceed 16384 bytes and that of an `rtc_ice` MUST NOT exceed 2048 bytes; a larger payload is refused with `code:"payload_too_large"`. **PNP-001-MUST-072** Per registered sender the relay MUST forward at most 60 signaling frames per minute and 240 per hour, and at most 64 frames per 10 minutes for one (sender, recipient) pair, refusing the excess with `code:"rate_limited"`. **PNP-001-MUST-074** With these caps a modified client can tunnel at most a few kilobytes per second to one cooperating online peer, which is the floor for any signaling service.
+**Signaling frames.** `rtc_offer` / `rtc_answer` / `rtc_ice` MUST be forwarded only from a registered socket to a peer that is registered and online at that moment, with `from` set to the sender's registered PeerId; they MUST NOT be queued for a peer that is offline. When the recipient is not online the relay MUST answer `{type:"error", code:"peer_offline", peer_id:<to>}`. **PNP-001-MUST-073** Under PNP-014 §8.2 the recipient of a frame with `to_device` is one device, the answer names it, and a frame without `to_device` goes to every registered device of the PeerId (see PNP-014). The `payload` of an `rtc_offer` or `rtc_answer` MUST NOT exceed 16384 bytes and that of an `rtc_ice` MUST NOT exceed 2048 bytes; a larger payload is refused with `code:"payload_too_large"`. **PNP-001-MUST-072** Per registered sender the relay MUST forward at most 60 signaling frames per minute and 240 per hour, and at most 64 frames per 10 minutes for one (sender, recipient) pair, refusing the excess with `code:"rate_limited"`. **PNP-001-MUST-074** Under PNP-014 §8.5 "sender" and "recipient" are accounts: an account's devices share its budgets, and a frame fanned out to several devices counts once (see PNP-014). With these caps a modified client can tunnel at most a few kilobytes per second to one cooperating online peer, which is the floor for any signaling service.
 
-**Presence push.** A registered client MAY send `{type:"watch", peer_ids:[<hex PeerId>, …]}`. Each `watch` replaces the sender's previous set; the relay keeps at most 256 ids per sender and drops malformed ids and the sender's own id. The relay MUST report presence only between **mutual** watchers: it sends `{type:"presence", peer_id:X, online:true}` to W only if W watches X and X watches W — immediately after either `watch` makes the pair mutual while both are online, and when X registers later — and `{type:"presence", peer_id:X, online:false}` when X's socket closes. **PNP-001-MUST-076** A stranger who watches a PeerId therefore learns nothing from the push. The watch set is dropped when the socket closes. `watch` and `presence` are available in both profiles.
+**Presence push.** A registered client MAY send `{type:"watch", peer_ids:[<hex PeerId>, …]}`. Each `watch` replaces the sender's previous set; the relay keeps at most 256 ids per sender and drops malformed ids and the sender's own id. The relay MUST report presence only between **mutual** watchers: it sends `{type:"presence", peer_id:X, online:true}` to W only if W watches X and X watches W — immediately after either `watch` makes the pair mutual while both are online, and when X registers later — and `{type:"presence", peer_id:X, online:false}` when X's socket closes. **PNP-001-MUST-076** Under PNP-014 §8.3 the push lists X's registered device ids, mutuality is taken at the account level, and `online:false` means no device of X is registered (see PNP-014). A stranger who watches a PeerId therefore learns nothing from the push. The watch set is dropped when the socket closes. `watch` and `presence` are available in both profiles.
 
 **Client behaviour (non-normative rationale, normative SHOULD).** Because a signaling-only relay forwards at most a few dozen signaling frames per minute per sender, clients SHOULD send connection SDP non-trickle (wait for ICE gathering to complete, bounded at a few seconds, and send the candidates inside the offer / answer), SHOULD stagger new connection attempts, and SHOULD back off on `rate_limited` instead of retrying at once. **PNP-001-SHOULD-016** With no relay message path, all content (chat, group fan-out, files, call signalling) rides the direct peer-to-peer data channel; messages for a contact who is offline queue on the sender until both are online. Direct connections reveal each side's network address to the contact (never to strangers, since connections are only attempted to contacts); clients SHOULD say so plainly and SHOULD let the user configure their own TURN server, which then relays only for that user.
 
@@ -729,9 +742,9 @@ Call connections need no separate binding: their offer and answer travel as `CAL
 
 These bounds apply to every relay, whatever its profile. They close paths by which an anonymous client could make a relay hold unbounded memory or forward unmetered traffic.
 
-**Connections and registration.** The relay MUST: cap the size of one WebSocket message (32768 bytes in the signaling-only profile, 131072 bytes in the relay profile; larger messages close the socket); limit new WebSockets per client network address (20 per minute) and concurrent WebSockets per address (8) and in total (5000 by default); close a socket that has not completed registration within 10 seconds; accept from an unregistered socket only `register` and `ping` (anything else is refused with `code:"not_registered"`, including onion cells and `message` / `gossip` frames in the relay profile); allow at most 4 `register` frames per socket and at most 3 PeerIds registered at once from one address; and apply a per-socket frame budget to every frame, registered or not. **PNP-001-MUST-075** Behind a reverse proxy the client address is the one the proxy reports, accepted only from configured trusted proxies.
+**Connections and registration.** The relay MUST: cap the size of one WebSocket message (32768 bytes in the signaling-only profile, 131072 bytes in the relay profile; larger messages close the socket); limit new WebSockets per client network address (20 per minute) and concurrent WebSockets per address (8) and in total (5000 by default); close a socket that has not completed registration within 10 seconds; accept from an unregistered socket only `register` and `ping` (anything else is refused with `code:"not_registered"`, including onion cells and `message` / `gossip` frames in the relay profile); allow at most 4 `register` frames per socket and at most 3 PeerIds registered at once from one address; and apply a per-socket frame budget to every frame, registered or not. **PNP-001-MUST-075** Behind a reverse proxy the client address is the one the proxy reports, accepted only from configured trusted proxies. Under PNP-014 §8.5 "3 PeerIds registered at once from one address" counts distinct PeerIds, so one account's devices on one network count once, and a relay holds at most 8 registered devices per PeerId (see PNP-014).
 
-**Store-and-forward (relay profile).** The per-recipient bounds of PNP-005 §5.4 (256 messages, 4 MB) are not sufficient on their own because the recipient PeerId is never checked to exist. The relay MUST refuse to buffer a frame larger than the per-recipient size cap, MUST cap the number of recipients with buffered messages (4096 in the reference relay) and MUST cap the total bytes buffered across all recipients (64 MB in the reference relay); a refused frame is answered with an `error` frame, not `queued`. **PNP-001-MUST-077**
+**Store-and-forward (relay profile).** The per-recipient bounds of PNP-005 §5.4 (256 messages, 4 MB) are not sufficient on their own because the recipient PeerId is never checked to exist. The relay MUST refuse to buffer a frame larger than the per-recipient size cap, MUST cap the number of recipients with buffered messages (4096 in the reference relay) and MUST cap the total bytes buffered across all recipients (64 MB in the reference relay); a refused frame is answered with an `error` frame, not `queued`. **PNP-001-MUST-077** Under PNP-014 §8.5 the per-recipient bounds are per account: all queued frames for all devices of a PeerId share one budget (see PNP-014).
 
 **Issuance and onion state (relay profile).** The relay MUST cap the BlindedElements accepted in one `POST /tokens/issue` request (1024) and MUST rate-limit issuance requests per client network address (10 per minute), answering the excess with HTTP 429; it MUST cap the onion circuits one socket may hold (64). **PNP-001-MUST-078**
 
@@ -755,6 +768,8 @@ These bounds apply to every relay, whatever its profile. They close paths by whi
 ### 10.7 Registration
 
 A client registers a PeerId on a relay socket by proving that it holds the Ed25519 key the PeerId is the hash of. Everything a relay does for a PeerId (forwarding signaling to it, reporting its presence, delivering its mailbox in the relay profile) goes to the socket that registered it, so a registration obtained in someone else's name is an impersonation towards everyone who signals to that PeerId.
+
+Under PNP-014 §8.1 the unit of registration is a device: the frames carry a `device_id` and a certificate signed by the account key, the signature is the device key's over a message of its own, and a relay holds up to eight registered devices per PeerId. The exchange below, without `device_id`, remains valid and is what a client of this revision, and a device registering provisionally during linking (PNP-014 §6.2), sends (see PNP-014).
 
 **The exchange.**
 
