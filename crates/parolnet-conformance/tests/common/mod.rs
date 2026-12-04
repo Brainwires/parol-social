@@ -588,7 +588,7 @@ pub struct RawPeer {
     pub sas: Option<Sas>,
     pub sas_verified: Option<bool>,
     /// Envelopes of the app read while the pairing was carried through.
-    backlog: std::collections::VecDeque<DecryptedEnvelope>,
+    pub backlog: std::collections::VecDeque<DecryptedEnvelope>,
     pub ws: Ws,
     pub rtc: Option<RtcHandle>,
     pub events: Receiver<RtcEvent>,

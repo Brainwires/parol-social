@@ -54,16 +54,22 @@ fn handshake(
     Ok((b_session.kind(), parsed))
 }
 
-/// `bundle` without its one-time PQ pre-keys, so that the initiator encapsulates to the
-/// generation's last-resort PQ pre-key (the PQOPKs are signed one by one, so the bundle still
-/// verifies).
+/// `bundle` without its one-time pre-keys, classical and PQ, so that the initiator uses the
+/// generation's signed pre-keys alone: X3DH without DH4, and the encapsulation to the
+/// last-resort PQ pre-key (the one-time keys are signed one by one, so the bundle still
+/// verifies). Without the classical ones too, a bundle whose first one-time pre-key an
+/// earlier handshake used would be refused for that key, not tested for the PQSPK.
 fn last_resort_only(bundle: &DevicePreKeyBundleKind) -> DevicePreKeyBundleKind {
     match bundle.clone() {
         DevicePreKeyBundleKind::PostQuantum(mut b) => {
             b.pq.pqopks.clear();
+            b.one_time_prekeys.clear();
             DevicePreKeyBundleKind::PostQuantum(b)
         }
-        classical => classical,
+        DevicePreKeyBundleKind::Classical(mut b) => {
+            b.one_time_prekeys.clear();
+            DevicePreKeyBundleKind::Classical(b)
+        }
     }
 }
 
@@ -159,7 +165,11 @@ fn the_signed_prekeys_rotate_each_period_and_the_previous_generation_still_answe
         T0 + P + 60,
     )
     .unwrap();
-    handshake(&a, &mut b, &new, PqPolicy::Required, T0 + P + 60).unwrap();
+    // The one-time pre-keys are not part of a generation: the handshakes above used the
+    // first ones `new` names, so the bundle is taken again, as an initiator would.
+    let now = b.bundle();
+    assert_eq!(spk_id(&now), spk_id(&new));
+    handshake(&a, &mut b, &now, PqPolicy::Required, T0 + P + 60).unwrap();
 }
 
 // A generation two periods old is deleted, its PQSPK with it (MUST-031, MUST-062): a

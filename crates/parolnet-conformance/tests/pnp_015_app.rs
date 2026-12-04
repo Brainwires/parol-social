@@ -67,25 +67,32 @@ async fn paired_single_device_peer(
     );
     peer.pairing_options.classical_bundle = classical;
     peer.respond(&seed, &first.plaintext, false);
-    // The app's HandshakeInit, raw first: its size says what it carries.
-    let init_bytes = peer
-        .next_raw(Duration::from_secs(20))
-        .await
-        .expect("the app's HandshakeInit");
-    let d = match parolnet_core::envelope::receive_envelope(
-        &mut peer.session,
-        &init_bytes,
-        common::now_secs(),
-    )
-    .expect("decrypts under the bootstrap session")
-    {
-        EnvelopeReceipt::Decrypted { envelope, .. } => envelope,
-        EnvelopeReceipt::Held => panic!("the bootstrap session is classical"),
+    // The app's HandshakeInit, raw first: its size says what it carries. Its channel
+    // binding may come before it (PNP-001 §10.5.1: the binding follows the
+    // bootstrap-completing envelope, under the bootstrap session): kept for later.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (init_bytes, d) = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let raw = peer.next_raw(left).await.expect("the app's HandshakeInit");
+        let d = match parolnet_core::envelope::receive_envelope(
+            &mut peer.session,
+            &raw,
+            common::now_secs(),
+        )
+        .expect("decrypts under the bootstrap session")
+        {
+            EnvelopeReceipt::Decrypted { envelope, .. } => envelope,
+            EnvelopeReceipt::Held => panic!("the bootstrap session is classical"),
+        };
+        if d.msg_type == parolnet_core::bootstrap::pairing::MSG_TYPE_HANDSHAKE {
+            break (raw, d);
+        }
+        assert_eq!(
+            d.msg_type, CHANNEL_BINDING,
+            "only the binding may come before the HandshakeInit"
+        );
+        peer.backlog.push_back(d);
     };
-    assert_eq!(
-        d.msg_type,
-        parolnet_core::bootstrap::pairing::MSG_TYPE_HANDSHAKE
-    );
     peer.on_handshake(&d.plaintext);
     let got = peer
         .receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
@@ -382,11 +389,29 @@ async fn policy_required_refuses_a_peer_without_a_post_quantum_key() {
         app.handle.snapshot().await.unwrap().contacts.is_empty(),
         "no contact is kept"
     );
-    // Nothing of the PNP-002 handshake reached the peer.
-    assert!(
-        peer.next_raw(Duration::from_secs(3)).await.is_none(),
-        "no HandshakeInit"
-    );
+    // Nothing of the PNP-002 handshake reached the peer: whatever arrives (the app's
+    // channel binding under the bootstrap session, PNP-001 §10.5.1) is no HandshakeInit.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(raw) = peer.next_raw(left).await else {
+            break;
+        };
+        let Ok(EnvelopeReceipt::Decrypted { envelope, .. }) =
+            parolnet_core::envelope::receive_envelope(&mut peer.session, &raw, common::now_secs())
+        else {
+            continue;
+        };
+        assert!(
+            !(envelope.msg_type == parolnet_core::bootstrap::pairing::MSG_TYPE_HANDSHAKE
+                && parolnet_core::bootstrap::pairing::HandshakeInit::from_cbor(
+                    &envelope.plaintext
+                )
+                .is_ok()),
+            "no HandshakeInit (msg_type {:#04x})",
+            envelope.msg_type
+        );
+    }
 }
 
 // `pq_policy` `allowed`: the same peer gets a classical session (X3DH, no PNP-015 ratchet),
@@ -555,8 +580,10 @@ fn two_device_account_of(
     };
     assert_eq!(entry.pq, second_listed_pq);
     let list = list.adding(&ak, now, entry).unwrap();
+    // The list's entries are in device-id order (PNP-014 §3.3), not in the order added.
+    let first_id = first.device_id();
     assert!(
-        list.devices[0].pq,
+        list.devices.iter().find(|d| d.id == first_id).unwrap().pq,
         "the first device's entry says pq (MUST-111)"
     );
     let peer = hex::encode(first.peer_id().0);
@@ -750,8 +777,18 @@ async fn a_device_whose_bundle_turns_post_quantum_gets_a_new_post_quantum_sessio
     let mut contact = contact_seed
         .start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed)
         .await;
-    let mut one = seeds[0].0.start(&relay).await;
-    let two = seeds[1].0.start(&relay).await;
+    // Device one runs `allowed` too: between siblings MUST-060 / MUST-061 apply as to any
+    // device, and device two publishes a classical bundle and is listed without `pq`, so
+    // under `required` the own-device session that carries the contact to device two
+    // (DEVICE_LINK `State{contacts}`) could not be made when one is its initiator.
+    let mut one = seeds[0]
+        .0
+        .start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed)
+        .await;
+    let two = seeds[1]
+        .0
+        .start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed)
+        .await;
     let code = one.handle.create_pairing_code().await.unwrap();
     contact.handle.pair_with_code(&code).await.unwrap();
     one.wait("the pairing on device one", 30, is_complete).await;
@@ -782,7 +819,10 @@ async fn a_device_whose_bundle_turns_post_quantum_gets_a_new_post_quantum_sessio
     tokio::time::sleep(Duration::from_secs(2)).await;
     let mut two = seeds[1]
         .0
-        .start_with(&relay, |cfg| cfg.prekey_rotation = Duration::from_secs(1))
+        .start_with(&relay, |cfg| {
+            cfg.prekey_rotation = Duration::from_secs(1);
+            cfg.pq_policy = PqPolicy::Allowed;
+        })
         .await;
 
     // PNP-002-SHOULD-014: the contact sees the post-quantum bundle, replaces the session and
