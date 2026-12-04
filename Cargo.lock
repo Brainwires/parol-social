@@ -3175,6 +3175,7 @@ dependencies = [
  "parolnet-relay",
  "parolnet-relay-server",
  "parolnet-rtc",
+ "parolnet-store",
  "parolnet-transfer",
  "parolnet-transport",
  "proptest",
