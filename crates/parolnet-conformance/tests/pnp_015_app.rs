@@ -463,11 +463,21 @@ impl Seed {
     }
 
     async fn start(&self, relay: &Relay) -> App {
+        self.start_with(relay, |_| {}).await
+    }
+
+    /// [`Seed::start`] with the configuration adjusted by `configure`.
+    async fn start_with(
+        &self,
+        relay: &Relay,
+        configure: impl FnOnce(&mut parolnet_app::AppConfig),
+    ) -> App {
         let (dir, provider) = (self.dir.clone(), self.provider.clone());
         App::start_with(relay, move |cfg| {
             cfg.data_dir = dir;
             cfg.key_storage = KeyStorage::Provider(provider);
             cfg.pq_schedule = PqSchedule::shorter(2, 24 * 60 * 60);
+            configure(cfg);
         })
         .await
     }
@@ -509,14 +519,29 @@ fn seed_device(seed: &Seed, ak: Option<&IdentityKeyPair>, engine: &DeviceEngine)
 /// the device publishes post-quantum bundles (what a list issued before the device went
 /// post-quantum says).
 fn two_device_account(second_listed_pq: bool) -> (String, Vec<(Seed, String)>) {
+    let (first, list) = OwnDevice::create_account(common::now_secs(), Some("one".into())).unwrap();
+    two_device_account_of(first, list, second_listed_pq, false)
+}
+
+/// [`two_device_account`] for an account whose first device is `first` (with its version 1
+/// list); with `second_classical` the second device publishes a classical bundle, as a
+/// device of an earlier revision does, until its next rotation.
+fn two_device_account_of(
+    first: OwnDevice,
+    list: parolnet_protocol::device::DeviceList,
+    second_listed_pq: bool,
+    second_classical: bool,
+) -> (String, Vec<(Seed, String)>) {
     let now = common::now_secs();
-    let (first, list) = OwnDevice::create_account(now, Some("one".into())).unwrap();
     let ak = first.account_key_copy().unwrap();
     let dk2 = DeviceKeyPair::generate();
     let cert2 = DeviceCertificate::sign(&ak, &dk2.public_key_bytes(), now);
     let secret = ak.secret_bytes();
-    let second = OwnDevice::from_grant(dk2, cert2, Some(&secret)).unwrap();
-    assert!(second.publishes_post_quantum());
+    let mut second = OwnDevice::from_grant(dk2, cert2, Some(&secret)).unwrap();
+    if second_classical {
+        second.use_classical_prekeys_for_interop_tests(now).unwrap();
+    }
+    assert_eq!(second.publishes_post_quantum(), !second_classical);
     let entry = if second_listed_pq {
         // PNP-014-MUST-111: the issuer sets `pq` from what the device publishes.
         second.entry(Some("two".into()), now, true)
@@ -687,4 +712,181 @@ async fn a_sibling_that_turns_out_post_quantum_gets_a_new_list() {
     one.wait("the list with pq set on both devices", 60, all_pq)
         .await;
     two.wait("the new list on device two", 60, all_pq).await;
+}
+
+// ── A bundle that turns post-quantum, and the policy as a setting ───────────
+
+// PNP-002-SHOULD-014: a contact holds a classical session with a device whose bundle was
+// classical (under `pq_policy` `allowed`, the device listed without `pq`); the device's next
+// rotation makes its bundle post-quantum, and at the next connection the contact closes the
+// classical session, establishes a post-quantum one by PQXDH, tells the user, and the
+// classical mark is gone. Messages flow under the new session.
+#[clause(
+    "PNP-002-SHOULD-014",
+    "PNP-002-MUST-059",
+    "PNP-002-MUST-060",
+    "PNP-015-MUST-021"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_whose_bundle_turns_post_quantum_gets_a_new_post_quantum_session() {
+    let relay = Relay::start(&[]).await;
+    let now = common::now_secs();
+    // The contact's account must have the lower PeerId: its device is the designated
+    // initiator (PNP-014 §9.5) and so the one that runs the handshake on the bundle.
+    let (b_first, b_list) = OwnDevice::create_account(now, Some("one".into())).unwrap();
+    let contact_seed = Seed::new("pqcontact");
+    let contact_engine = loop {
+        let (own, list) = OwnDevice::create_account(now, None).unwrap();
+        if own.peer_id().0 < b_first.peer_id().0 {
+            break DeviceEngine::new(own, list).unwrap();
+        }
+    };
+    let ak = contact_engine.own().account_key_copy().unwrap();
+    seed_device(&contact_seed, Some(&ak), &contact_engine);
+    drop(contact_engine);
+    let (account, seeds) = two_device_account_of(b_first, b_list, false, true);
+    let two_id = seeds[1].1.clone();
+
+    let mut contact = contact_seed
+        .start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed)
+        .await;
+    let mut one = seeds[0].0.start(&relay).await;
+    let two = seeds[1].0.start(&relay).await;
+    let code = one.handle.create_pairing_code().await.unwrap();
+    contact.handle.pair_with_code(&code).await.unwrap();
+    one.wait("the pairing on device one", 30, is_complete).await;
+    contact
+        .wait("the pairing on the contact", 30, is_complete)
+        .await;
+    // The contact reaches device two on its classical bundle: a classical session, marked.
+    contact.handle.send_text(&account, "to both").await.unwrap();
+    contact
+        .wait("the classical session with device two", 120, |e| {
+            matches!(e, AppEvent::ClassicalSession { peer_id, device_id: Some(d) }
+                if *peer_id == account && *d == two_id)
+        })
+        .await;
+    let view = contact_view(&contact, &account).await;
+    assert!(view.classical_session, "shown as classical (MUST-060)");
+    assert!(
+        view.sessions
+            .iter()
+            .any(|s| s.device_id.as_deref() == Some(two_id.as_str()) && !s.post_quantum)
+    );
+    assert!(!view.below_policy, "allowed: not below the policy");
+
+    // Device two restarts; its signed pre-keys come due (a short period) and rotate to a
+    // post-quantum generation.
+    two.handle.shutdown().await;
+    drop(two);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut two = seeds[1]
+        .0
+        .start_with(&relay, |cfg| cfg.prekey_rotation = Duration::from_secs(1))
+        .await;
+
+    // PNP-002-SHOULD-014: the contact sees the post-quantum bundle, replaces the session and
+    // says so.
+    contact
+        .wait(
+            "the notice of the new post-quantum session",
+            120,
+            |e| matches!(e, AppEvent::Notice(n) if n.contains("now has post-quantum keys")),
+        )
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let view = contact_view(&contact, &account).await;
+        let with_two: Vec<_> = view
+            .sessions
+            .iter()
+            .filter(|s| s.device_id.as_deref() == Some(two_id.as_str()))
+            .collect();
+        if with_two.len() == 1 && with_two[0].post_quantum {
+            assert!(
+                !view.classical_session,
+                "the classical mark is gone: {:?}",
+                view.sessions
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no post-quantum session with device two: {:?}",
+            view.sessions
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    contact
+        .handle
+        .send_text(&account, "under the new session")
+        .await
+        .unwrap();
+    two.wait("the message under the new session", 60, |e| {
+        is_text(e, "under the new session")
+    })
+    .await;
+    let _ = &mut one;
+}
+
+// `pq_policy` is a stored setting the user changes at runtime (PNP-002 §11.7): set to
+// `allowed`, a classical-only peer gets a classical session; set back to `required`, that
+// session is not torn down (its kind is fixed for its lifetime, MUST-060) but marked below
+// the policy, the user is told, and messages still flow; after a restart the stored choice
+// wins over the configuration's, and the session and its mark are still there.
+#[clause("PNP-002-MUST-060", "PNP-002-SHOULD-015")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pq_policy_is_a_stored_setting_and_required_marks_existing_classical_sessions() {
+    let relay = Relay::start(&[]).await;
+    let seed = Seed::new("pqpolicy");
+    let mut app = seed.start(&relay).await;
+    assert_eq!(
+        app.handle.snapshot().await.unwrap().pq_policy,
+        PqPolicy::Required
+    );
+    app.handle.set_pq_policy(PqPolicy::Allowed).await.unwrap();
+    assert_eq!(
+        app.handle.snapshot().await.unwrap().pq_policy,
+        PqPolicy::Allowed
+    );
+    let (mut peer, _) = paired_single_device_peer(&relay, &mut app, true).await;
+    let peer_hex = peer.id.peer_id.clone();
+    app.wait("the pairing to complete", 30, is_complete).await;
+    let view = contact_view(&app, &peer_hex).await;
+    assert!(view.classical_session);
+    assert!(!view.below_policy);
+
+    app.handle.set_pq_policy(PqPolicy::Required).await.unwrap();
+    app.wait(
+        "the user is told",
+        10,
+        |e| matches!(e, AppEvent::Notice(n) if n.contains("now required")),
+    )
+    .await;
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(view.sessions.len(), 1, "the session is kept");
+    assert!(!view.sessions[0].post_quantum);
+    assert!(view.sessions[0].below_policy, "marked below the policy");
+    assert!(view.below_policy);
+    app.handle.send_text(&peer_hex, "still here").await.unwrap();
+    let d = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(d.last().unwrap().plaintext, b"still here");
+
+    // The choice is stored: it wins over a configuration that says otherwise.
+    app.handle.shutdown().await;
+    drop(app);
+    let app = seed
+        .start_with(&relay, |cfg| cfg.pq_policy = PqPolicy::Allowed)
+        .await;
+    let snap = app.handle.snapshot().await.unwrap();
+    assert_eq!(snap.pq_policy, PqPolicy::Required, "the stored choice");
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(
+        view.sessions.len(),
+        1,
+        "the classical session survived the restart"
+    );
+    assert!(view.sessions[0].below_policy);
 }

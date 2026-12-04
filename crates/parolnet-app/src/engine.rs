@@ -21,6 +21,7 @@ use parolnet_core::device::DeviceEngine;
 use parolnet_core::envelope::{decrypt_for_key, encrypt_for_key, try_bootstrap_and_decrypt};
 use parolnet_core::session::SessionKey;
 use parolnet_core::{ParolNet, ParolNetConfig};
+use parolnet_crypto::pqxdh::PqPolicy;
 use parolnet_protocol::PeerId;
 use parolnet_protocol::ProtocolCodec as _;
 use parolnet_protocol::channel_binding::{BindingError, ChannelBinding};
@@ -584,6 +585,29 @@ pub(crate) async fn start(
     let mut devices = devices::boot(&store, &mut state, &client)?;
     // PNP-015-MAY-001: a shorter epoch schedule where the configuration asks for one.
     devices.set_pq_schedule(cfg.pq_schedule);
+    // PNP-002 §6.4, §11.9: signed pre-keys that came due while the client was off rotate
+    // before any bundle is shown.
+    if devices
+        .own_mut()
+        .rotate_signed_prekeys(now_secs(), cfg.prekey_rotation.as_secs())
+        .map_err(|e| AppError::Store(format!("pre-key rotation: {e}")))?
+    {
+        store.save_own_device(
+            &devices
+                .own()
+                .to_stored()
+                .map_err(|e| AppError::Store(format!("pre-keys: {e}")))?,
+        )?;
+    }
+    // PNP-002 §11.7: the user's stored choice of `pq_policy` over the configuration's.
+    let mut cfg = cfg;
+    if let Some(allowed) = state.pq_policy_allowed {
+        cfg.pq_policy = if allowed {
+            PqPolicy::Allowed
+        } else {
+            PqPolicy::Required
+        };
+    }
     let me = hex::encode(devices.peer_id().0);
     let my_pk = devices.own().account_public();
     let my_device = hex::encode(devices.device_id());
@@ -1073,6 +1097,10 @@ impl Engine {
             Command::SetBandwidthMode(mode, reply) => {
                 let _ = reply.send(self.set_bandwidth_mode(mode));
             }
+            Command::SetPqPolicy(policy, reply) => {
+                self.set_pq_policy(policy);
+                let _ = reply.send(());
+            }
             Command::OfferFile(peer, path, reply) => self.offer_file(peer, path, reply),
             Command::AcceptTransfer(id, reply) => {
                 let _ = reply.send(self.accept_transfer(&id));
@@ -1134,6 +1162,10 @@ impl Engine {
                         .session_views(&c.peer_id)
                         .iter()
                         .any(|s| !s.post_quantum),
+                    below_policy: self
+                        .session_views(&c.peer_id)
+                        .iter()
+                        .any(|s| s.below_policy),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1162,8 +1194,61 @@ impl Engine {
                 device_id: s.key.device_id.map(hex::encode),
                 post_quantum: s.kind == parolnet_crypto::SessionKind::PostQuantum,
                 pq_epoch: s.pq_epoch,
+                below_policy: s.kind == parolnet_crypto::SessionKind::Classical
+                    && self.cfg.pq_policy == PqPolicy::Required,
             })
             .collect()
+    }
+
+    /// The user chose a `pq_policy` (PNP-002 §11.7): store it and use it for every session
+    /// made from now on. Existing sessions keep their kind (MUST-060); under `Required` the
+    /// classical ones are marked below the policy (the snapshot's `below_policy`) and the
+    /// user is told how many there are.
+    fn set_pq_policy(&mut self, policy: PqPolicy) {
+        if self.cfg.pq_policy == policy && self.state.pq_policy_allowed.is_some() {
+            return;
+        }
+        self.cfg.pq_policy = policy;
+        self.state.pq_policy_allowed = Some(policy == PqPolicy::Allowed);
+        self.save();
+        tracing::info!(?policy, "pq_policy changed");
+        if policy == PqPolicy::Required {
+            let peers: Vec<String> = self
+                .state
+                .contacts
+                .iter()
+                .map(|c| c.peer_id.clone())
+                .collect();
+            let below: Vec<String> = peers
+                .into_iter()
+                .filter(|p| self.session_views(p).iter().any(|s| s.below_policy))
+                .collect();
+            if !below.is_empty() {
+                let names: Vec<String> = below.iter().map(|p| self.contact_name(p)).collect();
+                self.emit(AppEvent::Notice(format!(
+                    "Post-quantum sessions are now required. The conversation with {} still uses a classical session made before; it stays until that device publishes post-quantum keys or you pair again, and is marked as not post-quantum.",
+                    names.join(", ")
+                )));
+            }
+        }
+    }
+
+    /// Signed pre-keys that are due rotate (PNP-002 §6.4, §11.9): a new generation, the
+    /// previous one kept a period, older ones deleted; the device is stored when anything
+    /// changed. New connections carry the new bundle in their identity frame.
+    fn rotate_prekeys(&mut self) {
+        match self
+            .devices
+            .own_mut()
+            .rotate_signed_prekeys(now_secs(), self.cfg.prekey_rotation.as_secs())
+        {
+            Ok(true) => {
+                tracing::info!("signed pre-keys rotated");
+                self.persist_own_device();
+            }
+            Ok(false) => {}
+            Err(e) => tracing::error!(%e, "pre-key rotation failed"),
+        }
     }
 
     /// The user chose a traffic-shaping mode (PNP-006-MUST-002): store it, move every
@@ -2968,6 +3053,7 @@ impl Engine {
         self.tick_pairings();
         self.expire_transfers();
         self.pq_maintenance();
+        self.rotate_prekeys();
         if !self.registered {
             return;
         }

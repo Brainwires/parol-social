@@ -235,7 +235,7 @@ impl Engine {
             .is_some_and(|l| l.branches().iter().any(|b| b.names(&d)))
     }
 
-    fn contact_name(&self, peer: &str) -> String {
+    pub(super) fn contact_name(&self, peer: &str) -> String {
         self.state
             .contact(peer)
             .map(|c| c.name.clone())
@@ -527,7 +527,7 @@ impl Engine {
 
     /// This device's own identity changed (a pre-key was used, a certificate installed, the
     /// account rotated): store it, and follow the account's PeerId where it changed.
-    fn persist_own_device(&mut self) {
+    pub(super) fn persist_own_device(&mut self) {
         match self.devices.own().to_stored() {
             Ok(stored) => {
                 if let Err(e) = self.store.save_own_device(&stored) {

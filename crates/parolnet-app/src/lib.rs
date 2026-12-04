@@ -205,6 +205,11 @@ pub struct AppConfig {
     /// an epoch per 50 messages or 24 hours); a shorter one is allowed (MAY-001), a longer
     /// one is clamped. Tests shorten it.
     pub pq_schedule: PqSchedule,
+    /// How often this device's signed pre-keys (the SPK and the PQSPK signed with it) rotate
+    /// (PNP-002 §6.4, §11.9; SHOULD-005: 7 to 30 days, default 7). The previous generation is
+    /// answered for one more period and deleted after two. A longer period is clamped to 30
+    /// days; tests shorten it.
+    pub prekey_rotation: Duration,
 }
 
 impl AppConfig {
@@ -226,6 +231,7 @@ impl AppConfig {
             renegotiation: true,
             pq_policy: PqPolicy::Required,
             pq_schedule: PqSchedule::DEFAULT,
+            prekey_rotation: Duration::from_secs(parolnet_core::device::SPK_ROTATION_SECS),
         }
     }
 }
@@ -335,6 +341,10 @@ pub struct SessionView {
     pub post_quantum: bool,
     /// The current PNP-015 epoch of a post-quantum session.
     pub pq_epoch: Option<u32>,
+    /// A classical session while the `pq_policy` in force is `Required`: it was established
+    /// under `Allowed` and is kept, since a session's kind is fixed for its lifetime
+    /// (PNP-002-MUST-060), but no new one like it would be made. Show it as such.
+    pub below_policy: bool,
 }
 
 /// The home relay connection.
@@ -509,6 +519,9 @@ pub struct ContactView {
     /// At least one session with the contact is classical (PNP-002-MUST-060): show that the
     /// conversation with that device is not post-quantum.
     pub classical_session: bool,
+    /// At least one of those classical sessions is below the `pq_policy` now in force
+    /// ([`SessionView::below_policy`]).
+    pub below_policy: bool,
 }
 
 /// A consistent picture of the core's state.
@@ -536,7 +549,8 @@ pub struct Snapshot {
     pub relay_only: bool,
     /// The traffic-shaping mode in force (PNP-006 §3).
     pub bandwidth_mode: BandwidthMode,
-    /// What a classical bundle gets (PNP-002 §11.7), from [`AppConfig::pq_policy`].
+    /// What a classical bundle gets (PNP-002 §11.7): the user's choice
+    /// ([`AppHandle::set_pq_policy`]), else [`AppConfig::pq_policy`].
     pub pq_policy: PqPolicy,
 }
 
@@ -617,6 +631,7 @@ pub(crate) enum Command {
     TurnSettings(oneshot::Sender<Option<TurnSettings>>),
     SetTurnSettings(Option<TurnSettings>, oneshot::Sender<Result<(), AppError>>),
     SetBandwidthMode(BandwidthMode, oneshot::Sender<String>),
+    SetPqPolicy(PqPolicy, oneshot::Sender<()>),
     OfferFile(
         String,
         PathBuf,
@@ -849,6 +864,19 @@ impl AppHandle {
             )));
         }
         self.ask(|tx| Command::SetBandwidthMode(mode, tx)).await
+    }
+
+    /// Choose the `pq_policy` (PNP-002 §11.7, MUST-060): what a contact's device whose bundle
+    /// carries no post-quantum keys gets from now on. It is stored and outlasts a restart,
+    /// over [`AppConfig::pq_policy`]. A change to `Required` makes no new classical session
+    /// and tears down none: a classical session that exists keeps its kind for its lifetime
+    /// (MUST-060) and is marked ([`SessionView::below_policy`], [`ContactView::below_policy`],
+    /// an [`AppEvent::Notice`]); it is replaced by a post-quantum one when the device's bundle
+    /// turns post-quantum (SHOULD-014), and the user may pair again. PNP-002 does not say what
+    /// a stricter policy does to existing sessions; this is the reading taken (PNP-002 v0.11
+    /// §11.0).
+    pub async fn set_pq_policy(&self, policy: PqPolicy) -> Result<(), AppError> {
+        self.ask(|tx| Command::SetPqPolicy(policy, tx)).await
     }
 
     /// Offer a file to a contact (PNP-010). The file is read once for its SHA-256 before
