@@ -3,7 +3,11 @@
 "Back up this device" (Settings, You) writes one file that holds a person's identity, their
 contacts and their settings, encrypted under a passphrase they type twice. "Restore from a
 backup" (first run, and Settings) reads it back. This document specifies the file, **format
-version 1**, and says what a restore does.
+version 2**, says how a format 1 file is still read, and says what a restore does.
+
+**Format 2 holds no session.** Format 1 held the ratchet sessions; format 2 holds none, of
+either kind, and a reader drops the sessions of a format 1 file. Why, and what it costs, is
+in "No session in a backup" below.
 
 Code: `web/src/engine/backup.ts`. Tests: `web/tests/engine/backup_test.ts`; in real browsers,
 `web/tests/e2e/real.flows.ts` ("back up this device, delete all data, restore…").
@@ -16,7 +20,7 @@ Name: `parolnet-backup-YYYY-MM-DD.pnbackup` (the device's own date). Media type
 ```
 offset  size  field
 0       8     magic: the ASCII bytes "PNBACKUP"
-8       1     format version: 1
+8       1     format version: 2 (1 is still read)
 9       4     header length H, unsigned, big-endian (at most 4096)
 13      H     header: UTF-8 JSON
 13+H    …     ciphertext: AES-256-GCM, the 16-byte tag last
@@ -42,9 +46,9 @@ passphrase lock ([at-rest.md](at-rest.md), "The passphrase's key"). The salt (16
 the nonce (12 bytes) are random and new for every file. The backup's passphrase is its own:
 it has nothing to do with a passphrase that locks the device, and the two may differ.
 
-A reader refuses, before deriving anything: a file without the magic or shorter than a header
-(`NotABackup`); a version byte above 1, or parameters beyond what version 1 allows (`Newer`:
-"made by a newer version of ParolNet"); a file over 256 MiB.
+A reader refuses, before deriving anything: a file without the magic or shorter than a header,
+or a version byte of 0 (`NotABackup`); a version byte above 2, or parameters beyond what
+versions 1 and 2 allow (`Newer`: "made by a newer version of ParolNet"); a file over 256 MiB.
 
 ### Plaintext
 
@@ -53,11 +57,10 @@ about how many contacts it holds), not compressed:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "createdMs": 1795300000000,
   "peerId": "<64 hex: the identity's PeerId>",
   "identity": { "secretHex": "<64 hex: the Ed25519 secret>" },
-  "sessions": "<the wasm core's export_sessions() JSON, or \"\">",
   "contacts": [
     { "peerId": "…", "name": "…", "identityKey": "<hex> | null", "addedMs": 0,
       "verified": "in-person | compared | no", "verifiedMs": null }
@@ -77,13 +80,20 @@ With "Include message history" ticked (off by default), `history` is
 
 The rows are the engine's own ([engine.md](engine.md), "Storage schema").
 
-**What is in a backup:** the identity; every contact with its name and verification state; the
-ratchet sessions; the person's own relay (TURN) server, password included; optionally the
-history and the queue.
+`version` is the file's version byte again. Format 2 has no `sessions` field, and contents
+that carry one are refused as `Invalid`. A **format 1** file has `"version": 1` and a
+`"sessions"` field (the wasm core's `export_sessions()` JSON, or `""`); it is read as before,
+except that `sessions` is checked to be a string and then dropped, unread (PNP-014-MUST-084).
 
-**What is not:** file transfers and received files (see below); the pairing code on screen
-and its pending secret; settings that belong to the
-device (the date of the last backup); the preferences kept outside the database (theme,
+**What is in a backup:** the identity; every contact with its name and verification state;
+the person's own relay (TURN) server, password included; optionally the history and the
+queue.
+
+**What is not:** any session (the Double Ratchet state, and in a post-quantum session the
+PNP-015 epoch keys, decapsulation key and pending ciphertext; see "No session in a backup");
+file transfers and received files (see below); the pairing code on screen and its pending
+secret; settings that belong to the device (the date of the last backup, the `pq_policy`
+setting); the preferences kept outside the database (theme,
 language, chosen devices, a custom address of the app's server); the storage keys and any
 passphrase lock (a restored device is sealed under its own keys, and locked only if that
 device has a passphrase).
@@ -99,25 +109,26 @@ open any more. A transfer that was under way is gone on the restored device; the
 sees it wait and can cancel it, and the file can be offered again. "Save" what should be kept
 before restoring.
 
-After decryption the contents are checked (version, a 32-byte identity secret, well-formed
-contacts, history rows that belong to listed contacts). Contents that fail are `Invalid`, and
-nothing is written.
+After decryption the contents are checked (a version equal to the file's version byte, a
+32-byte identity secret, well-formed contacts, history rows that belong to listed contacts,
+no `sessions` in a format 2 file). Contents that fail are `Invalid`, and nothing is written.
 
 ### Errors a reader distinguishes
 
 | Code | Meaning | What the app says |
 |---|---|---|
 | `NotABackup` | no magic, truncated before the ciphertext, a header that does not parse | "That file is not a ParolNet backup." |
-| `Newer` | version byte above 1, or key-derivation settings outside version 1 | "That backup was made by a newer version of ParolNet. Update the app, then try again." |
+| `Newer` | version byte above 2, or key-derivation settings outside versions 1 and 2 | "That backup was made by a newer version of ParolNet. Update the app, then try again." |
 | `WrongPassphrase` | the tag does not verify | "The passphrase is wrong, or the file is damaged." (the two cannot be told apart) |
 | `Invalid` | decrypted, but not a usable backup | "That backup cannot be used. What is inside it is incomplete." |
 
-A later format gets a new version byte. Version 1 readers refuse it by that byte alone.
+A later format gets a new version byte. A reader refuses a version above its own by that byte
+alone (a format 1 reader refuses a format 2 file).
 
 ## Making one
 
 The person types a passphrase twice and chooses whether to include the history. The rows are
-read in one transaction, so the sessions and the history in a file belong to the same moment.
+read in one transaction, so the contacts and the history in a file belong to the same moment.
 The file is built in memory and offered as a link ("Save the backup file", an `<a download>`
 on a `blob:` URL) that the person presses: a user-initiated download, which Chromium, Firefox
 and WebKit all allow under the app's Content-Security-Policy. Nothing is uploaded anywhere.
@@ -134,18 +145,19 @@ and no backup has been made, the conversation list suggests one in a line with "
 
 The file is decrypted and checked in full before anything on the device is touched; a wrong
 passphrase or a bad file changes nothing. Then **every row the engine keeps is replaced in one
-transaction** (identity, sessions, contacts, contact state, messages, queue, settings), the
+transaction** (identity, contacts, contact state, messages, queue, settings; the sessions are
+emptied, none being in the file), the
 storage refuses any further write from an engine still running on the old state, the received
 files kept on the device are deleted (their keys were in the rows that were replaced), and
 the page reloads into the restored identity. The storage keys and a passphrase lock on the device stay
 as they were.
 
-### One identity, one device (format 1); a restore is a new device (PNP-014)
+### One identity, one device; a restore is a new device (PNP-014)
 
-**Today (format 1, one device per identity).** A backup restored on a second device while the
+**Today (one device per identity).** A backup restored on a second device while the
 first still runs gives two devices one identity. The relay registers one connection per
 identity, so each device's registration takes the other's place and each sees itself
-disconnected in turn; and the two would fork every ratchet. The app says so in one sentence
+disconnected in turn (with format 1 the two also forked every ratchet). The app says so in one sentence
 where a backup is made and where it is restored: "Use a backup on one device at a time: two
 devices with the same identity keep cutting each other off." Nothing enforces it.
 
@@ -161,46 +173,62 @@ shows the user the devices that list names, and then issues the next list with i
 that a backup made before a stolen device was unlinked does not bring that device back. A backup
 made on a device that is **not** link-capable carries no account key and cannot restore an
 account: the app offers to link the device instead, and may import the backup's history and
-contact names once it is linked. The next backup format carries the account's newest device list
-and no sessions.
+contact names once it is linked. Format 2 carries no sessions already; a later
+format carries the account's newest device list.
 
-### Sessions in a backup go stale
+### No session in a backup (format 2)
 
-A Double Ratchet session moves forward every time either side sends, and every new connection
-between two contacts sends a channel-binding envelope each way. So the sessions in a backup
-match the contact's device only if nothing at all passed between the two since the backup was
-made, which in practice means: a backup restored right away (a browser reset, a move to a new
-device the same day with the old one switched off). Otherwise the restored device can usually
-still read what the contact sends, but the contact cannot read what the restored device sends,
-its end-to-end check of the connection fails, and it closes the connection.
+**Decision: a backup holds no session, and a restored device pairs again with each contact.**
+Format 1 held the sessions. Format 2 does not, for two reasons:
 
-Under PNP-014 this section becomes moot: a restored device is a new device with new sessions
-(PNP-014-MUST-085), a reader ignores sessions in a format 1 file (PNP-014-MUST-084), and the
-contact sees a device added to the list, not a contact "coming back from a backup".
+- **Forward secrecy.** A Double Ratchet session deletes its message keys as it goes, so that
+  someone who later takes the device cannot read what was sent before. A copy of the session
+  in a file that outlives the conversation undoes that: whoever opens the file (the passphrase
+  is its only lock, and the file may be kept for years) holds the chain and root keys of that
+  moment, and with them what was recorded from then on, until the ratchet has stepped past
+  them.
+- **The post-quantum epoch keys.** In a post-quantum session (PNP-002 §11, PNP-015) the state
+  also holds the epoch keys and, while an epoch is under way, an ML-KEM decapsulation key and a
+  pending ciphertext. The epochs are what heals a session after a compromise against an
+  attacker who can break X25519 later; a backup that keeps them hands that attacker a
+  compromise that does not heal. And a restored copy that still holds a `pending_dk` would
+  complete an epoch the live session completed differently, after which the two disagree on
+  every later key (PNP-015 §7.4). PNP-015-MUST-023 and PNP-014-MUST-084 forbid sessions in a
+  backup for these reasons; format 2 follows them.
 
-**Decision (format 1): sessions are included, and a restore marks every contact.** Including them costs
-nothing when they are stale and saves re-adding every contact when they are not. Each restored
-contact row carries `restoredMs`. For a marked contact:
+What it costs: a restored device cannot write to anyone until each contact is added again.
+Format 1's sessions seldom spared that anyway: a session moves on every time either side
+sends, and every new connection sends a channel-binding envelope each way, so the sessions in
+a backup matched the contact's device only if nothing at all had passed between the two since
+the backup was made.
 
-- the conversation says, under its header: "{name} came back from a backup. If this
-  conversation does not connect, add each other again.";
-- if the connection fails its check (the line reads "Blocked for your safety"), the panel says
-  what happened instead of the general explanation: "This conversation no longer matches
-  {name}'s device. Your backup is older than your last conversation with {name}, so the two
-  devices cannot read each other. Remove this contact and add each other again." with
-  "Remove contact";
-- the mark is removed once a verified connection to the contact has stayed open for 10 seconds
-  (`RESTORED_PROVEN_MS`: a contact that could not read our binding closes the connection at
-  once, so a connection that lasts is the proof), or when the contact is added again.
+**A restore marks every contact as needing a new pairing** (`restoredMs` on the contact row;
+nothing of a session is restored, PNP-014-MUST-085). For a marked contact:
 
-The other person's device, which restored nothing, sees the general "This connection did not
-pass its security check" panel; its explanation now ends with "This also happens after one of
-you restored an older backup. If it keeps failing, remove this contact and add each other
-again." Neither side is left with silence.
+- the conversation shows a panel under the header, "Add {name} again to keep talking.", which
+  says why ("This device was restored from a backup. Backups hold no secure line to your
+  contacts, so that a copy of a backup cannot be used to read your conversations. Add each
+  other again: until then nothing can be sent to {name}.") and offers "Add again" (the screen
+  with this device's code); the panels about a missing path or a failed check are not shown
+  for it;
+- sending a message or offering a file is refused (`EngineError("NeedsPairing")`, shown as
+  "{name} came back from a backup. Add each other again before you write."), and the engine
+  does not connect to the contact on its own (a pairing, or the person asking, still does);
+- the mark is removed when a pairing with the contact completes; the contact keeps its name,
+  its verification state and the history.
 
-Queued messages that came back with a history stay queued and go out once a line opens.
+The other person's device, which restored nothing, still holds its old session, and its
+connection attempts fail the security check: it shows the general "This connection did not
+pass its security check" panel, whose explanation ends with "This also happens after one of
+you restored a backup. If it keeps failing, add each other again."
 
-## Not in version 1
+**Format 1 files** are still read, and their sessions are dropped on import: the contacts
+come back marked exactly as from a format 2 file. Pre-launch, there is no other migration.
+
+Queued messages that came back with a history stay queued and go out once the contact has
+been added again and a line opens.
+
+## Not in this format
 
 - No desktop reader or writer: the desktop app keeps its data in SQLCipher and has no import
   of this file yet. The format is specified so that it can.

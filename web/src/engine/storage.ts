@@ -90,8 +90,9 @@ export interface ContactRow {
    */
   pairing?: PairingMark;
   /**
-   * Set when this contact came out of a backup (./backup.ts): its session may be older than
-   * the one the contact's device has. Removed once a connection to it has passed its check.
+   * Set when this contact came out of a backup (./backup.ts). A backup holds no session, so
+   * there is none with this contact until the two pair again; removed when that pairing
+   * completes.
    */
   restoredMs?: number;
 }

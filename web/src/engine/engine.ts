@@ -52,6 +52,7 @@ import {
   type PairingCode,
   type PairingFailure,
   type PathState,
+  type PqPolicy,
   type RelayState,
   type SasCheck,
   shortId,
@@ -107,8 +108,6 @@ const LATE_ICE_MAX = 4;
 export const GATHER_CAP_MS = 3_000;
 /** PNP-001-MUST-081. */
 export const BINDING_TIMEOUT_MS = 20_000;
-/** How long a verified connection to a restored contact must stay open to clear its mark. */
-export const RESTORED_PROVEN_MS = 10_000;
 /** `rate_limited`: pause offers 60 s × 2^hits (exponent capped at 4), at most 10 min. */
 export const RATE_LIMIT_BASE_MS = 60_000;
 export const RATE_LIMIT_MAX_MS = 600_000;
@@ -280,6 +279,8 @@ export class Engine {
   private readonly pairings = new Map<string, PairingSlot>();
   private stun: string[] = [];
   private turn: TurnSettings | null = null;
+  /** PNP-002 §11.7: the stored `pq_policy` (the `settings` row `pqPolicy`). */
+  private pqPolicy: PqPolicy = "required";
   private nextMessageId = 1;
   private nextOutboxId = 1;
   private offerHistory: number[] = [];
@@ -338,6 +339,7 @@ export class Engine {
       platform,
       isContact: (peer) => this.contacts.has(peer),
       hasSession: (peer) => platform.wasm.has_session(peer),
+      needsPairing: (peer) => this.contacts.get(peer)?.restoredMs !== undefined,
       verified: (peer) => this.verifiedConn(peer),
       openChannel: (peer, label) =>
         this.verifiedConn(peer)?.pc.createDataChannel(label, { ordered: true }) ?? null,
@@ -458,6 +460,12 @@ export class Engine {
         this.turn = null;
       }
     }
+    const pq = await storage.get<SettingRow>("settings", "pqPolicy");
+    this.pqPolicy = (pq?.value as { allowed?: unknown } | undefined)?.allowed === true
+      ? "allowed"
+      : "required";
+    // The core's setting is per page, not per identity: set it from what is stored, each time.
+    wasm.set_pq_policy?.(this.pqPolicy === "allowed");
     if (this.cfg.stunServers) this.stun = [...this.cfg.stunServers];
     await this.restorePairing();
     await this.files.load();
@@ -717,6 +725,7 @@ export class Engine {
       turnConfigured: this.turn !== null,
       relayOnly: this.turn?.relayOnly === true,
       call: this.calls.current(),
+      pqPolicy: this.pqPolicy,
     });
   }
 
@@ -787,11 +796,6 @@ export class Engine {
       if (verified === "in-person" && row.verified !== "in-person") {
         row.verified = "in-person";
         row.verifiedMs = now;
-        changed = true;
-      }
-      // Added again: the session is new, whatever a backup brought.
-      if (identityKey !== null && row.restoredMs !== undefined) {
-        delete row.restoredMs;
         changed = true;
       }
       // A pairing that replaces one still under way keeps what that one knew: a contact the
@@ -1444,6 +1448,8 @@ export class Engine {
     if (existing) {
       const row = { ...existing };
       delete row.pairing;
+      // Paired again after a restore: there is a session now (backup.md, format 2).
+      delete row.restoredMs;
       // About the identity, not about one pairing: never taken back by a later one.
       if (sasVerified) row.sasVerified = true;
       if (slot.inPerson && row.verified !== "in-person") {
@@ -1559,8 +1565,16 @@ export class Engine {
   sendText(peerId: string, text: string): Promise<ChatMessage> {
     return this.post(async () => {
       const { wasm, clock } = this.p;
-      this.contactOrThrow(peerId);
+      const contact = this.contactOrThrow(peerId);
       if (!wasm.has_session(peerId)) {
+        // A backup holds no session (PNP-015-MUST-023, PNP-014-MUST-084): a contact that came
+        // back from one is reached again only by pairing again.
+        if (contact.restoredMs !== undefined) {
+          throw new EngineError(
+            "NeedsPairing",
+            `${shortId(peerId)} came back from a backup: pair again`,
+          );
+        }
         throw new EngineError(
           "NoSession",
           `no secure session with ${shortId(peerId)}`,
@@ -1932,30 +1946,8 @@ export class Engine {
   /** The contact's channel is verified and no pairing is in the way: content flows. */
   private async usable(peer: string, conn: Conn): Promise<void> {
     this.setPath(peer, "Direct");
-    this.connTimer(peer, conn, RESTORED_PROVEN_MS, () => this.restoredProven(peer));
     await this.flushQueue(peer);
     if (this.live(peer, conn)) await this.files.onVerified(peer);
-  }
-
-  /**
-   * A contact restored from a backup has a session that may be older than the one its
-   * device holds. Our check of their binding passing is half the proof: a stale session
-   * usually still reads what they send, while they cannot read what we send and close the
-   * connection at once. A verified connection that is still open a little later is the
-   * other half; the mark comes off then (and when the contact is added again).
-   */
-  private async restoredProven(peer: string): Promise<void> {
-    const existing = this.contacts.get(peer);
-    if (!existing || existing.restoredMs === undefined) return;
-    const row = { ...existing };
-    delete row.restoredMs;
-    try {
-      await this.save([{ op: "put", store: "contacts", value: row }]);
-    } catch {
-      return; // It stays marked; the next connection tries again.
-    }
-    this.contacts.set(peer, row);
-    this.emit({ kind: "ContactUpdated", contact: toContact(row) });
   }
 
   // ── Relay ────────────────────────────────────────────────────────
@@ -2205,6 +2197,9 @@ export class Engine {
     // Offering shows our address to whoever receives it: contacts only (a retry may come due
     // after its contact was removed).
     if (!this.contacts.has(peer)) return;
+    // A contact restored from a backup has no session to bind a connection with; only a
+    // pairing (or the person asking) opens one.
+    if (!force && this.awaitsPairing(peer)) return;
     const st = this.peer(peer);
     if (st.conn) return;
     if (st.online === false && !force) return;
@@ -2219,6 +2214,15 @@ export class Engine {
         else this.armProbeWake();
       });
     }
+  }
+
+  /**
+   * The contact came back from a backup, which holds no session (backup.md, format 2), and
+   * no pairing with it is under way: a connection could not be bound, so none is retried.
+   */
+  private awaitsPairing(peer: string): boolean {
+    return this.contacts.get(peer)?.restoredMs !== undefined && !this.pairings.has(peer) &&
+      !this.p.wasm.has_session(peer);
   }
 
   /** Start an offer now, or when the stagger window and any rate-limit pause allow. */
@@ -2609,7 +2613,7 @@ export class Engine {
   }
 
   private scheduleRetry(peer: string, wasInitiator: boolean): void {
-    if (!this.contacts.has(peer)) return;
+    if (!this.contacts.has(peer) || this.awaitsPairing(peer)) return;
     const weOffer = wasInitiator || shouldInitiate(this.peerId, peer);
     const st = this.peer(peer);
     if (st.online === false || st.retryArmed) return;
@@ -3084,6 +3088,27 @@ export class Engine {
   }
 
   // ── Settings ─────────────────────────────────────────────────────
+
+  /**
+   * Choose the `pq_policy` of PNP-002 §11.7 (MUST-060) and store it on this device: from now
+   * on a contact whose app offers no post-quantum key is refused (`required`, the default)
+   * or gets a classical session (`allowed`). A session that exists keeps its kind for its
+   * lifetime (MUST-060): a change to `required` tears none down.
+   */
+  setPqPolicy(policy: PqPolicy): Promise<void> {
+    return this.post(async () => {
+      if (policy !== "required" && policy !== "allowed") {
+        throw new EngineError("Config", "pq_policy is required or allowed");
+      }
+      await this.save([{
+        op: "put",
+        store: "settings",
+        value: { key: "pqPolicy", value: { allowed: policy === "allowed" } } satisfies SettingRow,
+      }]);
+      this.pqPolicy = policy;
+      this.p.wasm.set_pq_policy?.(policy === "allowed");
+    });
+  }
 
   /** The user's TURN server, for the settings view (snapshots only say whether one is set). */
   turnSettings(): Promise<TurnSettings | null> {

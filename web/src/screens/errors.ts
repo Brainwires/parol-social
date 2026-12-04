@@ -26,6 +26,7 @@ const WORDS: Partial<Record<EngineError["code"], MessageKey>> = {
   Busy: "call.error.busy",
   Transfer: "error.transfer",
   NoSession: "error.noSession",
+  NeedsPairing: "error.needsPairing",
   UnknownContact: "error.unknownContact",
   UnknownTransfer: "error.unknownTransfer",
 };

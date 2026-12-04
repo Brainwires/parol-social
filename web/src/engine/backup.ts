@@ -1,6 +1,11 @@
-// The backup file: one device's identity, contacts, sessions and settings (and, if asked,
-// its history) encrypted under a passphrase. docs/web-port/backup.md is the format's
-// specification; this is its only implementation so far.
+// The backup file: one device's identity, contacts and settings (and, if asked, its history)
+// encrypted under a passphrase. docs/web-port/backup.md is the format's specification; this
+// is its only implementation so far.
+//
+// Format 2 holds no session, classical or post-quantum (PNP-015-MUST-023, PNP-014-MUST-084):
+// a session in a file would outlive the forward secrecy of the ratchet and of the
+// post-quantum epochs, and a restored copy would fork it. A format 1 file is still read; its
+// sessions are dropped. Every contact of a restored device is to be paired again.
 //
 //   "PNBACKUP" | version (1 byte) | header length (4 bytes, big-endian) | header | ciphertext
 //
@@ -14,7 +19,6 @@ import type {
   IdentityRow,
   MessageRow,
   OutboxRow,
-  SessionsRow,
   SettingRow,
 } from "./storage.ts";
 import {
@@ -29,7 +33,10 @@ import {
 } from "./vault.ts";
 
 export const BACKUP_MAGIC = "PNBACKUP";
-export const BACKUP_VERSION = 1;
+/** The format this code writes. */
+export const BACKUP_VERSION = 2;
+/** The oldest format this code reads (its sessions are dropped). */
+export const BACKUP_OLDEST_READ = 1;
 /** The file name's ending, and what the file chooser offers. */
 export const BACKUP_EXTENSION = ".pnbackup";
 /** The plaintext is padded to a multiple of this many bytes. */
@@ -54,14 +61,16 @@ export interface BackupHeader {
   cipher: "AES-256-GCM";
 }
 
+/**
+ * What a backup holds (format 2). No session: see the top of this file. `decodeBackup`
+ * returns this for a format 1 file too, without its sessions.
+ */
 export interface BackupContents {
   version: typeof BACKUP_VERSION;
   createdMs: number;
   /** The identity's PeerId, so a restore can say whose backup this is. */
   peerId: string;
   identity: { secretHex: string };
-  /** The wasm core's `export_sessions()` JSON; "" when there are none. */
-  sessions: string;
   contacts: ContactRow[];
   settings: SettingRow[];
   /** Null unless the person asked for the history. */
@@ -103,13 +112,12 @@ export function collectBackup(
 ): BackupContents {
   const identity = (rows.identity as IdentityRow[]).find((row) => row.id === "self");
   if (!identity) throw new BackupError("Empty", "there is no identity on this device");
-  const sessions = (rows.sessions as SessionsRow[]).find((row) => row.id === "blob");
+  // The `sessions` store is not read: no session goes into a backup (PNP-015-MUST-023).
   return {
     version: BACKUP_VERSION,
     createdMs: options.now,
     peerId: options.peerId,
     identity: { secretHex: identity.secretHex },
-    sessions: sessions?.json ?? "",
     contacts: rows.contacts as ContactRow[],
     settings: (rows.settings as SettingRow[]).filter((row) => BACKUP_SETTINGS.includes(row.key)),
     history: options.history
@@ -123,9 +131,10 @@ export function collectBackup(
 }
 
 /**
- * The rows a device has after restoring `contents`: its identity and sessions, its contacts
- * (each marked `restoredMs`, until its connection has proven that the sessions still fit),
- * its settings, and the history if the backup has one. No pairing code, no queue otherwise.
+ * The rows a device has after restoring `contents`: its identity, no session at all, its
+ * contacts (each marked `restoredMs`: to be paired again, PNP-014-MUST-085), its settings,
+ * and the history if the backup has one (a queue in it waits for the new pairing). No
+ * pairing code.
  */
 export function restoredRows(
   contents: BackupContents,
@@ -137,9 +146,8 @@ export function restoredRows(
   );
   return {
     identity: [{ id: "self", secretHex: contents.identity.secretHex } satisfies IdentityRow],
-    sessions: contents.sessions === ""
-      ? []
-      : [{ id: "blob", json: contents.sessions } satisfies SessionsRow],
+    // Whatever was on the device goes, and nothing comes from the file (MUST-023, MUST-084).
+    sessions: [],
     contacts,
     contactState: contacts.map((row) =>
       state.get(row.peerId) ??
@@ -180,7 +188,18 @@ export async function encodeBackup(
   };
   const head = prefix(utf8(JSON.stringify(header)));
   const key = await passphraseKey(crypto, passphrase, salt, kdf);
-  const text = utf8(JSON.stringify(contents));
+  // Only the fields of format 2, whatever else the object carries.
+  const text = utf8(JSON.stringify(
+    {
+      version: BACKUP_VERSION,
+      createdMs: contents.createdMs,
+      peerId: contents.peerId,
+      identity: contents.identity,
+      contacts: contents.contacts,
+      settings: contents.settings,
+      history: contents.history,
+    } satisfies BackupContents,
+  ));
   const plain = new Uint8Array(Math.ceil((text.length + 1) / BACKUP_PAD) * BACKUP_PAD).fill(0x20);
   plain.set(text);
   text.fill(0);
@@ -206,12 +225,16 @@ const isPeerId = (value: unknown): value is string =>
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-/** Throws `Invalid` unless `value` is a backup this code can restore. */
-function checkContents(value: unknown): asserts value is BackupContents {
+/**
+ * Throws `Invalid` unless `value` is a backup of format `version` this code can restore, and
+ * returns it as format 2: a format 1 file's sessions are dropped (PNP-014-MUST-084), and a
+ * format 2 file that carries any is refused (it is not one this format describes).
+ */
+function checkContents(value: unknown, version: number): BackupContents {
   const bad = (what: string): never => {
     throw new BackupError("Invalid", `the backup's ${what} cannot be used`);
   };
-  if (!isObject(value) || value.version !== BACKUP_VERSION) return bad("contents");
+  if (!isObject(value) || value.version !== version) return bad("contents");
   const identity = value.identity;
   if (
     !isObject(identity) || typeof identity.secretHex !== "string" ||
@@ -220,13 +243,11 @@ function checkContents(value: unknown): asserts value is BackupContents {
     return bad("identity");
   }
   if (!isPeerId(value.peerId) || typeof value.createdMs !== "number") return bad("contents");
-  if (typeof value.sessions !== "string") return bad("sessions");
-  if (value.sessions !== "") {
-    try {
-      if (!isObject(JSON.parse(value.sessions))) return bad("sessions");
-    } catch {
-      return bad("sessions");
-    }
+  if (version === 1) {
+    // Format 1 had them; they are not read, only their shape is checked as it was.
+    if (typeof value.sessions !== "string") return bad("sessions");
+  } else if ("sessions" in value) {
+    return bad("sessions");
   }
   if (!Array.isArray(value.contacts) || !Array.isArray(value.settings)) return bad("contacts");
   for (const row of value.contacts) {
@@ -242,8 +263,17 @@ function checkContents(value: unknown): asserts value is BackupContents {
   for (const row of value.settings) {
     if (!isObject(row) || typeof row.key !== "string") return bad("settings");
   }
+  const contents = (): BackupContents => ({
+    version: BACKUP_VERSION,
+    createdMs: value.createdMs as number,
+    peerId: value.peerId as string,
+    identity: { secretHex: (identity as { secretHex: string }).secretHex },
+    contacts: value.contacts as ContactRow[],
+    settings: value.settings as SettingRow[],
+    history: value.history as BackupContents["history"],
+  });
   const history = value.history;
-  if (history === null) return;
+  if (history === null) return contents();
   if (
     !isObject(history) || !Array.isArray(history.messages) || !Array.isArray(history.outbox) ||
     !Array.isArray(history.contactState)
@@ -267,21 +297,23 @@ function checkContents(value: unknown): asserts value is BackupContents {
       return bad("history");
     }
   }
+  return contents();
 }
 
 /** Read the part of a file that is not encrypted. Throws `NotABackup` or `Newer`. */
-export function backupHeader(file: Uint8Array): { header: BackupHeader; head: Uint8Array } {
+export function backupHeader(
+  file: Uint8Array,
+): { header: BackupHeader; head: Uint8Array; version: number } {
   const magic = utf8(BACKUP_MAGIC);
   const fixed = magic.length + 5;
   const notOne = () => new BackupError("NotABackup", "that file is not a ParolNet backup");
   if (file.length < fixed || file.length > BACKUP_MAX_BYTES) throw notOne();
   for (let i = 0; i < magic.length; i++) if (file[i] !== magic[i]) throw notOne();
-  if (file[magic.length] !== BACKUP_VERSION) {
-    if (file[magic.length] > BACKUP_VERSION) {
-      throw new BackupError("Newer", "that backup was made by a newer ParolNet");
-    }
-    throw notOne();
+  const version = file[magic.length];
+  if (version > BACKUP_VERSION) {
+    throw new BackupError("Newer", "that backup was made by a newer ParolNet");
   }
+  if (version < BACKUP_OLDEST_READ) throw notOne();
   const length = new DataView(file.buffer, file.byteOffset).getUint32(magic.length + 1);
   if (length > 4096 || fixed + length + 16 > file.length) throw notOne();
   const head = file.subarray(0, fixed + length);
@@ -301,7 +333,7 @@ export function backupHeader(file: Uint8Array): { header: BackupHeader; head: Ui
     }
     throw notOne();
   }
-  return { header, head };
+  return { header, head, version };
 }
 
 /**
@@ -313,7 +345,7 @@ export async function decodeBackup(
   passphrase: string,
   file: Uint8Array,
 ): Promise<BackupContents> {
-  const { header, head } = backupHeader(file);
+  const { header, head, version } = backupHeader(file);
   const key = await passphraseKey(crypto, passphrase, hexBytes(header.salt, 16), header.kdf);
   let plain: Uint8Array;
   try {
@@ -338,6 +370,5 @@ export async function decodeBackup(
   } finally {
     plain.fill(0);
   }
-  checkContents(contents);
-  return contents;
+  return checkContents(contents, version);
 }

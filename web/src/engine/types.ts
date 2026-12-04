@@ -65,7 +65,12 @@ export interface Contact {
    * Until it completes nothing but the pairing itself is sent to it.
    */
   readonly pairing?: PairingMark;
-  /** Web-only: restored from a backup, and no connection has passed its check since. */
+  /**
+   * Web-only: restored from a backup, which holds no session (format 2; PNP-015-MUST-023,
+   * PNP-014-MUST-084), and not paired again since. Nothing can be sent to the contact until
+   * the two add each other again (`EngineError("NeedsPairing")`); the mark goes when that
+   * pairing completes.
+   */
   readonly restoredMs?: number;
 }
 
@@ -244,7 +249,16 @@ export interface Snapshot {
   readonly relayOnly: boolean;
   /** The current call, if any. */
   readonly call: CallInfo | null;
+  /**
+   * The `pq_policy` of PNP-002 §11.7 in force: `required` (the default) pairs with no
+   * contact whose app offers no post-quantum key; `allowed` makes a classical session with
+   * it. Stored on this device (`Engine.setPqPolicy`).
+   */
+  readonly pqPolicy: PqPolicy;
 }
+
+/** See `Snapshot.pqPolicy`. */
+export type PqPolicy = "required" | "allowed";
 
 /** What the engine reports to the UI (`AppEvent`, plus the web-only kinds marked below). */
 export type AppEvent =
@@ -313,6 +327,8 @@ export type EngineErrorCode =
   | "CodeExpired"
   | "OwnCode"
   | "NoSession"
+  /** The contact came back from a backup, which holds no session: add each other again. */
+  | "NeedsPairing"
   | "UnknownContact"
   | "NoPairing"
   | "Crypto"

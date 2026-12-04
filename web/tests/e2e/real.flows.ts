@@ -1498,7 +1498,7 @@ test("locked and the passphrase forgotten: delete everything and start again", a
 });
 
 test(
-  "back up this device, delete all data, restore: the same person, still paired, and the two can chat",
+  "back up this device, delete all data, restore: the same person, contacts to add again (no session in a backup), and then the two can chat",
   async ({ browser, live }, testInfo) => {
     test.setTimeout(360_000);
     const ana = await person(browser, live);
@@ -1512,6 +1512,7 @@ test(
     await send(ben.page, "an answer from Ben");
     await expect(bubble(ana.page, "an answer from Ben")).toBeVisible();
     const ben_id = await peerIdOf(ana.page);
+    const ana_id = await peerIdOf(ben.page);
 
     // With a contact and no backup, the list suggests one, and blocks nothing.
     await go(ana.page, "#/");
@@ -1538,7 +1539,8 @@ test(
     await download.saveAs(file);
     const bytes = readFileSync(file);
     expect(bytes.subarray(0, 8).toString("latin1")).toBe("PNBACKUP");
-    expect(bytes[8]).toBe(1);
+    // Format 2: no session in the file (PNP-015-MUST-023, PNP-014-MUST-084).
+    expect(bytes[8]).toBe(2);
     const text = bytes.toString("latin1");
     for (const word of ["Benedikt", "written by Ana first", ben_id, "secretHex"]) {
       expect(text, word).not.toContain(word);
@@ -1590,13 +1592,31 @@ test(
     await ana.page.getByTestId("restore-submit").click();
     await expect(ana.page.getByTestId("app")).toBeVisible({ timeout: 60_000 });
 
-    // The same person: Ben is there by name, with the history, and marked as restored.
+    // The same person: Ben is there by name, with the history, and to be added again: a
+    // backup holds no secure session.
     await go(ana.page, `#/c/${ben_id}`);
     await expect(ana.page.getByTestId("conversation-name")).toHaveText("Benedikt");
     await expect(bubble(ana.page, "written by Ana first")).toBeVisible();
     await expect(bubble(ana.page, "an answer from Ben")).toBeVisible();
-    // Still paired: the line opens without adding each other again, and they can chat.
+    await expect(ana.page.getByTestId("panel-repair")).toContainText("Add Benedikt again");
+    // Writing is refused with that reason.
+    await send(ana.page, "too early");
+    await expect(ana.page.getByTestId("conversation-problem")).toContainText(
+      "came back from a backup",
+    );
+    // They add each other again: Ana shows her code from the panel, Ben pastes it.
+    await ana.page.getByTestId("panel-repair-add").click();
+    await expect(ana.page.getByTestId("pairing-own")).toHaveAttribute("data-state", "ready");
+    const code = await ownCode(ana.page);
+    await go(ben.page, "#/add");
+    await ben.page.getByTestId("pairing-paste-open").click();
+    await ben.page.getByTestId("pairing-code-input").fill(code);
+    await ben.page.getByTestId("pairing-code-submit").click();
+    await compareCodes(ana.page, ben.page);
+    await go(ana.page, `#/c/${ben_id}`);
+    await go(ben.page, `#/c/${ana_id}`);
     await openLine(ana.page, ben.page);
+    await expect(ana.page.getByTestId("panel-repair")).toHaveCount(0);
     await send(ana.page, "from the restored device");
     await expect(bubble(ben.page, "from the restored device")).toHaveAttribute(
       "data-kind",
@@ -1604,8 +1624,6 @@ test(
     );
     await send(ben.page, "and to it");
     await expect(bubble(ana.page, "and to it")).toBeVisible();
-    // The connection held, so the note about the backup goes away.
-    await expect(ana.page.getByTestId("restored-note")).toHaveCount(0, { timeout: 30_000 });
     // The restored database is sealed like any other.
     const kept = await databaseAsKept(ana.page);
     for (const word of ["Benedikt", "written by Ana first", ben_id]) {
