@@ -344,12 +344,26 @@ fn nothing_sent_during_a_passphrase_bootstrap_contains_the_passphrase() {
     let wire = passphrase_bootstrap_wire_bytes(&phrase);
     let contains =
         |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+    // The key list is what lets a word equal to a field name through, so it must really be
+    // read from the messages: the BootstrapHandshake's `proof` field is found.
+    assert!(
+        wire.iter()
+            .any(|m| cbor_text_keys(m).iter().any(|k| k == "proof")),
+        "the field names of the wire messages are read"
+    );
     for message in &wire {
         assert!(
             !contains(message, phrase.as_bytes()),
             "the passphrase was sent"
         );
+        // A word that is also one of the message's own CBOR map keys (`proof` is a
+        // BootstrapHandshake field, PNP-003 section 3.3) is a constant of the format, not the
+        // passphrase: it is found in every message whatever the passphrase, so it says nothing.
+        let keys = cbor_text_keys(message);
         for word in phrase.split(' ').filter(|w| w.len() >= 5) {
+            if keys.iter().any(|k| k == word) {
+                continue;
+            }
             assert!(
                 !contains(message, word.as_bytes()),
                 "the word {word} was sent"
@@ -360,4 +374,34 @@ fn nothing_sent_during_a_passphrase_bootstrap_contains_the_passphrase() {
     // is the one thing that carries it, is never an input to the wire messages above.
     let payload = PassphrasePayload::new(&[1; 32], &phrase).unwrap();
     assert!(contains(&payload.encode().unwrap(), phrase.as_bytes()));
+}
+
+/// The text keys of every CBOR map in `bytes` (empty when it is not CBOR): the format's own
+/// field names, which a passphrase word may happen to equal.
+fn cbor_text_keys(bytes: &[u8]) -> Vec<String> {
+    fn walk(value: &ciborium::Value, out: &mut Vec<String>) {
+        match value {
+            ciborium::Value::Map(entries) => {
+                for (k, v) in entries {
+                    if let ciborium::Value::Text(t) = k {
+                        out.push(t.clone());
+                    }
+                    walk(v, out);
+                }
+            }
+            ciborium::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            ciborium::Value::Tag(_, inner) => walk(inner, out),
+            ciborium::Value::Bytes(inner) => {
+                if let Ok(nested) = ciborium::from_reader::<ciborium::Value, _>(inner.as_slice()) {
+                    walk(&nested, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(bytes) {
+        walk(&value, &mut out);
+    }
+    out
 }
