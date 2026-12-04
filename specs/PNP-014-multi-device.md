@@ -1,12 +1,16 @@
 # PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
-### Version: 0.2
-### Date: 2026-12-04
+### Version: 0.3
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.3 (2026-12-05) — Post-quantum notes from the phase-3 implementation**
+
+- No clause changes. §9.7 states what PNP-002 §11 already implies for a single-device peer of a revision before PNP-002 §11 (a classical bundle, X3DH only): by PNP-002-MUST-058 it pairs only as the responder of the PNP-002 handshake, and by PNP-002-MUST-060 only where the device's `pq_policy` is `allowed`; that refusal is for the missing post-quantum key and so does not contradict MUST-107. §12's introduction says that `docs/web-port/backup.md` format 2 carries no session (format 1 did; its sessions are ignored on import, MUST-084). The Implementation Note says what is implemented.
 
 **v0.2 (2026-12-04) — Post-quantum pre-keys per device (PNP-002 §11, PNP-015)**
 
@@ -28,7 +32,7 @@
 
 ## Implementation Note
 
-Nothing in this specification is implemented yet. The native clients (`parolnet-app`), the web app and the reference relay hold one device per account: the identity key is on the device, sessions are keyed by PeerId, the relay registers one socket per PeerId, and a backup restored on a second device makes two devices fight over one identity (`docs/web-port/backup.md`). This document is the design target for that change (milestone M2). Where it changes what another specification says, that specification carries a forward reference to the section here; the clause identifiers there are unchanged.
+Partly implemented. The cryptographic and data-type layer (`parolnet-crypto`, `parolnet-protocol`), the session layer (`parolnet-core::device`), the reference relay (per-device registration, section 8) and the device layer of the native client (`parolnet-app`: one device of its account, sessions per pair of devices, pairing between devices, identity rotation, post-quantum bundles per device with their `pq` list flag and signed pre-key rotation per PNP-002 §6.4 and §11.9) follow this document; linking a new device (section 6) and the user interfaces of the device layer are not done yet. The web app is a client of the single-device kind (section 9.7); its backup (`docs/web-port/backup.md`, format 2) carries no session, and the sessions of a format 1 file are dropped on import (section 12, MUST-084). Where this document changes what another specification says, that specification carries a forward reference to the section here; the clause identifiers there are unchanged.
 
 ---
 
@@ -677,6 +681,8 @@ A device whose `identity` frame has no `deviceId` (MUST-013) is a client of an e
 
 Such a peer runs PNP-002 and PNP-003 on identity keys alone: it computes X3DH against our **account** key (`DH1`/`DH2` with the key its PeerId hashes, PNP-002 §5.1) and cannot verify a device certificate, so the only device of ours that can hold a session with it is one that holds the account key's secret. A **link-capable** device MUST pair with such a peer (section 9.6: the bootstrap runs between the two account keys exactly as PNP-003 says; the peer's `prekey_bundle` is a plain PNP-002 bundle whose `ik` is its identity key, taken as its single unnamed device certified by nothing but that key; our side uses the account key as its IK for that session, as a client of the earlier revision would), MUST talk to it by this section's path, and MUST NOT refuse, drop or warn about a peer, or a pairing, for the sole reason that it has no `deviceId`, no certificate or no list. **PNP-014-MUST-107** A contact is a contact whether or not it has more than one device; the safety number (PNP-002 §10) is the same either way.
 
+A single-device peer that implements PNP-002 §11 publishes post-quantum bundles and pairs by PQXDH on the identity keys, in either role. One of a revision before PNP-002 §11 publishes a classical bundle and runs X3DH only. Under PNP-002-MUST-058 a device whose bundle is post-quantum refuses the classical `HandshakeInit` such a peer would send against it, so the peer pairs only as the **responder** of the PNP-002 handshake (it shows the code, PNP-003 §5.4, and the device initiates on the peer's classical bundle), and under PNP-002-MUST-060 only where the device's `pq_policy` is `allowed`; under `required` the pairing fails and the user is told that the contact offers no post-quantum key. That refusal is for the missing post-quantum key, not for the missing `deviceId`, certificate or list, so MUST-107 does not require the device to pair; a classical session made under `allowed` is recorded and shown as classical (PNP-002-MUST-060).
+
 A device **without** the account key cannot hold a session with such a peer. It MUST NOT attempt a handshake with a peer it knows to be single-device (from a `State{contacts}` record whose list is null and whose devices are unknown, MAY-003, or from an `identity` frame without `deviceId`); it MUST show such a contact as reachable through the account's link-capable devices, read-only: it displays the conversation from the DEVICE_SYNC copies (`Sent` from the siblings that wrote to the contact, `Received` under MUST-110) and does not offer to send. A user who tries to pair with a single-device peer from such a device (the peer's BootstrapHandshake arrives with a plain PNP-002 bundle, no certificate) MUST be told to pair from a link-capable device, and the attempt MUST be abandoned without a session. **PNP-014-MUST-109**
 
 A link-capable device that holds a session with a single-device peer MUST send each of its siblings, as a DEVICE_SYNC `Received` (section 4.4), every content message (TEXT, CONTROL, FILE_TRANSFER) it receives from that peer, with `from` = the peer's PeerId, `mt`, the envelope's `message_id` as `id`, its own receipt time as `ts` and the plaintext `body`; a sibling MUST record a `Received` that arrives in an own-device session as a message received from `from`, deduplicated by `(from, id)`, and MUST ignore one that names a `from` whose list it holds (a multi-device contact sends to every device itself; a `Received` for it is a mistake or a forgery by a sibling). **PNP-014-MUST-110** Together with the `Sent` copies of section 9.4 this gives every device of the account the whole conversation with a single-device contact; only writing to that contact is confined to the devices that can.
@@ -713,7 +719,7 @@ The reason code is added to PNP-010 §4.4:
 
 ## 12. Backup and Restore
 
-`docs/web-port/backup.md` specifies an encrypted backup file holding the identity secret (now: the account key), contacts, settings and optionally history and sessions. Under this specification:
+`docs/web-port/backup.md` specifies an encrypted backup file holding the identity secret (now: the account key), contacts, settings and optionally history. Its format 1 also held sessions; format 2 holds none, and a format 1 file's sessions are dropped when it is read (rule 1). Under this specification:
 
 1. A backup MUST carry the account key only if the device making it is link-capable, MUST carry the account's newest device list, and MUST NOT carry the device key or any session; a reader MUST ignore sessions in a backup of an earlier format. **PNP-014-MUST-084**
 2. A device restored from a backup is a **new device**: it MUST generate a new device key and a new device id, MUST NOT reuse any ratchet state, and MUST open new sessions with every contact device. **PNP-014-MUST-085** Two devices with one device key would send from one ratchet twice (PNP-002 §5.9).

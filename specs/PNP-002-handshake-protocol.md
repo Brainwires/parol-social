@@ -1,12 +1,16 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.10
+### Version: 0.11
 ### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.11 (2026-12-05) — §11 notes from the phase-3 implementation**
+
+- No clause changes. §11.0 says what is now implemented: SPK and PQSPK rotation (§6.4, §11.9) for a device's bundles, the previous period's generation still answered, a generation two periods old deleted with its PQSPK, one-time PQ pre-keys replenished; `pq_policy` (§11.7) as a stored setting the user can change. It records a question §11.7 leaves open: what a change of `pq_policy` from `allowed` to `required` does to a classical session that already exists. MUST-060 fixes a session's kind for its lifetime and speaks of establishing a session; nothing says whether such a session is kept. The implementation keeps it, marks it on the contact's screen as below the policy now in force, and makes no new classical session.
 
 **v0.10 (2026-12-05) — §11 notes from the phase-1 implementation**
 
@@ -532,7 +536,7 @@ Under PNP-014 the PeerIds are those of the two account keys, so one safety numbe
 
 ### 11.0 Implementation Note
 
-Implemented. `parolnet-crypto` holds the PQXDH computation, the bundle fields and the signatures of this section (`pqxdh`, with ML-KEM-768 from RustCrypto `ml-kem`: pure Rust, WASM-compatible, CLAUDE.md invariant 6; secrets zeroized, invariant 2), and the policy decisions of §11.7 as pure functions; `parolnet-protocol::prekey` the wire forms; `parolnet-core` runs PQXDH in every handshake it initiates against a post-quantum bundle (the PNP-003 pairing, the device handshake of PNP-014 §9.2) and publishes post-quantum bundles everywhere (the bootstrap, the `identity` frame, the link exchange), with `pq_policy` from the client's configuration (`required` by default). Every session a client of this revision establishes is post-quantum unless the peer's bundle is classical and the policy allows it; such a session is recorded and shown as classical (PNP-002-MUST-060) and runs no PNP-015 ratchet.
+Implemented. `parolnet-crypto` holds the PQXDH computation, the bundle fields and the signatures of this section (`pqxdh`, with ML-KEM-768 from RustCrypto `ml-kem`: pure Rust, WASM-compatible, CLAUDE.md invariant 6; secrets zeroized, invariant 2), and the policy decisions of §11.7 as pure functions; `parolnet-protocol::prekey` the wire forms; `parolnet-core` runs PQXDH in every handshake it initiates against a post-quantum bundle (the PNP-003 pairing, the device handshake of PNP-014 §9.2) and publishes post-quantum bundles everywhere (the bootstrap, the `identity` frame, the link exchange), with `pq_policy` from the client's configuration (`required` by default). Every session a client of this revision establishes is post-quantum unless the peer's bundle is classical and the policy allows it; such a session is recorded and shown as classical (PNP-002-MUST-060) and runs no PNP-015 ratchet. Signed pre-key rotation (§6.4, rule 14) is implemented for a device's own bundles (`parolnet-core::device::OwnDevice::rotate_signed_prekeys`, driven by the native client): a generation (the SPK and the PQSPK signed with it) rotates every 7 days, the previous generation is answered for one more period (SHOULD-002, SHOULD-006, MUST-057), a generation two periods old is deleted and zeroized with its PQSPK (MUST-031, MUST-062), and the one-time PQ pre-keys are refilled with fresh ones; the state is stored with the pre-keys. The bundle of a PNP-003 pairing is made for that pairing alone and erased when it ends. `pq_policy` is a setting the user can change at runtime, stored on the device (the native client's store, the web app's settings). This section does not say what a change from `allowed` to `required` does to a classical session that already exists (MUST-060 governs establishment and fixes the kind for the session's lifetime); the implementation keeps the session, shows it as classical and as below the policy in force, and establishes no new classical session.
 
 ### 11.1 Motivation and the bundle
 
