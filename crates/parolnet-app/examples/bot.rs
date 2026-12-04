@@ -290,6 +290,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     AppEvent::Message(_) | AppEvent::MessageState { .. } => {}
                     AppEvent::Notice(n) => out(json!({"event": "notice", "text": n})),
                     // The device layer (PNP-014): reported as notices for a bot's log.
+                    AppEvent::PairingNeedsLinkCapableDevice { peer_id } => {
+                        out(json!({"event": "pairing_needs_link_capable_device", "peer_id": peer_id}))
+                    }
                     AppEvent::ContactDeviceAdded { peer_id, device } => out(json!({
                         "event": "contact_device_added", "peer_id": peer_id,
                         "device_id": device.device_id, "label": device.label

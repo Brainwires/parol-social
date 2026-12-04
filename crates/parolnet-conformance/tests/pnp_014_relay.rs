@@ -597,36 +597,55 @@ async fn presence_lists_the_devices_between_mutual_watchers() {
     );
 }
 
-// An account may watch itself: a device then hears which of the account's devices are
-// registered (itself included) as they come and go, so siblings find each other without
-// probing. The pair is mutual by itself; nobody else learns anything from it.
+// An account may watch itself: a device then hears which of the account's OTHER devices are
+// registered as they come and go (its own left out; `online:false` while it is alone), so
+// siblings find each other without probing. The pair is mutual by itself; nobody else learns
+// anything from it. (PNP-014-MUST-105 of the spec amendment in #84; tagged once it lands.)
 #[clause("PNP-014-MUST-061")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_watching_its_own_account_hears_its_siblings() {
     let relay = Relay::start(&[]).await;
     let x = Account::new();
-    let (x1, x2) = (x.device(), x.device());
+    let (x1, x2, x3) = (x.device(), x.device(), x.device());
     let mut xw1 = online(&relay, &x, &x1).await;
     ws_send(&mut xw1, json!({"type": "watch", "peer_ids": [x.peer_id]})).await;
     let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
     assert_eq!(p["peer_id"], x.peer_id);
-    assert_eq!(p["online"], true);
-    assert_eq!(p["devices"], json!([x1.id()]), "alone so far");
+    assert_eq!(p["online"], false, "alone: no other device is registered");
+    assert!(p.get("devices").is_none(), "{p}");
 
-    // The sibling registers: the push names both.
+    // A sibling registers: the push names it, and not the watcher.
     let xw2 = online(&relay, &x, &x2).await;
     let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    assert_eq!(p["online"], true);
+    assert_eq!(p["devices"], json!([x2.id()]));
+
+    // Another: both siblings, still not the watcher.
+    let mut xw3 = online(&relay, &x, &x3).await;
+    let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    let mut got: Vec<String> = serde_json::from_value(p["devices"].clone()).unwrap();
+    got.sort();
+    let mut want = vec![x2.id(), x3.id()];
+    want.sort();
+    assert_eq!(got, want);
+    // Device 3 watches too: it hears the two others, from its own point of view.
+    ws_send(&mut xw3, json!({"type": "watch", "peer_ids": [x.peer_id]})).await;
+    let p = ws_recv_type(&mut xw3, "presence", T).await.unwrap();
     let mut got: Vec<String> = serde_json::from_value(p["devices"].clone()).unwrap();
     got.sort();
     let mut want = vec![x1.id(), x2.id()];
     want.sort();
     assert_eq!(got, want);
 
-    // And leaves.
+    // The siblings leave: one left, then none (offline, no list).
     drop(xw2);
     let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
     assert_eq!(p["online"], true);
-    assert_eq!(p["devices"], json!([x1.id()]));
+    assert_eq!(p["devices"], json!([x3.id()]));
+    drop(xw3);
+    let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    assert_eq!(p["online"], false);
+    assert!(p.get("devices").is_none(), "{p}");
 }
 
 // ---- §8.4 revocation ------------------------------------------------------------------

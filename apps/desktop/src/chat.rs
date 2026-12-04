@@ -558,7 +558,8 @@ impl ChatView {
             }
             AppEvent::Transfer(t) => self.on_transfer(t),
             // The device layer's events (PNP-014): shown in the UI in phase 4d.
-            AppEvent::ContactDeviceAdded { .. }
+            AppEvent::PairingNeedsLinkCapableDevice { .. }
+            | AppEvent::ContactDeviceAdded { .. }
             | AppEvent::ContactDeviceRemoved { .. }
             | AppEvent::ContactDevices { .. }
             | AppEvent::ContactDevicesInConflict { .. }

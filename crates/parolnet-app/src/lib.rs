@@ -343,6 +343,12 @@ pub enum AppEvent {
         peer_id: String,
         reason: String,
     },
+    /// The contact's app is a single-device client (PNP-014 §9.7) and this device does not
+    /// hold the account key, which such a pairing needs: tell the user to pair from a device
+    /// of the account that can link (a link-capable one). [`AppEvent::PairingFailed`] follows.
+    PairingNeedsLinkCapableDevice {
+        peer_id: String,
+    },
     Path {
         peer_id: String,
         state: PathState,

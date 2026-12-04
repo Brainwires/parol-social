@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use parolnet_core::bootstrap::pairing::{
-    BootstrapKey, Pairing, PairingDevice, PairingOutput, PairingState, Role,
+    BootstrapKey, Pairing, PairingDevice, PairingError, PairingOutput, PairingState, Role,
 };
 use parolnet_core::bootstrap::{self, QrPayload};
 use parolnet_core::envelope::{DecryptedEnvelope, encrypt_for_peer};
@@ -389,9 +389,8 @@ impl Engine {
                 self.cfg.request_sas,
                 now_ms(),
             )
-            .map_err(|e| e.to_string())
         } else {
-            Err("the first message was not a BootstrapHandshake".to_owned())
+            Err(PairingError::Malformed)
         };
         drop(pending); // seed and ratchet secret are erased
         match responded {
@@ -431,9 +430,11 @@ impl Engine {
                 }
                 self.send_binding(route);
             }
-            Err(reason) => {
+            Err(e) => {
+                let reason = e.to_string();
                 tracing::info!(peer = %route, %reason, "bootstrap aborted");
                 self.client.sessions().remove_session(&pid);
+                self.needs_link_capable(peer, &e);
                 self.emit(AppEvent::PairingFailed {
                     peer_id: peer.to_owned(),
                     reason: reason.clone(),
@@ -446,6 +447,21 @@ impl Engine {
         }
     }
 
+    /// The pairing failed because the contact's app is a single-device client and this
+    /// device does not hold the account key (PNP-014 §9.7): say what the user can do.
+    fn needs_link_capable(&self, peer: &str, e: &PairingError) {
+        if matches!(e, PairingError::LegacyPeer) {
+            self.emit(AppEvent::PairingNeedsLinkCapableDevice {
+                peer_id: peer.to_owned(),
+            });
+            self.emit(AppEvent::Notice(
+                "The contact's app runs on one device only. Pair with them from a device of \
+                 this account that can link (one that holds the account key)."
+                    .into(),
+            ));
+        }
+    }
+
     /// A HANDSHAKE envelope from a peer we are pairing with.
     pub(super) fn on_handshake(&mut self, peer: &str, payload: &[u8]) {
         let Some(slot) = self.pairings.get_mut(peer) else {
@@ -455,7 +471,10 @@ impl Engine {
         slot.started = true;
         match slot.pairing.on_message(payload, &mut self.nonces, now_ms()) {
             Ok(outputs) => self.apply_pairing_outputs(peer, outputs),
-            Err(e) => self.abort_pairing(peer, &e.to_string()),
+            Err(e) => {
+                self.needs_link_capable(peer, &e);
+                self.abort_pairing(peer, &e.to_string());
+            }
         }
     }
 
