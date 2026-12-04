@@ -1,7 +1,13 @@
 //! Store-and-forward buffer for relay messages destined to offline peers.
 //!
-//! Pulled out of `main.rs` as part of the #58 refactor. Behavior unchanged:
-//! per-peer bounded buffer with count, size, and TTL eviction.
+//! Pulled out of `main.rs` as part of the #58 refactor: per-peer bounded
+//! buffer with count, size, and TTL eviction.
+//!
+//! The buffer is per **account** (PNP-014-MUST-065): every frame queued for any
+//! device of a PeerId shares that PeerId's budget. A frame may be queued for
+//! one device (`to_device`, PNP-014-MUST-057) or for the account (no
+//! `to_device`, MUST-058); a device that registers drains the account's frames
+//! and its own, and leaves those of its siblings.
 
 use parolnet_protocol::address::PeerId;
 use std::collections::HashMap;
@@ -34,6 +40,8 @@ pub enum StoreOutcome {
 /// A JSON message buffered for an offline peer, with metadata for TTL / eviction.
 struct BufferedRelayMessage {
     json: String,
+    /// The device the frame is for; `None` for any device of the account.
+    device: Option<[u8; 32]>,
     stored_at: std::time::Instant,
     size: usize,
 }
@@ -84,6 +92,18 @@ impl RelayMessageStore {
     /// mailboxes exist, and any frame that would push the store past
     /// [`MAX_STORED_TOTAL_BYTES`].
     pub fn store(&mut self, peer: PeerId, msg: String) -> StoreOutcome {
+        self.store_for(peer, None, msg)
+    }
+
+    /// [`Self::store`] for one device of `peer` (`Some`) or for whichever of
+    /// its devices registers first (`None`). The budget is the account's
+    /// either way (PNP-014-MUST-065).
+    pub fn store_for(
+        &mut self,
+        peer: PeerId,
+        device: Option<[u8; 32]>,
+        msg: String,
+    ) -> StoreOutcome {
         let size = msg.len();
         if size > MAX_STORED_BUFFER_SIZE {
             return StoreOutcome::TooLarge;
@@ -128,6 +148,7 @@ impl RelayMessageStore {
 
         buffer.push(BufferedRelayMessage {
             json: msg,
+            device,
             stored_at: std::time::Instant::now(),
             size,
         });
@@ -135,11 +156,30 @@ impl RelayMessageStore {
         StoreOutcome::Stored
     }
 
-    /// Retrieve and drain all buffered messages for `peer`.
+    /// Retrieve and drain the messages buffered for `peer` as an account
+    /// (none queued for a particular device).
     pub fn retrieve(&mut self, peer: &PeerId) -> Vec<String> {
-        let drained = self.buffers.remove(peer).unwrap_or_default();
-        self.total_bytes -= drained.iter().map(|m| m.size).sum::<usize>();
-        drained.into_iter().map(|m| m.json).collect()
+        self.retrieve_for(peer, None)
+    }
+
+    /// Retrieve and drain what a device of `peer` receives on registering:
+    /// the frames queued for the account and those queued for `device`
+    /// (`None`: the unnamed device of PNP-014-MUST-056, which has no frames of
+    /// its own). Frames queued for the account's other devices stay.
+    pub fn retrieve_for(&mut self, peer: &PeerId, device: Option<&[u8; 32]>) -> Vec<String> {
+        let Some(buffer) = self.buffers.get_mut(peer) else {
+            return Vec::new();
+        };
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(buffer)
+            .into_iter()
+            .partition(|m| m.device.is_none() || m.device.as_ref() == device);
+        if rest.is_empty() {
+            self.buffers.remove(peer);
+        } else {
+            *buffer = rest;
+        }
+        self.total_bytes -= mine.iter().map(|m| m.size).sum::<usize>();
+        mine.into_iter().map(|m| m.json).collect()
     }
 
     /// Remove messages older than [`MESSAGE_TTL`]. Returns the number of
@@ -225,6 +265,34 @@ mod tests {
         let n = s.retrieve(&pid(1)).len();
         assert!(n <= 4);
         assert_eq!(s.total_bytes(), 0);
+    }
+
+    #[test]
+    fn device_frames_share_the_account_budget_and_wait_for_their_device() {
+        let mut s = RelayMessageStore::new();
+        let (d1, d2) = ([1u8; 32], [2u8; 32]);
+        for n in 0..MAX_STORED_MESSAGES_PER_PEER {
+            let device = [None, Some(d1), Some(d2)][n % 3];
+            assert_eq!(
+                s.store_for(pid(5), device, format!("{n}")),
+                StoreOutcome::Stored
+            );
+        }
+        // One more evicts the account's oldest: the budget is shared.
+        s.store_for(pid(5), Some(d1), "last".into());
+        assert_eq!(s.recipients(), 1);
+        let got = s.retrieve_for(&pid(5), Some(&d1));
+        assert!(
+            got.iter()
+                .all(|m| m == "last" || m.parse::<usize>().unwrap() % 3 != 2)
+        );
+        assert!(got.contains(&"last".to_string()));
+        // d2's frames are still there, and only d2 takes them.
+        assert!(s.retrieve(&pid(5)).is_empty());
+        let d2s = s.retrieve_for(&pid(5), Some(&d2));
+        assert!(!d2s.is_empty());
+        assert_eq!(s.total_bytes(), 0);
+        assert_eq!(s.recipients(), 0);
     }
 
     #[test]

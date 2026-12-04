@@ -80,6 +80,8 @@ pub const SIGNALING_FRAME_TYPES: &[&str] = &[
     "rtc_answer",
     "rtc_ice",
     "watch",
+    // PNP-014 §8.4: a relay of either profile stops routing to a revoked device.
+    "device_revoke",
 ];
 
 /// `GET /peers/presence`: every PeerId connected to the relay (PNP-008 §10.5).
@@ -118,6 +120,8 @@ pub struct RelayPolicy {
     pub register_timeout: Duration,
     pub max_peers_per_ip: usize,
     pub frames_per_minute: u32,
+    /// Device revocations remembered in all (PNP-014-MUST-063), `RELAY_MAX_REVOCATIONS`.
+    pub max_revocations: usize,
     /// STUN URIs served by `/turn-credentials` on a signaling-only relay.
     pub stun_uris: Vec<String>,
 }
@@ -184,6 +188,10 @@ impl RelayPolicy {
             )),
             max_peers_per_ip: num("RELAY_MAX_PEERS_PER_IP", MAX_PEERS_PER_IP as u64) as usize,
             frames_per_minute: num("RELAY_FRAMES_PER_MINUTE", default_frames as u64) as u32,
+            max_revocations: num(
+                "RELAY_MAX_REVOCATIONS",
+                crate::devices::MAX_REVOCATIONS_TOTAL as u64,
+            ) as usize,
             stun_uris,
         }
     }
@@ -427,6 +435,91 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Registered PeerIds per client address (PNP-001-MUST-075), counted as
+/// **distinct** PeerIds (PNP-014-MUST-064): the several devices of one account,
+/// and a reconnecting socket that overlaps its predecessor, take one slot.
+pub struct PeerSlots {
+    inner: Arc<PeerSlotsInner>,
+}
+
+struct PeerSlotsInner {
+    /// Address → PeerId → registered sockets.
+    per_ip: std::sync::Mutex<HashMap<IpAddr, HashMap<String, usize>>>,
+    max_per_ip: usize,
+}
+
+/// One registered socket's hold on its PeerId's slot; released on drop.
+pub struct PeerSlotGuard {
+    inner: Arc<PeerSlotsInner>,
+    ip: IpAddr,
+    peer: String,
+}
+
+impl PeerSlots {
+    pub fn new(max_per_ip: usize) -> Self {
+        Self {
+            inner: Arc::new(PeerSlotsInner {
+                per_ip: std::sync::Mutex::new(HashMap::new()),
+                max_per_ip,
+            }),
+        }
+    }
+
+    /// Hold `peer`'s slot at `ip` for one more socket, or `None` when `ip`
+    /// already holds the limit of other PeerIds.
+    pub fn try_acquire(&self, ip: IpAddr, peer: &str) -> Option<PeerSlotGuard> {
+        let mut map = self.inner.per_ip.lock().unwrap();
+        let peers = map.entry(ip).or_default();
+        if !peers.contains_key(peer) && peers.len() >= self.inner.max_per_ip {
+            if peers.is_empty() {
+                map.remove(&ip);
+            }
+            return None;
+        }
+        *peers.entry(peer.to_owned()).or_default() += 1;
+        Some(PeerSlotGuard {
+            inner: self.inner.clone(),
+            ip,
+            peer: peer.to_owned(),
+        })
+    }
+
+    /// Distinct PeerIds registered from `ip`.
+    pub fn in_use(&self, ip: IpAddr) -> usize {
+        self.inner
+            .per_ip
+            .lock()
+            .unwrap()
+            .get(&ip)
+            .map_or(0, HashMap::len)
+    }
+}
+
+impl Clone for PeerSlots {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl Drop for PeerSlotGuard {
+    fn drop(&mut self) {
+        let mut map = self.inner.per_ip.lock().unwrap();
+        if let Some(peers) = map.get_mut(&self.ip) {
+            if let Some(n) = peers.get_mut(&self.peer) {
+                *n -= 1;
+                if *n == 0 {
+                    peers.remove(&self.peer);
+                }
+            }
+            if peers.is_empty() {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// Fixed-window frame budget for one socket. Applies to every frame,
 /// registered or not.
 pub struct FrameBudget {
@@ -489,9 +582,18 @@ impl FrameBudget {
 /// only between **mutual** watchers: W learns about X only if X also watches
 /// W, so a stranger cannot use the push to follow someone who never added
 /// them.
+///
+/// A watch set belongs to the socket that sent it (each `watch` replaces that
+/// socket's set; the set goes when the socket closes), and mutuality is taken
+/// at the account level (PNP-014-MUST-061): account A watches X when any socket
+/// registered under A does. A caller that has one socket per PeerId can use the
+/// PeerId as the socket key ([`Self::set_watch`]).
 #[derive(Default)]
 pub struct WatchRegistry {
-    watches: HashMap<String, HashSet<String>>,
+    /// Socket key → (owning PeerId, watched PeerIds).
+    sockets: HashMap<String, (String, HashSet<String>)>,
+    /// PeerId → its sockets that have a watch set.
+    by_owner: HashMap<String, HashSet<String>>,
 }
 
 impl WatchRegistry {
@@ -499,59 +601,106 @@ impl WatchRegistry {
         Self::default()
     }
 
-    /// Replace `watcher`'s watch set with `ids` (invalid ids dropped, capped
-    /// at [`MAX_WATCH_IDS`]). Returns the ids in the new set that watch
-    /// `watcher` back.
+    /// [`Self::set_socket_watch`] for a socket keyed by its own PeerId.
     pub fn set_watch(&mut self, watcher: &str, ids: &[String]) -> Vec<String> {
+        self.set_socket_watch(watcher, watcher, ids)
+    }
+
+    /// Replace socket `socket`'s watch set (it is registered under `owner`)
+    /// with `ids` (invalid ids and `owner` dropped, capped at
+    /// [`MAX_WATCH_IDS`]). Returns the PeerIds in the new set whose account
+    /// watches `owner` back.
+    pub fn set_socket_watch(&mut self, socket: &str, owner: &str, ids: &[String]) -> Vec<String> {
         let set: HashSet<String> = ids
             .iter()
-            .filter(|id| is_peer_id_hex(id) && id.as_str() != watcher)
-            .take(MAX_WATCH_IDS)
+            .filter(|id| is_peer_id_hex(id))
             .map(|id| id.to_ascii_lowercase())
+            .filter(|id| id != owner)
+            .take(MAX_WATCH_IDS)
             .collect();
         let mutual: Vec<String> = set
             .iter()
-            .filter(|id| self.watches(id, watcher))
+            .filter(|id| self.watches(id, owner))
             .cloned()
             .collect();
-        if set.is_empty() {
-            self.watches.remove(watcher);
-        } else {
-            self.watches.insert(watcher.to_string(), set);
+        self.remove(socket);
+        if !set.is_empty() {
+            self.sockets
+                .insert(socket.to_string(), (owner.to_string(), set));
+            self.by_owner
+                .entry(owner.to_string())
+                .or_default()
+                .insert(socket.to_string());
         }
         mutual
     }
 
-    /// Whether `watcher` watches `target`.
+    /// Whether any socket of account `watcher` watches `target`.
     pub fn watches(&self, watcher: &str, target: &str) -> bool {
-        self.watches
-            .get(watcher)
-            .is_some_and(|s| s.contains(target))
+        self.by_owner.get(watcher).is_some_and(|socks| {
+            socks.iter().any(|s| {
+                self.sockets
+                    .get(s)
+                    .is_some_and(|(_, set)| set.contains(target))
+            })
+        })
     }
 
-    /// Peers that `peer` watches and that watch `peer` back.
+    /// The sockets of account `watcher` whose watch set holds `target`: where
+    /// a presence push about `target` goes.
+    pub fn sockets_watching(&self, watcher: &str, target: &str) -> Vec<String> {
+        self.by_owner
+            .get(watcher)
+            .map(|socks| {
+                socks
+                    .iter()
+                    .filter(|s| {
+                        self.sockets
+                            .get(*s)
+                            .is_some_and(|(_, set)| set.contains(target))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Accounts that account `peer` watches and that watch `peer` back.
     pub fn mutual_of(&self, peer: &str) -> Vec<String> {
-        let Some(set) = self.watches.get(peer) else {
+        let Some(socks) = self.by_owner.get(peer) else {
             return Vec::new();
         };
-        set.iter()
+        let watched: HashSet<&String> = socks
+            .iter()
+            .filter_map(|s| self.sockets.get(s))
+            .flat_map(|(_, set)| set.iter())
+            .collect();
+        watched
+            .into_iter()
             .filter(|w| self.watches(w, peer))
             .cloned()
             .collect()
     }
 
-    /// Drop `watcher`'s subscriptions (on disconnect).
-    pub fn remove(&mut self, watcher: &str) {
-        self.watches.remove(watcher);
+    /// Drop socket `socket`'s subscriptions (on disconnect).
+    pub fn remove(&mut self, socket: &str) {
+        if let Some((owner, _)) = self.sockets.remove(socket)
+            && let Some(socks) = self.by_owner.get_mut(&owner)
+        {
+            socks.remove(socket);
+            if socks.is_empty() {
+                self.by_owner.remove(&owner);
+            }
+        }
     }
 
-    /// Number of peers with a watch set.
+    /// Number of sockets with a watch set.
     pub fn len(&self) -> usize {
-        self.watches.len()
+        self.sockets.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.watches.is_empty()
+        self.sockets.is_empty()
     }
 }
 
@@ -827,7 +976,7 @@ mod tests {
         ids.push("not-hex".into());
         ids.push(me.clone());
         w.set_watch(&me, &ids);
-        assert_eq!(w.watches.get(&me).unwrap().len(), MAX_WATCH_IDS);
+        assert_eq!(w.sockets.get(&me).unwrap().1.len(), MAX_WATCH_IDS);
         assert!(!w.watches(&me, &me), "self is never watched");
         // Empty set frees the entry.
         w.set_watch(&me, &[]);
