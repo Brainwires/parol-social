@@ -260,7 +260,7 @@ fn format_ipv6(groups: [u16; 8]) -> String {
     )
 }
 
-fn push_name(buf: &mut Vec<u8>, relay: &RelayName) {
+pub(crate) fn push_name(buf: &mut Vec<u8>, relay: &RelayName) {
     let name = relay.as_str().as_bytes();
     // A RelayName is at most MAX_RELAY_NAME_LEN bytes.
     buf.extend_from_slice(&(name.len() as u16).to_be_bytes());

@@ -14,9 +14,11 @@
 //! This crate has no async runtime dependency and compiles to WASM.
 
 pub mod address;
+pub mod base45;
 pub mod channel_binding;
 pub mod codec;
 pub mod det_cbor;
+pub mod device;
 pub mod envelope;
 pub mod ephemeral;
 pub mod error;

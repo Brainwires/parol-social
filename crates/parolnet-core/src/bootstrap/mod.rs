@@ -104,6 +104,13 @@ pub fn qr_text_for_copying(text: &str) -> String {
 /// made by [`qr_text_for_copying`] (with whatever line breaks, blanks and quotes copying
 /// added around or inside it).
 pub fn decode_qr_text(text: &str) -> Result<Vec<u8>, CoreError> {
+    // A link code (PNP-014 §6.1) is for linking a device, not for adding a contact: the
+    // contact flow refuses it and says what it saw (PNP-014-MUST-028, MUST-097).
+    if parolnet_protocol::device::is_link_code(text) {
+        return Err(CoreError::BootstrapFailed(
+            "this is a link code for a device of your own account, not a contact code".into(),
+        ));
+    }
     let clean: String = if text.contains('_') {
         text.chars()
             .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')

@@ -564,6 +564,7 @@ pub fn user_payload(dest: PeerId, body: &[u8]) -> Vec<u8> {
             timestamp: now_secs() / 300 * 300,
             ttl_and_hops: 7 << 8,
             source_hint: None,
+            dest_device_id: None,
         },
         ratchet_header: parolnet_crypto::RatchetHeader {
             ratchet_key: [0u8; 32],

@@ -705,6 +705,7 @@ fn identity_key_can_be_placed_inside_encrypted_envelope() {
     let inner = PayloadContent {
         body: vec![0xAAu8; 32], // ik_a sized
         chain: 0,
+        dlv: None,
         flags: MessageFlags(0),
         pad: vec![],
         seq: 0,

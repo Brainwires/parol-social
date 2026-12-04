@@ -130,6 +130,7 @@ fn make_test_header() -> CleartextHeader {
         timestamp: CleartextHeader::coarsen_timestamp(1700000000),
         ttl_and_hops: 7 << 8,
         source_hint: None,
+        dest_device_id: None,
     }
 }
 
@@ -343,6 +344,7 @@ fn test_ttl_increment_at_max() {
         timestamp: 0,
         ttl_and_hops: (7 << 8) | 255, // hop_count = 255
         source_hint: None,
+        dest_device_id: None,
     };
     header.increment_hop();
     assert_eq!(header.hop_count(), 255); // saturates, no overflow
