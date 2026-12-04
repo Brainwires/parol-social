@@ -1,12 +1,14 @@
 # PNP-010: ParolNet File Transfer
 
 ### Status: CANDIDATE
-### Version: 0.1
-### Date: 2026-11-21
+### Version: 0.2
+### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.2 (2026-12-04)** — Forward references to multi-device accounts (PNP-014, DRAFT): a transfer is offered to an account and received by one of its devices; the first `accept` wins and the other devices receive `cancel` with the new reason `5 elsewhere` (§4.4, allocated here); resume stays with the accepting device (PNP-014 §11). No clause changes; a receiver of v0.1 treats reason 5 as "cancelled", as §4.4 already says.
 
 **v0.1 (2026-11-21)** — Initial specification. Replaces PNP-007 §7 (file transfer as Double Ratchet envelopes of 4096-byte chunks through relay circuits), which nothing deployed implements end to end. Allocates message-type code `0x15 FILE_TRANSFER` in the PNP-001 §3.4 registry and reserves data-channel labels under `pn-`.
 
@@ -34,7 +36,7 @@ Files travel only peer to peer. No record is ever carried by a relay as an envel
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119.
 
 - **Sender / receiver**: the peer that offers the file / the peer it is offered to.
-- **Transfer**: one file offered by one sender to one receiver, named by its `id`. A transfer is scoped to the pair of peers: the same `id` from another contact is another transfer.
+- **Transfer**: one file offered by one sender to one receiver, named by its `id`. A transfer is scoped to the pair of peers: the same `id` from another contact is another transfer. Under PNP-014 §11 the offer reaches every device of the receiver's account and the transfer is received by the one device that accepted first.
 - **File key**: 256 random bits made by the sender for one transfer.
 - **Record**: one piece of the file's plaintext, sealed. **Chunk**: the plaintext of a record.
 - **Channel**: the data channel `pn-file/<id>`. **Attempt**: the life of one channel, from its opening to its closing.
@@ -110,8 +112,9 @@ Either side MAY cancel a transfer that is not in a final phase by sending `cance
 | 2 | integrity | A record or the final hash did not verify. |
 | 3 | storage | The receiver could not store the file. |
 | 4 | limit | A limit of the canceller (size, count, age). |
+| 5 | elsewhere | Another device of the receiver's account accepted the transfer (PNP-014 §11). |
 
-Codes above 4 are reserved; a receiver treats an unknown code as "cancelled".
+Codes above 5 are reserved; a receiver treats an unknown code as "cancelled".
 
 1. On sending or receiving `cancel` both sides MUST stop sending records of that transfer and close its channel, and the receiver MUST delete whatever part of the file it stored. **PNP-010-MUST-035**
 2. A sender that can no longer provide the file (for example a web page that was reloaded and lost its file handle) MAY cancel with reason 1 instead of keeping the transfer waiting. **PNP-010-MAY-001**
@@ -236,3 +239,4 @@ Let `CHUNK = 65519` (so that a RECORD frame is at most 65536 bytes: one type byt
 | PNP-002 (Handshake) | The Double Ratchet session that carries the control messages. |
 | PNP-007 (Media & File Transfer) | §7 of PNP-007 (FILE_OFFER / FILE_CHUNK / FILE_CONTROL as envelopes, codes 0x02, 0x09, 0x0A) is superseded by this specification. Its codes stay allocated and unused. |
 | PNP-009 (Group Communication) | Group files (0x0E–0x10) are not changed by this version. A later revision fans a group file out as one PNP-010 transfer per member. |
+| PNP-014 (Multi-Device Accounts, DRAFT) | The offer is fanned out to every device of the receiver; the first `accept` wins, the others get `cancel` reason 5; resume stays with the accepting device (PNP-014 §11). |

@@ -1,0 +1,16 @@
+{
+  "clause": "PNP-014-MUST-002",
+  "description": "device_id = SHA-256(\"PNP-014-device-id-v1\" || DK public key) for two device keys (Ed25519 seeds 0x02*32 and 0x03*32). `plain_sha256` is SHA-256 of the key alone, which is NOT the device id (a device key used as an identity key would have that PeerId; the two namespaces never meet).",
+  "input": {
+    "dk1_secret": "0202020202020202020202020202020202020202020202020202020202020202",
+    "dk2_secret": "0303030303030303030303030303030303030303030303030303030303030303"
+  },
+  "expected": {
+    "device_id_1": "84201a7698df1a53f2bd6fc7dbd64f82b4f19230ad90a866f419326be685635a",
+    "device_id_2": "59572391793d16c784c21f7b06bc4f995e98d1cb61a62ccca32eea87b53ccefd",
+    "dk1_public": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    "dk2_public": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+    "label": "504e502d3031342d6465766963652d69642d7631",
+    "plain_sha256_dk1": "6a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827"
+  }
+}

@@ -102,6 +102,9 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | [PNP-007](specs/PNP-007-media-file-transfer.md) | Media and File Transfer | To be superseded by PNP-010 (files) and PNP-011 (calls) in M1 |
 | [PNP-008](specs/PNP-008-relay-federation.md) | Relay Federation | Directory, federation, bridges |
 | [PNP-009](specs/PNP-009-group-communication.md) | Group Communication | Sender keys: replaced by MLS (PNP-012) in M2 |
+| [PNP-010](specs/PNP-010-file-transfer.md) | File Transfer | Sealed records on a data channel of their own, resume |
+| [PNP-011](specs/PNP-011-calls.md) | 1:1 Calls | Signals inside the session, DTLS-SRTP, Opus and VP8 |
+| [PNP-014](specs/PNP-014-multi-device.md) | Multi-Device Accounts | Draft (M2): the identity key is the account key, each device has its own key, a signed device list, a session per pair of devices |
 
 ## Building
 
@@ -169,7 +172,7 @@ denext task test         # unit tests; `denext task e2e` and `e2e:flows` run the
 | --- | --- |
 | **M0** | GPUI + `webrtc-rs-rtc` spike, licence gate, repositioning (this) |
 | **M1** | Desktop 1:1: pairing, messages, PNP-010 file transfer, voice and video calls with the PWA |
-| **M2** | MLS groups and multi-device, SFrame, the SFU, group calls |
+| **M2** | Multi-device accounts (PNP-014) first, then MLS groups, SFrame, the SFU, group calls |
 | **M3** | Screen sharing |
 | **M4** | 1:1 on MLS, fuzzing, external audit, 1.0 |
 

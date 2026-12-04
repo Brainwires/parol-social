@@ -1,0 +1,730 @@
+# PNP-014: ParolNet Multi-Device Accounts
+
+### Status: DRAFT
+### Version: 0.1
+### Date: 2026-12-04
+
+---
+
+## Changelog
+
+**v0.1 (2026-12-04) — Initial draft**
+
+- One account, several devices, without a server that holds anything about the account: the identity key of PNP-002 becomes the *account key*, each device gets a key of its own, the account key certifies devices and signs a versioned device list that contacts verify against the PeerId they already trust. Sessions are per pair of devices (the Sesame model); a message is encrypted once per device of the recipient and once per other device of the sender. Linking is a PNP-003-style exchange between the new device and a device that holds the account key, with its own labels and a short authentication string the user compares. Unlinking is a new list without the device. The relay registers devices, not accounts, and learns no more than it needs to route.
+- Allocates message types `0x16 DEVICE_LIST`, `0x17 DEVICE_LINK` and `0x18 DEVICE_SYNC` in the PNP-001 §3.4 registry, handshake sub-types `0x20`–`0x22` in the HANDSHAKE (`0x05`) payload, the call signals `answeredElsewhere`, `startedElsewhere` and `endedElsewhere` (PNP-011 §3.2), the file-transfer cancel reason `5 elsewhere` (PNP-010 §4.4), the optional eighth cleartext-header field `dest_device_id` and the optional plaintext-map key `dlv` (PNP-001 §3.2, §3.3), and the relay frames and fields of section 8.
+- Test vectors in `specs/vectors/PNP-014/`.
+
+---
+
+## Implementation Note
+
+Nothing in this specification is implemented yet. The native clients (`parolnet-app`), the web app and the reference relay hold one device per account: the identity key is on the device, sessions are keyed by PeerId, the relay registers one socket per PeerId, and a backup restored on a second device makes two devices fight over one identity (`docs/web-port/backup.md`). This document is the design target for that change (milestone M2). Where it changes what another specification says, that specification carries a forward reference to the section here; the clause identifiers there are unchanged.
+
+---
+
+## 1. Overview
+
+A ParolNet account is an Ed25519 key, and its PeerId is the SHA-256 of the public key (PNP-001 §2, PNP-002 §2). That does not change: the key is now called the **account key** (AK), it is the only identifier an account has, safety numbers (PNP-002 §10) are still derived from PeerIds, and every contact and verification a user has made survives.
+
+What changes is that an account can have up to eight **devices**. Each device holds an Ed25519 **device key** (DK) of its own, with its own signed pre-key and one-time pre-keys (PNP-002 §3.1). The account key certifies each device (a **device certificate**) and signs a **device list**: the set of devices, numbered by a version that only grows. A contact who holds an account's list encrypts every message to every device on it, over a Double Ratchet session per pair of devices; a device that is not on the list gets nothing. Removing a device is a new list without it.
+
+The account key is not on every device. It lives on the first device and on the devices the user marks **link-capable**, and only those can add or remove devices. A device that does not hold the account key cannot put itself back on the list once removed, which is what makes remote unlink mean something when the removed device was stolen.
+
+Nothing about the account lives on a server. The relay registers devices (so that it can route to them) and learns the device count and each device's presence; it never sees a device list, a label or any key but the public ones it needs to check a registration. Contacts learn the list from the account's own devices, inside their end-to-end encrypted sessions.
+
+Groups are out of scope; they move to MLS (PNP-012) later without changing the account and device layer defined here (section 14).
+
+## 2. Terminology
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119.
+
+- **Account key (AK)**: the Ed25519 key that PNP-002 calls the identity key (IK). `PeerId = SHA-256(AK public key)`. It signs device certificates and device lists and nothing else that this specification adds.
+- **Device key (DK)**: an Ed25519 key generated on one device and never leaving it. It takes the identity key's place in the handshake (section 9.2), signs the device's pre-keys and its relay registration.
+- **Device id**: `SHA-256("PNP-014-device-id-v1" || DK public key)` (section 3.1).
+- **Device certificate**: the account key's signature binding a device key to the account (section 3.2).
+- **Device list**: the signed, versioned set of an account's devices (section 3.3).
+- **Link-capable device**: a device that holds the account key and may therefore issue device lists.
+- **Linking**: adding a device to an account (section 6). **Unlinking**: removing one (section 7).
+- **New device**, **linker**: during linking, the device being added, and the link-capable device adding it.
+- **Own devices**: the other devices of the same account, as seen from one of them.
+- **Sibling**: another device of the same account.
+- **Session**: a PNP-002 Double Ratchet session. Sessions are between devices and keyed by `(PeerId, device id)` (section 9.1).
+- **Fan-out**: sending the same message as separate envelopes to every device that should receive it (section 9.3, 9.4).
+- **Provisional PeerId**: `SHA-256(DK public key)` of a device that is not yet certified, used only to reach it during linking (section 6.2). It is a PeerId as far as PNP-001 §10.7 is concerned and is not a device id (section 3.1).
+
+Everything about an account that this specification defines is the account key, device keys and what the account key signs. There is no name, number, address or other identifier (CLAUDE.md, security invariant 1). A device **label** is free text the user chooses for a device; it is shown to the user and to contacts and identifies nothing outside the account's own list.
+
+## 3. Keys, Identifiers and Signed Objects
+
+### 3.1 Account key, device key, device id
+
+The account key is the Ed25519 identity key of PNP-002 §2; nothing about its generation, its PeerId or its use for safety numbers (PNP-002 §10) changes. An implementation MUST derive the PeerId as `SHA-256(AK public key)` and MUST NOT give an account any other identifier. **PNP-014-MUST-001**
+
+Each device generates an Ed25519 device key when it is set up or when it starts linking, and its device id is
+
+```
+device_id = SHA-256("PNP-014-device-id-v1" || DK_public)     (label: 20 ASCII bytes)
+```
+
+An implementation MUST compute device ids exactly this way and MUST generate a new device key, never one it or another device has used before, each time a device is set up or linked. **PNP-014-MUST-002**
+
+The hash is domain-separated from the PeerId's for two reasons. Device ids and PeerIds are both 32 bytes and both key tables in a client, and a device key is also a usable Ed25519 identity: during linking a new device registers at a relay under the plain `SHA-256(DK)` (section 6.2). With the label, no byte string is both a PeerId and a device id, so no table lookup, session key or routing decision can take one for the other, and a device key used as an identity key somewhere would have a PeerId that is not its device id. (A relay still sees the same DK public key in both registrations and can link them; section 16 says so.)
+
+Both keys are secret key material: a device MUST hold its DK, and a link-capable device its AK, in storage zeroized on release (CLAUDE.md, invariant 2), and a device MUST NOT send its DK secret or the AK secret to any other party, the exception being the account state a linker sends to a new device it marks link-capable (section 6.5). **PNP-014-MUST-003**
+
+### 3.2 Device certificate
+
+A device certificate is the account key's signature over
+
+```
+device_certificate_input =
+    label      (22 bytes)  ASCII "PNP-014-device-cert-v1"
+ || peer_id    (32 bytes)  SHA-256(AK public key)
+ || device_id  (32 bytes)  section 3.1
+ || dk         (32 bytes)  the device's Ed25519 public key
+ || created    ( 8 bytes)  Unix seconds at signing, big-endian
+```
+
+On the wire it travels with the values it covers:
+
+```
+DeviceCertificate = CBOR Map:
+  {
+    "ak"      : bstr(32),   -- AK public key
+    "dk"      : bstr(32),   -- DK public key
+    "created" : uint64,     -- Unix seconds
+    "sig"     : bstr(64)    -- Ed25519 signature by AK over device_certificate_input
+  }
+```
+
+`peer_id` and `device_id` are derived, not carried. A certificate MUST be signed exactly over these bytes with the account key, and a verifier MUST compute `peer_id` from `ak` and `device_id` from `dk` (section 3.1), rebuild the input and verify `sig` under `ak`; a certificate that does not verify, or whose `ak` does not hash to the PeerId the verifier expected, MUST be rejected. **PNP-014-MUST-004** Every field has a fixed length, so two inputs never give the same bytes, and the label keeps the signature from being taken for any other statement the account key makes (a device list, an identity rotation, a relay register answer).
+
+A certificate says that the account authorised this device key at `created`. It does not say the device is still on the list: that is the list's job (section 3.3). A certificate has no expiry and is not renewed; the certificate of a device that was removed from the list stays valid as a signature and is refused by the account's relays after a revocation (section 8.4).
+
+### 3.3 Device list
+
+```
+DeviceList = CBOR Map (keys in this order):
+  {
+    "v"         : uint8,          -- 1
+    "peer_id"   : bstr(32),
+    "version"   : uint,           -- 1 for the first list; grows by at least 1 per list
+    "created"   : uint64,         -- Unix seconds at signing (for display only)
+    "prev_hash" : bstr(32) / null,-- SHA-256 of the previous list's signing input; null when version = 1
+    "devices"   : [ DeviceEntry ],-- 1 to 8 entries, ascending by id
+    "sig"       : bstr(64)        -- Ed25519 signature by AK over device_list_signing_input
+  }
+
+DeviceEntry = CBOR Map (keys in this order):
+  {
+    "id"    : bstr(32),           -- device id
+    "dk"    : bstr(32),           -- DK public key
+    "label" : tstr,               -- OPTIONAL; 1 to 64 bytes of UTF-8
+    "added" : uint64,             -- Unix seconds the device was added
+    "link"  : bool                -- true: link-capable (holds the account key)
+  }
+```
+
+The signature is over a fixed-layout byte string, not over the CBOR:
+
+```
+device_list_signing_input =
+    label      (22 bytes)  ASCII "PNP-014-device-list-v1"
+ || peer_id    (32 bytes)
+ || version    ( 8 bytes, big-endian)
+ || created    ( 8 bytes, big-endian)
+ || prev_hash  (32 bytes; 32 zero bytes when the list has none)
+ || count      ( 1 byte )  number of entries
+ || entries, in ascending order of device id, each:
+      id        (32 bytes)
+   || dk        (32 bytes)
+   || added     ( 8 bytes, big-endian)
+   || flags     ( 1 byte )  bit 0: link; other bits 0
+   || label_len ( 1 byte )  0 when there is no label
+   || label     (label_len bytes, UTF-8)
+```
+
+1. A device list MUST be signed by the account key over exactly `device_list_signing_input`, MUST have 1 to `MAX_DEVICES` = 8 entries with distinct ids, each with `id = SHA-256("PNP-014-device-id-v1" || dk)`, listed in ascending order of `id`, and MUST have at least one entry with `link` true. **PNP-014-MUST-005**
+2. `version` MUST be at least 1 and at most `MAX_LIST_VERSION` = 2^53 − 1; a list with `version` 1 MUST have `prev_hash` null, and a list with a higher version MUST carry in `prev_hash` the SHA-256 of the signing input of the list it replaces. **PNP-014-MUST-006**
+3. A verifier MUST rebuild the signing input from the fields as received (sorting nothing: a list whose entries are not in ascending order of `id` is rejected), verify `sig` under the AK public key it holds for `peer_id`, check rules 1 and 2, and reject a list that fails any of it. **PNP-014-MUST-007**
+
+The test vectors `vectors/PNP-014/device_list.json` give a version 1 and a version 2 list with their signing inputs, signatures and CBOR.
+
+`created` and `added` are for the user ("added 4 December 2026, 'Studio desktop'"); no acceptance rule depends on them, since clocks differ. `label` is what the user named the device; a client MUST treat it as untrusted text when it shows it (it comes from the account's own devices, but a compromised one can write anything) and MUST NOT let it exceed 64 bytes. **PNP-014-MUST-008**
+
+### 3.4 Device pre-key bundle
+
+The pre-key bundle of PNP-002 §3.1 is per device, since the pre-keys are, and it carries the certificate that ties the device to the account:
+
+```
+DevicePreKeyBundle = CBOR Map (keys in this order):
+  {
+    "dk"      : bstr(32),    -- the device's Ed25519 public key (in the place of PNP-002's "ik")
+    "spk"     : bstr(32),    -- X25519 signed pre-key
+    "spk_id"  : uint32,
+    "spk_sig" : bstr(64),    -- Ed25519 signature BY DK over (spk || spk_id), as PNP-002 §3.1 under IK
+    "opks"    : [ { "id": uint32, "key": bstr(32) } ],
+    "cert"    : DeviceCertificate     -- section 3.2; its "dk" MUST equal this "dk"
+  }
+```
+
+A device MUST sign its pre-keys with its device key, MUST put its certificate in every bundle it publishes, and a verifier MUST verify the certificate (MUST-004) against the AK it holds for the contact and then `spk_sig` under `dk`, rejecting the bundle when either fails. **PNP-014-MUST-009** The account key never signs a pre-key: it is not on the device that rotates them.
+
+## 4. Message Types, Frames and Header Fields
+
+### 4.1 Codes
+
+This specification allocates, in the PNP-001 §3.4 registry:
+
+| Code | Name | Description |
+|------|------|-------------|
+| 0x16 | DEVICE_LIST | A signed device list, or a request for one (section 4.2) |
+| 0x17 | DEVICE_LINK | Linking and unlinking between devices of one account (section 4.3) |
+| 0x18 | DEVICE_SYNC | A copy, for the sender's own devices, of a message the sender sent (section 4.4) |
+
+In the HANDSHAKE (`0x05`) payload, whose `type` field PNP-002 uses for `0x01`–`0x04` and PNP-003 for `0x10`–`0x12`, it allocates `0x20 LINK_INIT`, `0x21 LINK_RESP` and `0x22 LINK_SAS_CONFIRM` (section 6.3, 6.4).
+
+In PNP-011 §3.2 it allocates the call signals `answeredElsewhere`, `startedElsewhere` and `endedElsewhere` (section 10). In PNP-010 §4.4 it allocates the cancel reason `5 elsewhere` (section 11).
+
+### 4.2 DEVICE_LIST (0x16)
+
+The plaintext of a DEVICE_LIST envelope is a CBOR map with text keys, like PNP-010's control messages:
+
+```
+List    = { "v": 1, "t": "list",    "list": DeviceList }
+Request = { "v": 1, "t": "request", "of": bstr(32) }      -- the PeerId whose list is wanted
+```
+
+`list` carries the list of the sender's own account, or, in answer to a `request` for `of` = the receiver's account, the newest list the sender holds *of the receiver's account* (section 5.3). A receiver MUST ignore a body that is not one well-formed CBOR map of this shape with `v` = 1 and a `t` it knows, MUST ignore keys it does not know, and MUST verify a `list` under section 3.3 before acting on it. **PNP-014-MUST-010**
+
+### 4.3 DEVICE_LINK (0x17)
+
+Sent only between devices of one account (section 6, 7), inside their session:
+
+```
+Grant  = { "v": 1, "t": "grant",  "cert": DeviceCertificate, "list": DeviceList,
+           "ak": bstr(32) / null,         -- the AK SECRET key when the new device is link-capable, else null
+           "chunks": uint }               -- how many State messages follow
+State  = { "v": 1, "t": "state",  "seq": uint, "kind": tstr, "data": bstr }
+Done   = { "v": 1, "t": "done",   "device_id": bstr(32) }
+Unlink = { "v": 1, "t": "unlink", "device_id": bstr(32), "list": DeviceList }
+Leave  = { "v": 1, "t": "leave",  "device_id": bstr(32) }
+```
+
+`kind` is one of `contacts`, `settings`, `history`; `data` is at most 16384 bytes of the kind's CBOR, cut at arbitrary byte boundaries and reassembled in `seq` order (0-based), one sequence for all kinds together (section 6.5). A receiver MUST ignore a DEVICE_LINK body that is malformed in the sense of MUST-010, MUST ignore one that does not arrive in a session with a device of its own account, and MUST verify any `list` or `cert` it carries before acting on it. **PNP-014-MUST-011**
+
+### 4.4 DEVICE_SYNC (0x18)
+
+```
+Sent = { "v": 1, "t": "sent", "to": bstr(32), "mt": uint8, "id": bstr(16), "ts": uint64, "body": bstr }
+```
+
+`to` is the PeerId the original message went to, `mt` its message type, `id` its `message_id` (PNP-001 §3.2), `ts` the sender's wall-clock Unix seconds when it was sent (this is inside the end-to-end encryption, so PNP-001-MUST-046 does not apply), `body` the original plaintext `body`. A receiver MUST ignore a DEVICE_SYNC that does not arrive in a session with a device of its own account, and MUST treat `body` exactly as it would treat a message of type `mt` that it had itself sent to `to`: it is shown as sent by the user, never as received from `to`. **PNP-014-MUST-012**
+
+### 4.5 Data-channel frames
+
+The `identity` frame that each side sends when a direct data channel opens (PNP-011 §8.2; `{"type":"identity","peerId":…,"features":[…]}`) gains three members:
+
+```
+{"type":"identity", "peerId":<64 hex>, "deviceId":<64 hex>, "features":[…],
+ "bundle":<hex of CBOR DevicePreKeyBundle>, "list":<hex of CBOR DeviceList>}
+```
+
+A new frame answers a stale or missing list without opening a session:
+
+```
+{"type":"device_list", "list":<hex of CBOR DeviceList>}
+```
+
+A device MUST send `deviceId`, `bundle` (its current bundle) and `list` (its account's newest list) in every `identity` frame, and MUST treat an `identity` frame without them as coming from a client that does not implement this specification (section 9.7). **PNP-014-MUST-013** Both the bundle and the list are signed by the account key or by a key it certified, so carrying them in the clear on the channel (which only the two devices read; the relay is not on it) gives an attacker nothing to forge and a receiver everything it needs to verify (section 5.2, 9.2).
+
+### 4.6 The envelope: `dest_device_id` and `dlv`
+
+The cleartext header of PNP-001 §3.2 gains an OPTIONAL eighth element:
+
+```
+  [7] dest_device_id : bstr(32) / null   -- OPTIONAL. The device the envelope is for.
+```
+
+A sender MUST put the recipient device's id in `dest_device_id` on every envelope it sends to a device whose id it knows (every envelope of a session, since sessions are per device), and a receiver MUST discard an envelope whose `dest_device_id` is present and is not its own device id. **PNP-014-MUST-014** The field is covered by the AEAD like the rest of the header (PNP-001-MUST-007), so a relay cannot move an envelope to a sibling without the tag failing; the sibling could not have decrypted it anyway, and the check saves it the trial decryptions.
+
+The plaintext map of PNP-001 §3.3 gains an OPTIONAL key `"dlv"` (uint, up to 2^53 − 1): the version of the *recipient account's* device list that the sender used to decide which devices to send to. It sits between `"chain"` and `"flags"` in the lexicographic order PNP-001-MUST-023 requires. A sender SHOULD include it on every content envelope to a contact's device; a receiver whose own account's list is newer MUST answer by sending its list (section 5.4). **PNP-014-SHOULD-001** It costs a few bytes inside the padding bucket and nothing on the wire.
+
+## 5. Device Lists: Issuing, Accepting, Distributing
+
+### 5.1 Issuing
+
+Only a link-capable device issues lists, since only it has the key. A device MUST NOT issue a list unless it holds the account key, and when it does it MUST base the new list on the newest list it holds (the devices of that list, with the one added or removed), give it `version` = that list's version + 1 and `prev_hash` = SHA-256 of that list's signing input, and MUST NOT issue a list with more than 8 devices or with no link-capable device. **PNP-014-MUST-015** The first device of a new account issues version 1 with itself alone, `link` true, when the account is created. **PNP-014-MUST-016**
+
+Two link-capable devices that issue at the same time produce two lists with the same version. Each receiver keeps the one it saw first (section 5.2); the account's devices find out through the replies of section 5.3, and the next list, based on the newest one seen, supersedes both. An implementation SHOULD avoid the race by having a linker fetch its siblings' newest list (section 5.3) before it issues. **PNP-014-SHOULD-002**
+
+### 5.2 Accepting
+
+For every account it knows (its own, and each contact), a device keeps the newest list it has accepted. On receiving a list for account P:
+
+1. It MUST verify the list under section 3.3 with the AK public key it already holds for P, and MUST NOT accept a list for a PeerId it has no account key for, nor take the account key from the list or from the same message. **PNP-014-MUST-017** The key a contact holds for P came from pairing (PNP-003) and is what its safety number vouches for; a list signed by any other key is an impostor's.
+2. It MUST accept the list only if its `version` is greater than the version it holds for P (or it holds none), and MUST refuse one whose version is equal or lower: a rolled-back list, however validly signed, is not accepted. **PNP-014-MUST-018** A refused list with the same version as the one held and a different signing input is a fork (section 5.1); the receiver keeps what it has.
+3. On accepting, it MUST replace the held list, MUST stop sending to devices that left it and start fanning out to devices that joined it (section 9.3), and, when P is its own account and its own id is not on the list, MUST act as a removed device (section 7.2). **PNP-014-MUST-019**
+4. A client MUST tell its user when a contact's accepted list adds a device, naming the device's label (or "unnamed device") and the time it was added, in the conversation with that contact; it SHOULD do the same when a device is removed. **PNP-014-MUST-020** Section 15 says why this is a MUST.
+
+A list whose `prev_hash` is not the hash of the list the receiver held (and the version is higher) is accepted all the same: the signature is the account's, and the receiver may simply have missed a list. A client MAY note the gap to the user. **PNP-014-MAY-001**
+
+### 5.3 Distributing
+
+A list reaches those who need it in three ways:
+
+1. **Push on change.** The device that issued a list MUST send it, as a DEVICE_LIST `list`, in every session it has: to each of its own devices and to every device of every contact; its siblings MUST forward a list they accepted for their own account to every contact device they have a session with. **PNP-014-MUST-021** A device that has no session with some device on a contact's list opens one (section 9.2); the push then rides on the new session.
+2. **On the channel.** Every `identity` frame carries the sender's account's newest list (MUST-013), so a device that connects learns the list before it has to decide anything.
+3. **On request.** A device MAY send a DEVICE_LIST `request` with `of` = a PeerId to any device it has a session with. **PNP-014-MAY-002** The receiver MUST answer a `request` whose `of` is its own account with its own newest list, and one whose `of` is the requester's account with the newest list it holds of the requester's account (or nothing when it holds none), as a DEVICE_LIST `list` in the same session. **PNP-014-MUST-022** The second form is how a link-capable device that was restored from a backup, or that was offline for a long time, learns the version its contacts are at (section 12).
+
+A device that receives a list for account P with `version` lower than the one it holds, from a device of P itself, MUST reply with the list it holds, as a DEVICE_LIST `list`, in the same session, and on a direct channel MAY instead answer with a `device_list` frame (section 4.5). **PNP-014-MUST-023** This is what brings a device that fell behind back to the newest list; the reply is a list of the receiver's *contact's* account, which is why `list` in section 4.2 may carry either.
+
+### 5.4 Stale lists
+
+A sender whose list of the recipient is out of date sends to a device that was removed (it decrypts nothing: the removed device no longer has the session on a device the account controls, and the relay refuses it once revoked) and not to a device that was added. The `dlv` key (section 4.6) lets the receiving device notice: a device that receives a content envelope with `dlv` lower than its own account's list version MUST send its list to the sending device (as in MUST-023), and SHOULD do so at most once per minute per sending device. **PNP-014-MUST-024** Until the sender catches up, the added device misses messages; the sender's queue for it starts when the new list arrives.
+
+### 5.5 Messages from a device not on the list
+
+A device may receive a handshake or an envelope from a contact's device it does not have on its list of that contact: the contact added it and the new list has not arrived yet, or the device was removed and the sender is stale, or the sender is lying about which account it belongs to.
+
+1. On a direct channel the `identity` frame carries the sender's list. The receiver MUST verify it; if it is newer than the one held and names the sender device, the receiver accepts the list and the device; if it does not name the sender device, or does not verify, the receiver MUST close the connection without opening a session. **PNP-014-MUST-025**
+2. Where no `identity` frame precedes the envelope (a relay-profile mailbox), the receiver MUST hold the envelope, request the sender's list (MUST-022) from any device of that account it has a session with, and process the envelope only once a list that names the sender device is accepted; it MUST drop held envelopes after 60 seconds and MUST hold at most 16 envelopes per contact and 64 in all. **PNP-014-MUST-026**
+3. An envelope or handshake for which no account key is held (an account that is not a contact) is handled as PNP-001 §5.3.1 handles a stranger's: with a pending bootstrap it is a bootstrap candidate, otherwise it is dropped.
+
+## 6. Linking a Device
+
+### 6.1 Roles and the link payload
+
+The new device N shows a QR code; a link-capable device L of the account scans it. (The QR direction is fixed so that a stolen or lost link-capable device cannot be made to display something that adds an attacker; what L scans, L chose to scan, in a screen that says what it does.)
+
+```
+LinkPayload = CBOR Map (keys in this order), base45-encoded for the QR as PNP-003 §3.1:
+  {
+    "v"     : uint8,        -- 1
+    "dk"    : bstr(32),     -- N's device public key
+    "ls"    : bstr(32),     -- link secret: 32 bytes from a CSPRNG, new for every attempt
+    "relay" : tstr / null,  -- relay N registered at (canonical name, PNP-001 §10.7), or null
+    "ts"    : uint64,       -- coarsened timestamp (5-minute bucket) of generation
+    "net"   : uint8         -- 0x01 internet relay, 0x02 LAN, 0x03 Bluetooth (as PNP-003)
+  }
+```
+
+1. N MUST generate `ls` from a CSPRNG for each attempt, MUST show the payload only while it is waiting to be linked and MUST discard `ls` when it stops. **PNP-014-MUST-027**
+2. The payload has `dk` and `ls` and no `ik` or `seed`, so it is not a PNP-003 QR payload. A device scanning for a *contact* (PNP-003) MUST refuse a LinkPayload, and a device scanning to *link a device* MUST refuse a PNP-003 QRPayload, each telling the user which kind of code it saw; a device MUST NOT infer the kind from the payload and switch to the other flow. **PNP-014-MUST-028** The two flows end differently (a contact, or a device with access to everything), so what the user asked for is what happens.
+3. L MUST reject a payload whose `ts` is more than 30 minutes before the current coarsened time. **PNP-014-MUST-029**
+4. The link-a-device screen on L MUST say, in one sentence, that the device being linked will read the account's messages and that the user should link only a device they hold. **PNP-014-MUST-030**
+
+The vector `vectors/PNP-014/link_exchange.json` gives a payload's CBOR.
+
+### 6.2 Reaching the new device
+
+N is not yet a device of the account, so no relay knows it. Before showing the payload, N MUST register at the relay it names in `relay` under its provisional PeerId `SHA-256(dk)` by PNP-001 §10.7 as it stands (the device key is the registering key; no `device_id`, no certificate), and L reaches it by that PeerId: `rtc_offer` to it on a signaling-only relay, or a `message` frame to it in the relay profile. **PNP-014-MUST-031** On a LAN (`net` = 0x02) the discovery of PNP-003 §5.6 applies with `bs_hint` = the first 4 bytes of `SHA-256(LS)`. The provisional registration is one more free registration (THREAT_MODEL §3.2); section 16 says what the relay learns from it. N MUST drop the provisional registration once it has registered as a device (section 6.6) or the attempt failed. **PNP-014-MUST-032**
+
+### 6.3 The link secret and the handshake
+
+Both derive the link secret once L's device key is known to N:
+
+```
+LS = HKDF-SHA-256(
+  salt = "ParolNet_link_v1",
+  ikm  = ls,
+  info = dk_new || dk_linker,     -- fixed role order, not sorted: the roles are not interchangeable
+  len  = 32)
+```
+
+L sends `LINK_INIT`, N answers `LINK_RESP`, both HANDSHAKE (`0x05`) envelopes whose payload is
+
+```
+LinkHandshake = CBOR Map:
+  {
+    "type"   : uint8,           -- 0x20 LINK_INIT (linker → new) or 0x21 LINK_RESP (new → linker)
+    "dk"     : bstr(32),        -- sender's device public key
+    "ek"     : bstr(32),        -- sender's ephemeral X25519 public key, new for this exchange
+    "nonce"  : bstr(16),        -- 128 random bits
+    "proof"  : bstr(32),        -- HMAC-SHA-256(LS, "PNP-014-link-proof-v1" || role || dk || ek || nonce)
+    "bundle" : DevicePreKeyBundle  -- the sender's; in LINK_RESP, "cert" is CBOR null (N has none yet)
+  }
+```
+
+`role` is one byte: `0x01` for the new device, `0x02` for the linker.
+
+1. L's first envelope to N carries L's device public key in `source_hint` (as PNP-001-MUST-063 carries the scanner's identity key), and N processes it exactly as PNP-001 §5.3.1 processes a bootstrap-completing envelope, with `ls` in the place of `seed`, LS in the place of BS and the candidate key read from `source_hint` being a device key: a candidate session is committed only if the envelope authenticates under it. **PNP-014-MUST-033** The same text, the same code path; only the labels differ, so a link exchange and a contact pairing can never produce the same secret from the same bytes.
+2. Each side MUST compute `proof` exactly as shown, with its own role byte, and MUST verify the peer's proof with the peer's role byte before anything else; a proof that fails MUST abort the attempt and erase LS and `ls`. **PNP-014-MUST-034** The role byte keeps a LINK_INIT from being replayed to its sender as a LINK_RESP.
+3. L MUST abort if `dk` in LINK_RESP is not the `dk` it scanned, and MUST accept at most one LINK_RESP per `ls`. **PNP-014-MUST-035**
+4. A device MUST reject a LinkHandshake whose `nonce` it has seen in the last 60 minutes. **PNP-014-MUST-036**
+5. Either side MUST abandon an exchange that has not reached SAS_PENDING within 5 minutes of the payload being scanned, erasing LS and `ls`. **PNP-014-MUST-037**
+
+### 6.4 The short authentication string
+
+```
+sas_material = HKDF-SHA-256(
+  salt = LS,
+  ikm  = dk_new || dk_linker || ek_new || ek_linker,
+  info = "ParolNet_link_SAS_v1",
+  len  = 5)
+sas_digits   = decimal(uint40_be(sas_material) mod 1000000), zero-padded to 6 digits
+sas_emoji    = the 5 bytes as indices into the emoji table of PNP-003-MUST-027
+```
+
+1. Both devices MUST compute and display the SAS exactly this way, in digits and as emoji, once both proofs have verified, and MUST NOT proceed until the user confirms on **both** screens that the two match. **PNP-014-MUST-038** Unlike PNP-003's SAS this one is not optional: the screens are in the same hands, so the comparison costs nothing, and it is the one step that defeats a linker that was tricked into scanning an attacker's payload shown on another screen (section 15).
+2. On confirmation each side MUST send `LINK_SAS_CONFIRM` (`type` 0x22) with `sas_mac = HMAC-SHA-256(LS, "PNP-014-link-sas-confirm-v1" || role || sas_digits)` (the six ASCII digits) and a 16-byte nonce, and MUST verify the peer's `sas_mac` with the peer's role byte before going on. **PNP-014-MUST-039**
+3. A mismatch reported by the user on either screen, or 10 minutes in SAS_PENDING, MUST abort the attempt and erase every secret of it. **PNP-014-MUST-040**
+
+The vector `vectors/PNP-014/link_exchange.json` gives LS, both proofs, the SAS and both confirmations for fixed keys.
+
+### 6.5 The grant and the account state
+
+Once both confirmations have verified, L has an authenticated channel to a device the user holds. L MUST then, in this order: ask the user whether N is to be link-capable (default: no) and for a label; sign N's device certificate (section 3.2); issue the next device list with N added (section 5.1, `link` as chosen); and send `Grant` followed by `chunks` `State` messages in the session with N. **PNP-014-MUST-041** The session is the PNP-002 session the link handshake produced (MUST-033), which becomes the own-device session between L and N.
+
+`Grant.ak` MUST be the account's Ed25519 secret key when and only when N's entry has `link` true, and null otherwise. **PNP-014-MUST-042** This is the only time the account key crosses between devices, inside a session whose peer the user just verified on both screens.
+
+The account state is what N needs to be a device of the account, not a copy of L:
+
+| `kind` | CBOR | Required |
+|---|---|---|
+| `contacts` | array of `{ "peer_id": bstr(32), "ak": bstr(32), "name": tstr, "added": uint64, "verified": uint8 (0 no, 1 compared, 2 in person), "verified_at": uint64 / null, "list": DeviceList / null }` | yes |
+| `settings` | map of the account's settings as the implementation defines them (the user's TURN server with its credential, preferences that belong to the account and not to a device) | yes |
+| `history` | the implementation's message rows, as `docs/web-port/backup.md` describes them for a backup; sent only when the user chose to include history on L | no |
+
+L MUST send `contacts` with every contact's account key, verification state and newest device list, and `settings`; it MUST send `history` only when the user asks; and it MUST NOT send any session, ratchet state, pre-key, device key or other device's secret. **PNP-014-MUST-043** N derives its sessions itself (section 9.2); a ratchet copied to a second device would be sent from twice (PNP-002 §5.9, "What the limit is not for").
+
+N MUST verify `Grant.cert` (it is for N's own `dk`, under the account key of the account N is joining: the `ak` in the certificate is the one N trusts from then on) and `Grant.list` (section 3.3: signed by that `ak`, naming N with `link` matching whether `ak` is present), reassemble the state, and MUST discard everything and report failure if any of it fails. **PNP-014-MUST-044**
+
+### 6.6 Completion
+
+N installs the state, registers at its relay as `(PeerId, device_id)` with its certificate (section 8.1), drops its provisional registration (MUST-032), and sends `Done` to L. L MUST push the new list to its contacts and siblings (MUST-021) when it receives `Done`, or 10 minutes after sending the grant if `Done` has not arrived, and MUST tell the user when `Done` did not arrive. **PNP-014-MUST-045** The list is valid from the moment L signed it, so a device that was granted and went silent is on the list until the user removes it (section 7).
+
+N then fans out to every contact device (section 9.3): it has the contacts' account keys and lists, connects to each device, presents its bundle (with its certificate) and its account's list in the `identity` frame, and the contact's device, finding N on a list newer than the one it holds, accepts both (MUST-025).
+
+### 6.7 State machines
+
+The new device:
+
+```
+IDLE ──generate DK, ls; register provisional──▶ SHOWING
+SHOWING ──LINK_INIT authenticates (MUST-033, MUST-034)──▶ RESPONDED (LINK_RESP sent)
+RESPONDED ──both proofs hold──▶ SAS_PENDING
+SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ AWAITING_GRANT
+AWAITING_GRANT ──Grant and all State verify (MUST-044)──▶ LINKED (register as device, send Done)
+any state but LINKED ──abort, timeout, mismatch──▶ IDLE (erase ls, LS, EK; keep or discard DK)
+```
+
+| State | Event | Next | Action |
+|---|---|---|---|
+| IDLE | user starts linking | SHOWING | new DK (or reuse the unused one), new `ls`, provisional registration, show payload |
+| SHOWING | timeout 30 min, or user cancels | IDLE | erase `ls` |
+| SHOWING | LINK_INIT authenticates and its proof verifies | RESPONDED | derive LS, EK, send LINK_RESP |
+| SHOWING | an envelope that does not authenticate | SHOWING | drop it, keep the pending link (PNP-001 §5.3.1 step 7) |
+| RESPONDED | — (the new device has nothing more to verify here) | SAS_PENDING | show SAS |
+| SAS_PENDING | user confirms match | SAS_PENDING | send LINK_SAS_CONFIRM; wait for L's |
+| SAS_PENDING | L's LINK_SAS_CONFIRM verifies and the user has confirmed | AWAITING_GRANT | — |
+| SAS_PENDING | user reports mismatch, or 10 min | IDLE | erase all |
+| AWAITING_GRANT | Grant and State complete and verify | LINKED | install state, register as device, drop provisional, send Done |
+| AWAITING_GRANT | verification fails, or 10 min | IDLE | erase all |
+
+The linker:
+
+```
+IDLE ──scan LinkPayload (MUST-028, MUST-029)──▶ SCANNED (connect to provisional PeerId)
+SCANNED ──channel open──▶ INIT_SENT (LINK_INIT with source_hint = dk_linker)
+INIT_SENT ──LINK_RESP proof verifies (MUST-034, MUST-035)──▶ SAS_PENDING
+SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ GRANTING (sign cert, issue list, send Grant + State)
+GRANTING ──Done received, or 10 min──▶ DONE (push list; MUST-045)
+any state but DONE ──abort, timeout, mismatch──▶ IDLE (erase ls, LS, EK; the list, if issued, stands)
+```
+
+### 6.8 Limits
+
+A device MUST run at most one link exchange at a time in either role, and a link-capable device MUST refuse to start one when the newest list it holds already has 8 devices. **PNP-014-MUST-046** A device SHOULD accept at most 5 LINK_INIT attempts per hour under one provisional registration. **PNP-014-SHOULD-003**
+
+## 7. Unlinking and Leaving
+
+### 7.1 Remote unlink
+
+The user, on a link-capable device L, removes device D. L MUST issue a new list without D (section 5.1), push it (MUST-021), send `Unlink` naming D with the new list to D if it has a session with D, and send the revocation of D to every relay it is registered at (section 8.4). **PNP-014-MUST-047** Every other device, own or contact's, stops sending to D the moment it accepts the list (MUST-019): that, and nothing D does, is what ends D's access. Unlink needs no cooperation from D and works while D is off, lost or in other hands.
+
+A link-capable device MUST NOT remove the last link-capable device from a list (MUST-005 forbids the list; this forbids the attempt), and MUST NOT remove itself except by section 7.3. **PNP-014-MUST-048**
+
+### 7.2 The removed device
+
+A device that accepts a list of its own account that does not name it (MUST-019), or an `Unlink` naming it whose list verifies, MUST at once erase every key and session it holds, every contact, message and file key, and the account key if it had one, and MUST tell the user that this device was removed from the account; it MUST NOT send anything to any contact afterwards. **PNP-014-MUST-049** Only an AK-signed list does this: a relay's refusal (section 8.4), a sibling's unsigned word or the absence of messages MUST NOT make a device wipe. **PNP-014-MUST-050** The wipe is for the user's benefit (a device that was lost and found, or sold) and for the honest case; a device in an attacker's hands keeps what it has, which is why the content it already holds is counted as exposed (section 15).
+
+### 7.3 Leaving
+
+A device D that leaves on its own (the user chooses "Remove this device from the account" on D) MUST send `Leave` naming itself to every own device it has a session with, then wipe as in section 7.2; a link-capable device that receives a `Leave` in a session with D MUST issue the list without D and push it, and MUST tell the user. **PNP-014-MUST-051** The `Leave` arrives authenticated by the own-device session, so the user is told, not asked. A link-capable device that leaves and holds the account key issues the list without itself before wiping, if it is not the last link-capable device.
+
+### 7.4 The last link-capable device
+
+If the last link-capable device is lost, no device can issue a list again: devices can still talk, but none can be added or removed. The way back is the encrypted backup (section 12), which holds the account key. A client MUST warn when the user is about to leave, wipe or delete the data of the only link-capable device, MUST say that the account key is lost with it unless a backup exists, and SHOULD offer to make one first. **PNP-014-MUST-052** A client SHOULD suggest marking a second device link-capable, or making a backup, when an account has had one link-capable device for a week. **PNP-014-SHOULD-004**
+
+### 7.5 States of a device
+
+```
+                     Grant verified (6.5)                      list without self, or Unlink (7.2)
+  (not a device) ────────────────────────────▶ LINKED ─────────────────────────────────────▶ WIPED
+                                                  │  Leave sent (7.3)                           ▲
+                                                  └─────────────────────────────────────────────┘
+```
+
+## 8. Relay Behaviour
+
+The relay's job is unchanged in kind: route signaling (both profiles) and envelopes (relay profile) to registered sockets. The unit it registers becomes the device.
+
+### 8.1 Registration per device
+
+The exchange of PNP-001 §10.7 gains a device id and a certificate:
+
+```
+client → relay   {"type":"register","peer_id":<64 hex>,"device_id":<64 hex>}
+relay  → client  {"type":"challenge","nonce":<64 hex>,"peer_id":<64 hex>,"device_id":<64 hex>}
+client → relay   {"type":"register","peer_id":…,"device_id":…,"pubkey":<DK, 64 hex>,
+                  "signature":<128 hex>,"nonce":<64 hex>,"relay":<relay name>[,"relay_key":<64 hex>],
+                  "cert":{"ak":<64 hex>,"created":<uint>,"sig":<128 hex>}}
+relay  → client  {"type":"registered","peer_id":…,"device_id":…,"profile":…}
+            or   {"type":"error","code":"register_failed" | "device_revoked","message":…}
+```
+
+The client signs, with its **device** key:
+
+```
+device_register_message =
+    label      (26 bytes)  ASCII "PNP-014-device-register-v1"
+ || peer_id    (32 bytes)
+ || device_id  (32 bytes)
+ || nonce      (32 bytes)  the relay's challenge
+ || pin        ( 1 byte )  as PNP-001 §10.7
+ || relay_key  (32 bytes)  as PNP-001 §10.7
+ || name_len   ( 2 bytes)  big-endian
+ || name       (name_len)  the canonical relay name (PNP-001 §10.7)
+```
+
+1. A device MUST register as `(peer_id, device_id)` with `signature` its DK signature over exactly `device_register_message`, built under the rules of PNP-001-MUST-084 and -085 (the challenge handling of MUST-083 is unchanged), and MUST send its certificate in `cert`. **PNP-014-MUST-053**
+2. The relay MUST verify, and refuse with `register_failed` otherwise, that `peer_id` = SHA-256(`cert.ak`); that `device_id` = SHA-256("PNP-014-device-id-v1" || `pubkey`); that `cert.sig` verifies under `cert.ak` over `device_certificate_input` built from `peer_id`, `device_id`, `pubkey` and `cert.created` (section 3.2); that `relay` is one of its configured names (PNP-001-MUST-086); that `signature` verifies under `pubkey` over the message built from its own nonce and that name, with the pin rules of PNP-001-MUST-087; and that the device is not revoked (section 8.4, `device_revoked`). **PNP-014-MUST-054**
+3. The relay MUST hold at most `MAX_DEVICES` = 8 registered `(peer_id, device_id)` pairs per `peer_id` at a time and refuse a ninth with `register_failed`; a second registration of the same pair replaces the first (the earlier socket is told as it is today). **PNP-014-MUST-055**
+4. A `register` without `device_id` is the registration of PNP-001 §10.7 as it stands; the relay MUST keep accepting it (a client of an earlier revision; a provisional registration, section 6.2) and treat such a socket as the single, unnamed device of its PeerId. **PNP-014-MUST-056**
+
+The vector `vectors/PNP-014/device_register.json` gives a register message and its signature.
+
+### 8.2 Routing
+
+The outer frame of PNP-001 §10.1 and the signaling frames of §10.5 gain an optional `to_device` (64 hex) next to `to`, and `from` on forwarded signaling gains `from_device`:
+
+1. A frame with `to_device` MUST be delivered to the socket registered as `(to, to_device)` and to no other; when none is registered, a signaling frame is answered `{type:"error", code:"peer_offline", peer_id:<to>, device_id:<to_device>}` (PNP-001-MUST-073 for the device) and a `message` frame in the relay profile is queued for that device (PNP-001-MUST-068 for the device). **PNP-014-MUST-057**
+2. A frame without `to_device` MUST be delivered to every socket registered under `to`, and MUST be treated as `peer_offline` / queued only when none is. **PNP-014-MUST-058**
+3. The relay MUST set `from_device` to the sender's registered device id on every signaling frame it forwards, as it sets `from`, and MUST NOT let the client supply either. **PNP-014-MUST-059**
+4. A client that implements this specification MUST set `to_device` on every frame to a device whose id it knows, and MUST NOT send an `rtc_offer` without it to an account whose list it holds: an offer fanned out to eight devices gets eight answers for one connection. **PNP-014-MUST-060**
+
+Envelopes carry `dest_device_id` inside (section 4.6); the relay reads only the outer frame.
+
+### 8.3 Presence
+
+`watch` (PNP-001 §10.5) names PeerIds, as before: a contact is one account. The `presence` push gains the devices:
+
+```
+{"type":"presence","peer_id":<hex>,"online":true,"devices":[<64 hex>, …]}
+{"type":"presence","peer_id":<hex>,"online":false}
+```
+
+The relay MUST send `presence` for X to W, under the mutuality rule of PNP-001-MUST-076 taken at the account level (any device of X watches W and any device of W watches X), whenever the set of X's registered devices changes, listing the device ids registered at that moment, and `online:false` when it becomes empty. **PNP-014-MUST-061** Who learns it is unchanged: a mutual watcher, which is a contact. What it learns grows by the device ids, which it needs to open a data connection to each (MUST-060) and would learn from the first `peer_offline` otherwise.
+
+### 8.4 Revocation
+
+A link-capable device tells the account's relays that a device is gone, so that the relay stops routing to it even if it still holds a valid certificate:
+
+```
+client → relay   {"type":"device_revoke","peer_id":<64 hex>,"device_id":<64 hex>,"signature":<128 hex>}
+relay  → client  {"type":"revoked","peer_id":…,"device_id":…}
+            or   {"type":"error","code":"revoke_failed"}
+
+device_revoke_message =
+    label      (24 bytes)  ASCII "PNP-014-device-revoke-v1"
+ || peer_id    (32 bytes)
+ || device_id  (32 bytes)
+```
+
+1. The relay MUST accept a `device_revoke` only on a socket registered as a device of `peer_id` whose `signature` verifies under that account's key (the `cert.ak` of the socket's registration) over `device_revoke_message`, and on accepting it MUST close any socket registered as `(peer_id, device_id)` and refuse that pair's registration (`device_revoked`) for as long as it remembers the revocation; it MUST remember it while any device of `peer_id` is registered and SHOULD remember it for 30 days. **PNP-014-MUST-062**
+2. A relay MUST cap revocations it stores per `peer_id` at 64 and in all at a configured number (the reference relay: 65536), dropping the oldest. **PNP-014-MUST-063**
+
+Only the account key can produce the signature, so only a link-capable device can revoke; a relay's refusal is not a reason for the refused device to wipe (MUST-050), since any relay can refuse anything. The message carries no time: a device id is never reused (MUST-002), so a revocation is permanent and a replay says nothing new. The vector `vectors/PNP-014/device_register.json` gives one.
+
+### 8.5 Caps and store-and-forward
+
+The per-address and per-socket caps of PNP-001-MUST-075 stay as written, with these readings: the "3 PeerIds registered at once from one address" counts distinct `peer_id`s, so an account's several devices on one network count once; sockets, register frames and frame budgets are per socket as before. **PNP-014-MUST-064**
+
+In the relay profile, the per-recipient store-and-forward bounds (PNP-005 §5.4, PNP-001-MUST-077: 256 messages, 4 MB, the recipient count cap and the total cap) apply **per account**: all queued frames for all devices of a `peer_id` share one budget. **PNP-014-MUST-065** The operator's exposure per account therefore does not depend on how many devices its user has, which the relay cannot bound otherwise (it verifies certificates, not lists, and a link-capable device can mint eight). The cost falls on the account that chose many devices: a sender fanning out to a recipient with eight devices fills that recipient's mailbox eight times faster. In the default signaling-only profile nothing is queued at the relay, and the sender's own queue per device (section 9.3) is the only buffer.
+
+The relay SHOULD apply PNP-001-SHOULD-017 to device ids as to PeerIds: none at the default log level, none paired with addresses, none in request URLs. **PNP-014-SHOULD-005**
+
+## 9. Sessions and Fan-out
+
+### 9.1 Session keying
+
+A session is between two devices. An implementation MUST key its sessions by `(PeerId, device_id)` of the remote device and MUST NOT look a session up by PeerId alone; where PNP-001 §5.3.1 (MUST-064) commits a bootstrap session "keyed by the scanner's PeerId", the key is `(SHA-256(candidate_IK), device_id)` with the device id taken from the bundle inside the bootstrap handshake, and where PNP-002 §8.5 keeps a session "keyed by peer identity" across a rotation, the identity is the device. **PNP-014-MUST-066** A device has one session per remote device, and up to 8 per contact; with its own account's other devices it has up to 7.
+
+### 9.2 Opening a session with a device
+
+A device A of account P opens a session with a device B of account Q (Q may equal P) by the X3DH of PNP-002 §5.1 with these substitutions, and no others:
+
+- the identity key of each side is its **device key** (converted to X25519 as PNP-002-MUST-032 converts the identity key): `DH1 = X25519(DK_A, SPK_B)`, `DH2 = X25519(EK_A, DK_B)`, `DH3`, `DH4` as written;
+- B's bundle is a `DevicePreKeyBundle` (section 3.4), and A MUST verify B's certificate against the account key A holds for Q and B's `spk_sig` under B's `dk` before computing anything (MUST-009), and MUST verify that B's device id is on the newest list A holds for Q, or on the list B's `identity` frame carried if that one is newer (section 5.5). **PNP-014-MUST-067**
+
+What authenticates the session is the chain *account key the user verified → certificate → device key → pre-keys*, in the place of the bare identity key. The handshake stays deniable (PNP-002-MUST-035): the certificate is the account's statement about its own device, made once, not a statement about any session.
+
+A device obtains a bundle from the `identity` frame of the direct channel (MUST-013), from a bootstrap handshake (PNP-003 §3.3, whose `prekey_bundle` is a DevicePreKeyBundle under this specification), or by any path PNP-002 §5.1 allows. The HandshakeInit (PNP-002 §3.2) carries the device key in `ik_a` and the session is keyed as section 9.1 says.
+
+### 9.3 Fan-out to a contact
+
+A device that sends a content message to a contact Q MUST encrypt and send it, as a separate envelope with its own `message_id`, `dest_device_id` and `dlv`, to **every** device on the newest list it holds for Q, over the session with that device, opening the session first where none exists, and MUST NOT send it to a device that is not on that list. **PNP-014-MUST-068** A device for which no path exists now (offline, no verified connection) gets its copy from the sender's queue when one does; the sender MUST keep a queue per `(PeerId, device_id)` and MUST drop the queue of a device that leaves the list. **PNP-014-MUST-069** The sender's own queue is where an offline device's messages wait in the default profile (PNP-001 §10.5), so an unlinked device's queued messages are simply discarded, unsent.
+
+Content messages are TEXT (0x01), CONTROL (0x03), FILE_TRANSFER (0x15) and CALL_SIGNAL (0x0B, with the exceptions of section 10); HANDSHAKE, CHANNEL_BINDING, DEVICE_LIST, DEVICE_LINK and DEVICE_SYNC are per session or per account and are not fanned out as content.
+
+The envelopes of one message to the devices of one contact SHOULD be sent together, so that the contact's devices see it at the same time, and a sender SHOULD pace fan-out so that it stays within PNP-006 and the relay's caps rather than send eight copies in one burst. **PNP-014-SHOULD-006**
+
+### 9.4 Fan-out to own devices
+
+A device that sends a content message of type TEXT, CONTROL or FILE_TRANSFER to a contact MUST also send it to each of its own other devices on the newest list of its own account, wrapped as a DEVICE_SYNC `Sent` (section 4.4) with the original `to`, type, `message_id` and plaintext body, so that the conversation reads the same on every device of the account. **PNP-014-MUST-070** CALL_SIGNAL is not synced this way (section 10 has its own signals); a received message is not synced at all, since the contact's device sent it to every device already.
+
+A sibling that receives a `Sent` MUST record it as a message its own account sent to `to`, deduplicated by `(to, id)`, and MUST NOT act on it as if it had arrived from `to`: a synced FILE_TRANSFER `offer` shows as an offer the account made, which this device cannot serve (section 11); a synced `accept` shows that another device of the account took the file. **PNP-014-MUST-071**
+
+### 9.5 Designated initiator
+
+PNP-011 §2 names the designated initiator of a pair of peers as the one with the lower PeerId; it offers the data connection. Between devices of two accounts that rule stands per account pair: the device of the account with the lower PeerId offers, for each pair of devices. Between two devices of one account, the device with the lower device id MUST offer. **PNP-014-MUST-072**
+
+### 9.6 Pairing under this specification
+
+PNP-003 pairs accounts, and runs between one device of each. The QR payload's `ik` and the BootstrapHandshake's `ik` remain the **account** key (the presenting device need not hold its secret: BS and the proof use public keys and BS), `prekey_bundle` is the device's `DevicePreKeyBundle`, the scanner's first envelope carries the account key in `source_hint` (PNP-001-MUST-063), and the session is keyed by `(PeerId, device_id)` (MUST-066). On CONTACT_ESTABLISHED each device MUST send its account's newest list in the session (it is also in the `identity` frame of the channel), and each then fans out to the other account's remaining devices (section 9.2, 9.3). **PNP-014-MUST-073** The safety number (PNP-002 §10) compares account keys and is compared once per contact, not per device.
+
+### 9.7 Peers that do not implement this specification
+
+A device whose `identity` frame has no `deviceId` (MUST-013) is a client of an earlier revision: one device, one identity, sessions keyed by PeerId. A device MUST treat such a peer as an account with a single unnamed device, send to it without `dest_device_id` and `to_device`, and MUST NOT send it DEVICE_LIST, DEVICE_LINK or DEVICE_SYNC. **PNP-014-MUST-074** Such a peer treats every device of this account as the same contact and replies to whichever it is connected to; what it sends reaches one device only. Nothing is deployed that has to interoperate this way (the implementation note), and this rule exists so that the transition has a defined behaviour, not so that it lasts.
+
+## 10. Calls
+
+PNP-011 defines a call between two peers on their verified data connection. Under this specification:
+
+1. A caller MUST send the call's `offer`, with one `callId` and one description, in the session of **every** device of the callee with which it has a verified data connection at that moment, and `ice` signals found before an answer to the same devices; every callee device that receives the offer rings as PNP-011 §4 says. **PNP-014-MUST-075**
+2. The first `answer` the caller receives wins: the caller applies it, continues the call with that device alone, and MUST send `answeredElsewhere` with `callId` and `deviceId` = the answering device's id to every other device it offered to; later `answer`s for that `callId` MUST be ignored. **PNP-014-MUST-076**
+3. A callee device that accepts MUST send `answeredElsewhere` with its own `deviceId` to its own other devices (in their own-device sessions), and a device that receives `answeredElsewhere` for a call it is ringing for MUST stop ringing and record the call as answered on another device, not as missed; one that had itself answered and receives `answeredElsewhere` naming another device MUST end its call connection without a `hangup` and report the same. **PNP-014-MUST-077**
+4. **Busy is per account.** A device MUST treat its account as busy (PNP-011-MUST-009) while it holds a call itself or while a sibling has told it, by `startedElsewhere` or `answeredElsewhere` without a following `endedElsewhere`, that the sibling holds one. A device that sends an `offer` MUST send `startedElsewhere` (`callId`, `deviceId`, `peerId` of the callee) to its own other devices, and a device whose call ends in any way MUST send `endedElsewhere` (`callId`) to them. **PNP-014-MUST-078** A device that has heard nothing from a sibling for 2 minutes after a `startedElsewhere` or `answeredElsewhere` with no `endedElsewhere` SHOULD stop counting that call as held. **PNP-014-SHOULD-007**
+5. The 60-second ringing timeout (PNP-011-MUST-010) is the caller's: when it fires the caller sends `hangup` to every device it offered to, and each reports a missed call; a client SHOULD show one missed call per `callId`. **PNP-014-SHOULD-008**
+6. The designated initiator for the data connection is section 9.5. A `callId` names one call across all of a pair's devices; a signal that names a call held with another account than its sender is ignored (PNP-011 §4.1).
+
+The three signals are JSON members of CALL_SIGNAL bodies as PNP-011 §3.2 defines them; a peer that does not know them ignores them (PNP-011-MUST-004). `answeredElsewhere` is the one signal here that crosses accounts (caller to the callee's other devices); `startedElsewhere` and `endedElsewhere` travel only between own devices, and a device MUST ignore either when it arrives from another account. **PNP-014-MUST-079**
+
+## 11. File Transfers
+
+A PNP-010 transfer is scoped to a pair of peers; under this specification it is offered to an account and received by one device.
+
+1. The sender fans the `offer` out to every device of the receiver (MUST-068) with the same `id`. The first `accept` wins: the sender MUST serve records to the accepting device alone (the channel `pn-file/<id>` is on the connection to that device), and MUST send `cancel` with reason `5 elsewhere` to every other device it offered to; a later `accept` from another device MUST be answered with `cancel` reason 5. **PNP-014-MUST-080**
+2. A receiver device that gets `cancel` reason 5 MUST move the transfer to `cancelled` as PNP-010-MUST-035 says and MUST show it as received on another device, not as failed. **PNP-014-MUST-081**
+3. Resume (PNP-010 §7.1) stays with the accepting device: only it opens the transfer's channel, and the sender MUST close a `pn-file/<id>` channel opened by any other device (PNP-010-MUST-012 applies with "that peer" read as that device). **PNP-014-MUST-082**
+4. The offering device alone can serve the file. Siblings learn of the offer by DEVICE_SYNC (MUST-071) and MUST NOT answer a channel for it. **PNP-014-MUST-083**
+
+The reason code is added to PNP-010 §4.4:
+
+| Code | Name | Meaning |
+|------|------|---------|
+| 5 | elsewhere | Another device of the receiver's account accepted the transfer. |
+
+## 12. Backup and Restore
+
+`docs/web-port/backup.md` specifies an encrypted backup file holding the identity secret (now: the account key), contacts, settings and optionally history and sessions. Under this specification:
+
+1. A backup MUST carry the account key only if the device making it is link-capable, MUST carry the account's newest device list, and MUST NOT carry the device key or any session; a reader MUST ignore sessions in a backup of an earlier format. **PNP-014-MUST-084**
+2. A device restored from a backup is a **new device**: it MUST generate a new device key and a new device id, MUST NOT reuse any ratchet state, and MUST open new sessions with every contact device. **PNP-014-MUST-085** Two devices with one device key would send from one ratchet twice (PNP-002 §5.9).
+3. A restore with the account key makes the device link-capable. Before it issues a list it MUST, for up to 30 seconds, obtain the newest list of its account that it can — from any sibling that answers, and from contacts by the `request` of MUST-022 over channels it opens with the backup's contact keys — and MUST then issue, as the next version after the newest list obtained (or after the backup's list when nothing newer was obtained), a list with that list's devices plus itself; a client MUST show the user the devices that list names before it is issued. **PNP-014-MUST-086** A backup made before a stolen device was unlinked would otherwise bring that device back.
+4. A restore without the account key (the backup was made on a device that was not link-capable) cannot make the device a member of the account. The client MUST say so, MUST offer to link the device (section 6) instead, and MAY import the backup's history and contact names once the device is linked. **PNP-014-MUST-087**
+
+The contact's view: a restored device is a device added to the list (MUST-020 tells them), with new sessions; nothing about a contact "coming back from a backup" needs to be shown, and the stale-session failure that `backup.md` describes ("Sessions in a backup go stale") does not arise, because no session is restored.
+
+## 13. Identity Rotation
+
+PNP-002 §8 replaces the identity key, and so the PeerId. Under this specification the rotated key is the account key, and only a link-capable device can rotate. A rotating device MUST issue, under the new account key, a certificate for every device on the newest list (same device keys, same device ids) and a device list with `version` 1, `prev_hash` null and the same entries, and MUST send that list in the same session right after the IDENTITY_ROTATE envelope; a receiver MUST accept the new list only after the rotation payload verified, and MUST hold it for the new PeerId. **PNP-014-MUST-088** Each device of the account installs its new certificate from the list's issuing device over the own-device session and re-registers at its relays as `(new PeerId, device_id)`. The grace window and the receiver behaviour of PNP-002 §8 are unchanged.
+
+## 14. Groups and MLS
+
+This specification covers one account's devices and the 1:1 sessions between devices of two accounts. Groups (PNP-009 today; MLS, PNP-012, in M2) are built on top of it: a group's members are accounts, and a member's devices are what the group protocol addresses. When groups move to MLS, and when own-device synchronisation later moves to an MLS group of the account's own devices, the account key, the device certificate, the device list and its acceptance rules (sections 3 and 5), linking (section 6), unlinking (section 7) and the relay's view (section 8) do not change: MLS leaf credentials for a device are its device key and certificate, and membership of the account's own-device group follows the device list. Nothing in sections 9 to 11 is designed to be preserved under MLS; those sections describe the Sesame model this specification uses.
+
+## 15. Security Considerations
+
+**A device is compromised (not link-capable).** The attacker has that device's device key, its sessions, and the content on it. It can read and send in those sessions until the user unlinks it, and nothing it holds lets it add a device or sign a list: the account key is not there (section 3.1). After the device leaves the list, no contact device and no sibling encrypts to it (MUST-019, MUST-068), the relay refuses it once revoked (section 8.4), and its queued messages are dropped at the senders (MUST-069): it decrypts nothing new, which is THREAT_MODEL §3.4's promise. If the attacker's access ends while the device is still linked, the Double Ratchet's post-compromise security applies per session as in PNP-002 §6: each session heals at its next DH ratchet step. Content already on the device is exposed as THREAT_MODEL §4 says of any compromised endpoint; the wipe of section 7.2 is for honest devices and lost ones, not a defence against an attacker who already copied the data.
+
+**A link-capable device is compromised.** The attacker holds the account key: it can issue lists, add a device of its own, remove the user's devices and, as with any identity key compromise (PNP-002 §6.2), impersonate the account to new contacts. The user's devices can no more stop it than it can stop them; both hold the key. What remains is **detection**: the attacker's device is on a list every contact and every sibling accepts, and MUST-020 makes every client say so, naming the label and the time, in the conversation — the user's own devices show it in the device list, and the contacts' do in their conversations with the user. This is a MUST rather than a SHOULD because it is the only path by which a user, or a contact, learns that the account has an extra reader: nothing on the wire differs, the attacker's device reads what the honest devices read, and a client that stays quiet turns an undetectable compromise into a permanent one. Signal makes the same choice. After detection the user unlinks the device (the attacker can re-add it: the race is lost by whoever is offline) and rotates the identity (PNP-002 §8, section 13), which the attacker can also do; recovering from a compromised account key is, as in PNP-002, a matter of re-verifying with contacts out of band, and this specification does not pretend otherwise. Marking few devices link-capable (the default: only the first) bounds how many devices expose the key.
+
+**Rollback.** A receiver accepts a list only above the version it holds (MUST-018), so a relay or an attacker that replays an older list signed by the account key — one that still names a removed device — is refused, as is a list with the same version and different content. The order is per receiver: a contact that never saw version 5 accepts a replayed version 4, which is why devices answer stale lists with their newest (MUST-023, MUST-024) and why a list is pushed in every session (MUST-021) and carried in every `identity` frame (MUST-013). `prev_hash` chains lists so that a receiver can tell a missed list from a fork.
+
+**A malicious relay hiding devices.** The relay never carries a list and cannot forge one. It can withhold a device's presence, drop frames to or from it and refuse its registration: that device is cut off (a denial of service the relay can always perform), but no sender stops encrypting to it (the list, not the relay, decides) and its messages wait in the senders' queues. It cannot make a sender skip a device, add a device, or deliver an envelope meant for one device to another (MUST-014). It can delay the list push by cutting the connections it rides on, which the devices notice as connections failing.
+
+**Linking phishing.** The attack is: make the victim scan, on their link-capable device, a link payload shown by the attacker's device. Three things stand in the way. The payload is of a kind the victim's client refuses outside the "link a new device" screen (MUST-028), which says what it does (MUST-030); the SAS must be confirmed on both screens (MUST-038), so the victim must be reading digits off a device they do not hold and be told they match by the attacker, in a flow that told them not to; and the result is announced to every contact and shown on every device (MUST-020). A remote attacker can still talk a determined victim through it, as with any pairing; the flow is designed so that doing it by accident is not possible.
+
+**Replay and reflection in linking.** Proofs and confirmations carry role bytes (MUST-034, MUST-039), nonces are refused when seen (MUST-036), one LINK_RESP per link secret is accepted (MUST-035), LS is derived with labels of its own (section 6.3) so that nothing computed in a PNP-003 pairing is valid in a link exchange or the reverse, and every secret of a failed attempt is erased (MUST-037, MUST-040).
+
+**The account key in transit.** The key crosses between devices once per link-capable device, inside the session that the link exchange produced and the user confirmed by SAS (MUST-042). It is never in a certificate, a list, a relay frame or a contact's session.
+
+**The relay's certificate check.** A relay accepts a registration only with a certificate signed by the key the PeerId hashes to (MUST-054), so nobody can register as a device of an account they do not hold the key for, which would otherwise let anyone receive an account's signaling and (relay profile) ciphertext and learn its contacts' PeerIds. Revocation (section 8.4) closes the gap that a certificate without expiry leaves.
+
+**Denial of service.** Link exchanges are one at a time and rate-limited (MUST-046, SHOULD-003); held envelopes from unknown devices are bounded in number and time (MUST-026); a device list is at most 8 entries with 64-byte labels, so a push is one envelope; a device has at most 8 registrations per account and the per-address caps stand (MUST-055, MUST-064); revocations are capped (MUST-063); fan-out multiplies a sender's traffic by at most 15 (8 recipient devices, 7 own), and the sender paces it (SHOULD-006); store-and-forward is budgeted per account (MUST-065). A compromised link-capable device can remove every other device; that is the compromise above, not a separate attack.
+
+**What is not protected.** As PNP-002: a compromised account key; a device whose storage the attacker reads while unlocked (THREAT_MODEL §3.4); deniability is as PNP-002 gives it (the certificate and the list are signed statements about the account's own devices, made once, not about messages).
+
+## 16. Privacy Considerations
+
+**What the relay learns, stated exactly.** From each registration: the account's PeerId and public key, the device's public key and id, when the device's certificate was made, and when the device is online (its socket). From routing: which device each signaling frame and (relay profile) each envelope is for, so with the account's online devices the relay learns how many devices an account has (an upper bound: devices that never come online are invisible to it) and which of them is active when. From revocation: that a device was removed, and when. From linking: a provisional registration under a PeerId that hashes a device key the relay later sees registered as a device of some account, so it learns which socket did the linking and when. It does **not** learn labels, which device is link-capable, the device list, its version or its history, which contact's message went to which device of the recipient beyond the routing of that envelope, or anything a relay did not learn before (THREAT_MODEL §5). To keep it so: the list and labels travel only inside sessions (sections 4.2, 4.5); the register frame carries no label and no `link` flag; the relay logs device ids as it logs PeerIds (SHOULD-005).
+
+**What a contact learns.** The account's device list: how many devices, their labels as the user wrote them, when each was added, which are link-capable, and each device's presence when they are mutual watchers (section 8.3). A user who does not want a contact to know a device's name labels it blandly; a client SHOULD say, where labels are set, that contacts see them. **PNP-014-SHOULD-009** Contacts already learned, under PNP-001 §10.5, each other's online times and network addresses on direct connections; per device that is now per device.
+
+**What a sibling learns.** Everything: that is the point of a device of the account. Own-device sync (section 9.4) carries what the user sent to every device the user has; history is sent at linking only when the user chooses (MUST-043).
+
+**What nobody else learns.** A party that is not a contact and holds no socket at the account's relay learns nothing new; a party that does hold one learns, as before, whether a PeerId it knows is online (THREAT_MODEL §3.2) and now whether any device of it is.
+
+**Labels are free text.** They are chosen by the user, carried only inside sessions, bounded (MUST-008), and are not an identifier of the account or the person: the device list does not change what the account is identified by (MUST-001).
+
+## 17. Parameters
+
+| Parameter | Value | Where |
+|---|---|---|
+| `MAX_DEVICES` | 8 | §3.3, §5.1, §8.1 |
+| `MAX_LIST_VERSION` | 2^53 − 1 | §3.3 |
+| label length | 1–64 bytes UTF-8 | §3.3 |
+| link payload freshness | 30 min | §6.1 |
+| link exchange to SAS_PENDING | 5 min | §6.3 |
+| SAS_PENDING, AWAITING_GRANT, GRANTING | 10 min | §6.4, §6.5, §6.7 |
+| LinkHandshake nonce memory | 60 min | §6.3 |
+| LINK_INIT attempts per provisional registration | 5 / h (SHOULD) | §6.8 |
+| `State.data` size | ≤ 16384 bytes | §4.3 |
+| held envelopes from unknown devices | 16 per contact, 64 in all, 60 s | §5.5 |
+| `dlv` replies | ≤ 1 / min per sending device (SHOULD) | §5.4 |
+| registered devices per PeerId at a relay | 8 | §8.1 |
+| revocations remembered | per PeerId 64; in all 65536 (reference); 30 days (SHOULD) | §8.4 |
+| store-and-forward budget | per account (PNP-005 §5.4 values) | §8.5 |
+| restore: list discovery | 30 s | §12 |
+| sibling call state without `endedElsewhere` | 2 min (SHOULD) | §10 |
+
+## 18. Cross-Protocol References
+
+| Spec | Relation |
+|---|---|
+| PNP-001 (Wire Protocol) | Allocates 0x16–0x18 in §3.4; adds the optional `dest_device_id` header field (§3.2) and `dlv` plaintext key (§3.3); restates the keying of §5.3.1 (MUST-064) per device; per-device registration, routing, presence and caps in §10.1, §10.5, §10.6, §10.7 (MUST-068, -073, -075, -076, -077). |
+| PNP-002 (Handshake) | The identity key is the account key; the device key takes its place in X3DH (§5.1) and in the bundle (§3.1), which carries the certificate; sessions are per device (§8.5); identity rotation re-certifies devices (section 13). Safety numbers (§10) are unchanged. |
+| PNP-003 (Bootstrap) | The link exchange reuses the QR, handshake and SAS machinery with labels of its own; a LinkPayload is not a QRPayload (§3.1); handshake types 0x20–0x22 (§3.3); pairing's bundle is a DevicePreKeyBundle and its session is per device (section 9.6). |
+| PNP-005 (Gossip Mesh) | Store-and-forward bounds of §5.4 are per account (section 8.5). |
+| PNP-009 (Group Communication) | Unchanged by this version; groups move to MLS (section 14). |
+| PNP-010 (File Transfer) | A transfer is offered to an account and received by one device; cancel reason 5 (section 11). |
+| PNP-011 (1:1 Calls) | Every device rings; the first answer wins; busy is per account; `answeredElsewhere`, `startedElsewhere`, `endedElsewhere` (section 10). |
+| PNP-012 (MLS, future) | Takes the account and device layer as given (section 14). |
+| THREAT_MODEL.md | §1 (the device list contacts verify), §2 (device loss handling), §3.4 (D-ADV: unlink decrypts nothing new), §5 (what the relay learns) point here. |
+| `docs/web-port/backup.md` | A restore is a new device (section 12). |
+
+## 19. Test Vectors
+
+`specs/vectors/PNP-014/` holds, in the `{clause(s), description, input, expected}` form of the other vector sets, values computed with Ed25519 (ed25519-dalek semantics, RFC 8032), SHA-256, HKDF-SHA-256, HMAC-SHA-256 and X25519:
+
+| File | What |
+|---|---|
+| `device_id.json` | Device ids of two device keys (§3.1), and the plain SHA-256 that is not one |
+| `device_certificate.json` | Two certificates: signing inputs and signatures (§3.2) |
+| `device_list.json` | A version 1 and a version 2 list: signing inputs, signatures, `prev_hash`, CBOR (§3.3) |
+| `link_exchange.json` | A LinkPayload's CBOR, LS, both proofs, the SAS (digits and emoji indices) and both confirmations (§6) |
+| `device_register.json` | A device register message with and without a pinned relay key, its certificate, and a revocation (§8.1, §8.4) |
+
+The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32 and `0x03`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value.

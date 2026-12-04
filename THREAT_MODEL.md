@@ -35,19 +35,20 @@ TURN servers (coturn until a Rust one); SFUs hosted by relays (M2); the update c
 **Identity.** `PeerId = SHA-256(account Ed25519 public key)`. No phone number, email or username
 exists anywhere. Contacts are added by QR code or pairing code (PNP-003) and verified by safety
 number. From M2 the account key signs a versioned device list; contacts verify it against the
-`PeerId` they already trust.
+`PeerId` they already trust (PNP-014, draft). The account key lives only on the devices the user
+marks link-capable; every other device holds a device key the account key certified.
 
 ## 2. Security goals (default mode)
 
 | Goal | Mechanism | From |
 | --- | --- | --- |
-| Confidentiality and integrity of messages | X3DH + Double Ratchet (PNP-002); MLS (RFC 9420) for groups and devices, then for 1:1 | M1 / M2 / M4 |
+| Confidentiality and integrity of messages | X3DH + Double Ratchet (PNP-002), one session per pair of devices (PNP-014); MLS (RFC 9420) for groups, then for 1:1 | M1 / M2 / M4 |
 | Confidentiality of 1:1 and mesh call media | DTLS-SRTP with certificate fingerprints carried in E2EE call signals, so the session authenticates them | M1 (PNP-011) |
 | Confidentiality of SFU call media | SFrame (RFC 9605) on whole encoded frames, keys from the MLS exporter per epoch and sender | M2 (PNP-013) |
 | Confidentiality and integrity of files | Per-file key in the E2EE offer; 64 KiB ChaCha20-Poly1305 STREAM records; SHA-256 check | M1 (PNP-010) |
-| Forward secrecy and post-compromise security | Ratchet (1:1), MLS epochs (groups, devices) | M1 / M2 |
+| Forward secrecy and post-compromise security | Ratchet (1:1, per device pair), MLS epochs (groups) | M1 / M2 |
 | Membership integrity | MLS commits ordered by a sequencing relay; clients refuse forks; signed room admission tokens | M2 |
-| Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink removes the device at the next epoch | M1 / M2 |
+| Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink issues a device list without the device, after which nothing is encrypted to it (PNP-014) | M1 / M2 |
 | Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 |
 
 ## 3. Adversaries in scope
@@ -83,7 +84,10 @@ epoch), or split the group's view of membership. *Detail: M2.*
 Reduced in scope from version 0.2. ParolNet encrypts data at rest with a key held by the OS
 keychain and lets the user unlink a device remotely; once unlinked it decrypts nothing new.
 "Delete all data on this device" erases local state. A device that is unlocked and in the
-attacker's hands while linked exposes what it holds. *Detail: M1 (storage), M2 (unlink).*
+attacker's hands while linked exposes what it holds. A device that does not hold the account key
+cannot put itself back on the device list, and a compromised link-capable device (which does) is
+detected by the "new device added" notice every contact and sibling shows (PNP-014 §15).
+*Detail: M1 (storage), M2 (unlink, PNP-014).*
 
 As built in M1 (`parolnet-store`): the identity secret, ratchet sessions, contacts, history and
 the sender queue are in one SQLCipher database (every page encrypted and authenticated, the
@@ -134,6 +138,10 @@ Stated exactly, for the default mode:
 - **The home relay learns** each client's `PeerId`, IP address and online times, and the `PeerId`s
   it exchanges envelopes with (sender and recipient of each envelope it routes or stores), with
   envelope sizes (messages are padded to buckets; media and bulk transfers are not) and timing.
+  From M2 it also learns which devices of an account register (their device ids and public keys,
+  so an upper bound on the device count), when each is online, and which device each frame it
+  routes is for; never a device's label, the device list or which device is link-capable
+  (PNP-014 §16).
 - **A federated relay** forwarding an envelope learns the same for that envelope.
 - **A TURN server** learns both endpoints' addresses and the call's traffic volume and timing.
 - **An SFU** learns room membership by connection, RTP headers (SSRCs, sequence numbers,
@@ -155,7 +163,8 @@ Stated exactly, for the default mode:
 
 - **M1:** STRIDE per component for `parolnet-rtc`, PNP-010 and PNP-011; signaling authentication
   of DTLS fingerprints; ICE / TURN policies ("Always relay calls"); storage and keychain; updater.
-- **M2:** MLS (device lists, commit sequencing, fork refusal, failover); SFrame key schedule and
+- **M2:** devices (PNP-014: signed device lists, linking, unlink, the relay's per-device view);
+  MLS for groups (commit sequencing, fork refusal, failover); SFrame key schedule and
   clear ranges; SFU admission tokens; a test relay that logs everything it can see, with the check
   that it yields no plaintext media or message bytes.
 - **M3:** screen capture permission flows and what a shared screen exposes.
@@ -186,3 +195,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | --- | --- | --- |
 | 0.1 / 0.2 | 2026-04 | STRIDE model of the censorship-circumvention design (archived) |
 | 1.0 (outline) | 2026-11-20 | Repositioning: new scope, adversaries, non-goals, metadata statement; `hardened` moved to Appendix A |
+| 1.0 (outline) | 2026-12-04 | Devices in M2 follow PNP-014 (signed device lists, per-device Double Ratchet sessions, link-capable devices hold the account key); MLS stays for groups. §1, §2, §3.4, §5 and §7 updated; every other promise unchanged |

@@ -140,14 +140,29 @@ files kept on the device are deleted (their keys were in the rows that were repl
 the page reloads into the restored identity. The storage keys and a passphrase lock on the device stay
 as they were.
 
-### One identity, one device
+### One identity, one device (format 1); a restore is a new device (PNP-014)
 
-A backup restored on a second device while the first still runs gives two devices one identity.
-The relay registers one connection per identity, so each device's registration takes the
-other's place and each sees itself disconnected in turn; and the two would fork every ratchet.
-The app says so in one sentence where a backup is made and where it is restored: "Use a backup
-on one device at a time: two devices with the same identity keep cutting each other off."
-Nothing enforces it.
+**Today (format 1, one device per identity).** A backup restored on a second device while the
+first still runs gives two devices one identity. The relay registers one connection per
+identity, so each device's registration takes the other's place and each sees itself
+disconnected in turn; and the two would fork every ratchet. The app says so in one sentence
+where a backup is made and where it is restored: "Use a backup on one device at a time: two
+devices with the same identity keep cutting each other off." Nothing enforces it.
+
+**Under PNP-014 (multi-device accounts, draft; `specs/PNP-014-multi-device.md` §12).** The
+identity secret in the backup is the *account key*, and a backup carries it only when the device
+that made it is link-capable (holds it). A restore is then not a second copy of the same device
+but a **new device of the account**: the restored device generates its own device key and device
+id, reuses no ratchet state (sessions are not restored at all; see below), opens new sessions with
+every contact device, and registers at the relay as its own device, so a running first device is
+not cut off. Because it holds the account key it is link-capable: before issuing anything it
+obtains the newest device list it can (from its siblings and from contacts, for up to 30 s),
+shows the user the devices that list names, and then issues the next list with itself added, so
+that a backup made before a stolen device was unlinked does not bring that device back. A backup
+made on a device that is **not** link-capable carries no account key and cannot restore an
+account: the app offers to link the device instead, and may import the backup's history and
+contact names once it is linked. The next backup format carries the account's newest device list
+and no sessions.
 
 ### Sessions in a backup go stale
 
@@ -159,7 +174,11 @@ device the same day with the old one switched off). Otherwise the restored devic
 still read what the contact sends, but the contact cannot read what the restored device sends,
 its end-to-end check of the connection fails, and it closes the connection.
 
-**Decision: sessions are included, and a restore marks every contact.** Including them costs
+Under PNP-014 this section becomes moot: a restored device is a new device with new sessions
+(PNP-014-MUST-085), a reader ignores sessions in a format 1 file (PNP-014-MUST-084), and the
+contact sees a device added to the list, not a contact "coming back from a backup".
+
+**Decision (format 1): sessions are included, and a restore marks every contact.** Including them costs
 nothing when they are stale and saves re-adding every contact when they are not. Each restored
 contact row carries `restoredMs`. For a marked contact:
 

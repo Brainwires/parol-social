@@ -1,12 +1,16 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.7
-### Date: 2026-11-21
+### Version: 0.8
+### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.8 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
+
+- No clause changes. Under PNP-014 (DRAFT) the identity key is the *account key* and is not on every device; each device has a device key that takes the identity key's place in X3DH (§5.1) and in the pre-key bundle (§3.1), which then carries a device certificate signed by the account key. Sessions are keyed by `(PeerId, device_id)` (§8.5). Identity rotation (§8) re-certifies every device under the new key (PNP-014 §13). Safety numbers (§10) are unchanged: they compare account keys. Forward references at each place; nothing a v0.7 implementation does changes.
 
 **v0.7 (2026-11-21) — Counter limits**
 
@@ -55,7 +59,7 @@ Upon completion of the handshake, both peers derive a shared secret that initial
 
 All RFC 2119 keywords apply as defined in PNP-001 Section 2. Additional terms:
 
-- **IK**: Identity Key. A long-term Ed25519 keypair. The public key hashes to the PeerId.
+- **IK**: Identity Key. A long-term Ed25519 keypair. The public key hashes to the PeerId. Under PNP-014 this is the *account key*; it lives only on link-capable devices, and each device's own Ed25519 *device key* takes its place in the handshake (PNP-014 §3.1, §9.2).
 - **SPK**: Signed Pre-Key. A medium-term X25519 keypair, signed by the IK. Rotated periodically (RECOMMENDED: every 7-30 days).
 - **OPK**: One-Time Pre-Key. An ephemeral X25519 keypair, used once and discarded. Peers SHOULD maintain a pool of 20-100 OPKs.
 - **EK**: Ephemeral Key. A single-use X25519 keypair generated at handshake initiation time.
@@ -85,6 +89,8 @@ PreKeyBundle = CBOR Map:
 ```
 
 A peer SHOULD publish a new pre-key bundle whenever its OPK pool is depleted or its SPK is rotated. **PNP-002-SHOULD-001**
+
+Under PNP-014 §3.4 the bundle is per device (`DevicePreKeyBundle`): `ik` is the device key, `spk_sig` is made with it, and a device certificate signed by the account key is added (see PNP-014).
 
 ### 3.2 Handshake Initiation Message (Alice -> Bob)
 
@@ -226,7 +232,7 @@ The X3DH computation proceeds as follows. Alice has obtained Bob's pre-key bundl
 
 Alice MUST verify `spk_sig` against `ik` before proceeding. **PNP-002-MUST-003** If verification fails, the handshake MUST be aborted. **PNP-002-MUST-004**
 
-Alice converts her Ed25519 IK to an X25519 key for DH computation (using the birational map defined in RFC 8032, Section 5.1.5). Bob's IK is similarly converted.
+Alice converts her Ed25519 IK to an X25519 key for DH computation (using the birational map defined in RFC 8032, Section 5.1.5). Bob's IK is similarly converted. Under PNP-014 §9.2 each side's **device key** stands in for IK in DH1 and DH2, and Bob's bundle is verified through its certificate first; the computation is otherwise unchanged (see PNP-014).
 
 Alice computes:
 
@@ -461,7 +467,7 @@ Upon receipt of an IDENTITY_ROTATE envelope decrypted successfully against the e
 1. Parse the `IdentityRotationPayload`.
 2. Look up the OLD Ed25519 pubkey associated with the sender's contact record.
 3. Run signature verification per §7.4 clauses 1–3. If any check fails, the frame MUST be treated as malformed and silently discarded (per PNP-001-MUST-008 behavior for unrecognized/invalid content).
-4. If all checks pass, auto-remap the contact record's `peer_id` field from `old_peer_id` to `new_peer_id`, retaining the Double Ratchet session (the session is keyed by peer identity, not PeerId, so no ratchet state changes).
+4. If all checks pass, auto-remap the contact record's `peer_id` field from `old_peer_id` to `new_peer_id`, retaining the Double Ratchet session (the session is keyed by peer identity, not PeerId, so no ratchet state changes). Under PNP-014 §9.1 the identity a session is keyed by is the device, `(PeerId, device_id)`, and the rotation is followed by a new device list under the new key (PNP-014 §13).
 5. Store the new Ed25519 pubkey as the contact's "current" key and retain the old one for at least the duration of the grace window to validate any in-flight rotation retransmissions.
 6. Surface the rotation to the user (§7.4 clause 6).
 
@@ -486,6 +492,7 @@ The X3DH handshake is NOT re-run. The session's forward/future secrecy guarantee
 | PNP-004 (Relay Circuit) | Onion-layer AEAD is independent of the session-layer AEAD negotiated here (ChaCha20-Poly1305 only, no negotiation). |
 | PNP-005 (Gossip Mesh) | Pre-key bundles MAY be distributed via gossip. |
 | PNP-009 (Group Communication) | Group sender-key setup reuses the pairwise session established here. |
+| PNP-014 (Multi-Device Accounts, DRAFT) | IK is the account key; the device key takes its place in X3DH and in the bundle, which carries a device certificate (§3.1, §5.1); sessions are per device (§8.5); rotation re-certifies devices (PNP-014 §13); safety numbers are unchanged (§10). |
 
 ## 10. Safety Numbers
 
@@ -496,3 +503,5 @@ Derivation: concatenate the two 32-byte PeerIds in ascending byte order (the sma
 Test vector: PeerIds `11…11` (32 bytes of 0x11) and `22…22` (32 bytes of 0x22), in either order, give `vectors/PNP-002/safety_number.json`.
 
 A client SHOULD show the safety number on the contact's screen and SHOULD prompt to compare it again after the contact's identity rotates (§8.5, **PNP-002-SHOULD-012**).
+
+Under PNP-014 the PeerIds are those of the two account keys, so one safety number covers all of a contact's devices and does not change when a device is added or removed (PNP-014 §1, §9.6).
