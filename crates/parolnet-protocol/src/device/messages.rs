@@ -789,11 +789,11 @@ impl LinkPayload {
         })
     }
 
-    /// PNP-014-MUST-029: refuse a payload whose `ts` is more than 30 minutes before the
-    /// current coarsened time.
+    /// PNP-014-MUST-029: refuse a payload whose `ts` is more than 30 minutes before, or more
+    /// than 30 minutes after, the current coarsened time (the bound of PNP-003-MUST-011).
     pub fn check_freshness(&self, now_secs: u64) -> Result<(), LinkCodeError> {
         let now = Self::coarsen(now_secs);
-        if now.saturating_sub(self.ts) > LINK_PAYLOAD_MAX_AGE_SECS {
+        if now.abs_diff(self.ts) > LINK_PAYLOAD_MAX_AGE_SECS {
             return Err(LinkCodeError::Expired);
         }
         Ok(())
@@ -1162,12 +1162,20 @@ mod tests {
             Err(LinkCodeError::Payload(_))
         ));
 
-        // Freshness (MUST-029): 30 minutes before the current coarsened time, not more.
+        // Freshness (MUST-029): within 30 minutes of the current coarsened time, either way.
         payload.check_freshness(payload.ts + 1800 + 299).unwrap();
         assert_eq!(
             payload.check_freshness(payload.ts + 1800 + 300),
             Err(LinkCodeError::Expired)
         );
-        payload.check_freshness(payload.ts - 5000).unwrap();
+        payload.check_freshness(payload.ts - 1800).unwrap();
+        assert_eq!(
+            payload.check_freshness(payload.ts - 1800 - 300),
+            Err(LinkCodeError::Expired)
+        );
+        assert_eq!(
+            payload.check_freshness(payload.ts - 5000),
+            Err(LinkCodeError::Expired)
+        );
     }
 }

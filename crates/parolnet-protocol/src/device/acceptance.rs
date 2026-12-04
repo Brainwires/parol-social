@@ -378,23 +378,19 @@ fn merge_sets(
 }
 
 /// A receiver's check of a merge it can check (PNP-014-MUST-092): it holds the common
-/// `parent` and every branch the merge names, computes the merged set itself and refuses the
-/// merge when `devices` differ from it, labels, `added` and `link` aside.
+/// `parent` and every branch the merge names, computes the rule-2 set itself and accepts the
+/// merge only if its `devices` (by id; labels, `added` and `link` aside) are exactly one of:
 ///
-/// Two merges the specification itself prescribes differ from the rule-2 set, and are
-/// accepted too, since otherwise no receiver (the issuer included) could accept them:
+/// - the rule-2 set;
+/// - **(a)** the rule-2 set plus exactly one device that is on the branch the merge's
+///   `prev_hash` names and has `link` true there (the confirmed merge of rule 5,
+///   PNP-014-MUST-093);
+/// - **(b)**, only when the rule-2 set has more than `MAX_DEVICES`, a subset of it of at most
+///   `MAX_DEVICES` that contains every device of `c ∩ A ∩ B` (the merge of rule 7,
+///   PNP-014-MUST-095).
 ///
-/// - a merge issued after the user's confirmation (§5.6 rule 5, PNP-014-MUST-093) is the
-///   rule-2 set with the merging device added back: the one device over the rule-2 set must
-///   be on the branch the merge's `prev_hash` names (the issuer's) and link-capable there;
-///   §15 ("Freezing an account by mutual removal") relies on such merges being accepted;
-/// - a merge of a rule-2 set over `MAX_DEVICES` (§5.6 rule 7, PNP-014-MUST-095) keeps every
-///   device of `c ∩ A ∩ B` and some of the additions: it must be a subset of the rule-2 set
-///   (so nothing removed on a branch comes back) that holds the common devices, within the
-///   limit.
-///
-/// In both cases what MUST-092 protects, a removal, is protected: no device absent from the
-/// rule-2 set is accepted except the issuer itself under rule 5.
+/// Anything else is refused: no device absent from the rule-2 set comes back except the
+/// issuer itself, on its own branch, under (a).
 pub fn check_merge(
     merge: &DeviceList,
     parent: &DeviceList,
