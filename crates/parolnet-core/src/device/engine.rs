@@ -13,8 +13,8 @@ use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceCertificate, device_id as device_id_of};
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::device::{
-    AccountLists, DeviceEntry, DeviceLinkMessage, DeviceList, DeviceListMessage, DeviceSyncSent,
-    MergeOutcome, Outcome, Refusal,
+    AccountKeySecret, AccountLists, DeviceEntry, DeviceLinkMessage, DeviceList, DeviceListMessage,
+    DeviceSyncSent, MergeOutcome, Outcome, Refusal,
 };
 use parolnet_protocol::identity_rotation::{IdentityRotationPayload, rotate_identity};
 use parolnet_protocol::message::MessageType;
@@ -1486,23 +1486,35 @@ impl DeviceEngine {
                     actions,
                 })
             }
-            DeviceLinkMessage::Recert { cert, list } => {
+            DeviceLinkMessage::Recert { cert, list, ak } => {
                 // PNP-014-MUST-100: only after an IDENTITY_ROTATE of the own account verified in
                 // this session, and only for the key it announced; the certificate is for this
                 // device; the list is version 1 under that key and names this device.
                 let from = SessionKey::device(self.own.peer_id(), from_device);
                 let announced = self.announced_rotations.get(&from).copied();
+                let me = self.own.device_id();
                 let accepted = announced == Some(cert.ak)
                     && cert.dk == self.own.device_key().public_key_bytes()
                     && cert.verify(&cert.peer_id()).is_ok()
                     && list.version == 1
                     && list.verify(&cert.ak).is_ok()
-                    && list.names(&self.own.device_id());
+                    && list.names(&me);
                 if !accepted {
                     return Ok(Received::discarded(Discard::Malformed));
                 }
                 self.announced_rotations.remove(&from);
-                let mut actions = self.on_account_rotated(sessions, cert)?;
+                // The new account key comes with the Recert when and only when this device is
+                // link-capable on the new list (as a Grant's `ak`, MUST-042); it is taken only
+                // if it is the key the rotation announced and the list says so.
+                let link_capable = list.entry(&me).is_some_and(|e| e.link);
+                let new_account = ak
+                    .filter(|_| link_capable)
+                    .map(|k| k.to_identity())
+                    .filter(|k| k.public_key_bytes() == cert.ak);
+                let mut actions = self.on_account_rotated(sessions, cert.clone())?;
+                if let Some(account) = new_account {
+                    self.own.rotate_to(account, cert);
+                }
                 self.on_own_list(sessions, Some(from), list, now_secs, &mut actions)?;
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
@@ -1683,14 +1695,17 @@ impl DeviceEngine {
                 now_secs,
                 &mut actions,
             )?;
-            // PNP-014-MUST-100: each sibling gets its certificate under the new key.
+            // PNP-014-MUST-100: each sibling gets its certificate under the new key, and a
+            // link-capable sibling the new account key with it (it held the old one).
             if key.peer_id == old_peer
                 && let Some(device) = key.device_id
                 && let Some(cert) = certificates.iter().find(|c| device_id_of(&c.dk) == device)
             {
+                let link_capable = newest.entry(&device).is_some_and(|e| e.link);
                 let body = DeviceLinkMessage::Recert {
                     cert: cert.clone(),
                     list: new_list.clone(),
+                    ak: link_capable.then(|| AccountKeySecret(new_ak.secret_bytes())),
                 }
                 .to_cbor()
                 .map_err(CoreError::Protocol)?;

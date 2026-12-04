@@ -3179,8 +3179,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     }
                     // Tell me the contact is online, and the contact that I
                     // am (they may have watched me before I watched them
-                    // back).
+                    // back). An account watching itself hears which of its
+                    // devices are registered, this one included.
                     send_json(&tx, &presence_frame(&reg, &other));
+                    if other == me_pid {
+                        continue;
+                    }
                     let about_me = presence_frame(&reg, &me_pid).to_json();
                     for key in sockets_back {
                         if let Ok(conn) = key.parse::<u64>()

@@ -30,10 +30,15 @@
 //! PNP-014 §9.2) and the session is keyed by `(PeerId, device_id)`
 //! ([`Pairing::peer_device_id`]). A pairing started with [`Pairing::initiate_as_device`] /
 //! [`Pairing::respond_as_device`] is of that kind; one started with [`Pairing::initiate`] /
-//! [`Pairing::respond`] is the single-device kind. The two kinds do not pair with each other
-//! ([`PairingError::LegacyPeer`]): a device cannot sign pre-keys with an account key it may
-//! not hold, and a single-device client knows no device keys (PNP-014 §9.7: nothing deployed
-//! has to interoperate this way).
+//! [`Pairing::respond`] is the single-device kind. **A device pairs with a single-device
+//! client too** (PNP-014 §9.7): when the peer's bundle turns out to be PNP-002's, a device
+//! that holds the account key ([`PairingDevice::with_account`]) falls back to the
+//! single-device kind for this pairing (its bundle signed by the account key, X3DH on the
+//! identity keys) and the contact is kept as an account with one unnamed device
+//! (`peer_device_id` is `None`). A single-device client takes a device's bundle in a
+//! BOOTSTRAP_INIT as it is: as the responder it never computes on the peer's bundle, and the
+//! device answers with a bundle of the single-device kind. Only a device without the account
+//! key cannot pair with a single-device client ([`PairingError::LegacyPeer`]).
 
 use super::{compute_bootstrap_proof, sas_digits, sas_emoji, sas_material};
 use crate::CoreError;
@@ -93,11 +98,11 @@ pub enum PairingError {
     WrongState,
     #[error("the PNP-002 handshake failed: {0}")]
     Handshake(String),
-    /// One side pairs as a device of a PNP-014 account and the other as a single-device
-    /// client (PNP-014 §9.7): their pre-key bundles are of different kinds and neither can
-    /// run the other's X3DH.
+    /// The peer is a single-device client (PNP-014 §9.7) and this device does not hold the
+    /// account key: it cannot sign a bundle of the single-device kind, so the two cannot
+    /// pair. A link-capable device falls back instead.
     #[error(
-        "the contact's app and this one do not pair: one is a device of a multi-device account, the other a single-device client"
+        "the contact's app is a single-device client, and this device does not hold the account key it would pair with"
     )]
     LegacyPeer,
 }
@@ -471,10 +476,13 @@ pub enum PairingOutput {
 }
 
 /// This device's PNP-014 identity for a pairing of the device kind (§9.6): the device key
-/// signs the pre-keys and runs X3DH, and the certificate goes in the bundle.
+/// signs the pre-keys and runs X3DH, and the certificate goes in the bundle. With the
+/// account key ([`Self::with_account`], a link-capable device) the pairing can fall back to
+/// the single-device kind for a peer of an earlier revision (§9.7).
 pub struct PairingDevice {
     device: DeviceKeyPair,
     cert: DeviceCertificate,
+    account: Option<IdentityKeyPair>,
 }
 
 impl PairingDevice {
@@ -483,6 +491,21 @@ impl PairingDevice {
         Self {
             device: clone_device(device),
             cert,
+            account: None,
+        }
+    }
+
+    /// As [`Self::new`], for a link-capable device: `account` is the account key, which
+    /// signs the bundle of the single-device kind when the peer turns out to be one.
+    pub fn with_account(
+        device: &DeviceKeyPair,
+        cert: DeviceCertificate,
+        account: &IdentityKeyPair,
+    ) -> Self {
+        Self {
+            device: clone_device(device),
+            cert,
+            account: Some(clone_identity(account)),
         }
     }
 }
@@ -497,6 +520,9 @@ pub struct Pairing {
     /// This device's key and certificate: the device kind. `None` for a single-device client.
     device: Option<DeviceKeyPair>,
     cert: Option<DeviceCertificate>,
+    /// The account key a device holds: the fall-back to the single-device kind for a peer of
+    /// an earlier revision (§9.7).
+    account: Option<IdentityKeyPair>,
     our_ik: [u8; 32],
     their_ik: [u8; 32],
     bs: Option<Zeroizing<[u8; 32]>>,
@@ -601,10 +627,11 @@ impl Pairing {
         now_ms: u64,
     ) -> Result<Pairing, PairingError> {
         let spk_id = u32::from_be_bytes(random());
-        let (our_ik, identity, device, cert, spk) = match us {
+        let (our_ik, identity, device, cert, account, spk) = match us {
             Us::Identity(identity) => (
                 identity.public_key_bytes(),
                 Some(clone_identity(identity)),
+                None,
                 None,
                 None,
                 SignedPreKey::generate(spk_id, identity)?,
@@ -614,11 +641,19 @@ impl Pairing {
                 device,
             } => {
                 let spk = SignedPreKey::generate_for_device(spk_id, &device.device)?;
+                if device
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.public_key_bytes() != account_public)
+                {
+                    return Err(PairingError::WrongState);
+                }
                 (
                     account_public,
                     None,
                     Some(device.device),
                     Some(device.cert),
+                    device.account,
                     spk,
                 )
             }
@@ -631,6 +666,7 @@ impl Pairing {
             identity,
             device,
             cert,
+            account,
             their_ik,
             bs: Some(Zeroizing::new(bs)),
             our_ek: fresh_public_key(),
@@ -691,24 +727,41 @@ impl Pairing {
         })
     }
 
-    /// The peer's bundle, verified under its identity (account) key and of this pairing's
-    /// kind: a device bundle for a device, PNP-002's for a single-device client
-    /// ([`PairingError::LegacyPeer`] otherwise). Remembers the peer's device key.
+    /// The peer's bundle, verified under its identity (account) key. A device that meets a
+    /// single-device client's bundle falls back to that kind when it holds the account key
+    /// (PNP-014 §9.7), else cannot pair ([`PairingError::LegacyPeer`]); a single-device client
+    /// keeps a device's bundle as it is (it computes nothing on it as the responder, and the
+    /// device answers it with a bundle of its own kind). Remembers the peer's device key.
     fn take_peer_bundle(&mut self, wire: &WirePreKeyBundle) -> Result<(), PairingError> {
         let their_ik = self.their_ik;
-        if self.device.is_some() {
-            if !wire.is_device() {
-                return Err(PairingError::LegacyPeer);
-            }
+        if self.device.is_some() && !wire.is_device() {
+            self.fall_back_to_single_device()?;
+        }
+        if wire.is_device() {
             let bundle = wire.verified_device(&their_ik)?;
             self.peer_dk = Some(bundle.device_key);
             self.peer_bundle = Some(PeerBundle::Device(bundle));
         } else {
-            if wire.is_device() {
-                return Err(PairingError::LegacyPeer);
-            }
             self.peer_bundle = Some(PeerBundle::Legacy(wire.verified(&their_ik)?));
         }
+        Ok(())
+    }
+
+    /// The peer is a single-device client (PNP-014 §9.7): from here on this pairing is of
+    /// the single-device kind, its bundle signed by the account key and its X3DH on the
+    /// identity keys, so that the peer can verify and compute as PNP-002 says. Only a device
+    /// that holds the account key can.
+    fn fall_back_to_single_device(&mut self) -> Result<(), PairingError> {
+        let Some(account) = self.account.take() else {
+            return Err(PairingError::LegacyPeer);
+        };
+        self.spk = Some(SignedPreKey::generate(
+            u32::from_be_bytes(random()),
+            &account,
+        )?);
+        self.device = None; // zeroized on drop
+        self.cert = None;
+        self.identity = Some(account);
         Ok(())
     }
 
@@ -936,6 +989,10 @@ impl Pairing {
                 let (sk, header) = agreement.initiate(bundle, &self.their_ik)?;
                 (sk, header, device.public_key_bytes())
             }
+            // A single-device client cannot run X3DH on a device's bundle (the device
+            // answers a single-device client with a bundle of its kind, so this is a device
+            // that could not fall back).
+            (Some(_), None, Some(PeerBundle::Device(_))) => return Err(PairingError::LegacyPeer),
             _ => return Err(PairingError::WrongState),
         };
         let (key, iv) = handshake_key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
@@ -1257,6 +1314,7 @@ impl Pairing {
         self.identity = None;
         self.device = None; // zeroized on drop
         self.cert = None;
+        self.account = None;
         self.peer_bundle = None;
     }
 

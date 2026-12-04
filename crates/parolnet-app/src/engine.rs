@@ -939,16 +939,16 @@ impl Engine {
         self.pairing_until.is_some_and(|t| Instant::now() < t)
     }
 
+    /// Watch every contact and this account itself: the relay then says which of the
+    /// account's own devices are registered (PNP-014 §8.3), so siblings are found without
+    /// probing.
     fn send_watch(&self) {
         if !self.registered {
             return;
         }
-        let peer_ids = self
-            .state
-            .contacts
-            .iter()
+        let peer_ids = std::iter::once(self.me.clone())
+            .chain(self.state.contacts.iter().map(|c| c.peer_id.clone()))
             .take(WATCH_MAX)
-            .map(|c| c.peer_id.clone())
             .collect();
         self.sig.send(ClientFrame::Watch { peer_ids });
     }
@@ -1789,10 +1789,16 @@ impl Engine {
     /// kind (§9.7). Every device named is a route to connect to; every route of the account
     /// that is not named is offline.
     fn on_presence(&mut self, peer: &str, online: bool, devices: &[String]) {
-        let mut online_routes: Vec<Route> = if online && devices.is_empty() {
+        let own = peer == self.me;
+        let mut online_routes: Vec<Route> = if online && devices.is_empty() && !own {
             vec![Route::legacy(peer)]
         } else {
-            devices.iter().map(|d| Route::device(peer, d)).collect()
+            devices
+                .iter()
+                // The push for this account lists this device too: its siblings are the rest.
+                .filter(|d| !(own && **d == self.my_device))
+                .map(|d| Route::device(peer, d))
+                .collect()
         };
         if !online {
             online_routes.clear();
@@ -1833,7 +1839,7 @@ impl Engine {
                 st.failures = 0;
             }
             if st.conn.is_none() {
-                if self.is_contact(peer) {
+                if self.is_known(peer) {
                     self.connect(&route, false);
                 }
                 let path = self.peers[&route].path;

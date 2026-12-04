@@ -240,10 +240,13 @@ pub enum DeviceLinkMessage {
         device_id: [u8; 32],
     },
     /// After an identity rotation (§13, PNP-014-MUST-100): the receiving sibling's certificate
-    /// under the new account key, and the version 1 list under it.
+    /// under the new account key, the version 1 list under it, and, when and only when the
+    /// sibling is link-capable on that list, the new account key's secret (as a `Grant`
+    /// carries it, MUST-042: zeroized, and only inside the own-device session).
     Recert {
         cert: DeviceCertificate,
         list: DeviceList,
+        ak: Option<AccountKeySecret>,
     },
 }
 
@@ -287,6 +290,8 @@ struct WireRecert {
     t: String,
     cert: WireDeviceCertificate,
     list: WireDeviceList,
+    #[serde(default)]
+    ak: Option<ByteBuf>,
 }
 
 impl DeviceLinkMessage {
@@ -333,11 +338,12 @@ impl DeviceLinkMessage {
                 t: "leave".into(),
                 device_id: ByteBuf::from(device_id.to_vec()),
             }),
-            Self::Recert { cert, list } => to_cbor(&WireRecert {
+            Self::Recert { cert, list, ak } => to_cbor(&WireRecert {
                 v: BODY_VERSION,
                 t: "recert".into(),
                 cert: WireDeviceCertificate::from(cert),
                 list: WireDeviceList::from(list),
+                ak: ak.as_ref().map(|k| ByteBuf::from(k.0.to_vec())),
             }),
         }
     }
@@ -400,9 +406,14 @@ impl DeviceLinkMessage {
             }
             "recert" => {
                 let w: WireRecert = from_cbor(bytes)?;
+                let ak = match w.ak {
+                    Some(k) => Some(AccountKeySecret(fixed::<32>(&k, "ak")?)),
+                    None => None,
+                };
                 Ok(Self::Recert {
                     cert: w.cert.try_into()?,
                     list: w.list.try_into()?,
+                    ak,
                 })
             }
             other => Err(bad(&format!("unknown DEVICE_LINK body type {other:?}"))),

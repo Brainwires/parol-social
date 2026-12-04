@@ -59,10 +59,17 @@ impl Drop for PairingSlot {
 }
 
 impl Engine {
-    /// This device for a pairing (PNP-014 §9.6): its device key and certificate.
+    /// This device for a pairing (PNP-014 §9.6): its device key and certificate, and the
+    /// account key where it holds it (a link-capable device pairs with a single-device
+    /// client too, §9.7, by falling back to the single-device kind).
     fn pairing_device(&self) -> PairingDevice {
         let own = self.devices.own();
-        PairingDevice::new(own.device_key(), own.certificate().clone())
+        match own.account_key() {
+            Some(account) => {
+                PairingDevice::with_account(own.device_key(), own.certificate().clone(), account)
+            }
+            None => PairingDevice::new(own.device_key(), own.certificate().clone()),
+        }
     }
 
     /// The connection a pairing with `peer` runs over: the one to its device (known once it

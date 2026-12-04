@@ -615,12 +615,13 @@ impl WatchRegistry {
             .iter()
             .filter(|id| is_peer_id_hex(id))
             .map(|id| id.to_ascii_lowercase())
-            .filter(|id| id != owner)
             .take(MAX_WATCH_IDS)
             .collect();
+        // An account watching itself hears its own devices come and go (PNP-014 §8.3: a
+        // device learns its siblings' presence); the pair is mutual by itself.
         let mutual: Vec<String> = set
             .iter()
-            .filter(|id| self.watches(id, owner))
+            .filter(|id| *id == owner || self.watches(id, owner))
             .cloned()
             .collect();
         self.remove(socket);
