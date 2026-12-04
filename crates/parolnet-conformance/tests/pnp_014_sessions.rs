@@ -1394,6 +1394,111 @@ fn a_legacy_contact_keeps_its_one_session_and_the_old_envelope_form() {
     );
 }
 
+// The link-capable device that holds a single-device contact's one session copies what the
+// contact sends to every sibling as a DEVICE_SYNC `Received` (MUST-110); a sibling records it
+// as received from the contact, once per `(from, id)`, and ignores one whose `from` is a
+// contact whose device list it holds (that contact's devices sent to it themselves).
+#[clause("PNP-014-MUST-110")]
+#[test]
+fn a_single_device_contacts_message_is_copied_to_the_siblings_as_received() {
+    use parolnet_protocol::device::{DeviceSyncMessage, DeviceSyncReceived};
+    let mut alice = account(1, 1);
+    let mut bob = account(1, 0);
+    mesh(&mut alice, &mut bob);
+    let (a1, a2, b1) = (alice[0].key(), alice[1].key(), bob[0].key());
+    // Carol: a single-device contact of Alice's first device (§9.7).
+    let carol = PeerId([0xCA; 32]);
+    let carol_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let carol_pk = *PublicKey::from(&carol_sk).as_bytes();
+    alice[0].sessions.add_session(
+        carol,
+        DoubleRatchetSession::initialize_initiator([0x42; 32], &carol_pk).unwrap(),
+    );
+    let mut carol_end = DoubleRatchetSession::initialize_responder([0x42; 32], carol_sk).unwrap();
+    // Alice's first device sends first (it initiated the ratchet), then Carol's reply.
+    let _ = alice[0]
+        .engine
+        .send_content(&alice[0].sessions, carol, TEXT, b"hello carol", NOW)
+        .unwrap();
+    let env = encrypt_into_envelope(&mut carol_end, &alice[0].peer, TEXT, b"hi alice", NOW, None)
+        .unwrap();
+    let r = alice[0].receive(SessionKey::legacy(carol), &env, NOW);
+    let ReceivedKind::Content {
+        msg_type,
+        body,
+        message_id,
+        ..
+    } = r.kind.clone()
+    else {
+        panic!("content")
+    };
+    assert_eq!((msg_type, body.as_slice()), (TEXT, &b"hi alice"[..]));
+
+    // The copy to the sibling: a DEVICE_SYNC `Received` naming Carol and the envelope's id.
+    let fanout = alice[0]
+        .engine
+        .sync_received(&alice[0].sessions, carol, TEXT, &body, message_id, NOW + 1)
+        .unwrap();
+    assert_eq!(fanout.envelopes.len(), 1);
+    assert_eq!(fanout.envelopes[0].to, a2);
+    assert_eq!(fanout.envelopes[0].kind, OutboundKind::DeviceSync);
+    assert!(fanout.missing_sessions.is_empty());
+    let r = alice[1].receive(a1, &fanout.envelopes[0].envelope, NOW + 1);
+    let ReceivedKind::SyncedReceived { received, .. } = r.kind else {
+        panic!("not a synced received message: {:?}", r.kind)
+    };
+    assert_eq!(received.from, carol.0);
+    assert_eq!(received.mt, TEXT);
+    assert_eq!(received.id, message_id);
+    assert_eq!(received.ts, NOW + 1);
+    assert_eq!(received.body, b"hi alice");
+
+    // The same message again (another copy of the same envelope id): recorded once.
+    let again = alice[0]
+        .engine
+        .sync_received(&alice[0].sessions, carol, TEXT, &body, message_id, NOW + 2)
+        .unwrap();
+    let r = alice[1].receive(a1, &again.envelopes[0].envelope, NOW + 2);
+    assert_eq!(r.kind, ReceivedKind::Discarded(Discard::Duplicate));
+
+    // Nothing of a contact with a device list is copied: its devices send to every device.
+    assert!(
+        alice[0]
+            .engine
+            .sync_received(&alice[0].sessions, bob[0].peer, TEXT, b"x", [1; 16], NOW)
+            .is_err()
+    );
+    // And a sibling ignores such a copy if it comes anyway (it holds Bob's list).
+    let forged = DeviceSyncMessage::Received(DeviceSyncReceived {
+        from: bob[0].peer.0,
+        mt: TEXT,
+        id: [2; 16],
+        ts: NOW,
+        body: b"forged".to_vec(),
+    })
+    .to_cbor()
+    .unwrap();
+    let (env, _) =
+        encrypt_for_key(&alice[0].sessions, &a2, DEVICE_SYNC, &forged, NOW + 3, None).unwrap();
+    let r = alice[1].receive(a1, &env, NOW + 3);
+    assert_eq!(
+        r.kind,
+        ReceivedKind::Discarded(Discard::SyncedForListedContact)
+    );
+    // Only in an own-device session: Bob's device cannot inject one.
+    let (env, _) =
+        encrypt_for_key(&bob[0].sessions, &a2, DEVICE_SYNC, &forged, NOW + 3, None).unwrap();
+    let r = alice[1].receive(b1, &env, NOW + 3);
+    assert_eq!(r.kind, ReceivedKind::Discarded(Discard::NotFromOwnAccount));
+    // CALL_SIGNAL is not synced (§9.4).
+    assert!(
+        alice[0]
+            .engine
+            .sync_received(&alice[0].sessions, carol, CALL_SIGNAL, b"x", [3; 16], NOW)
+            .is_err()
+    );
+}
+
 // ── PNP-001 §5.3.1 as PNP-014 amends it: the bootstrap session is per device ─
 
 #[clause("PNP-014-MUST-066", "PNP-001-MUST-064")]

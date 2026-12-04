@@ -127,6 +127,11 @@ pub enum AppError {
     /// This device was removed from its account (PNP-014-MUST-049): it sends nothing any more.
     #[error("this device was removed from the account")]
     DeviceRemoved,
+    /// The contact's app runs on one device and this device does not hold the account key
+    /// (PNP-014-MUST-109): the contact is read-only here; messages to it go from a device of
+    /// this account that can link.
+    #[error("messages to {0} go from a device of this account that can link")]
+    ReadOnlyViaSibling(String),
     #[error("the app core has stopped")]
     Stopped,
 }
@@ -439,6 +444,11 @@ pub struct ContactView {
     /// The contact's devices, from the newest list held (PNP-014 §5.2); empty for a contact
     /// of the single-device kind (§9.7).
     pub devices: Vec<DeviceView>,
+    /// The contact's app runs on one device and this device does not hold the account key
+    /// (PNP-014-MUST-109): the conversation is read-only here, made of the copies the
+    /// account's link-capable device sends (MUST-110); [`AppHandle::send_text`] refuses with
+    /// [`AppError::ReadOnlyViaSibling`].
+    pub read_only_via_sibling: bool,
 }
 
 /// A consistent picture of the core's state.

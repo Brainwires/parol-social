@@ -33,7 +33,8 @@ use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceKeyPair, DevicePreKeyBundle};
 use parolnet_protocol::PeerId;
 use parolnet_protocol::device::{
-    DeviceEntry, DeviceLinkMessage, DeviceList, DeviceSyncSent, LinkBundle, MergeOutcome, StateKind,
+    DeviceEntry, DeviceLinkMessage, DeviceList, DeviceSyncReceived, DeviceSyncSent, LinkBundle,
+    MergeOutcome, StateKind,
 };
 use parolnet_protocol::identity_rotation::{IdentityRotationPayload, verify_identity_rotation};
 use parolnet_protocol::message::MessageType;
@@ -279,6 +280,7 @@ impl Engine {
                 body: hex::encode(body),
                 created_ms: now,
                 devices: fanout.missing_sessions.iter().map(session_ref).collect(),
+                received: false,
             });
             for key in &fanout.missing_sessions {
                 self.want_session(key);
@@ -380,10 +382,22 @@ impl Engine {
             ) else {
                 continue;
             };
-            match self
-                .devices
-                .content_to(sessions, contact, *key, p.msg_type, &body, logical, now)
-            {
+            let made = if p.received {
+                self.devices.sync_received_to(
+                    sessions,
+                    contact,
+                    *key,
+                    p.msg_type,
+                    &body,
+                    logical,
+                    p.created_ms / 1000,
+                    now,
+                )
+            } else {
+                self.devices
+                    .content_to(sessions, contact, *key, p.msg_type, &body, logical, now)
+            };
+            match made {
                 Ok(Some(out)) => outs.push((out, p.message_id)),
                 // The device is no longer sent to (it left the list, PNP-014-MUST-069).
                 Ok(None) => {}
@@ -745,10 +759,14 @@ impl Engine {
     /// What the device layer made of an envelope from `route`.
     pub(super) fn on_received(&mut self, route: &Route, key: SessionKey, kind: ReceivedKind) {
         match kind {
-            ReceivedKind::Content { msg_type, body, .. } => {
-                self.on_content(route, key, msg_type, &body)
-            }
+            ReceivedKind::Content {
+                msg_type,
+                body,
+                message_id,
+                ..
+            } => self.on_content(route, key, msg_type, &body, message_id),
             ReceivedKind::Synced { sent, .. } => self.on_synced(sent),
+            ReceivedKind::SyncedReceived { received, .. } => self.on_synced_received(received),
             ReceivedKind::Link {
                 from_device,
                 message,
@@ -790,6 +808,95 @@ impl Engine {
         self.state.push_message(msg.clone());
         self.save();
         self.emit(AppEvent::Message(msg));
+    }
+
+    /// A copy of a message a sibling received from a single-device contact
+    /// (PNP-014-MUST-110): recorded as received from `received.from`. Only text is shown in
+    /// this phase.
+    fn on_synced_received(&mut self, received: DeviceSyncReceived) {
+        let peer = hex::encode(received.from);
+        if received.mt != msg_type::CHAT {
+            tracing::debug!(
+                mt = received.mt,
+                "a synced received message of a type not shown yet"
+            );
+            return;
+        }
+        if !self.is_contact(&peer) {
+            let (contact, _) = self.upsert_contact(&peer, None);
+            self.emit(AppEvent::ContactAdded(contact));
+            self.send_watch();
+        }
+        let id = self.state.alloc_message_id();
+        let msg = ChatMessage {
+            id,
+            peer_id: peer,
+            direction: Direction::Received,
+            text: String::from_utf8_lossy(&received.body).into_owned(),
+            timestamp_ms: received.ts.saturating_mul(1000),
+            state: DeliveryState::Received,
+        };
+        self.state.push_message(msg.clone());
+        self.save();
+        self.emit(AppEvent::Message(msg));
+    }
+
+    /// A content message arrived from a single-device contact (§9.7), whose session this
+    /// device alone holds: every sibling gets a DEVICE_SYNC `Received` copy
+    /// (PNP-014-MUST-110); a sibling without a session gets it once there is one.
+    pub(super) fn sync_received_to_siblings(
+        &mut self,
+        peer: &str,
+        msg_type: u8,
+        body: &[u8],
+        message_id: [u8; 16],
+    ) {
+        if !matches!(
+            msg_type,
+            msg_type::CHAT | msg_type::SYSTEM | parolnet_transfer::MSG_TYPE_FILE_TRANSFER
+        ) {
+            return;
+        }
+        let Some(pid) = peer_id_of(peer) else {
+            return;
+        };
+        if self.devices.sibling_ids().is_empty() {
+            return;
+        }
+        let fanout = match self.devices.sync_received(
+            self.client.sessions(),
+            pid,
+            msg_type,
+            body,
+            message_id,
+            now_secs(),
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!(%e, "a received message was not synced");
+                return;
+            }
+        };
+        let now = now_ms();
+        for out in fanout.envelopes {
+            self.enqueue_outbound(out, None, now);
+        }
+        if !fanout.missing_sessions.is_empty() {
+            self.state.pending.push(PendingContent {
+                peer_id: peer.to_owned(),
+                message_id: None,
+                logical_id: hex::encode(message_id),
+                msg_type,
+                body: hex::encode(body),
+                created_ms: now,
+                devices: fanout.missing_sessions.iter().map(session_ref).collect(),
+                received: true,
+            });
+            for key in &fanout.missing_sessions {
+                self.want_session(key);
+            }
+        }
+        self.save();
     }
 
     /// A DEVICE_LINK from a sibling that the engine left to the application: the `State`
@@ -932,8 +1039,14 @@ impl Engine {
                 self.emit(AppEvent::ContactAdded(contact));
                 added.push(peer.clone());
             }
-            self.devices.add_contact(PeerId(pid), ak);
-            if let Some(list) = field(m, "list") {
+            // A record with a null list is a contact of the single-device kind (§9.7): no
+            // account to hold lists for, and read-only here unless this device holds the
+            // account key (PNP-014-MUST-109).
+            let list = field(m, "list").filter(|l| !matches!(l, Value::Null));
+            if list.is_some() {
+                self.devices.add_contact(PeerId(pid), ak);
+            }
+            if let Some(list) = list {
                 let mut bytes = Vec::new();
                 if ciborium::into_writer(&list, &mut bytes).is_ok()
                     && let Ok(list) = DeviceList::from_cbor(&bytes)

@@ -14,7 +14,7 @@ use parolnet_crypto::device::{DeviceCertificate, device_id as device_id_of};
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::device::{
     AccountKeySecret, AccountLists, DeviceEntry, DeviceLinkMessage, DeviceList, DeviceListMessage,
-    DeviceSyncSent, MergeOutcome, Outcome, Refusal,
+    DeviceSyncMessage, DeviceSyncReceived, DeviceSyncSent, MergeOutcome, Outcome, Refusal,
 };
 use parolnet_protocol::identity_rotation::{IdentityRotationPayload, rotate_identity};
 use parolnet_protocol::message::MessageType;
@@ -222,8 +222,11 @@ pub enum Discard {
     /// A DEVICE_LIST whose list is of neither the sender's account nor this one (§4.2), or a
     /// body that does not parse (PNP-014-MUST-010).
     Malformed,
-    /// A synced message already recorded (PNP-014-MUST-071).
+    /// A synced message already recorded (PNP-014-MUST-071, MUST-110).
     Duplicate,
+    /// A DEVICE_SYNC `Received` for a contact whose device list this device holds
+    /// (PNP-014-MUST-110): that contact's devices sent to this device themselves.
+    SyncedForListedContact,
     /// A list that was refused (PNP-014-MUST-017, MUST-018, MUST-092).
     ListRefused(Refusal),
 }
@@ -245,6 +248,12 @@ pub enum ReceivedKind {
     Synced {
         from_device: DeviceId,
         sent: DeviceSyncSent,
+    },
+    /// A copy of a message a sibling received from a single-device contact
+    /// (PNP-014-MUST-110): record it as received from `received.from`.
+    SyncedReceived {
+        from_device: DeviceId,
+        received: DeviceSyncReceived,
     },
     /// A linking message from a sibling (§6.5, §6.6): the link flow's.
     Link {
@@ -331,6 +340,8 @@ pub struct DeviceEngine {
     dlv_replied: HashMap<SessionKey, u64>,
     list_requested: HashMap<PeerId, u64>,
     synced_seen: VecDeque<([u8; 32], [u8; 16])>,
+    /// `(from, id)` of the `Received` copies recorded (PNP-014-MUST-110).
+    synced_received_seen: VecDeque<([u8; 32], [u8; 16])>,
     removed: bool,
 }
 
@@ -390,6 +401,7 @@ impl DeviceEngine {
             dlv_replied: HashMap::new(),
             list_requested: HashMap::new(),
             synced_seen: VecDeque::new(),
+            synced_received_seen: VecDeque::new(),
             removed: false,
         }
     }
@@ -808,6 +820,105 @@ impl DeviceEngine {
         })
     }
 
+    /// A content message received from a single-device contact `from` (§9.7), whose session
+    /// this device alone holds, copied to every own sibling as a DEVICE_SYNC `Received`
+    /// (PNP-014-MUST-110): `message_id` is the envelope's, `now_secs` the receipt time. Only
+    /// TEXT, CONTROL and FILE_TRANSFER are copied, and nothing of a contact whose device list
+    /// is held (its devices sent to the siblings themselves). Siblings without a session (or
+    /// whose session cannot send yet) come back in `missing_sessions`, for
+    /// [`Self::sync_received_to`] once they can.
+    pub fn sync_received(
+        &self,
+        sessions: &SessionManager,
+        from: PeerId,
+        msg_type: u8,
+        body: &[u8],
+        message_id: [u8; 16],
+        now_secs: u64,
+    ) -> Result<Fanout, CoreError> {
+        if self.removed {
+            return Err(CoreError::DeviceRemoved);
+        }
+        if !is_synced(msg_type) {
+            return Err(CoreError::SessionError(format!(
+                "message type {msg_type:#04x} is not synced"
+            )));
+        }
+        if self.contacts.contains_key(&from) {
+            return Err(CoreError::SessionError(
+                "a contact with a device list sends to every device itself".into(),
+            ));
+        }
+        let mut fanout = Fanout {
+            message_id,
+            envelopes: Vec::new(),
+            missing_sessions: Vec::new(),
+            blocked: None,
+        };
+        for sibling in self.sibling_ids() {
+            let to = SessionKey::device(self.own.peer_id(), sibling);
+            match self.sync_received_to(
+                sessions, from, to, msg_type, body, message_id, now_secs, now_secs,
+            )? {
+                Some(out) => fanout.envelopes.push(out),
+                None => fanout.missing_sessions.push(to),
+            }
+        }
+        Ok(fanout)
+    }
+
+    /// One DEVICE_SYNC `Received` copy to sibling `to` (PNP-014-MUST-110); `received_secs`
+    /// is when the message was received. `Ok(None)` when the session cannot send yet, or
+    /// `to` is no longer a sibling sent to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_received_to(
+        &self,
+        sessions: &SessionManager,
+        from: PeerId,
+        to: SessionKey,
+        msg_type: u8,
+        body: &[u8],
+        message_id: [u8; 16],
+        received_secs: u64,
+        now_secs: u64,
+    ) -> Result<Option<Outbound>, CoreError> {
+        if self.removed {
+            return Err(CoreError::DeviceRemoved);
+        }
+        let Some(sibling) = to.device_id.filter(|_| to.peer_id == self.own.peer_id()) else {
+            return Ok(None);
+        };
+        if !is_synced(msg_type)
+            || self.contacts.contains_key(&from)
+            || !self.sibling_ids().contains(&sibling)
+        {
+            return Ok(None);
+        }
+        let body = DeviceSyncMessage::Received(DeviceSyncReceived {
+            from: from.0,
+            mt: msg_type,
+            id: message_id,
+            ts: received_secs,
+            body: body.to_vec(),
+        })
+        .to_cbor()
+        .map_err(CoreError::Protocol)?;
+        Ok(
+            match self.to_device(
+                sessions,
+                to,
+                MT_DEVICE_SYNC,
+                &body,
+                now_secs,
+                self.own_lists.version(),
+                OutboundKind::DeviceSync,
+            )? {
+                Encrypted::Sent(out, _) => Some(out),
+                Encrypted::NoSession(_) | Encrypted::NotReady(_) => None,
+            },
+        )
+    }
+
     /// The envelopes carrying `lists` to `to`, or the request to open the session.
     fn lists_to(
         &mut self,
@@ -1029,21 +1140,49 @@ impl DeviceEngine {
                 let Some(from_device) = from.device_id.filter(|_| own_account) else {
                     return Ok(Received::discarded(Discard::NotFromOwnAccount));
                 };
-                let Ok(sent) = DeviceSyncSent::from_cbor(&d.plaintext) else {
-                    return Ok(Received::discarded(Discard::Malformed));
-                };
-                let key = (sent.to, sent.id);
-                if self.synced_seen.contains(&key) {
-                    return Ok(Received::discarded(Discard::Duplicate));
+                match DeviceSyncMessage::from_cbor(&d.plaintext) {
+                    Ok(DeviceSyncMessage::Sent(sent)) => {
+                        let key = (sent.to, sent.id);
+                        if self.synced_seen.contains(&key) {
+                            return Ok(Received::discarded(Discard::Duplicate));
+                        }
+                        if self.synced_seen.len() >= SYNCED_MEMORY {
+                            self.synced_seen.pop_front();
+                        }
+                        self.synced_seen.push_back(key);
+                        Ok(Received {
+                            kind: ReceivedKind::Synced { from_device, sent },
+                            actions: Vec::new(),
+                        })
+                    }
+                    Ok(DeviceSyncMessage::Received(received)) => {
+                        // PNP-014-MUST-110: only for a contact of the single-device kind; a
+                        // contact whose list is held sent to this device itself.
+                        if self
+                            .contacts
+                            .get(&PeerId(received.from))
+                            .is_some_and(|l| l.held().is_some())
+                        {
+                            return Ok(Received::discarded(Discard::SyncedForListedContact));
+                        }
+                        let key = (received.from, received.id);
+                        if self.synced_received_seen.contains(&key) {
+                            return Ok(Received::discarded(Discard::Duplicate));
+                        }
+                        if self.synced_received_seen.len() >= SYNCED_MEMORY {
+                            self.synced_received_seen.pop_front();
+                        }
+                        self.synced_received_seen.push_back(key);
+                        Ok(Received {
+                            kind: ReceivedKind::SyncedReceived {
+                                from_device,
+                                received,
+                            },
+                            actions: Vec::new(),
+                        })
+                    }
+                    Err(_) => Ok(Received::discarded(Discard::Malformed)),
                 }
-                if self.synced_seen.len() >= SYNCED_MEMORY {
-                    self.synced_seen.pop_front();
-                }
-                self.synced_seen.push_back(key);
-                Ok(Received {
-                    kind: ReceivedKind::Synced { from_device, sent },
-                    actions: Vec::new(),
-                })
             }
             MT_DEVICE_LINK => {
                 let Some(from_device) = from.device_id.filter(|_| own_account) else {

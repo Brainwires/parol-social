@@ -114,6 +114,10 @@ pub struct PendingContent {
     pub created_ms: u64,
     /// The devices (of the contact, or own siblings) still owed a copy.
     pub devices: Vec<SessionRef>,
+    /// A message *received* from a single-device contact, copied to the siblings as a
+    /// DEVICE_SYNC `Received` (PNP-014-MUST-110); `peer_id` is then whom it came from.
+    #[serde(default)]
+    pub received: bool,
 }
 
 /// A device-layer envelope (a DEVICE_LINK to a sibling, an IDENTITY_ROTATE) that waits for a

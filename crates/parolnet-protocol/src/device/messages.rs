@@ -480,6 +480,86 @@ impl DeviceSyncSent {
     }
 }
 
+/// `Received` (PNP-014-MUST-110): a copy, for the account's own devices, of a content
+/// message the link-capable device received from a single-device contact `from` (§9.7),
+/// whose session that device alone holds. `id` is the envelope's `message_id`, `ts` the
+/// receipt time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSyncReceived {
+    /// The PeerId the message came from.
+    pub from: [u8; 32],
+    pub mt: u8,
+    pub id: [u8; 16],
+    pub ts: u64,
+    pub body: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireReceived {
+    v: u8,
+    t: String,
+    from: ByteBuf,
+    mt: u8,
+    id: ByteBuf,
+    ts: u64,
+    body: ByteBuf,
+}
+
+impl DeviceSyncReceived {
+    pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        to_cbor(&WireReceived {
+            v: BODY_VERSION,
+            t: "received".into(),
+            from: ByteBuf::from(self.from.to_vec()),
+            mt: self.mt,
+            id: ByteBuf::from(self.id.to_vec()),
+            ts: self.ts,
+            body: ByteBuf::from(self.body.clone()),
+        })
+    }
+
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let h = head(bytes)?;
+        if h.t != "received" {
+            return Err(bad(&format!("unknown DEVICE_SYNC body type {:?}", h.t)));
+        }
+        let w: WireReceived = from_cbor(bytes)?;
+        Ok(Self {
+            from: fixed::<32>(&w.from, "from")?,
+            mt: w.mt,
+            id: fixed::<16>(&w.id, "id")?,
+            ts: w.ts,
+            body: w.body.into_vec(),
+        })
+    }
+}
+
+/// The body of a DEVICE_SYNC envelope (PNP-014 §4.4, MUST-110): either kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceSyncMessage {
+    Sent(DeviceSyncSent),
+    Received(DeviceSyncReceived),
+}
+
+impl DeviceSyncMessage {
+    pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        match self {
+            Self::Sent(s) => s.to_cbor(),
+            Self::Received(r) => r.to_cbor(),
+        }
+    }
+
+    /// Decode a body of either kind. An error means the receiver ignores it (MUST-012).
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let h = head(bytes)?;
+        match h.t.as_str() {
+            "sent" => Ok(Self::Sent(DeviceSyncSent::from_cbor(bytes)?)),
+            "received" => Ok(Self::Received(DeviceSyncReceived::from_cbor(bytes)?)),
+            other => Err(bad(&format!("unknown DEVICE_SYNC body type {other:?}"))),
+        }
+    }
+}
+
 // ── §3.4 DevicePreKeyBundle and §6.3 LinkHandshake ───────────────────────────
 
 /// The wire form of a device's pre-key bundle (PNP-014 §3.4): keys `dk`, `spk`, `spk_id`,

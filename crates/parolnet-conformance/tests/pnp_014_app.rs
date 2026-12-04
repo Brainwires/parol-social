@@ -71,10 +71,13 @@ impl Drop for Seed {
 }
 
 /// Write `own` (a device of the account whose key is `ak`) and the account's newest list
-/// into the store at `seed`, as a client of this account would hold them.
-fn seed_device(seed: &Seed, ak: &IdentityKeyPair, engine: &DeviceEngine) {
+/// into the store at `seed`, as a client of this account would hold them; the account
+/// secret only for a link-capable device.
+fn seed_device(seed: &Seed, ak: Option<&IdentityKeyPair>, engine: &DeviceEngine) {
     let mut db = seed.open();
-    db.set_identity_secret(&ak.secret_bytes()).unwrap();
+    if let Some(ak) = ak {
+        db.set_identity_secret(&ak.secret_bytes()).unwrap();
+    }
     let stored = engine.own().to_stored().unwrap();
     let lists = engine.lists_state(None).unwrap().expect("the own list");
     db.apply(&[
@@ -92,9 +95,9 @@ fn seed_device(seed: &Seed, ak: &IdentityKeyPair, engine: &DeviceEngine) {
     .unwrap();
 }
 
-/// An account of two link-capable devices, each with a seeded store: `(peer id hex, [(seed,
-/// device id hex); 2])`.
-fn two_device_account() -> (String, Vec<(Seed, String)>) {
+/// An account of two devices, the first link-capable and the second as `second_link` says,
+/// each with a seeded store: `(peer id hex, [(seed, device id hex); 2])`.
+fn two_device_account(second_link: bool) -> (String, Vec<(Seed, String)>) {
     let now = common::now_secs();
     let (first, list) = OwnDevice::create_account(now, Some("one".into())).unwrap();
     let ak = first.account_key_copy().unwrap();
@@ -104,18 +107,19 @@ fn two_device_account() -> (String, Vec<(Seed, String)>) {
         .adding(
             &ak,
             now,
-            DeviceEntry::new(dk2.public_key_bytes(), Some("two".into()), now, true),
+            DeviceEntry::new(dk2.public_key_bytes(), Some("two".into()), now, second_link),
         )
         .unwrap();
     let secret = ak.secret_bytes();
-    let second = OwnDevice::from_grant(dk2, cert2, Some(&secret)).unwrap();
+    let second = OwnDevice::from_grant(dk2, cert2, second_link.then_some(&secret)).unwrap();
     let peer = hex::encode(first.peer_id().0);
     let mut out = Vec::new();
     for (i, own) in [first, second].into_iter().enumerate() {
         let device = hex::encode(own.device_id());
+        let link = own.is_link_capable();
         let engine = DeviceEngine::new(own, list.clone()).unwrap();
         let seed = Seed::new(&format!("device{i}"));
-        seed_device(&seed, &ak, &engine);
+        seed_device(&seed, link.then_some(&ak), &engine);
         out.push((seed, device));
     }
     (peer, out)
@@ -142,7 +146,7 @@ fn is_text(ev: &AppEvent, text: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_contacts_message_reaches_both_devices_and_a_sent_one_shows_on_the_sibling() {
     let relay = Relay::start(&[]).await;
-    let (account, seeds) = two_device_account();
+    let (account, seeds) = two_device_account(true);
     let mut one = seeds[0].0.start(&relay).await;
     let mut two = seeds[1].0.start(&relay).await;
     assert_eq!(one.handle.peer_id(), account);
@@ -435,6 +439,104 @@ async fn a_device_pairs_with_a_single_device_client_both_ways() {
             .is_empty()
     );
     app.handle.shutdown().await;
+}
+
+// A device without the account key is read-only for a single-device contact (PNP-014
+// MUST-109): it makes no connection or handshake to the contact, shows it as reachable
+// through the account's link-capable device, refuses to send to it, and reads the
+// conversation from the copies the link-capable device sends: what the contact sent as
+// DEVICE_SYNC `Received` (MUST-110), what the account sent as `Sent` (MUST-070).
+#[clause("PNP-014-MUST-109", "PNP-014-MUST-110", "PNP-014-MUST-074")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_without_the_account_key_reads_a_single_device_contact_through_its_sibling() {
+    let relay = Relay::start(&[]).await;
+    let (account, seeds) = two_device_account(false);
+    let mut one = seeds[0].0.start(&relay).await;
+    let mut two = seeds[1].0.start(&relay).await;
+    assert_eq!(two.handle.peer_id(), account);
+    let snap = two.handle.snapshot().await.unwrap();
+    assert!(
+        !snap
+            .devices
+            .iter()
+            .find(|d| d.this_device)
+            .unwrap()
+            .link_capable,
+        "device two does not hold the account key"
+    );
+
+    // A single-device client pairs with device one.
+    let code = one.handle.create_pairing_code().await.unwrap();
+    let mut peer = RawPeer::connect_legacy(&relay, &code).await;
+    let peer_id = peer.id.peer_id.clone();
+    peer.send_bootstrap();
+    peer.receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    one.wait("the pairing on device one", 30, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+
+    // Device two learns the contact from its sibling (a record with no list: a
+    // single-device contact) and shows it as read-only.
+    two.wait(
+        "the contact on device two",
+        120,
+        |e| matches!(e, AppEvent::ContactAdded(c) if c.peer_id == peer_id),
+    )
+    .await;
+    let view = two
+        .handle
+        .snapshot()
+        .await
+        .unwrap()
+        .contacts
+        .into_iter()
+        .find(|c| c.contact.peer_id == peer_id)
+        .unwrap();
+    assert!(view.read_only_via_sibling, "MUST-109: read-only here");
+    assert!(view.devices.is_empty());
+    assert!(matches!(
+        two.handle.send_text(&peer_id, "not from here").await,
+        Err(parolnet_app::AppError::ReadOnlyViaSibling(p)) if p == peer_id
+    ));
+
+    // MUST-110: what the contact sends to device one is shown on device two as received
+    // from the contact.
+    peer.send(TEXT, b"to the account");
+    one.wait("the text on device one", 30, |e| {
+        is_text(e, "to the account")
+    })
+    .await;
+    let ev = two
+        .wait("the copy on device two", 60, |e| {
+            is_text(e, "to the account")
+        })
+        .await;
+    let AppEvent::Message(m) = ev else {
+        unreachable!()
+    };
+    assert_eq!(m.direction, Direction::Received);
+    assert_eq!(m.peer_id, peer_id);
+    // And what device one sends shows on device two as sent (MUST-070).
+    one.handle.send_text(&peer_id, "from one").await.unwrap();
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(got.last().unwrap().plaintext, b"from one");
+    let ev = two
+        .wait("the sent copy on device two", 60, |e| {
+            is_text(e, "from one")
+        })
+        .await;
+    assert!(matches!(ev, AppEvent::Message(m) if m.direction == Direction::Sent));
+    // MUST-074 / MUST-109: the single-device client was never offered a connection by device
+    // two, nor sent a device list by anyone.
+    assert!(peer.lists.is_empty());
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
 }
 
 // A store written before PNP-014 holds an identity, a contact and a session keyed by the

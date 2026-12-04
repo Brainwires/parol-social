@@ -1085,6 +1085,19 @@ impl Engine {
         }
     }
 
+    /// PNP-014-MUST-109: a contact of the single-device kind (§9.7) is read-only on a device
+    /// that does not hold the account key; the link-capable device holds its one session.
+    fn read_only_via_sibling(&self, peer: &str) -> bool {
+        if self.devices.own().is_link_capable() || self.pairings.contains_key(peer) {
+            return false;
+        }
+        self.is_contact(peer)
+            && peer_id_of(peer)
+                .and_then(|pid| self.devices.contact_lists(&pid))
+                .and_then(|l| l.held())
+                .is_none()
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             peer_id: self.me.clone(),
@@ -1107,6 +1120,7 @@ impl Engine {
                         .map(|conn| conn.restarts_done)
                         .sum(),
                     devices: self.contact_devices(&c.peer_id),
+                    read_only_via_sibling: self.read_only_via_sibling(&c.peer_id),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1226,6 +1240,9 @@ impl Engine {
     }
 
     fn send_text(&mut self, peer: &str, text: &str) -> Result<ChatMessage, AppError> {
+        if self.read_only_via_sibling(peer) {
+            return Err(AppError::ReadOnlyViaSibling(peer.to_owned()));
+        }
         if !self.can_send_to(peer) {
             return Err(AppError::NoSession(peer.to_owned()));
         }
@@ -1259,7 +1276,8 @@ impl Engine {
         let Some(pid) = peer_id_of(peer) else {
             return false;
         };
-        self.is_contact(peer)
+        !self.read_only_via_sibling(peer)
+            && self.is_contact(peer)
             && (self.client.sessions().has_session(&pid)
                 || self
                     .devices
@@ -1910,6 +1928,11 @@ impl Engine {
                     tracing::info!(peer = %from, "ignoring an offer from a non-contact");
                     return;
                 }
+                if from.device.is_none() && self.read_only_via_sibling(&from.peer) {
+                    // PNP-014-MUST-109: no session could be made on this connection.
+                    tracing::info!(peer = %from, "a single-device contact; this device reads it through a sibling");
+                    return;
+                }
                 let Some(offer) = serde_json::from_str::<SdpJson>(payload)
                     .ok()
                     .filter(|s| s.sdp_type == "offer")
@@ -2060,6 +2083,12 @@ impl Engine {
             return;
         }
         if route.peer == self.me && route.device.as_deref().is_none_or(|d| d == self.my_device) {
+            return;
+        }
+        // PNP-014-MUST-109: a device without the account key makes no connection to (and
+        // no handshake with) a contact of the single-device kind; the link-capable device
+        // holds its session.
+        if route.device.is_none() && self.read_only_via_sibling(&route.peer) {
             return;
         }
         let designated = self.designated_initiator(route);
@@ -3086,8 +3115,15 @@ impl Engine {
     }
 
     /// Content from a device (or a legacy peer), decrypted under `key` and admitted by the
-    /// device layer.
-    fn on_content(&mut self, route: &Route, key: SessionKey, msg_type: u8, plaintext: &[u8]) {
+    /// device layer; `message_id` is the envelope's.
+    fn on_content(
+        &mut self,
+        route: &Route,
+        key: SessionKey,
+        msg_type: u8,
+        plaintext: &[u8],
+        message_id: [u8; 16],
+    ) {
         let peer = route.peer.as_str();
         if self.pairings.contains_key(peer)
             && !matches!(
@@ -3130,6 +3166,11 @@ impl Engine {
             other => {
                 tracing::debug!(msg_type = other, "message type not handled in this slice");
             }
+        }
+        // PNP-014-MUST-110: what a single-device contact sent here, this device alone holds
+        // the session for; the siblings get a copy.
+        if key.is_legacy() && !self.pairings.contains_key(peer) {
+            self.sync_received_to_siblings(peer, msg_type, plaintext, message_id);
         }
     }
 }
