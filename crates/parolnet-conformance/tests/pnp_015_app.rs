@@ -295,13 +295,18 @@ async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet()
         "PNP-015-MUST-013, MUST-014: epoch 2 completed"
     );
 
-    // The app holds epoch 3. Its count under epoch 2 is two (the lost message, the repeat),
-    // so its next message carries the key (MUST-008); the peer encapsulates and moves to 3. The peer
-    // then sends two messages under 3 and only the second reaches the app: it is held
+    // The app holds epoch 3, but it may not start it yet: it is still the encapsulator of
+    // epoch 2 with `pending_ct` set until it sees the peer reach 2 (MUST-007; MUST-014: the
+    // repeat stops when the holder shows the epoch). The peer's next message, its first
+    // under epoch 2, shows that. Then the app's count under epoch 2 is past the schedule's
+    // two (the lost message, the repeat, the peer's message), so its next message carries
+    // the key (MUST-008); the peer encapsulates and moves to 3. The peer then sends two messages under 3 and only the second reaches the app: it is held
     // (MUST-019, no state change), and after PQ_HOLD_NUDGE the app, holder of 3 with the key
     // pending, sends an empty CONTROL (SHOULD-001). The peer's reply starts a new sending
     // chain and repeats the ciphertext (MUST-014 (a)); the app completes the epoch and
     // releases the held message after it.
+    peer.send(TEXT, b"p3b at 2");
+    app.wait("p3b", 20, |e| is_text(e, "p3b at 2")).await;
     app.handle.send_text(&peer_hex, "m4 with ek").await.unwrap();
     let d = peer
         .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
