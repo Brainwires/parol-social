@@ -31,7 +31,7 @@ pub async fn tcp_connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
 }
 
 /// The TLS configuration for a relay whose certificate chains to one of `anchors` (DER) or
-/// to a public root.
+/// to a public root, on [`crate::tls_crypto_provider`]: X25519MLKEM768 offered first.
 fn tls_config(anchors: &[Vec<u8>]) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -40,9 +40,13 @@ fn tls_config(anchors: &[Vec<u8>]) -> Result<rustls::ClientConfig, String> {
             .add(rustls::pki_types::CertificateDer::from(der.clone()))
             .map_err(|e| format!("relay trust anchor: {e}"))?;
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(
+        rustls::ClientConfig::builder_with_provider(crate::tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("relay TLS: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 }
 
 /// Connect to the relay at `url` (`ws://` or `wss://`): TCP with keepalive, TLS for `wss`
@@ -85,4 +89,148 @@ pub(crate) async fn close(mut ws: RelaySocket) {
         let _ = ws.get_mut().shutdown().await;
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{HandshakeKind, NamedGroup, ProtocolVersion};
+
+    const RELAY: &str = "relay.test";
+
+    /// A self-signed certificate for [`RELAY`] (DER) and its PKCS #8 key.
+    fn certificate() -> (CertificateDer<'static>, Vec<u8>) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![RELAY.to_owned()]).unwrap();
+        (cert.der().clone(), signing_key.serialize_der())
+    }
+
+    fn server(provider: rustls::crypto::CryptoProvider) -> (rustls::ServerConnection, Vec<u8>) {
+        let (der, key) = certificate();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![der.clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .unwrap();
+        (
+            rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+            der.to_vec(),
+        )
+    }
+
+    /// Run the app's client configuration (trusting the server's certificate) against
+    /// `server` in memory until both sides finish the handshake.
+    fn handshake(
+        mut server: rustls::ServerConnection,
+        anchor: Vec<u8>,
+    ) -> (rustls::ClientConnection, rustls::ServerConnection) {
+        let config = tls_config(&[anchor]).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(config), ServerName::try_from(RELAY).unwrap())
+                .unwrap();
+        for _ in 0..10 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut at = &wire[..];
+            while !at.is_empty() {
+                server.read_tls(&mut at).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut at = &wire[..];
+            while !at.is_empty() {
+                client.read_tls(&mut at).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        (client, server)
+    }
+
+    #[test]
+    fn the_relay_tls_offers_the_hybrid_group_first() {
+        let config = tls_config(&[]).unwrap();
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+        // The process default reqwest takes is the same provider.
+        crate::install_crypto_provider();
+        let installed = rustls::crypto::CryptoProvider::get_default().expect("installed");
+        assert_eq!(installed.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn a_server_with_the_hybrid_group_negotiates_it() {
+        let (server, anchor) =
+            server(parolnet_rtc::rtci::dtls::rustls_provider::ring_crypto_provider());
+        let (client, server) = handshake(server, anchor);
+        for (who, kx, version, kind) in [
+            (
+                "client",
+                client.negotiated_key_exchange_group(),
+                client.protocol_version(),
+                client.handshake_kind(),
+            ),
+            (
+                "server",
+                server.negotiated_key_exchange_group(),
+                server.protocol_version(),
+                server.handshake_kind(),
+            ),
+        ] {
+            assert_eq!(version, Some(ProtocolVersion::TLSv1_3), "{who}");
+            assert_eq!(
+                kx.map(|g| g.name()),
+                Some(NamedGroup::X25519MLKEM768),
+                "{who}"
+            );
+            assert_eq!(
+                kind,
+                Some(HandshakeKind::Full),
+                "{who}: no HelloRetryRequest"
+            );
+        }
+    }
+
+    #[test]
+    fn a_classical_server_still_connects_after_a_hello_retry() {
+        // rustls's own ring provider: X25519, secp256r1, secp384r1, no ML-KEM.
+        let (server, anchor) = server(rustls::crypto::ring::default_provider());
+        let (client, _server) = handshake(server, anchor);
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            client.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519)
+        );
+        // The hybrid share was the only one offered, so the server asked for X25519.
+        assert_eq!(
+            client.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+    }
 }

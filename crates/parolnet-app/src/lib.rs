@@ -950,9 +950,23 @@ pub fn delete_all_data(config: &AppConfig) -> Result<(), AppError> {
     store::wipe(&config.data_dir, &config.key_storage)
 }
 
-/// Install rustls' ring provider once (the workspace builds rustls without a default one).
+/// The rustls provider of the app's own TLS (the relay's WebSocket, its HTTPS endpoints):
+/// the realtime engine's ring provider (`rtci-dtls`'s `ring_crypto_provider`), whose key
+/// exchange groups are `[X25519MLKEM768, X25519, secp256r1, secp384r1]`. The hybrid
+/// post-quantum group (ML-KEM-768 from RustCrypto's `ml-kem` beside ring's X25519) is offered
+/// first, with the only key share in the ClientHello; a server without it answers with a
+/// HelloRetryRequest and the handshake completes on X25519 (RFC 8446 section 4.1.4).
+/// rustls's own ring provider has no post-quantum group.
+pub fn tls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(parolnet_rtc::rtci::dtls::rustls_provider::ring_crypto_provider())
+}
+
+/// Install [`tls_crypto_provider`] as the process default once (the workspace builds rustls
+/// without a default one; reqwest takes the process default).
 pub(crate) fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::CryptoProvider::install_default(
+        parolnet_rtc::rtci::dtls::rustls_provider::ring_crypto_provider(),
+    );
 }
 
 pub(crate) fn now_ms() -> u64 {

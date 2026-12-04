@@ -1342,7 +1342,8 @@ fn start_token_authority() -> Arc<Mutex<TokenAuthority>> {
 
 #[tokio::main]
 async fn main() {
-    // Install rustls crypto provider for reqwest TLS support
+    // Install rustls crypto provider for reqwest TLS support. aws-lc-rs's default groups put
+    // X25519MLKEM768 first (rustls's `prefer-post-quantum`, a default feature; tested below).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // `info` unless RUST_LOG says otherwise. `fmt::init()` alone gave `info` when the binary
@@ -3309,4 +3310,18 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     let mut send_task = send_task;
     let _ = tokio::time::timeout(Duration::from_millis(250), &mut send_task).await;
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    /// The provider `main` installs for the server's outbound TLS offers the hybrid
+    /// post-quantum group X25519MLKEM768 first.
+    #[test]
+    fn outbound_tls_offers_the_hybrid_group_first() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

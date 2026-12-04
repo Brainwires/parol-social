@@ -3143,6 +3143,7 @@ dependencies = [
  "parolnet-transfer",
  "qrcode",
  "rand 0.8.5",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
