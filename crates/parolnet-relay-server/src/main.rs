@@ -1,13 +1,15 @@
 use parolnet_relay_server::challenge::{
-    RegisterAnswer, RegisterChallenge, RelayNames, verify_register,
+    CertAnswer, DeviceRegisterAnswer, RegisterAnswer, RegisterChallenge, RelayNames,
+    verify_device_register, verify_register,
 };
+use parolnet_relay_server::devices::{DeviceSlot, Registry, RegistryError, RevocationStore};
 use parolnet_relay_server::frames::{IncomingMessage, OutgoingMessage};
 use parolnet_relay_server::peers_auth::{FederationPeers, PeersAuthError, authenticate, may_ask};
 use parolnet_relay_server::policy::{
     BinaryAdmission, Budget, FrameBudget, IpSlots, MAX_CIRCUITS_PER_CONN, MAX_REGISTER_ATTEMPTS,
-    MAX_TOKENS_PER_ISSUE, PEERS_LOOKUP_PATH, PEERS_PRESENCE_PATH, REGISTER_CHALLENGE_TTL_SECS,
-    RelayPolicy, SignalReject, SignalingLimiter, SlotGuard, TOKEN_ISSUE_PER_MINUTE_PER_IP,
-    WatchRegistry,
+    MAX_TOKENS_PER_ISSUE, PEERS_LOOKUP_PATH, PEERS_PRESENCE_PATH, PeerSlotGuard, PeerSlots,
+    REGISTER_CHALLENGE_TTL_SECS, RelayPolicy, SignalReject, SignalingLimiter, SlotGuard,
+    TOKEN_ISSUE_PER_MINUTE_PER_IP, WatchRegistry,
 };
 use parolnet_relay_server::rate_limit::{
     ConnRateLimiter, LOOKUP_RATE_LIMIT, LOOKUP_RATE_WINDOW_SECS, LookupRateLimiter, MSG_RATE_LIMIT,
@@ -50,7 +52,27 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tracing::info;
 
-type PeerMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>>;
+/// One registered client socket: where frames for it go, and how another task closes it
+/// (a revocation, PNP-014-MUST-062).
+#[derive(Clone)]
+struct Socket {
+    tx: mpsc::UnboundedSender<Message>,
+    kill: Arc<tokio::sync::Notify>,
+    /// Unique per socket; also the socket's key in the [`WatchRegistry`].
+    conn: u64,
+}
+
+impl Socket {
+    fn send_text(&self, text: &str) {
+        let _ = self.tx.send(Message::Text(text.to_owned().into()));
+    }
+}
+
+/// The registered sockets, per PeerId and device (PNP-014 §8.1).
+type PeerMap = Arc<Mutex<Registry<Socket>>>;
+
+/// Connection numbers, one per client socket.
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// WebSocket close code: policy violation (RFC 6455 §7.4.1).
 const CLOSE_POLICY: u16 = 1008;
@@ -389,7 +411,7 @@ impl PeersAccess {
     /// Whether `key` is the identity of a peer registered here right now.
     async fn is_registered_peer(&self, key: &[u8; 32]) -> bool {
         let peer_id = hex::encode(PeerId::from_public_key(key).0);
-        self.peers.lock().await.contains_key(&peer_id)
+        self.peers.lock().await.is_online(&peer_id)
     }
 }
 
@@ -1236,8 +1258,7 @@ async fn handle_peers(
     if !check_admin_token(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let peer_list = peers.lock().await;
-    let peer_ids: Vec<String> = peer_list.keys().cloned().collect();
+    let peer_ids: Vec<String> = peers.lock().await.peer_ids().cloned().collect();
     Ok(Json(peer_ids))
 }
 
@@ -1429,7 +1450,33 @@ async fn main() {
         }
     }
 
-    let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
+    let peers: PeerMap = Arc::new(Mutex::new(Registry::new()));
+    // Revoked devices (PNP-014 §8.4), in both profiles.
+    let revocations = Arc::new(Mutex::new(RevocationStore::with_limits(
+        parolnet_relay_server::devices::MAX_REVOCATIONS_PER_PEER,
+        policy.max_revocations,
+        parolnet_relay_server::devices::REVOCATION_TTL,
+    )));
+    // Forget revocations past their time once no device of the account is registered
+    // (PNP-014-MUST-062); checked hourly.
+    {
+        let peers = peers.clone();
+        let revocations = revocations.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                let online: HashSet<String> = peers.lock().await.peer_ids().cloned().collect();
+                let n = revocations
+                    .lock()
+                    .await
+                    .expire(unix_now(), |p| online.contains(p));
+                if n > 0 {
+                    tracing::debug!(n, "forgot expired device revocations");
+                }
+            }
+        });
+    }
     let store: Option<Arc<Mutex<RelayMessageStore>>> = if policy.signaling_only {
         None
     } else {
@@ -1504,7 +1551,7 @@ async fn main() {
     // Concurrent sockets per client IP and in total; registered PeerIds per
     // client IP.
     let conn_slots = IpSlots::new(policy.max_conns_per_ip, policy.max_conns_global);
-    let peer_slots = IpSlots::new(policy.max_peers_per_ip, usize::MAX);
+    let peer_slots = PeerSlots::new(policy.max_peers_per_ip);
     let watches = Arc::new(Mutex::new(WatchRegistry::new()));
 
     // Spawn periodic rate limiter cleanup (every 5 minutes)
@@ -1699,6 +1746,7 @@ async fn main() {
         signal_limiter: signal_limiter.clone(),
         peer_slots: peer_slots.clone(),
         watches: watches.clone(),
+        revocations: revocations.clone(),
         relay_names: relay_names.clone(),
         relay_pubkey: pubkey_bytes,
     };
@@ -1992,10 +2040,12 @@ async fn forward_gossip(
 ) {
     let peers_lock = peers.lock().await;
 
-    // Collect eligible peers (not sender, not in exclude list)
-    let eligible: Vec<(&String, &mpsc::UnboundedSender<Message>)> = peers_lock
-        .iter()
+    // Collect eligible peers (not sender, not in exclude list); a peer is an
+    // account, and its every registered device gets the frame.
+    let eligible: Vec<(&String, Vec<&Socket>)> = peers_lock
+        .accounts()
         .filter(|(id, _)| *id != sender && !exclude.contains(id))
+        .map(|(id, socks)| (id, socks.collect()))
         .collect();
 
     // Pick up to `fanout` random peers
@@ -2017,8 +2067,10 @@ async fn forward_gossip(
     })
     .unwrap();
 
-    for (_id, tx) in selected {
-        let _ = tx.send(Message::Text(gossip_msg.clone().into()));
+    for (_id, socks) in selected {
+        for sock in socks {
+            sock.send_text(&gossip_msg);
+        }
     }
 }
 
@@ -2269,8 +2321,10 @@ struct WsCtx {
     presence_authority: Arc<Mutex<PresenceAuthority>>,
     signal_limiter: Arc<SignalingLimiter>,
     /// Registered PeerIds per client IP.
-    peer_slots: IpSlots,
+    peer_slots: PeerSlots,
     watches: Arc<Mutex<WatchRegistry>>,
+    /// Revoked devices (PNP-014 §8.4).
+    revocations: Arc<Mutex<RevocationStore>>,
     /// Names a register answer may be signed for (PNP-001 §10.7).
     relay_names: Arc<RelayNames>,
     /// This relay's Ed25519 identity key, for clients that pin it.
@@ -2285,13 +2339,56 @@ fn send_error(tx: &mpsc::UnboundedSender<Message>, code: &str, message: &str) {
     send_json(tx, &OutgoingMessage::error(code, message));
 }
 
-fn presence_frame(peer_id: &str, online: bool) -> OutgoingMessage {
+/// The `presence` frame for `peer_id` as it stands in `reg`: `online:true` with the
+/// registered device ids while any device is registered, `online:false` once none is
+/// (PNP-014-MUST-061). An account whose only device is the unnamed one of an earlier
+/// revision gets the frame of PNP-001-MUST-076, without `devices`.
+fn presence_frame(reg: &Registry<Socket>, peer_id: &str) -> OutgoingMessage {
+    let online = reg.is_online(peer_id);
+    let devices: Vec<String> = reg.device_ids(peer_id).iter().map(hex::encode).collect();
     OutgoingMessage {
         msg_type: "presence".into(),
         peer_id: Some(peer_id.to_string()),
         online: Some(online),
+        devices: (online && !devices.is_empty()).then_some(devices),
         ..Default::default()
     }
+}
+
+/// Tell every account that is a mutual watcher of `peer_id` (PNP-014-MUST-061: at the
+/// account level) where `peer_id`'s registered devices now stand. The push goes to the
+/// watcher's sockets that watch `peer_id`.
+async fn push_presence(peers: &PeerMap, watches: &Mutex<WatchRegistry>, peer_id: &str) {
+    let targets: Vec<(String, Vec<String>)> = {
+        let w = watches.lock().await;
+        w.mutual_of(peer_id)
+            .into_iter()
+            .map(|other| {
+                let socks = w.sockets_watching(&other, peer_id);
+                (other, socks)
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let reg = peers.lock().await;
+    let frame = presence_frame(&reg, peer_id).to_json();
+    for (other, socks) in targets {
+        for key in socks {
+            if let Ok(conn) = key.parse::<u64>()
+                && let Some(sock) = reg.by_conn(&other, conn)
+            {
+                sock.send_text(&frame);
+            }
+        }
+    }
+}
+
+/// A 32-byte id in the lowercase hex the relay keys its tables by.
+fn parse_id_hex(s: &str) -> Option<[u8; 32]> {
+    let bytes: [u8; 32] = hex::decode(s).ok()?.try_into().ok()?;
+    (hex::encode(bytes) == s).then_some(bytes)
 }
 
 fn unix_now() -> u64 {
@@ -2314,16 +2411,28 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
         signal_limiter,
         peer_slots,
         watches,
+        revocations,
         relay_names,
         relay_pubkey,
     } = ctx;
 
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let me = Socket {
+        tx: tx.clone(),
+        kill: Arc::new(tokio::sync::Notify::new()),
+        conn: NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    };
+    // This socket's key in the watch registry.
+    let watch_key = me.conn.to_string();
 
     let mut my_peer_id: Option<String> = None;
+    // The device this socket registered as (PNP-014 §8.1), and for a named device the
+    // account key its certificate names: a `device_revoke` here verifies under it.
+    let mut my_slot: Option<DeviceSlot> = None;
+    let mut my_account_key: Option<[u8; 32]> = None;
     // Released on drop when the socket ends, whatever the reason.
-    let mut _peer_slot: Option<SlotGuard> = None;
+    let mut _peer_slot: Option<PeerSlotGuard> = None;
     let mut register_attempts: u32 = 0;
     // The one challenge this socket has outstanding. A credentialed
     // `register` is accepted only against it, once.
@@ -2385,6 +2494,11 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     Some(Err(_)) => break,
                 }
             }
+            // Another socket revoked the device this one registered as (PNP-014-MUST-062).
+            _ = me.kill.notified() => {
+                close(CLOSE_POLICY, "device revoked");
+                break;
+            }
             _ = tokio::time::sleep_until(register_deadline), if my_peer_id.is_none() => {
                 tracing::debug!("closing WS that did not register in time");
                 close(CLOSE_POLICY, "register timeout");
@@ -2441,8 +2555,8 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     && let Some((to, text)) = handle_relay_cell(cell, &tx, &circuit_table)
                 {
                     let peers_guard = peers.lock().await;
-                    if let Some(recipient_tx) = peers_guard.get(&to) {
-                        let _ = recipient_tx.send(Message::Text(text.into()));
+                    for sock in peers_guard.sockets(&to) {
+                        sock.send_text(&text);
                     }
                 }
             }
@@ -2487,9 +2601,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(peer_id) = incoming.peer_id else {
                     continue;
                 };
+                // With `device_id` the registration is a device's (PNP-014 §8.1); without, it
+                // is PNP-001 §10.7's, the single unnamed device of the PeerId (MUST-056).
+                let wanted_slot = match incoming.device_id.as_deref() {
+                    None => Some(DeviceSlot::Unnamed),
+                    Some(h) => parse_id_hex(h).map(DeviceSlot::Named),
+                };
                 if let Some(ref current) = my_peer_id {
-                    if *current == peer_id {
-                        // Re-register of the same id on the same socket:
+                    if *current == peer_id && wanted_slot == my_slot {
+                        // Re-register of the same device on the same socket:
                         // already done, nothing to change.
                         continue;
                     }
@@ -2506,15 +2626,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     // client that asks twice before answering is not left
                     // holding a superseded challenge.
                     let nonce = register_challenge.issue(std::time::Instant::now());
-                    let _ = tx.send(Message::Text(
-                        serde_json::json!({
-                            "type": "challenge",
-                            "nonce": hex::encode(nonce),
-                            "peer_id": peer_id
-                        })
-                        .to_string()
-                        .into(),
-                    ));
+                    let mut challenge = serde_json::json!({
+                        "type": "challenge",
+                        "nonce": hex::encode(nonce),
+                        "peer_id": peer_id
+                    });
+                    if let Some(ref d) = incoming.device_id {
+                        challenge["device_id"] = serde_json::Value::String(d.clone());
+                    }
+                    let _ = tx.send(Message::Text(challenge.to_string().into()));
                     continue;
                 };
 
@@ -2527,6 +2647,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 // the challenge, pass or fail, and a refusal carries no new
                 // one: the client asks again with a plain `register`, which
                 // counts against MAX_REGISTER_ATTEMPTS like any other.
+                // A per-device answer is checked as PNP-014-MUST-054 says:
+                // the certificate against the PeerId, the device id against
+                // the key, and the device key's signature.
                 let redeemed = hex::decode(nonce_hex)
                     .map_err(|e| format!("invalid nonce hex: {e}"))
                     .and_then(|echoed| {
@@ -2534,8 +2657,8 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                             .redeem(&echoed, std::time::Instant::now())
                             .map_err(|e| e.message().to_string())
                     })
-                    .and_then(|nonce| {
-                        verify_register(
+                    .and_then(|nonce| match incoming.device_id.as_deref() {
+                        None => verify_register(
                             RegisterAnswer {
                                 peer_id: &peer_id,
                                 pubkey_hex,
@@ -2547,18 +2670,62 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                             &relay_names,
                             &relay_pubkey,
                         )
-                        .map_err(|e| e.message())
+                        .map(|()| None)
+                        .map_err(|e| e.message()),
+                        Some(device_id) => verify_device_register(
+                            DeviceRegisterAnswer {
+                                peer_id: &peer_id,
+                                device_id,
+                                pubkey_hex,
+                                signature_hex: sig_hex,
+                                relay: incoming.relay.as_deref(),
+                                relay_key_hex: incoming.relay_key.as_deref(),
+                                cert: incoming.cert.as_ref().map(|c| CertAnswer {
+                                    ak_hex: &c.ak,
+                                    created: c.created,
+                                    sig_hex: &c.sig,
+                                }),
+                            },
+                            &nonce,
+                            &relay_names,
+                            &relay_pubkey,
+                        )
+                        .map(Some)
+                        .map_err(|e| e.message()),
                     });
-                if let Err(err_msg) = redeemed {
-                    send_error(
-                        &tx,
-                        "register_failed",
-                        &format!("register auth failed: {err_msg}"),
-                    );
+                let verified = match redeemed {
+                    Ok(v) => v,
+                    Err(err_msg) => {
+                        send_error(
+                            &tx,
+                            "register_failed",
+                            &format!("register auth failed: {err_msg}"),
+                        );
+                        continue;
+                    }
+                };
+                let slot = match verified {
+                    None => DeviceSlot::Unnamed,
+                    Some(v) => DeviceSlot::Named(v.device_id),
+                };
+
+                // A revoked device stays out for as long as the relay
+                // remembers the revocation (PNP-014-MUST-054, MUST-062). Asked
+                // only once the device proved it holds the key, so that
+                // nobody else learns whether it was revoked.
+                if let DeviceSlot::Named(ref d) = slot
+                    && revocations.lock().await.is_revoked(&peer_id, d)
+                {
+                    let mut e = OutgoingMessage::error("device_revoked", "device revoked");
+                    e.peer_id = Some(peer_id.clone());
+                    e.device_id = Some(hex::encode(d));
+                    send_json(&tx, &e);
                     continue;
                 }
 
-                let Some(slot) = peer_slots.try_acquire(client_ip) else {
+                // At most so many PeerIds from one address; an account's
+                // devices count once (PNP-014-MUST-064).
+                let Some(peer_slot) = peer_slots.try_acquire(client_ip, &peer_id) else {
                     send_error(
                         &tx,
                         "too_many_peers",
@@ -2566,11 +2733,29 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     );
                     continue;
                 };
-                _peer_slot = Some(slot);
 
-                // Authenticated — complete registration
-                peers.lock().await.insert(peer_id.clone(), tx.clone());
+                // Authenticated — complete registration. A second socket of
+                // the same device replaces the first; a device beyond the
+                // account's limit is refused (PNP-014-MUST-055).
+                let registered = peers
+                    .lock()
+                    .await
+                    .register(&peer_id, slot, me.conn, me.clone());
+                match registered {
+                    Ok(_) => {}
+                    Err(RegistryError::TooManyDevices) => {
+                        send_error(
+                            &tx,
+                            "register_failed",
+                            "too many devices registered for this peer_id",
+                        );
+                        continue;
+                    }
+                }
+                _peer_slot = Some(peer_slot);
                 my_peer_id = Some(peer_id.clone());
+                my_slot = Some(slot);
+                my_account_key = verified.map(|v| v.account_key);
                 stats.record_connection();
 
                 if let Some(ref pm) = peer_manager
@@ -2588,6 +2773,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     &OutgoingMessage {
                         msg_type: "registered".into(),
                         peer_id: Some(peer_id.clone()),
+                        device_id: slot.id().map(hex::encode),
                         online_peers: Some(online),
                         profile: Some(policy.profile().into()),
                         ..Default::default()
@@ -2607,24 +2793,16 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                         .upsert_local(mesh_pid, unix_now());
                 }
 
-                // Presence push to mutual watchers (a watch set can survive
-                // from an overlapping earlier socket of the same peer).
-                let mutual = watches.lock().await.mutual_of(&peer_id);
-                if !mutual.is_empty() {
-                    let peers_guard = peers.lock().await;
-                    let frame = presence_frame(&peer_id, true).to_json();
-                    for w in mutual {
-                        if let Some(wtx) = peers_guard.get(&w) {
-                            let _ = wtx.send(Message::Text(frame.clone().into()));
-                        }
-                    }
-                }
+                // The account's set of devices changed: tell its mutual
+                // watchers (PNP-014-MUST-061).
+                push_presence(&peers, &watches, &peer_id).await;
 
-                // Deliver stored messages (relay profile only).
+                // Deliver stored messages (relay profile only): the
+                // account's and this device's (PNP-014-MUST-057, MUST-058).
                 if let Some(ref store) = store
                     && let Some(mesh_pid) = parse_peer_id(&peer_id)
                 {
-                    let pending = store.lock().await.retrieve(&mesh_pid);
+                    let pending = store.lock().await.retrieve_for(&mesh_pid, slot.id());
                     let drained = pending.len();
                     if drained > 0 {
                         tracing::info!(drained, "drained stored messages on reconnect");
@@ -2639,33 +2817,125 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     // drain above has already run. Without this pass it
                     // would sit until the peer reconnects again (which
                     // might be never). Schedule a short delayed drain on
-                    // the same connection — but only if the peer is still
+                    // the same connection — but only if this socket is still
                     // registered, so a fast disconnect is a no-op.
                     let store_cloned = store.clone();
                     let peers_cloned = peers.clone();
                     let peer_id_cloned = peer_id.clone();
+                    let conn = me.conn;
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        let tx_opt = {
+                        let sock = {
                             let peers_guard = peers_cloned.lock().await;
-                            peers_guard.get(&peer_id_cloned).cloned()
+                            peers_guard.by_conn(&peer_id_cloned, conn).cloned()
                         };
-                        let Some(tx) = tx_opt else {
+                        let Some(sock) = sock else {
                             return;
                         };
-                        let pending = store_cloned.lock().await.retrieve(&mesh_pid);
+                        let pending = store_cloned.lock().await.retrieve_for(&mesh_pid, slot.id());
                         if pending.is_empty() {
                             return;
                         }
                         let delivered = pending.len();
                         for msg in pending {
-                            let _ = tx.send(Message::Text(msg.into()));
+                            sock.send_text(&msg);
                         }
                         tracing::info!(
                             delivered,
                             "second-pass drain delivered frames stored during register handshake"
                         );
                     });
+                }
+            }
+
+            "device_revoke" => {
+                // PNP-014 §8.4: only on a socket registered as a device of
+                // `peer_id`, signed by that account's key (the `cert.ak` of
+                // this socket's registration).
+                let revoke_failed = |why: &str| {
+                    send_error(&tx, "revoke_failed", why);
+                };
+                let (Some(me_pid), Some(ak)) = (my_peer_id.clone(), my_account_key) else {
+                    revoke_failed("only a registered device of the account may revoke");
+                    continue;
+                };
+                if incoming.peer_id.as_deref() != Some(me_pid.as_str()) {
+                    revoke_failed("peer_id is not this socket's account");
+                    continue;
+                }
+                let Some(device_id) = incoming.device_id.as_deref().and_then(parse_id_hex) else {
+                    revoke_failed("device_id must be 32 bytes of lowercase hex");
+                    continue;
+                };
+                let Some(signature) = incoming
+                    .signature
+                    .as_deref()
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| <[u8; 64]>::try_from(b).ok())
+                else {
+                    revoke_failed("signature must be 64 bytes of hex");
+                    continue;
+                };
+                let Some(peer_bytes) = parse_id_hex(&me_pid) else {
+                    revoke_failed("peer_id must be 32 bytes of hex");
+                    continue;
+                };
+                if parolnet_protocol::device::verify_device_revoke(
+                    &ak,
+                    &peer_bytes,
+                    &device_id,
+                    &signature,
+                )
+                .is_err()
+                {
+                    revoke_failed("signature does not verify under the account key");
+                    continue;
+                }
+                // A revocation of an account with a registered device is never
+                // evicted for room (PNP-014-MUST-062); when the store holds only
+                // such, the new one is refused and the revoker retries later.
+                // Lock order: registry, then revocations (nothing takes them the
+                // other way round).
+                let stored = {
+                    let reg = peers.lock().await;
+                    revocations
+                        .lock()
+                        .await
+                        .revoke(&me_pid, &device_id, unix_now(), |p| reg.is_online(p))
+                };
+                if stored.is_err() {
+                    tracing::warn!(
+                        "device revocation store is full of revocations of online accounts; refused"
+                    );
+                    // PNP-014-MUST-063: `reason` says the store is full, so the
+                    // revoker retries later.
+                    let mut e = OutgoingMessage::error(
+                        "revoke_failed",
+                        "revocation store full; retry later",
+                    );
+                    e.reason = Some("revocations_full".into());
+                    send_json(&tx, &e);
+                    continue;
+                }
+                send_json(
+                    &tx,
+                    &OutgoingMessage {
+                        msg_type: "revoked".into(),
+                        peer_id: Some(me_pid.clone()),
+                        device_id: Some(hex::encode(device_id)),
+                        ..Default::default()
+                    },
+                );
+                // Close the revoked device's socket, if it has one here, and
+                // tell the account's mutual watchers that it is gone.
+                let removed = peers
+                    .lock()
+                    .await
+                    .remove_device(&me_pid, DeviceSlot::Named(device_id));
+                if let Some((conn, sock)) = removed {
+                    watches.lock().await.remove(&conn.to_string());
+                    push_presence(&peers, &watches, &me_pid).await;
+                    sock.kill.notify_one();
                 }
             }
 
@@ -2726,19 +2996,48 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 }
                 .to_json();
 
-                let peers_lock = peers.lock().await;
-                if let Some(recipient_tx) = peers_lock.get(&to) {
-                    let _ = recipient_tx.send(Message::Text(outgoing.into()));
+                // With `to_device` the frame is for that device alone, and
+                // waits for it; without, it goes to every device of `to` and
+                // waits only when none is registered (PNP-014-MUST-057,
+                // MUST-058).
+                let to_device = match incoming.to_device.as_deref() {
+                    None => None,
+                    Some(h) => match parse_id_hex(h) {
+                        Some(d) => Some(d),
+                        None => {
+                            tracing::debug!(
+                                "dropping outer message frame with malformed to_device"
+                            );
+                            continue;
+                        }
+                    },
+                };
+                let recipients: Vec<Socket> = {
+                    let reg = peers.lock().await;
+                    match to_device {
+                        Some(d) => reg
+                            .device(&to, DeviceSlot::Named(d))
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                        None => reg.sockets(&to).cloned().collect(),
+                    }
+                };
+                if !recipients.is_empty() {
+                    for sock in &recipients {
+                        sock.send_text(&outgoing);
+                    }
                     stats.record_message_routed();
                     tracing::debug!("delivered to online peer");
                 } else {
-                    drop(peers_lock);
                     let Some(dest_pid) = parse_peer_id(&to) else {
                         tracing::debug!("recipient peer_id failed to parse — frame dropped");
                         continue;
                     };
                     let size = outgoing.len();
-                    match store.lock().await.store(dest_pid, outgoing) {
+                    // One budget per account, whichever device a frame waits
+                    // for (PNP-014-MUST-065).
+                    match store.lock().await.store_for(dest_pid, to_device, outgoing) {
                         StoreOutcome::Stored => {
                             stats.record_message_queued();
                             tracing::debug!(size, "queued for offline peer (store-and-forward)");
@@ -2801,17 +3100,34 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
 
             "rtc_offer" | "rtc_answer" | "rtc_ice" => {
                 // WebRTC signaling — forward to an online registered peer,
-                // never queued (PNP-001 signaling-only profile).
+                // never queued (PNP-001 signaling-only profile). With
+                // `to_device` it goes to that device only, without to every
+                // device of `to` (PNP-014-MUST-057, MUST-058).
                 let from = my_peer_id.clone().unwrap_or_default();
                 let (Some(to), Some(payload)) = (incoming.to, incoming.payload) else {
                     continue;
                 };
-                let recipient_tx = peers.lock().await.get(&to).cloned();
+                // A `to_device` that is no device id names no registered
+                // device: the answer is `peer_offline`, as for any other.
+                let to_device: Option<Option<[u8; 32]>> =
+                    incoming.to_device.as_deref().map(parse_id_hex);
+                let recipients: Vec<Socket> = {
+                    let reg = peers.lock().await;
+                    match to_device {
+                        None => reg.sockets(&to).cloned().collect(),
+                        Some(Some(d)) => reg
+                            .device(&to, DeviceSlot::Named(d))
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                        Some(None) => Vec::new(),
+                    }
+                };
                 if let Err(r) = policy.admit_signal(
                     &signal_limiter,
                     &from,
                     &to,
-                    recipient_tx.is_some(),
+                    !recipients.is_empty(),
                     &incoming.msg_type,
                     &payload,
                 ) {
@@ -2825,36 +3141,52 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     );
                     if r == SignalReject::PeerOffline {
                         e.peer_id = Some(to);
+                        e.device_id = to_device.flatten().map(hex::encode);
                     }
                     send_json(&tx, &e);
                     continue;
                 }
-                let Some(recipient_tx) = recipient_tx else {
-                    continue;
-                };
+                // `from` and `from_device` are the sender's registration,
+                // never the client's word (PNP-014-MUST-059).
                 let outgoing = OutgoingMessage {
                     msg_type: incoming.msg_type.clone(),
                     from: Some(from),
+                    from_device: my_slot.and_then(|s| s.id().map(hex::encode)),
                     payload: Some(payload),
                     ..Default::default()
-                };
-                let _ = recipient_tx.send(Message::Text(outgoing.to_json().into()));
+                }
+                .to_json();
+                for sock in &recipients {
+                    sock.send_text(&outgoing);
+                }
                 stats.record_message_routed();
             }
 
             "watch" => {
-                let me = my_peer_id.clone().unwrap_or_default();
-                let mutual = watches.lock().await.set_watch(&me, &incoming.peer_ids);
-                if !mutual.is_empty() {
-                    let peers_guard = peers.lock().await;
-                    let about_me = presence_frame(&me, true).to_json();
-                    for other in mutual {
-                        if let Some(otx) = peers_guard.get(&other) {
-                            // Tell me the contact is online, and the contact
-                            // that I am (they may have watched me before I
-                            // watched them back).
-                            send_json(&tx, &presence_frame(&other, true));
-                            let _ = otx.send(Message::Text(about_me.clone().into()));
+                // The set is this socket's; mutuality is the account's
+                // (PNP-014-MUST-061).
+                let me_pid = my_peer_id.clone().unwrap_or_default();
+                let mutual =
+                    watches
+                        .lock()
+                        .await
+                        .set_socket_watch(&watch_key, &me_pid, &incoming.peer_ids);
+                for other in mutual {
+                    let sockets_back = watches.lock().await.sockets_watching(&other, &me_pid);
+                    let reg = peers.lock().await;
+                    if !reg.is_online(&other) {
+                        continue;
+                    }
+                    // Tell me the contact is online, and the contact that I
+                    // am (they may have watched me before I watched them
+                    // back).
+                    send_json(&tx, &presence_frame(&reg, &other));
+                    let about_me = presence_frame(&reg, &me_pid).to_json();
+                    for key in sockets_back {
+                        if let Ok(conn) = key.parse::<u64>()
+                            && let Some(sock) = reg.by_conn(&other, conn)
+                        {
+                            sock.send_text(&about_me);
                         }
                     }
                 }
@@ -2896,46 +3228,44 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     }
 
     // Cleanup on disconnect. A newer socket may have registered the same
-    // PeerId meanwhile; only the socket that owns the map entry removes it.
+    // device meanwhile, or a revocation removed this one; only the socket
+    // that owns the registry entry removes it.
     if let Some(peer_id) = &my_peer_id {
-        let owned = {
-            let mut map = peers.lock().await;
-            let owned = map.get(peer_id).is_some_and(|t| t.same_channel(&tx));
-            if owned {
-                map.remove(peer_id);
-            }
-            owned
+        let (owned, still_online, remaining) = {
+            let mut reg = peers.lock().await;
+            let owned = reg.remove(peer_id, me.conn);
+            let remaining = reg.sockets(peer_id).next().map(|s| s.tx.clone());
+            (owned, reg.is_online(peer_id), remaining)
         };
         stats.record_disconnection();
 
         if owned {
-            let mutual = {
-                let mut w = watches.lock().await;
-                let m = w.mutual_of(peer_id);
-                w.remove(peer_id);
-                m
-            };
-            if !mutual.is_empty() {
-                let peers_guard = peers.lock().await;
-                let frame = presence_frame(peer_id, false).to_json();
-                for w in mutual {
-                    if let Some(wtx) = peers_guard.get(&w) {
-                        let _ = wtx.send(Message::Text(frame.clone().into()));
-                    }
-                }
-            }
-            if let Some(mesh_pid) = parse_peer_id(peer_id) {
+            // One device fewer: `online:true` with the rest, or
+            // `online:false` once none is left (PNP-014-MUST-061).
+            push_presence(&peers, &watches, peer_id).await;
+        }
+        if let Some(mesh_pid) = parse_peer_id(peer_id) {
+            if !still_online {
                 if let Some(ref pm) = peer_manager {
                     pm.remove_peer(&mesh_pid).await;
                 }
                 // Drop from presence so `/peers/presence` no longer claims this
                 // peer is locally connected.
                 presence_authority.lock().await.remove_local(&mesh_pid);
+            } else if owned && let (Some(pm), Some(tx)) = (&peer_manager, remaining) {
+                // The mesh knows one connection per PeerId: hand it another
+                // device's.
+                let ws_conn = Arc::new(WsConnection { tx });
+                if let Err(e) = pm.add_peer(mesh_pid, ws_conn).await {
+                    tracing::warn!(error = %e, "failed to re-add peer to mesh PeerManager");
+                }
             }
         }
 
         info!("Peer disconnected");
     }
+    // The watch set is this socket's, gone with it.
+    watches.lock().await.remove(&watch_key);
 
     // Let a queued close frame go out before tearing down the writer.
     drop(tx);

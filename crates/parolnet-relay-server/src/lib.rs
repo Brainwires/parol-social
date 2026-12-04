@@ -5,6 +5,7 @@
 
 pub mod authority_keys;
 pub mod challenge;
+pub mod devices;
 pub mod frames;
 pub mod identity;
 pub mod peers_auth;
