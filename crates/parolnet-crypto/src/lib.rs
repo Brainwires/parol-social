@@ -9,6 +9,8 @@
 //! - Identity key management (Ed25519 + X25519)
 //! - Key derivation (HKDF-SHA-256), and Argon2id for keys from a passphrase
 //! - Deniable authentication primitives
+//! - Device keys, device certificates and the link-exchange cryptography of multi-device
+//!   accounts (PNP-014)
 //! - Secure memory wiping utilities
 //!
 //! All types holding secret key material implement `Zeroize` and `ZeroizeOnDrop`.
@@ -16,14 +18,17 @@
 
 pub mod aead;
 pub mod deniable;
+pub mod device;
 pub mod double_ratchet;
 pub mod error;
 pub mod identity;
 pub mod kdf;
+pub mod link;
 pub mod sender_key;
 pub mod wipe;
 pub mod x3dh;
 
+pub use device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
 pub use error::CryptoError;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -158,7 +163,7 @@ pub struct PreKeyBundle {
 }
 
 /// A single one-time pre-key in a pre-key bundle.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OneTimePreKey {
     pub id: u32,
     pub key: [u8; 32],

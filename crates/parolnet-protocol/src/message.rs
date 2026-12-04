@@ -28,6 +28,12 @@ pub enum MessageType {
     ChannelBinding = 0x14,
     /// File transfer offer and control (PNP-010 §4).
     FileTransfer = 0x15,
+    /// A signed device list of an account, or a request for one (PNP-014 §4.2).
+    DeviceList = 0x16,
+    /// Linking and unlinking between devices of one account (PNP-014 §4.3).
+    DeviceLink = 0x17,
+    /// A copy, for the sender's own devices, of a message the sender sent (PNP-014 §4.4).
+    DeviceSync = 0x18,
 }
 
 impl MessageType {
@@ -47,7 +53,10 @@ impl MessageType {
     /// assert_eq!(MessageType::from_u8(0x12), None);
     /// assert_eq!(MessageType::from_u8(0x14), Some(MessageType::ChannelBinding));
     /// assert_eq!(MessageType::from_u8(0x15), Some(MessageType::FileTransfer));
-    /// assert_eq!(MessageType::from_u8(0x16), None);
+    /// assert_eq!(MessageType::from_u8(0x16), Some(MessageType::DeviceList));
+    /// assert_eq!(MessageType::from_u8(0x17), Some(MessageType::DeviceLink));
+    /// assert_eq!(MessageType::from_u8(0x18), Some(MessageType::DeviceSync));
+    /// assert_eq!(MessageType::from_u8(0x19), None);
     /// ```
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -71,6 +80,9 @@ impl MessageType {
             0x13 => Some(Self::IdentityRotate),
             0x14 => Some(Self::ChannelBinding),
             0x15 => Some(Self::FileTransfer),
+            0x16 => Some(Self::DeviceList),
+            0x17 => Some(Self::DeviceLink),
+            0x18 => Some(Self::DeviceSync),
             _ => None,
         }
     }

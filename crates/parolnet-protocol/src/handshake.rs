@@ -24,6 +24,12 @@ pub enum HandshakeType {
     BootstrapInit = 0x10,
     BootstrapResp = 0x11,
     SasConfirm = 0x12,
+    /// Linker → new device (PNP-014 §6.3).
+    LinkInit = 0x20,
+    /// New device → linker (PNP-014 §6.3).
+    LinkResp = 0x21,
+    /// Either side's SAS confirmation (PNP-014 §6.4).
+    LinkSasConfirm = 0x22,
 }
 
 /// Events that drive handshake state transitions (PNP-002 Section 4).

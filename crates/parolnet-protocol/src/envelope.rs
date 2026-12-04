@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// Serialized as a definite-length CBOR array (PNP-001-MUST-002) with fields
 /// in the order: `[version, msg_type, dest_peer_id, message_id, timestamp,
-/// ttl_and_hops, source_hint]`.
+/// ttl_and_hops, source_hint]`, plus an OPTIONAL eighth element `dest_device_id`
+/// (PNP-014 §4.6) that is written only when set, so an envelope to a single-device
+/// peer encodes exactly as before. Being part of the header bytes, it is covered by
+/// the AEAD like every other field (PNP-001-MUST-007).
 #[derive(Clone, Debug)]
 pub struct CleartextHeader {
     pub version: u8,
@@ -22,13 +25,17 @@ pub struct CleartextHeader {
     pub ttl_and_hops: u16,
     /// Optional source PeerId hint (None for anonymous messages).
     pub source_hint: Option<PeerId>,
+    /// The device of the destination account the envelope is for (PNP-014-MUST-014).
+    /// `None` for a peer that does not implement PNP-014 (§9.7).
+    pub dest_device_id: Option<[u8; 32]>,
 }
 
 impl Serialize for CleartextHeader {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
         let src_hint_bytes = self.source_hint.map(|p| p.0.to_vec());
-        let mut t = ser.serialize_tuple(7)?;
+        let len = if self.dest_device_id.is_some() { 8 } else { 7 };
+        let mut t = ser.serialize_tuple(len)?;
         t.serialize_element(&self.version)?;
         t.serialize_element(&self.msg_type)?;
         t.serialize_element(serde_bytes::Bytes::new(&self.dest_peer_id.0))?;
@@ -39,52 +46,89 @@ impl Serialize for CleartextHeader {
             Some(ref v) => t.serialize_element(serde_bytes::Bytes::new(v))?,
             None => t.serialize_element(&Option::<&serde_bytes::Bytes>::None)?,
         }
+        if let Some(d) = &self.dest_device_id {
+            t.serialize_element(serde_bytes::Bytes::new(d))?;
+        }
         t.end()
     }
 }
 
 impl<'de> Deserialize<'de> for CleartextHeader {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Tuple(
-            u8,
-            u8,
-            #[serde(with = "serde_bytes")] Vec<u8>,
-            #[serde(with = "serde_bytes")] Vec<u8>,
-            u64,
-            u16,
-            #[serde(with = "serde_bytes")] Option<Vec<u8>>,
-        );
-        let Tuple(version, msg_type, dest_vec, mid_vec, timestamp, ttl_and_hops, source_vec) =
-            Tuple::deserialize(de)?;
-        if dest_vec.len() != 32 {
-            return Err(serde::de::Error::custom("dest_peer_id must be 32 bytes"));
-        }
-        if mid_vec.len() != 16 {
-            return Err(serde::de::Error::custom("message_id must be 16 bytes"));
-        }
-        let mut dest = [0u8; 32];
-        dest.copy_from_slice(&dest_vec);
-        let mut mid = [0u8; 16];
-        mid.copy_from_slice(&mid_vec);
-        let source_hint = match source_vec {
-            Some(ref v) if v.len() == 32 => {
-                let mut s = [0u8; 32];
-                s.copy_from_slice(v);
-                Some(PeerId(s))
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CleartextHeader;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a cleartext header array of 7 or 8 elements")
             }
-            Some(_) => return Err(serde::de::Error::custom("source_hint must be 32 bytes")),
-            None => None,
-        };
-        Ok(Self {
-            version,
-            msg_type,
-            dest_peer_id: PeerId(dest),
-            message_id: mid,
-            timestamp,
-            ttl_and_hops,
-            source_hint,
-        })
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                fn missing<E: Error>(what: &str) -> E {
+                    E::custom(format!("cleartext header is missing {what}"))
+                }
+                let version: u8 = seq.next_element()?.ok_or_else(|| missing("version"))?;
+                let msg_type: u8 = seq.next_element()?.ok_or_else(|| missing("msg_type"))?;
+                let dest_vec: serde_bytes::ByteBuf =
+                    seq.next_element()?.ok_or_else(|| missing("dest_peer_id"))?;
+                let mid_vec: serde_bytes::ByteBuf =
+                    seq.next_element()?.ok_or_else(|| missing("message_id"))?;
+                let timestamp: u64 = seq.next_element()?.ok_or_else(|| missing("timestamp"))?;
+                let ttl_and_hops: u16 =
+                    seq.next_element()?.ok_or_else(|| missing("ttl_and_hops"))?;
+                let source_vec: Option<serde_bytes::ByteBuf> =
+                    seq.next_element()?.ok_or_else(|| missing("source_hint"))?;
+                // The OPTIONAL eighth element (PNP-014 §4.6): absent, null, or 32 bytes.
+                let device_vec: Option<Option<serde_bytes::ByteBuf>> = seq.next_element()?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom(
+                        "cleartext header has more than 8 elements",
+                    ));
+                }
+
+                let dest: [u8; 32] = dest_vec
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| A::Error::custom("dest_peer_id must be 32 bytes"))?;
+                let mid: [u8; 16] = mid_vec
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| A::Error::custom("message_id must be 16 bytes"))?;
+                let source_hint = match source_vec {
+                    Some(v) => {
+                        Some(PeerId(v.as_ref().try_into().map_err(|_| {
+                            A::Error::custom("source_hint must be 32 bytes")
+                        })?))
+                    }
+                    None => None,
+                };
+                let dest_device_id = match device_vec.flatten() {
+                    Some(v) => Some(
+                        v.as_ref()
+                            .try_into()
+                            .map_err(|_| A::Error::custom("dest_device_id must be 32 bytes"))?,
+                    ),
+                    None => None,
+                };
+                Ok(CleartextHeader {
+                    version,
+                    msg_type,
+                    dest_peer_id: PeerId(dest),
+                    message_id: mid,
+                    timestamp,
+                    ttl_and_hops,
+                    source_hint,
+                    dest_device_id,
+                })
+            }
+        }
+
+        de.deserialize_seq(Visitor)
     }
 }
 
@@ -123,7 +167,25 @@ impl CleartextHeader {
             timestamp: Self::coarsen_timestamp(unix_secs),
             ttl_and_hops: (ttl as u16) << 8,
             source_hint,
+            dest_device_id: None,
         }
+    }
+
+    /// The header with `dest_device_id` set: the envelope is for that device of the
+    /// destination account (PNP-014-MUST-014).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use parolnet_protocol::{envelope::CleartextHeader, PeerId};
+    ///
+    /// let h = CleartextHeader::new(1, 0x01, PeerId([0u8; 32]), [0u8; 16], 0, 7, None)
+    ///     .with_dest_device([9u8; 32]);
+    /// assert_eq!(h.dest_device_id, Some([9u8; 32]));
+    /// ```
+    pub fn with_dest_device(mut self, device_id: [u8; 32]) -> Self {
+        self.dest_device_id = Some(device_id);
+        self
     }
 
     pub fn ttl(&self) -> u8 {
@@ -165,7 +227,8 @@ impl CleartextHeader {
 /// Encrypted payload content (PNP-001 Section 3.3).
 /// This is what's inside the encrypted portion of the envelope.
 ///
-/// Field order is lexicographic per PNP-001-MUST-023 (deterministic CBOR).
+/// Field order is lexicographic per PNP-001-MUST-023 (deterministic CBOR): `body`, `chain`,
+/// `dlv` (when present), `flags`, `pad`, `seq`.
 ///
 /// Note: the `pad` field here is the *legacy* per-plaintext padding used by
 /// non-envelope Double Ratchet encrypts. The PNP-001 wire-level padding lives
@@ -175,6 +238,11 @@ impl CleartextHeader {
 pub struct PayloadContent {
     pub body: Vec<u8>,
     pub chain: u32,
+    /// OPTIONAL (PNP-014 §4.6, SHOULD-001): the version of the *recipient account's* device
+    /// list the sender used to decide which devices to send to, up to 2^53 − 1. A receiver
+    /// whose own list is newer answers with its list (PNP-014-MUST-024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlv: Option<u64>,
     pub flags: MessageFlags,
     pub pad: Vec<u8>,
     pub seq: u64,

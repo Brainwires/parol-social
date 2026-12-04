@@ -4,11 +4,14 @@
 //! Pre-key bundles are distributed via the relay network, direct exchange,
 //! or the bootstrap protocol (PNP-003).
 //!
-//! See PNP-002 Section 5.1 for the full specification.
+//! See PNP-002 Section 5.1 for the full specification. Under PNP-014 §9.2 each side's
+//! **device key** stands in for the identity key ([`DeviceX3dhKeyAgreement`]), and the
+//! responder's bundle is verified through its device certificate first; the computation is
+//! otherwise unchanged, so the single-device path ([`X3dhKeyAgreement`]) stays as it was.
 
 use crate::{
-    CryptoError, IdentityKeyPair, KeyAgreement, PreKeyBundle, SharedSecret, X3dhHeader,
-    kdf::hkdf_sha256_fixed,
+    CryptoError, DeviceKeyPair, DevicePreKeyBundle, IdentityKeyPair, KeyAgreement, OneTimePreKey,
+    PreKeyBundle, SharedSecret, X3dhHeader, kdf::hkdf_sha256_fixed,
 };
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
@@ -54,14 +57,121 @@ fn ed25519_verify_to_x25519(
     Ok(X25519Public::from(montgomery.to_bytes()))
 }
 
+/// The initiator's X3DH computation (PNP-002 §5.1), once the responder's bundle has been
+/// verified. `our_key` is the identity key, or under PNP-014 the device key.
+///
+/// - DH1 = X25519(our_key_x25519, SPK_b)
+/// - DH2 = X25519(EK_a, their_key_x25519)
+/// - DH3 = X25519(EK_a, SPK_b)
+/// - DH4 = X25519(EK_a, OPK_b) — if OPK available
+fn initiate_core(
+    our_key: &ed25519_dalek::SigningKey,
+    their_key: &ed25519_dalek::VerifyingKey,
+    signed_prekey: &[u8; 32],
+    signed_prekey_id: u32,
+    one_time_prekey: Option<&OneTimePreKey>,
+) -> Result<(SharedSecret, X3dhHeader), CryptoError> {
+    // Convert both long-term keys to X25519
+    let ours_x25519 = ed25519_signing_to_x25519(our_key);
+    let theirs_x25519 = ed25519_verify_to_x25519(their_key)?;
+    let spk_b = X25519Public::from(*signed_prekey);
+
+    // Generate ephemeral key
+    let ek_a = StaticSecret::random_from_rng(OsRng);
+    let ek_a_public = X25519Public::from(&ek_a);
+
+    // Compute DH values
+    let dh1 = ours_x25519.diffie_hellman(&spk_b);
+    let dh2 = ek_a.diffie_hellman(&theirs_x25519);
+    let dh3 = ek_a.diffie_hellman(&spk_b);
+
+    // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
+    let mut ikm = Vec::with_capacity(32 + 32 * 4);
+    ikm.extend_from_slice(&[0xFF; 32]); // domain separator
+    ikm.extend_from_slice(dh1.as_bytes());
+    ikm.extend_from_slice(dh2.as_bytes());
+    ikm.extend_from_slice(dh3.as_bytes());
+
+    let mut opk_id_used = None;
+
+    if let Some(opk) = one_time_prekey {
+        let opk_pub = X25519Public::from(opk.key);
+        let dh4 = ek_a.diffie_hellman(&opk_pub);
+        ikm.extend_from_slice(dh4.as_bytes());
+        opk_id_used = Some(opk.id);
+    }
+
+    // Derive shared secret via HKDF
+    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
+    ikm.zeroize();
+
+    let header = X3dhHeader {
+        identity_key: our_key.verifying_key().to_bytes(),
+        ephemeral_key: *ek_a_public.as_bytes(),
+        signed_prekey_id,
+        one_time_prekey_id: opk_id_used,
+    };
+
+    Ok((SharedSecret(sk), header))
+}
+
+/// The responder's X3DH computation (PNP-002 §5.1, Bob's side), symmetric to
+/// [`initiate_core`]. `our_key` is the identity key, or under PNP-014 the device key; the
+/// header's `identity_key` is the initiator's key of the same kind.
+///
+/// - DH1 = X25519(SPK_b, their_key_x25519)
+/// - DH2 = X25519(our_key_x25519, EK_a)
+/// - DH3 = X25519(SPK_b, EK_a)
+/// - DH4 = X25519(OPK_b, EK_a) — if OPK was used
+fn respond_core(
+    our_key: &ed25519_dalek::SigningKey,
+    header: &X3dhHeader,
+    spk_secret: &StaticSecret,
+    opk_secret: Option<&StaticSecret>,
+) -> Result<SharedSecret, CryptoError> {
+    // Convert the initiator's key (Ed25519) to X25519 public
+    let their_ed = ed25519_dalek::VerifyingKey::from_bytes(&header.identity_key).map_err(|_| {
+        CryptoError::InvalidPreKeyBundle {
+            reason: "invalid identity key in X3DH header".into(),
+        }
+    })?;
+    let theirs_x25519 = ed25519_verify_to_x25519(&their_ed)?;
+
+    // The initiator's ephemeral key is already X25519
+    let ek_a = X25519Public::from(header.ephemeral_key);
+
+    // Convert our own key to X25519 secret
+    let ours_x25519 = ed25519_signing_to_x25519(our_key);
+
+    // Compute DH values (symmetric to the initiator's computation)
+    let dh1 = spk_secret.diffie_hellman(&theirs_x25519);
+    let dh2 = ours_x25519.diffie_hellman(&ek_a);
+    let dh3 = spk_secret.diffie_hellman(&ek_a);
+
+    // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
+    let mut ikm = Vec::with_capacity(32 + 32 * 4);
+    ikm.extend_from_slice(&[0xFF; 32]); // domain separator
+    ikm.extend_from_slice(dh1.as_bytes());
+    ikm.extend_from_slice(dh2.as_bytes());
+    ikm.extend_from_slice(dh3.as_bytes());
+
+    if let Some(opk) = opk_secret {
+        let dh4 = opk.diffie_hellman(&ek_a);
+        ikm.extend_from_slice(dh4.as_bytes());
+    }
+
+    // Derive shared secret via HKDF
+    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
+    ikm.zeroize();
+
+    Ok(SharedSecret(sk))
+}
+
 impl KeyAgreement for X3dhKeyAgreement {
     /// Initiate a handshake with a recipient using their pre-key bundle.
     ///
-    /// Computes per PNP-002 Section 5.1:
-    /// - DH1 = X25519(IK_a_x25519, SPK_b)
-    /// - DH2 = X25519(EK_a, IK_b_x25519)
-    /// - DH3 = X25519(EK_a, SPK_b)
-    /// - DH4 = X25519(EK_a, OPK_b) — if OPK available
+    /// Verifies the SPK signature under the recipient's identity key (PNP-002-MUST-003), then
+    /// computes per PNP-002 Section 5.1 with the identity keys in DH1 and DH2.
     fn initiate(
         &self,
         recipient_bundle: &PreKeyBundle,
@@ -92,101 +202,80 @@ impl KeyAgreement for X3dhKeyAgreement {
                 reason: "SPK signature verification failed".into(),
             })?;
 
-        // Convert identity keys to X25519
-        let ik_a_x25519 = ed25519_signing_to_x25519(&self.identity.signing_key);
-        let ik_b_x25519 = ed25519_verify_to_x25519(&bob_ik)?;
-        let spk_b = X25519Public::from(recipient_bundle.signed_prekey);
-
-        // Generate ephemeral key
-        let ek_a = StaticSecret::random_from_rng(OsRng);
-        let ek_a_public = X25519Public::from(&ek_a);
-
-        // Compute DH values
-        let dh1 = ik_a_x25519.diffie_hellman(&spk_b);
-        let dh2 = ek_a.diffie_hellman(&ik_b_x25519);
-        let dh3 = ek_a.diffie_hellman(&spk_b);
-
-        // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
-        let mut ikm = Vec::with_capacity(32 + 32 * 4);
-        ikm.extend_from_slice(&[0xFF; 32]); // domain separator
-        ikm.extend_from_slice(dh1.as_bytes());
-        ikm.extend_from_slice(dh2.as_bytes());
-        ikm.extend_from_slice(dh3.as_bytes());
-
-        let mut opk_id_used = None;
-
-        if let Some(opk) = recipient_bundle.one_time_prekeys.first() {
-            let opk_pub = X25519Public::from(opk.key);
-            let dh4 = ek_a.diffie_hellman(&opk_pub);
-            ikm.extend_from_slice(dh4.as_bytes());
-            opk_id_used = Some(opk.id);
-        }
-
-        // Derive shared secret via HKDF
-        let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
-        ikm.zeroize();
-
-        let header = X3dhHeader {
-            identity_key: self.identity.public_key_bytes(),
-            ephemeral_key: *ek_a_public.as_bytes(),
-            signed_prekey_id: recipient_bundle.signed_prekey_id,
-            one_time_prekey_id: opk_id_used,
-        };
-
-        Ok((SharedSecret(sk), header))
+        initiate_core(
+            &self.identity.signing_key,
+            &bob_ik,
+            &recipient_bundle.signed_prekey,
+            recipient_bundle.signed_prekey_id,
+            recipient_bundle.one_time_prekeys.first(),
+        )
     }
 
     /// Respond to an incoming X3DH handshake.
     ///
-    /// Bob performs the symmetric DH computation using his private keys.
-    /// Computes per PNP-002 Section 5.1 (Bob's side):
-    /// - DH1 = X25519(SPK_b, IK_a_x25519)
-    /// - DH2 = X25519(IK_b_x25519, EK_a)
-    /// - DH3 = X25519(SPK_b, EK_a)
-    /// - DH4 = X25519(OPK_b, EK_a) — if OPK was used
+    /// Bob performs the symmetric DH computation using his private keys
+    /// (PNP-002 Section 5.1, Bob's side).
     fn respond(
         &self,
         header: &X3dhHeader,
         spk_secret: &StaticSecret,
         opk_secret: Option<&StaticSecret>,
     ) -> Result<SharedSecret, CryptoError> {
-        // Convert Alice's identity key (Ed25519) to X25519 public
-        let alice_ik_ed =
-            ed25519_dalek::VerifyingKey::from_bytes(&header.identity_key).map_err(|_| {
+        respond_core(&self.identity.signing_key, header, spk_secret, opk_secret)
+    }
+}
+
+/// X3DH between two devices (PNP-014 §9.2): the device key stands in for the identity key,
+/// and what authenticates the session is the chain *account key → certificate → device key →
+/// pre-keys* instead of the bare identity key.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DeviceX3dhKeyAgreement {
+    pub device: DeviceKeyPair,
+}
+
+impl DeviceX3dhKeyAgreement {
+    /// Open a session with the device whose bundle this is.
+    ///
+    /// `account_key` is the account key this device holds for the bundle's account (from
+    /// pairing, or its own account's key for a sibling). The bundle's certificate is verified
+    /// against it and its `spk_sig` under the bundle's device key before anything is computed
+    /// (PNP-014-MUST-009, MUST-067); then DH1 = X25519(DK_A, SPK_B), DH2 = X25519(EK_A, DK_B),
+    /// DH3 and DH4 as PNP-002 §5.1, with the same HKDF. The header carries this device's key
+    /// in `identity_key` (`ik_a` of the HandshakeInit).
+    ///
+    /// Whether the bundle's device id is on the account's newest device list (MUST-067) is
+    /// the caller's check: this layer holds no lists.
+    pub fn initiate(
+        &self,
+        bundle: &DevicePreKeyBundle,
+        account_key: &[u8; 32],
+    ) -> Result<(SharedSecret, X3dhHeader), CryptoError> {
+        bundle.verify(account_key)?;
+        let their_dk =
+            ed25519_dalek::VerifyingKey::from_bytes(&bundle.device_key).map_err(|_| {
                 CryptoError::InvalidPreKeyBundle {
-                    reason: "invalid identity key in X3DH header".into(),
+                    reason: "invalid device key".into(),
                 }
             })?;
-        let ik_a_x25519 = ed25519_verify_to_x25519(&alice_ik_ed)?;
+        initiate_core(
+            &self.device.signing_key,
+            &their_dk,
+            &bundle.signed_prekey,
+            bundle.signed_prekey_id,
+            bundle.one_time_prekeys.first(),
+        )
+    }
 
-        // Alice's ephemeral key is already X25519
-        let ek_a = X25519Public::from(header.ephemeral_key);
-
-        // Convert Bob's own identity key to X25519 secret
-        let ik_b_x25519 = ed25519_signing_to_x25519(&self.identity.signing_key);
-
-        // Compute DH values (symmetric to Alice's computation)
-        let dh1 = spk_secret.diffie_hellman(&ik_a_x25519);
-        let dh2 = ik_b_x25519.diffie_hellman(&ek_a);
-        let dh3 = spk_secret.diffie_hellman(&ek_a);
-
-        // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
-        let mut ikm = Vec::with_capacity(32 + 32 * 4);
-        ikm.extend_from_slice(&[0xFF; 32]); // domain separator
-        ikm.extend_from_slice(dh1.as_bytes());
-        ikm.extend_from_slice(dh2.as_bytes());
-        ikm.extend_from_slice(dh3.as_bytes());
-
-        if let Some(opk) = opk_secret {
-            let dh4 = opk.diffie_hellman(&ek_a);
-            ikm.extend_from_slice(dh4.as_bytes());
-        }
-
-        // Derive shared secret via HKDF
-        let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
-        ikm.zeroize();
-
-        Ok(SharedSecret(sk))
+    /// Accept a session opened with this device's bundle. `header.identity_key` is the
+    /// initiator's device key; whether that device is certified and listed is the caller's
+    /// check (PNP-014 §5.5, §9.2).
+    pub fn respond(
+        &self,
+        header: &X3dhHeader,
+        spk_secret: &StaticSecret,
+        opk_secret: Option<&StaticSecret>,
+    ) -> Result<SharedSecret, CryptoError> {
+        respond_core(&self.device.signing_key, header, spk_secret, opk_secret)
     }
 }
 
@@ -194,7 +283,7 @@ impl KeyAgreement for X3dhKeyAgreement {
 mod tests {
     use super::*;
     use crate::identity::SignedPreKey;
-    use crate::{IdentityKeyPair, OneTimePreKey, PreKeyBundle};
+    use crate::{DeviceCertificate, IdentityKeyPair, OneTimePreKey, PreKeyBundle};
 
     /// Helper to build Bob's pre-key bundle for testing.
     fn make_bob_bundle(
@@ -315,5 +404,137 @@ mod tests {
 
         let agreement = X3dhKeyAgreement { identity: alice };
         assert!(agreement.initiate(&bundle).is_err());
+    }
+
+    // ── PNP-014 §9.2: the device key in the place of the identity key ─────────────
+
+    fn device_bundle(
+        account: &IdentityKeyPair,
+        device: &DeviceKeyPair,
+        with_opk: bool,
+    ) -> (
+        DevicePreKeyBundle,
+        SignedPreKey,
+        Option<crate::identity::OneTimePreKeyPair>,
+    ) {
+        let spk = SignedPreKey::generate_for_device(3, device).unwrap();
+        let opk = with_opk.then(|| crate::identity::OneTimePreKeyPair::generate(200));
+        let bundle = DevicePreKeyBundle {
+            device_key: device.public_key_bytes(),
+            signed_prekey: *spk.public_key.as_bytes(),
+            signed_prekey_id: spk.id,
+            signed_prekey_sig: spk.signature,
+            one_time_prekeys: opk
+                .iter()
+                .map(|o| OneTimePreKey {
+                    id: o.id,
+                    key: *o.public_key.as_bytes(),
+                })
+                .collect(),
+            cert: DeviceCertificate::sign(account, &device.public_key_bytes(), 1_796_342_400),
+        };
+        (bundle, spk, opk)
+    }
+
+    #[test]
+    fn devices_of_two_accounts_agree_through_the_certificate_chain() {
+        let account_p = IdentityKeyPair::generate();
+        let account_q = IdentityKeyPair::generate();
+        let a = DeviceKeyPair::generate();
+        let b = DeviceKeyPair::generate();
+        let (bundle_b, spk_b, opk_b) = device_bundle(&account_q, &b, true);
+
+        let alice = DeviceX3dhKeyAgreement { device: a };
+        let (sk_a, header) = alice
+            .initiate(&bundle_b, &account_q.public_key_bytes())
+            .unwrap();
+        assert_eq!(header.identity_key, alice.device.public_key_bytes());
+        assert_eq!(header.one_time_prekey_id, Some(200));
+
+        let bob = DeviceX3dhKeyAgreement { device: b };
+        let sk_b = bob
+            .respond(
+                &header,
+                &spk_b.private_key,
+                Some(&opk_b.as_ref().unwrap().private_key),
+            )
+            .unwrap();
+        assert_eq!(sk_a.0, sk_b.0);
+        let _ = account_p;
+    }
+
+    #[test]
+    fn devices_agree_without_an_opk() {
+        let account = IdentityKeyPair::generate();
+        let a = DeviceKeyPair::generate();
+        let b = DeviceKeyPair::generate();
+        let (bundle_b, spk_b, _) = device_bundle(&account, &b, false);
+        let alice = DeviceX3dhKeyAgreement { device: a };
+        let (sk_a, header) = alice
+            .initiate(&bundle_b, &account.public_key_bytes())
+            .unwrap();
+        let bob = DeviceX3dhKeyAgreement { device: b };
+        let sk_b = bob.respond(&header, &spk_b.private_key, None).unwrap();
+        assert_eq!(sk_a.0, sk_b.0);
+        assert_eq!(header.one_time_prekey_id, None);
+    }
+
+    #[test]
+    fn the_certificate_is_checked_before_anything_is_computed() {
+        let account = IdentityKeyPair::generate();
+        let impostor = IdentityKeyPair::generate();
+        let a = DeviceKeyPair::generate();
+        let b = DeviceKeyPair::generate();
+        let (mut bundle_b, _, _) = device_bundle(&account, &b, true);
+        let alice = DeviceX3dhKeyAgreement { device: a };
+
+        // The verifier holds another account's key: the certificate is not from it.
+        assert!(
+            alice
+                .initiate(&bundle_b, &impostor.public_key_bytes())
+                .is_err()
+        );
+        // A certificate signed by an impostor for the same device key.
+        bundle_b.cert = DeviceCertificate::sign(&impostor, &b.public_key_bytes(), 1);
+        assert!(
+            alice
+                .initiate(&bundle_b, &account.public_key_bytes())
+                .is_err()
+        );
+        // A good certificate, a bad SPK signature.
+        let (mut bundle_b, _, _) = device_bundle(&account, &b, true);
+        bundle_b.signed_prekey_sig[5] ^= 0x01;
+        assert!(
+            alice
+                .initiate(&bundle_b, &account.public_key_bytes())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_single_device_path_and_the_device_path_use_the_same_computation() {
+        // An identity key used as a device key gives the same secret both ways, so the
+        // legacy path (PNP-014 §9.7) is the device path with the account key as the device.
+        let bob_id = IdentityKeyPair::generate();
+        let alice_id = IdentityKeyPair::generate();
+        let spk = SignedPreKey::generate(1, &bob_id).unwrap();
+        let legacy_bundle = PreKeyBundle {
+            identity_key: bob_id.public_key_bytes(),
+            signed_prekey: *spk.public_key.as_bytes(),
+            signed_prekey_id: spk.id,
+            signed_prekey_sig: spk.signature.to_vec(),
+            one_time_prekeys: vec![],
+        };
+        let legacy = X3dhKeyAgreement {
+            identity: IdentityKeyPair::from_secret_bytes(&alice_id.secret_bytes()),
+        };
+        let (sk_legacy, header) = legacy.initiate(&legacy_bundle).unwrap();
+
+        // Bob responds with his identity key as a device key.
+        let bob_dev = DeviceX3dhKeyAgreement {
+            device: DeviceKeyPair::from_secret_bytes(&bob_id.secret_bytes()),
+        };
+        let sk_dev = bob_dev.respond(&header, &spk.private_key, None).unwrap();
+        assert_eq!(sk_legacy.0, sk_dev.0);
     }
 }

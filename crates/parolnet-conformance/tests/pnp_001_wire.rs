@@ -490,6 +490,7 @@ fn map_keys_are_text_strings_in_lex_order() {
         pad: vec![],
         seq: 0,
         chain: 0,
+        dlv: None,
         flags: MessageFlags(0),
     };
     let mut buf = Vec::new();
@@ -527,6 +528,7 @@ fn ciborium_uses_definite_length_encoding() {
         pad: vec![],
         seq: 1,
         chain: 0,
+        dlv: None,
         flags: MessageFlags(0),
     };
     let mut buf = Vec::new();
@@ -587,6 +589,7 @@ fn unknown_map_keys_are_ignored_for_forward_compat() {
         pad: vec![],
         seq: 1,
         chain: 0,
+        dlv: None,
         flags: MessageFlags(0),
     };
     let mut buf = Vec::new();
@@ -760,6 +763,7 @@ fn session_rekeys_on_sequence_number_overflow() {
         pad: vec![],
         seq: u64::MAX,
         chain: 0,
+        dlv: None,
         flags: MessageFlags(0),
     };
     assert_eq!(

@@ -39,15 +39,29 @@ impl Drop for SignedPreKey {
 impl SignedPreKey {
     /// Generate a new signed pre-key and sign it with the identity key.
     pub fn generate(id: u32, identity_key: &crate::IdentityKeyPair) -> Result<Self, CryptoError> {
+        Self::generate_with(id, &identity_key.signing_key)
+    }
+
+    /// Generate a new signed pre-key and sign it with a device key (PNP-014 §3.4): under
+    /// PNP-014 a device's pre-keys are signed by its device key, never by the account key
+    /// (PNP-014-MUST-009).
+    pub fn generate_for_device(
+        id: u32,
+        device_key: &crate::DeviceKeyPair,
+    ) -> Result<Self, CryptoError> {
+        Self::generate_with(id, &device_key.signing_key)
+    }
+
+    fn generate_with(id: u32, signer: &ed25519_dalek::SigningKey) -> Result<Self, CryptoError> {
         let private_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let public_key = x25519_dalek::PublicKey::from(&private_key);
 
-        // Sign (spk_public_bytes || id) with the Ed25519 identity key
+        // Sign (spk_public_bytes || id) with the Ed25519 key
         let mut sign_data = Vec::with_capacity(36);
         sign_data.extend_from_slice(public_key.as_bytes());
         sign_data.extend_from_slice(&id.to_be_bytes());
 
-        let sig = identity_key.signing_key.sign(&sign_data);
+        let sig = signer.sign(&sign_data);
 
         Ok(Self {
             id,
