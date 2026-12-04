@@ -46,15 +46,20 @@ pub type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub fn unique_dir(tag: &str) -> PathBuf {
+    // The counter keeps two calls in one process apart even when the clock reads the same
+    // for both (parallel tests); the time keeps runs apart that reuse a process id.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let d = std::env::temp_dir().join(format!(
-        "parolnet-conformance-{tag}-{}-{nanos}",
+        "parolnet-conformance-{tag}-{}-{n}-{nanos}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&d).unwrap();
+    // A directory that is already there belongs to someone else: never share it.
+    std::fs::create_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
     d
 }
 
