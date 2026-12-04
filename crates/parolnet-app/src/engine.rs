@@ -2610,13 +2610,19 @@ impl Engine {
         };
         let was_open = conn.is_open();
         let was_initiator = conn.initiator;
+        let epoch = conn.epoch;
         if let Some(h) = conn.handle {
             tokio::spawn(h.close());
         }
         let peer = route.peer.clone();
         // A bootstrap whose handshake was under way on this connection is over: its
-        // messages are not repeated on another one.
-        if self.pairings.get(&peer).is_some_and(|slot| slot.started) {
+        // messages are not repeated on another one. Another connection to the account
+        // (one to a sibling of the presenter) failing leaves it be.
+        if self
+            .pairings
+            .get(&peer)
+            .is_some_and(|slot| slot.lost_with(epoch))
+        {
             self.abort_pairing(&peer, "the connection was lost during pairing");
         }
         tracing::info!(peer = %route, ?reason, was_open, "connection ended");
