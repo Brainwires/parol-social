@@ -142,7 +142,10 @@ See [docs/m1-desktop.md](docs/m1-desktop.md) for what runs end to end, the tests
   socket before its loop starts), text data-channel messages, the channel label on open,
   `default_local_ip`. Engine `rtci` 0.6.0 (was `rtc` `v0.22.0+brainwires.6`; `.5` follows ICE renomination, `.6` is the
   engine's conformance release, 0.1.0 the renamed first crates.io release, 0.2.0 its congestion and repair defaults, 0.2.1 its patch release,
-  0.6.0 the release with the shared `PeerDriver`; see CHANGELOG).
+  0.6.0 the release with the shared `PeerDriver`; see CHANGELOG). Since 0.6.0 the sockets, timers and
+  address selection are `rtci-stream-driver`'s `PeerDriver` (tokio by default, `MockRuntime` in
+  `parolnet-simnet`), and STUN and TURN gathering is the engine's own; `parolnet-rtc` keeps its
+  command / event façade, negotiation, packetizing and statistics.
 - **TURN, user-supplied only** (PNP-001-MUST-082): `parolnet-rtc` gathers a relay candidate from
   the TURN server the user configured (UDP, long-term credentials, `rtc-turn` driven on the
   connection's socket) and has a relay-only ICE policy; `parolnet-app` stores `TurnSettings` and

@@ -1,28 +1,32 @@
-//! Async driver for the sans-I/O [`rtci`] peer connection (`Brainwires/rtci`, formerly `webrtc-rs-rtc`).
+//! Async façade over the sans-I/O [`rtci`] peer connection (`Brainwires/rtci`), driven by
+//! `rtci-stream-driver`'s [`PeerDriver`].
 //!
-//! The engine does no I/O of its own: it is fed datagrams and timeouts and hands back
-//! datagrams to send, events and decrypted messages. This crate owns that loop. Each
-//! connection runs as one tokio task that owns its sockets and timers; the application
-//! talks to it through a command channel ([`RtcHandle`]) and an event channel
-//! ([`RtcEvent`]).
+//! The engine does no I/O of its own; [`PeerDriver`] owns the sockets and timers of one
+//! connection on an async runtime ([`RtcConfig::runtime`]: tokio's by default, a virtual-time
+//! one in `parolnet-simnet`). Each connection runs as one task on that runtime that owns the
+//! driver; the application talks to it through a command channel ([`RtcHandle`]) and an event
+//! channel ([`RtcEvent`]).
 //!
 //! What the driver does:
 //!
-//! - **Candidates.** One UDP socket per local address: the one address of
-//!   [`RtcConfig::bind`], or with [`Gather::Interfaces`] every usable address of every
-//!   interface, IPv4 and IPv6 ([`net::select_addresses`] says which and in what order). Each
-//!   socket is a host candidate; each asks the STUN servers (those of its own family) for a
-//!   server-reflexive one; the user's TURN server ([`RtcConfig::turn`], over UDP) gives a relay
-//!   candidate, the only one with [`IcePolicy::Relay`]. Remote mDNS host candidates
-//!   (`<uuid>.local`, what Chromium and Safari announce instead of a private address) are
-//!   resolved with an mDNS query: the engine asks, and this driver opens the multicast socket
-//!   (`224.0.0.251:5353`) the first time a remote description or candidate names a `.local`
-//!   host, so a connection that never sees one never touches multicast.
-//! - **Negotiation.** A non-trickle offer or answer first; afterwards renegotiation in either
-//!   direction: an ICE restart ([`RtcHandle::restart_ice`], which binds the addresses the
-//!   machine has now and gathers again) and turning a local track on or off
+//! - **Candidates.** [`PeerDriver`] binds one UDP socket per local address when a gathering
+//!   begins: the one address of [`RtcConfig::bind`], or with [`Gather::Interfaces`] every
+//!   usable address of every interface, IPv4 and IPv6 ([`interface_selection`]: RFC 8445
+//!   section 5.1.1.1's rules, RFC 8828 Mode 1). Each socket is a host candidate. The engine
+//!   gathers the rest from those sockets: server-reflexive candidates from the STUN servers
+//!   ([`RtcConfig::stun_servers`]) and a relayed one from the user's TURN server
+//!   ([`RtcConfig::turn`], over UDP), the only one with [`IcePolicy::Relay`]. Remote mDNS host
+//!   candidates (`<uuid>.local`, what Chromium and Safari announce instead of a private
+//!   address) are resolved with an mDNS query: the engine asks, and the driver binds the mDNS
+//!   sockets at the first query, so a connection that never sees one never touches multicast.
+//! - **Negotiation.** A non-trickle offer or answer first (sent once its gathering is complete,
+//!   or at [`RtcConfig::stun_timeout`] / [`RtcConfig::turn_timeout`]); afterwards
+//!   renegotiation in either direction: an ICE restart ([`RtcHandle::restart_ice`], which
+//!   gathers again on the addresses the machine has now) and turning a local track on or off
 //!   ([`RtcHandle::set_sending`], which adds the sender when there is none). Offers that cross
-//!   are settled by [`RtcConfig::polite`] (the polite side rolls its own back).
+//!   are settled by [`RtcConfig::polite`] (the polite side rolls its own back). A new DTLS
+//!   association (SRTP re-keying) runs on new sockets, which the driver binds itself (RFC 8842
+//!   section 5.1).
 //! - **Media.** It sends VP8 and Opus tracks (encoded frames in, packetized here), delivers
 //!   RTP packets and data-channel messages (binary and text), requests keyframes, and with
 //!   [`RtcConfig::congestion`] runs the engine's congestion controller and reports its target
@@ -31,16 +35,13 @@
 //! - **Stats.** The engine's report on request ([`RtcHandle::stats`]) and a digest of it at
 //!   an interval ([`RtcEvent::Quality`]).
 //!
-//! Sockets and the interface list come through [`net::Network`], and every instant given to
-//! the engine is tokio's clock ([`now`]): on a paused runtime with an in-memory network
-//! (`parolnet-simnet`) the same loop runs in virtual time. Still to come: TURN over TCP and
-//! TLS.
+//! Every instant given to the engine is the runtime's clock: on `rtci-stream-driver`'s
+//! `MockRuntime` (`parolnet-simnet`) the same loop runs in virtual time. Still to come: TURN
+//! over TCP and TLS.
 
 use std::collections::HashMap;
-use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -49,7 +50,6 @@ use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{
     GccHandle, GccInterceptorBuilder, Interceptor as _, PassThroughInterceptor, Registry, Slot,
 };
-use rtci::mdns::{MDNS_PORT, MulticastSocket};
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
     configure_key_frame_requests, configure_nack, configure_receiver_reference_time,
@@ -57,7 +57,7 @@ use rtci::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only,
 };
 use rtci::peer_connection::configuration::media_engine::{
-    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
+    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine, RTCPacketTime,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
@@ -65,10 +65,11 @@ use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, 
 use rtci::peer_connection::message::{RTCMessage, TaggedRTCMessage};
 use rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use rtci::peer_connection::srflx::ReflexiveGathering;
-use rtci::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
+use rtci::peer_connection::state::{
+    RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState,
+};
 use rtci::peer_connection::transport::{
-    CandidateConfig, CandidateHostConfig, CandidateRelayConfig, CandidateServerReflexiveConfig,
-    RTCDtlsRole, RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
+    RTCDtlsRole, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
 };
 use rtci::peer_connection::turn_streams::RelayGathering;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
@@ -83,42 +84,63 @@ use rtci::rtp_transceiver::{
     RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId,
     RTCRtpTransceiverInit,
 };
-use rtci::sansio::Protocol;
-use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtci::sansio::Protocol as _;
 use rtci::statistics::StatsSelector;
 use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
-use tokio::net::UdpSocket;
+use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig, PeerDriverEvent};
+use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
+use rtci_stream_driver::sockets::{AddressFilter, AddressSelection, PortRange};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 pub use rtci;
+pub use rtci_stream_driver;
 
 pub mod jitter;
-pub mod net;
+pub mod monitor;
 #[cfg(feature = "test-turn")]
 pub mod test_turn;
-mod turn;
+mod turn_server;
 
-pub use net::{DatagramSocket, Network, NetworkMonitor, SystemNetwork};
-pub use turn::{TurnServer, parse_turn_uri};
+pub use monitor::NetworkMonitor;
+pub use turn_server::{TurnServer, parse_turn_uri};
 
-/// The clock every instant handed to the engine is read from: tokio's. It is the system's
-/// monotonic clock on an ordinary runtime and the virtual one on a paused runtime, which is
-/// what lets `parolnet-simnet` run this driver in virtual time.
+/// The clock of the default runtime ([`TokioRuntime`]): the system's monotonic clock. A
+/// connection on another runtime reads that runtime's ([`Runtime::now`]); `parolnet-simnet`'s
+/// receive paths read its virtual clock.
 pub fn now() -> Instant {
-    tokio::time::Instant::now().into_std()
+    Instant::now()
 }
 
-/// Waits until `deadline` on the clock of [`now`]; never completes for `None`. For a
-/// `select!` arm that wakes a receive path at an instant the engine names without a packet
-/// arriving first, such as a sample builder's `poll_timeout()` (a gap that reaches its time
-/// bound while nothing arrives).
+/// Waits until `deadline` on tokio's clock (the default runtime's); never completes for
+/// `None`. For a `select!` arm that wakes a receive path at an instant the engine names
+/// without a packet arriving first, such as a sample builder's `poll_timeout()` (a gap that
+/// reaches its time bound while nothing arrives).
 pub async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => std::future::pending().await,
     }
 }
+
+/// The addresses a connection with [`Gather::Interfaces`] gathers on, chosen from the host's
+/// interfaces at every gathering (`rtci-stream-driver`'s `AddressSelection`): RFC 8445
+/// section 5.1.1.1's rules (no loopback, no deprecated IPv6 forms, a temporary IPv6 address
+/// hides the trackable ones of its prefix), one IPv6 address per interface and prefix, the
+/// default route's first, IPv6 before IPv4; every interface (RFC 8828 Mode 1: the user placed
+/// or accepted the call, or added the contact, which is the consent section 5.1 names). One
+/// departure from the driver's defaults, ParolNet's behaviour before the driver: at most
+/// eight addresses (each one adds a candidate to every description, and the signalling
+/// envelope is bounded). Loopback is never gathered here (RFC 8445 section 5.1.1.1:
+/// "Addresses from a loopback interface MUST NOT be included"); a test between two processes
+/// on one machine binds `127.0.0.1:0` with [`Gather::Bind`].
+pub fn interface_selection() -> AddressSelection {
+    AddressSelection::new()
+        .with_user_consent(true)
+        .with_max_addresses(MAX_ADDRESSES)
+}
+
+/// At most this many local addresses get a socket ([`interface_selection`]).
+const MAX_ADDRESSES: usize = 8;
 
 /// Errors from the driver.
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +166,16 @@ pub enum RtcError {
     NoInterface,
 }
 
+/// Whether the `error` of [`RtcEvent::Closed`] is [`RtcError::Turn`]: a relay-only connection
+/// whose TURN server gave it no relayed candidate (the engine allocates when the first
+/// description gathers, so this ends the connection's task rather than [`spawn`]).
+pub fn is_relay_failure(error: &str) -> bool {
+    error.starts_with(TURN_ERROR_PREFIX)
+}
+
+/// How [`RtcError::Turn`] displays: [`is_relay_failure`] reads it.
+const TURN_ERROR_PREFIX: &str = "TURN: ";
+
 /// Which local candidates a connection uses (W3C `iceTransportPolicy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IcePolicy {
@@ -162,9 +194,9 @@ pub enum Gather {
     /// The one address of [`RtcConfig::bind`].
     #[default]
     Bound,
-    /// Every usable address of every interface, IPv4 and IPv6, as
-    /// [`net::select_addresses`] picks and orders them; the port is [`RtcConfig::bind`]'s.
-    /// An ICE restart looks again, so it follows the machine from one network to another.
+    /// Every usable address of every interface, IPv4 and IPv6, as [`interface_selection`]
+    /// picks and orders them, on any free port. Every gathering (an ICE restart's) looks
+    /// again, so it follows the machine from one network to another.
     Interfaces,
 }
 
@@ -240,42 +272,52 @@ impl Default for CongestionConfig {
 
 /// Payload size of an outgoing RTP packet (headers and SRTP stay under a 1280-byte path MTU).
 const RTP_OUTBOUND_MTU: usize = 1200;
+/// The longest Opus packet, in milliseconds (RFC 6716 section 3.2.5: 120 ms), stated as our
+/// `a=maxptime`.
+const OPUS_MAX_PTIME_MS: u32 = 120;
 /// How often the congestion controller's estimate is read.
 const ESTIMATE_INTERVAL: Duration = Duration::from_millis(100);
-/// A socket that fails this many receives in a row is closed.
-const SOCKET_ERROR_LIMIT: u32 = 32;
+/// The peer's keyframe requests (PLI, FIR) reach the encoder at most this often: a keyframe
+/// is several times the size of other frames, and a sender reacting to them has to consider
+/// congestion control (RFC 4585 section 6.3.1.1, RFC 5104 sections 4.3.1.2 and 5). A
+/// request within this time of the last one delivered is dropped; a receiver still without
+/// a picture asks again. libwebrtc's interval (`video/encoder_rtcp_feedback.cc`,
+/// `min_keyframe_send_interval`, 300 ms).
+pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
 /// One connection's configuration.
 #[derive(Debug, Clone)]
 pub struct RtcConfig {
     /// The address to bind: the one host candidate with [`Gather::Bound`], so it must name an
-    /// interface then (`127.0.0.1:0` for loopback tests). With [`Gather::Interfaces`] only
-    /// its port is used (0: any).
+    /// interface then (`127.0.0.1:0` for loopback tests); a port other than 0 is the only one
+    /// the first gathering binds (a new DTLS association takes any other). With
+    /// [`Gather::Interfaces`] it is not used.
     pub bind: SocketAddr,
     /// Which addresses get a socket and a host candidate.
     pub gather: Gather,
-    /// Where sockets and the interface list come from ([`SystemNetwork`] unless a test
-    /// supplies its own).
-    pub network: Arc<dyn Network>,
-    /// ICE servers recorded in the engine's configuration. The engine gathers nothing itself:
-    /// candidates come from [`RtcConfig::stun_servers`] and [`RtcConfig::turn`].
+    /// The runtime the connection's task, sockets and clock are on ([`TokioRuntime`] unless a
+    /// test supplies its own, such as `parolnet-simnet`'s virtual-time network).
+    pub runtime: Arc<dyn Runtime>,
+    /// More ICE servers for the engine's configuration, gathered from like
+    /// [`RtcConfig::stun_servers`] and [`RtcConfig::turn`].
     pub ice_servers: Vec<RTCIceServer>,
-    /// STUN servers (`host:port`, or `stun:host:port` URIs) to learn server-reflexive
-    /// candidates from before the connection starts (and again on an ICE restart). Each
-    /// socket asks the servers' addresses of its own family. Unreachable servers are skipped
-    /// after [`RtcConfig::stun_timeout`].
+    /// STUN servers (`host:port`, or `stun:host:port` URIs) the engine learns server-reflexive
+    /// candidates from, from each host socket (RFC 8445 section 5.1.1.2), at every gathering.
     pub stun_servers: Vec<String>,
-    /// How long STUN gathering may take in total.
+    /// How long a description waits for the STUN answers before it is sent without what has
+    /// not come (the engine's own Binding transactions to an unreachable server take 39.5 s to
+    /// give up, RFC 8489 section 6.2.1).
     pub stun_timeout: Duration,
-    /// The user's own TURN server: a relay candidate is allocated on it before the connection
-    /// starts and released when it closes. With [`IcePolicy::All`] an unreachable server only
-    /// costs that candidate.
+    /// The user's own TURN server: the engine allocates a relay candidate on it at every
+    /// gathering and releases it when the connection closes. With [`IcePolicy::All`] an
+    /// unreachable server only costs that candidate.
     pub turn: Option<TurnServer>,
-    /// How long the TURN allocation may take.
+    /// How long a description waits for the TURN allocation (with [`RtcConfig::turn`]).
     pub turn_timeout: Duration,
     /// The allocation is refreshed at least this often (and at half its lifetime). Short
     /// enough to keep a NAT mapping towards the server alive while the relay carries no
-    /// traffic because a direct pair is selected.
+    /// traffic because a direct pair is selected
+    /// (`SettingEngineBuilder::with_turn_allocation_refresh_interval_cap`).
     pub turn_keepalive: Duration,
     /// Which candidates are gathered and used.
     pub ice_policy: IcePolicy,
@@ -303,6 +345,11 @@ pub struct RtcConfig {
     /// network. Off: such candidates are dropped (the connection can still succeed through a
     /// server-reflexive or peer-reflexive candidate).
     pub mdns: bool,
+    /// Also gather on loopback addresses with [`Gather::Interfaces`]: for tests that connect
+    /// two clients on one machine over its loopback interface only. Off by default and never
+    /// on in an application: RFC 8445 section 5.1.1.1 says "Addresses from a loopback interface
+    /// MUST NOT be included in the candidate addresses" (PNP-011-MUST-018).
+    pub loopback_for_tests: bool,
     /// Report [`RtcEvent::Quality`] this often once connected (`None`: never).
     pub quality_interval: Option<Duration>,
     /// How many packets an SRTP master key protects before the connection re-keys (`None`:
@@ -318,7 +365,7 @@ impl Default for RtcConfig {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             gather: Gather::Bound,
-            network: Arc::new(SystemNetwork),
+            runtime: Arc::new(TokioRuntime::new()),
             ice_servers: Vec::new(),
             stun_servers: Vec::new(),
             stun_timeout: Duration::from_millis(1500),
@@ -334,6 +381,7 @@ impl Default for RtcConfig {
             polite: false,
             event_capacity: 4096,
             mdns: true,
+            loopback_for_tests: false,
             quality_interval: None,
             srtp_key_lifetime: None,
         }
@@ -435,12 +483,18 @@ pub enum RtcEvent {
     /// A data channel's buffered amount fell to its low threshold
     /// ([`DataSender::set_buffered_low`]): the sender may continue.
     DataChannelBufferedLow { id: usize },
-    /// The peer asked for a keyframe of our video track (RTCP PLI or FIR).
+    /// The peer asked for a keyframe of our video track (RTCP PLI or FIR): at most once per
+    /// [`KEYFRAME_REQUEST_INTERVAL`], however often it asks.
     KeyframeRequested,
     /// The peer's description changed whether it sends media of `kind` (a video section was
     /// added, or its direction changed): reported after each remote description that changes
     /// it, and for every kind the first one offers.
     RemoteMedia { kind: MediaKind, sending: bool },
+    /// The Opus parameters of the peer's description ([`opus_fmtp`]: its `a=fmtp` for Opus,
+    /// such as `minptime=10;useinbandfec=1`), which the audio encoder has to keep within (RFC
+    /// 7587 section 7.1: `maxaveragebitrate`, `maxplaybackrate`, `stereo`): reported after the
+    /// first remote description with an Opus format and whenever a later one changes them.
+    RemoteOpusParameters { fmtp: String },
     /// The negotiated state of a local track changed: whether the peer accepts our media of
     /// `kind` (false after it was turned off, or when the peer answered without receiving).
     LocalMedia { kind: MediaKind, sending: bool },
@@ -516,6 +570,7 @@ enum Command {
     },
     Quality(oneshot::Sender<ConnectionQuality>),
     LocalAddrs(oneshot::Sender<Vec<SocketAddr>>),
+    RelayedAddrs(oneshot::Sender<Vec<SocketAddr>>),
     RemoteDescription(oneshot::Sender<Option<RTCSessionDescription>>),
     Close,
 }
@@ -616,18 +671,13 @@ impl FrameSender {
 /// The application's end of a connection.
 pub struct RtcHandle {
     commands: mpsc::UnboundedSender<Command>,
-    local_addr: SocketAddr,
-    relayed_addr: Option<SocketAddr>,
-    task: JoinHandle<()>,
+    /// In a mutex only so that the handle is `Sync` (shared in an `Arc` across tasks).
+    task: std::sync::Mutex<Box<dyn rtci_stream_driver::runtime::JoinHandle>>,
 }
 
 impl RtcHandle {
-    /// The address of the connection's first (most preferred) UDP socket when it started.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// The addresses of the connection's sockets right now, most preferred first.
+    /// The addresses of the connection's UDP sockets right now, in the order they were bound
+    /// (none before its first description begins gathering: sockets are bound then).
     pub async fn local_addrs(&self) -> Result<Vec<SocketAddr>, RtcError> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::LocalAddrs(tx))?;
@@ -643,9 +693,12 @@ impl RtcHandle {
         rx.await.map_err(|_| RtcError::Stopped)
     }
 
-    /// The address allocated on the TURN server (the relay candidate), when there is one.
-    pub fn relayed_addr(&self) -> Option<SocketAddr> {
-        self.relayed_addr
+    /// The addresses allocated on the TURN server (the relayed candidates of the current
+    /// gathering), once the engine has them.
+    pub async fn relayed_addrs(&self) -> Result<Vec<SocketAddr>, RtcError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::RelayedAddrs(tx))?;
+        rx.await.map_err(|_| RtcError::Stopped)
     }
 
     fn send(&self, command: Command) -> Result<(), RtcError> {
@@ -816,88 +869,48 @@ impl RtcHandle {
     /// Close the connection and wait for its task to finish.
     pub async fn close(self) {
         let _ = self.commands.send(Command::Close);
-        let _ = self.task.await;
+        let mut task = self.task.into_inner().unwrap_or_else(|e| e.into_inner());
+        task.join().await;
     }
 }
 
-/// One bound socket: a host candidate and what STUN learned for it.
-struct Sock {
-    socket: Box<dyn DatagramSocket>,
-    local: SocketAddr,
-    /// RFC 8445 local preference (the address's place in the preference order).
-    preference: u16,
-    /// Server-reflexive addresses mapping `local`.
-    srflx: Vec<SocketAddr>,
-    /// Consecutive failed receives.
-    errors: u32,
-    /// A socket of the previous DTLS association (RFC 8842 section 5.1): kept reading and
-    /// sending for the pair that still carries the session until the new generation selects
-    /// a pair, then closed after [`RETIRED_SOCKET_LINGER`]. It gives no candidate.
-    retired: bool,
-}
-
-/// How long a retired socket stays open after the new generation selected a pair: the peer
-/// selects on its own and may still send to the previous address for a moment.
-const RETIRED_SOCKET_LINGER: Duration = Duration::from_secs(5);
-
-fn bind_all(
-    network: &dyn Network,
-    addrs: &[IpAddr],
-    port: u16,
-    socks: &mut Vec<Sock>,
-) -> Result<(), RtcError> {
-    let mut last_error = None;
-    for (index, ip) in addrs.iter().enumerate() {
-        let preference = net::local_preference(index);
-        if let Some(existing) = socks.iter_mut().find(|s| s.local.ip() == *ip && !s.retired) {
-            existing.preference = preference;
-            continue;
-        }
-        match network
-            .bind(SocketAddr::new(*ip, port))
-            .and_then(|socket| Ok((socket.local_addr()?, socket)))
-        {
-            Ok((local, socket)) => socks.push(Sock {
-                socket,
-                local,
-                preference,
-                srflx: Vec::new(),
-                errors: 0,
-                retired: false,
-            }),
-            Err(err) => {
-                tracing::debug!(%ip, %err, "cannot bind a local address");
-                last_error = Some(err);
+/// The driver's configuration for `config`: where its sockets go.
+fn driver_config(config: &RtcConfig) -> Result<PeerDriverConfig, RtcError> {
+    let driver = match config.gather {
+        Gather::Bound => {
+            if config.bind.ip().is_unspecified() {
+                return Err(RtcError::UnspecifiedBind(config.bind));
             }
-        }
-    }
-    socks.sort_by(|a, b| b.preference.cmp(&a.preference));
-    if socks.is_empty() {
-        return Err(last_error.map_or(RtcError::NoInterface, RtcError::Io));
-    }
-    Ok(())
-}
-
-/// Receive on whichever socket has a datagram first (starting at `start`, so that one busy
-/// socket does not starve the others): the socket's index and the result.
-async fn recv_any(
-    socks: &[Sock],
-    start: usize,
-    buf: &mut [u8],
-) -> (usize, std::io::Result<(usize, SocketAddr)>) {
-    poll_fn(|cx| {
-        for k in 0..socks.len() {
-            let i = (start + k) % socks.len();
-            if let Poll::Ready(result) = socks[i].socket.poll_recv_from(cx, buf) {
-                return Poll::Ready((i, result));
+            let mut driver = PeerDriverConfig::on(vec![config.bind.ip()]);
+            if config.bind.port() != 0 {
+                driver = driver
+                    .with_udp_port_range(PortRange::new(config.bind.port(), config.bind.port())?);
             }
+            driver
         }
-        Poll::Pending
-    })
-    .await
+        Gather::Interfaces => {
+            let mut selection = interface_selection();
+            if config.loopback_for_tests {
+                selection = selection.with_filter(AddressFilter::new().with_include_loopback(true));
+            }
+            if selection
+                .select(config.runtime.as_ref(), &[])
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return Err(RtcError::NoInterface);
+            }
+            PeerDriverConfig::on_interfaces(selection)
+        }
+    };
+    // When to restart ICE for a network change is the application's call
+    // ([`NetworkMonitor`]): the driver's own monitor would restart behind the negotiation.
+    Ok(driver.with_interface_check_interval(None))
 }
 
-/// Bind the sockets, gather candidates, build the peer connection and start its task.
+/// Build the peer connection and its driver and start the connection's task on
+/// [`RtcConfig::runtime`]. No socket is bound yet: the first description's gathering binds
+/// them.
 pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEvent>), RtcError> {
     let relay_only = config.ice_policy == IcePolicy::Relay;
     if relay_only && config.turn.is_none() {
@@ -905,85 +918,23 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
             "relay-only connections need a TURN server".into(),
         ));
     }
-    let addrs = match config.gather {
-        Gather::Bound => {
-            if config.bind.ip().is_unspecified() {
-                return Err(RtcError::UnspecifiedBind(config.bind));
-            }
-            vec![config.bind.ip()]
-        }
-        Gather::Interfaces => {
-            let addrs = net::local_addresses(config.network.as_ref());
-            if addrs.is_empty() {
-                return Err(RtcError::NoInterface);
-            }
-            addrs
-        }
-    };
-    let mut socks = Vec::new();
-    bind_all(
-        config.network.as_ref(),
-        &addrs,
-        config.bind.port(),
-        &mut socks,
-    )?;
-    let local_addr = socks[0].local;
-
-    // Relay-only talks to nobody but the TURN server: no STUN either.
-    let stun_targets = if relay_only {
-        Vec::new()
-    } else {
-        resolve_stun(&config.stun_servers, config.stun_timeout).await
-    };
-    if let Some(mut gather) = StunGather::new(&socks, &stun_targets, config.stun_timeout, None) {
-        gather.run(&socks).await;
-        gather.apply(&mut socks);
-    }
-
-    let relay = match &config.turn {
-        Some(server) => {
-            let mut outcome = Err(RtcError::Turn(
-                "the TURN server has no address we can reach".into(),
-            ));
-            // The first socket whose family the server has an address in.
-            for sock in &socks {
-                outcome = turn::allocate(
-                    sock.socket.as_ref(),
-                    server,
-                    config.turn_timeout,
-                    config.turn_keepalive,
-                )
-                .await;
-                if !matches!(&outcome, Err(RtcError::Turn(why)) if why.contains("no address")) {
-                    break;
-                }
-            }
-            match outcome {
-                Ok(relay) => Some(relay),
-                Err(err) if relay_only => return Err(err),
-                Err(err) => {
-                    tracing::warn!(%err, "no relay candidate; continuing with direct candidates");
-                    None
-                }
-            }
-        }
-        None => None,
-    };
-    let relayed_addr = relay.as_ref().map(turn::Relay::relayed);
+    let driver_config = driver_config(&config)?;
     let built = build_peer_connection(&config)?;
+    let runtime = config.runtime.clone();
+    let driver = PeerDriver::with_runtime(runtime.clone(), built.pc, driver_config);
+    let gather_timeout = if config.turn.is_some() {
+        config.stun_timeout.max(config.turn_timeout)
+    } else {
+        config.stun_timeout
+    };
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::channel(config.event_capacity.max(16));
     let driver = Driver {
-        pc: built.pc,
-        socks,
-        next_sock: 0,
-        gather_mode: config.gather,
-        network: config.network.clone(),
-        port: config.bind.port(),
-        stun_targets,
-        stun_timeout: config.stun_timeout,
-        gather: None,
+        driver,
+        runtime: runtime.clone(),
+        gather_timeout,
+        describing: None,
         events: ev_tx,
         data_channel: config.data_channel,
         tracks: HashMap::new(),
@@ -1006,18 +957,11 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
             .collect(),
         codecs: built.codecs,
         ever_connected: false,
-        mdns_enabled: config.mdns && !relay_only,
-        mdns: None,
-        mdns_answers: 0,
-        relay,
-        retired_relay: None,
-        turn: config.turn.clone(),
-        turn_timeout: config.turn_timeout,
-        turn_keepalive: config.turn_keepalive,
         relay_only,
         polite: config.polite,
         negotiation: Negotiation::default(),
         remote_sending: HashMap::new(),
+        remote_opus: None,
         local_sending: HashMap::new(),
         congestion: config.congestion,
         estimate: built.estimate,
@@ -1026,16 +970,15 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         quality_interval: config.quality_interval,
         next_quality: None,
         quality_base: QualityBase::default(),
-        retire_at: None,
         rekey_warned: false,
+        mdns_received: 0,
+        last_keyframe_request: None,
     };
-    let task = tokio::spawn(driver.run(cmd_rx));
+    let task = runtime.spawn(Box::pin(driver.run(cmd_rx)));
     Ok((
         RtcHandle {
             commands: cmd_tx,
-            local_addr,
-            relayed_addr,
-            task,
+            task: std::sync::Mutex::new(task),
         },
         ev_rx,
     ))
@@ -1122,6 +1065,28 @@ fn rand_ssrc() -> u32 {
     (h.finish() as u32).max(1)
 }
 
+/// The engine's ICE servers: [`RtcConfig::ice_servers`], the STUN servers (none when
+/// relay-only: such a connection talks to nobody but the TURN server) and the TURN server.
+fn ice_servers(config: &RtcConfig) -> Result<Vec<RTCIceServer>, RtcError> {
+    let mut servers = config.ice_servers.clone();
+    let stun: Vec<String> = config
+        .stun_servers
+        .iter()
+        .filter_map(|server| stun_host_port(server))
+        .map(|host_port| format!("stun:{host_port}"))
+        .collect();
+    if !stun.is_empty() && config.ice_policy != IcePolicy::Relay {
+        servers.push(RTCIceServer {
+            urls: stun,
+            ..Default::default()
+        });
+    }
+    if let Some(turn) = &config.turn {
+        servers.push(turn.ice_server()?);
+    }
+    Ok(servers)
+}
+
 fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     let vp8 = RTCRtpCodec {
         mime_type: MIME_TYPE_VP8.to_owned(),
@@ -1169,6 +1134,15 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         },
         RtpCodecKind::Audio,
     )?;
+    // Each audio section states the longest packet we take, `a=maxptime` (RFC 9429 sections
+    // 5.2.1 and 5.3.1: an offer's and an answer's audio sections carry one; the engine
+    // states none unless told). The Opus decoder takes every frame length up to Opus's
+    // longest packet, 120 ms (RFC 7587 section 7.1 maps Opus's `maxptime` to it). No
+    // `a=ptime`: what we send is 20 ms, and any length is welcome.
+    media_engine.set_audio_packet_time(RTCPacketTime {
+        ptime: None,
+        maxptime: Some(OPUS_MAX_PTIME_MS),
+    });
     // The engine's default set (`register_default_interceptors`), spelled out so that the
     // transport-wide feedback half can be the receiver alone or, with congestion control,
     // both halves under the congestion controller.
@@ -1206,20 +1180,21 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         } else {
             MulticastDnsMode::Disabled
         })
-        // A restart announces the sockets bound then, not those of the network left behind.
-        .with_discard_local_candidates_during_ice_restart(true)
-        // This driver gathers every candidate itself (host sockets, STUN, its own TURN
-        // client). The engine's own gathering, on by default since v0.22.0+brainwires.6, is
-        // kept off so nothing changes behind it: no TCP candidates or ICE-TCP listeners
-        // (`with_tcp_candidate_gathering`), no TURN over TCP / TLS
-        // (`with_turn_over_streams`, `with_turn_tcp_relay`), no Binding requests or TURN
-        // allocations from our sockets to the configuration's servers
-        // (`with_server_reflexive_gathering`, `with_relay_gathering`).
+        // The driver binds the host sockets; the engine gathers the rest from them
+        // (`ReflexiveGathering::Engine` / `RelayGathering::Engine`, the defaults): Binding
+        // requests to the STUN servers and the allocation on the user's TURN server, over UDP.
+        // No TCP candidates or ICE-TCP listeners (`with_tcp_candidate_gathering`), no TURN
+        // over TCP / TLS (`with_turn_over_streams`, `with_turn_tcp_relay`): ParolNet accepts
+        // only `turn:` over UDP. A restart keeps its candidates until the driver re-gathers
+        // (the engine's default; the driver then gathers on the addresses the host has now).
         .with_tcp_candidate_gathering(false)
         .with_turn_over_streams(false)
         .with_turn_tcp_relay(false)
-        .with_server_reflexive_gathering(ReflexiveGathering::Application)
-        .with_relay_gathering(RelayGathering::Application)
+        .with_server_reflexive_gathering(ReflexiveGathering::Engine)
+        .with_relay_gathering(RelayGathering::Engine)
+        // A refresh at least this often keeps the NAT mapping towards the TURN server alive
+        // while a direct pair carries the session.
+        .with_turn_allocation_refresh_interval_cap(config.turn_keepalive)
         // Data-channel messages keep their size: PNP-010 records are up to 64 KiB and a chat
         // frame carries a hex envelope of up to 16 KiB (about 32 KiB of text), so the RFC
         // 8831 section 6.6 limit of 16 KB without interleaving, on by default since
@@ -1238,8 +1213,8 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         // No SOFTWARE attribute in any STUN message the engine sends: ICE connectivity
         // checks (nominations and consent checks included) and their success responses
         // (RFC 8489 section 14.14; engine default `rtci-ice <version>`). An implementation
-        // fingerprint on the path is what THREAT_MODEL.md does not want; our own STUN
-        // Binding requests and our TURN client send none either.
+        // fingerprint on the path is what THREAT_MODEL.md does not want. The same setting
+        // keeps it out of the engine's Binding requests to STUN servers and its TURN requests.
         .with_ice_software(None)
         // Re-keying stays on (the engine's default, `with_srtp_automatic_rekeying`): when a
         // master key has a sixteenth of its lifetime left the engine raises negotiation-needed
@@ -1250,7 +1225,7 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         settings = settings.with_answering_dtls_role(role);
     }
     let rtc_config = RTCConfigurationBuilder::new()
-        .with_ice_servers(config.ice_servers.clone())
+        .with_ice_servers(ice_servers(config)?)
         .with_ice_transport_policy(if relay_only {
             RTCIceTransportPolicy::Relay
         } else {
@@ -1263,7 +1238,7 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         .with_setting_engine(settings.build())
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
-        .build(now())?;
+        .build(config.runtime.now())?;
 
     let recvonly = || {
         Some(RTCRtpTransceiverInit {
@@ -1338,11 +1313,12 @@ struct Negotiation {
     wanted: Wanted,
 }
 
-/// What follows a STUN gathering round that runs inside the loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterGather {
-    Offer,
-    Answer,
+/// A local description made and not sent yet: it goes out once its gathering is complete
+/// (its candidates and `a=end-of-candidates` in it), or at the deadline with what there is.
+struct Describing {
+    deadline: Instant,
+    /// What follows once it is sent: an answer goes on with what we wanted meanwhile.
+    answer: bool,
 }
 
 /// Counters the quality digest takes differences of.
@@ -1368,19 +1344,13 @@ struct AckWait {
 }
 
 struct Driver {
-    pc: RTCPeerConnection,
-    /// The bound sockets, most preferred first.
-    socks: Vec<Sock>,
-    /// Where the next receive starts looking.
-    next_sock: usize,
-    gather_mode: Gather,
-    network: Arc<dyn Network>,
-    port: u16,
-    /// The STUN servers' addresses (both families), resolved when the connection started.
-    stun_targets: Vec<SocketAddr>,
-    stun_timeout: Duration,
-    /// STUN gathering for an ICE restart, running inside the loop.
-    gather: Option<StunGather>,
+    /// The peer connection and its sockets.
+    driver: PeerDriver,
+    runtime: Arc<dyn Runtime>,
+    /// How long a description waits for the engine's STUN and TURN gathering.
+    gather_timeout: Duration,
+    /// Our description, waiting for its gathering.
+    describing: Option<Describing>,
     events: mpsc::Sender<RtcEvent>,
     data_channel: Option<String>,
     /// track id → (receiver, whether its first packet was reported)
@@ -1397,27 +1367,14 @@ struct Driver {
     /// The peer connection reached `connected` once (SRTP keys exist). An ICE restart takes
     /// the state back to `connecting` while the session, and the path it had, stay usable.
     ever_connected: bool,
-    /// Whether remote `.local` candidates are resolved.
-    mdns_enabled: bool,
-    /// The multicast socket for mDNS queries, opened on the first remote `.local` candidate.
-    mdns: Option<UdpSocket>,
-    /// mDNS datagrams received (answers to our queries, and other hosts' traffic).
-    mdns_answers: u64,
-    /// The allocation on the user's TURN server, when there is one.
-    relay: Option<turn::Relay>,
-    /// The allocation of the previous DTLS association (RFC 8842 section 5.1), carrying the
-    /// session until the new generation selects a pair; released with the retired sockets.
-    retired_relay: Option<turn::Relay>,
-    /// The user's TURN server, to allocate again for a new DTLS association.
-    turn: Option<TurnServer>,
-    turn_timeout: Duration,
-    turn_keepalive: Duration,
-    /// [`IcePolicy::Relay`]: nothing is sent to, or accepted from, anyone but the TURN server.
+    /// [`IcePolicy::Relay`]: the engine gathers and uses relayed candidates only.
     relay_only: bool,
     polite: bool,
     negotiation: Negotiation,
     /// Whether the peer's description sends each kind, as last reported.
     remote_sending: HashMap<MediaKind, bool>,
+    /// The peer's Opus parameters, as last reported.
+    remote_opus: Option<String>,
     /// Whether our tracks are negotiated to send, as last reported.
     local_sending: HashMap<MediaKind, bool>,
     congestion: Option<CongestionConfig>,
@@ -1428,133 +1385,83 @@ struct Driver {
     quality_interval: Option<Duration>,
     next_quality: Option<Instant>,
     quality_base: QualityBase,
-    /// When the retired sockets of the previous DTLS association close.
-    retire_at: Option<Instant>,
     /// An SRTP key of the current association neared its lifetime: the next negotiation-needed
     /// is the engine asking for a new association.
     rekey_warned: bool,
+    /// mDNS datagrams the driver had handed to the engine when last looked at.
+    mdns_received: u64,
+    /// When the peer's last keyframe request was delivered ([`KEYFRAME_REQUEST_INTERVAL`]).
+    last_keyframe_request: Option<Instant>,
 }
 
-/// The longest the loop sleeps when the engine names no deadline.
+/// The longest the loop sleeps when nothing names a deadline.
 const IDLE_WAKE: Duration = Duration::from_secs(1);
 
-/// The longest a closed connection is served for the engine's TURN releases
-/// ([`Driver::serve_after_close`]): a Refresh of lifetime 0 and its first two retransmissions
-/// (RFC 8489 section 6.2.1, RTO 500 ms: sent at 0, 0.5 s and 1.5 s). The engine holds no
-/// allocation in this driver's configuration, so the bound is a guard, not a wait.
+/// How long a closed connection is served for its last work ([`PeerDriver::shutdown`]): the
+/// goodbye (RTCP BYE, SCTP ABORT, DTLS `close_notify`) and the deletion of the engine's TURN
+/// allocations, a Refresh of lifetime 0 with its first two retransmissions (RFC 8489 section
+/// 6.2.1, RTO 500 ms: sent at 0, 0.5 s and 1.5 s; RFC 8656 section 8).
 const CLOSE_SERVE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why the loop woke.
 enum Wake {
     Command(Option<Command>),
-    Timer,
-    Datagram(usize, std::io::Result<(usize, SocketAddr)>),
-    Mdns(std::io::Result<(usize, SocketAddr)>),
+    Stepped(Result<(), rtci::shared::error::Error>),
 }
 
 impl Driver {
+    fn now(&self) -> Instant {
+        self.runtime.now()
+    }
+
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let error = self
             .event_loop(&mut commands)
             .await
             .err()
             .map(|e| e.to_string());
-        let _ = self.pc.close();
-        self.serve_after_close().await;
-        for relay in [self.relay.take(), self.retired_relay.take()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(sock) = self.socks.iter().find(|s| s.local == relay.local()) {
-                relay.release(sock.socket.as_ref()).await;
+        // Closes the connection, sends its goodbye and lets the engine's TURN allocations go
+        // before the sockets close.
+        if let Err(err) = self.driver.shutdown(CLOSE_SERVE_LIMIT).await {
+            tracing::debug!(%err, "closing");
+        }
+        while let Some(event) = self.driver.poll_event() {
+            if let RTCPeerConnectionEvent::OnTurnAllocationReleased { url, .. } = event {
+                tracing::debug!(%url, "TURN allocation released");
             }
         }
         let _ = self.events.send(RtcEvent::Closed { error }).await;
-    }
-
-    /// The closed connection's last duties. `close()` queues the goodbye (RTCP BYE, SCTP
-    /// ABORT, DTLS `close_notify`) for the next `poll_write`, so the peer can end at once
-    /// instead of at its consent timeout (until rtci 0.2.1 this driver never sent it: the loop
-    /// stopped at `close()`); and from 0.2.1 a closed connection keeps serving
-    /// `poll_write` / `handle_read` / `handle_timeout` for the release transactions of the
-    /// engine's own TURN allocations (RFC 8656 sections 7.4 and 8), with `poll_timeout()`
-    /// `None` once they are done. This driver runs its own TURN client
-    /// (`RelayGathering::Application`, released in [`Driver::run`]), so the engine holds no
-    /// allocation and this ends after the flush; [`CLOSE_SERVE_LIMIT`] bounds it should that
-    /// change.
-    async fn serve_after_close(&mut self) {
-        let limit = now() + CLOSE_SERVE_LIMIT;
-        let mut buf = vec![0u8; 2048];
-        loop {
-            self.flush_writes().await;
-            while let Some(event) = self.pc.poll_event() {
-                if let RTCPeerConnectionEvent::OnTurnAllocationReleased { url, .. } = event {
-                    tracing::debug!(%url, "engine TURN allocation released");
-                }
-            }
-            let Some(deadline) = self.pc.poll_timeout() else {
-                return;
-            };
-            let now = now();
-            if now >= limit {
-                tracing::debug!("the closed connection still had work; not waited for");
-                return;
-            }
-            if deadline <= now {
-                let _ = self.pc.handle_timeout(now);
-                continue;
-            }
-            let start = self.next_sock;
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline.min(limit).into()) => {}
-                (index, received) = recv_any(&self.socks, start, &mut buf) => {
-                    self.next_sock = index + 1;
-                    if let Ok((n, peer_addr)) = received {
-                        self.on_datagram(index, peer_addr, &buf[..n]);
-                    }
-                }
-            }
-        }
     }
 
     async fn event_loop(
         &mut self,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Result<(), RtcError> {
-        let mut buf = vec![0u8; 2048];
-        let mut mdns_buf = vec![0u8; 2048];
         loop {
-            self.flush_writes().await;
+            self.driver.flush()?;
             if self.drain_events().await? {
                 return Ok(());
             }
             self.drain_reads().await;
             self.release_acks();
 
-            let now = now();
-            let mut relay_deadline = None;
-            let mut relay_due = false;
-            for relay in self.relay.iter_mut().chain(self.retired_relay.iter_mut()) {
-                let deadline = relay.poll_timeout();
-                if deadline.is_some_and(|t| t <= now) {
-                    relay.handle_timeout(now);
-                    relay_due = true;
-                }
-                relay_deadline = [relay_deadline, deadline].into_iter().flatten().min();
-            }
-            if relay_due {
+            let now = self.now();
+            // The engine's timers, also while commands keep coming (the select below takes
+            // a command first, and `step` runs them only when it gets to wait).
+            if self
+                .driver
+                .pc_mut()
+                .poll_timeout()
+                .is_some_and(|t| t <= now)
+            {
+                self.driver.pc_mut().handle_timeout(now)?;
                 continue;
             }
-            if self.gather.as_ref().is_some_and(|g| g.wake() <= now) {
-                self.drive_gather(now).await?;
+            if self.describing.as_ref().is_some_and(|d| d.deadline <= now) {
+                self.describe().await?;
                 continue;
             }
             self.release_audio(now);
-            if self.retire_at.is_some_and(|t| t <= now) {
-                self.close_retired_sockets().await;
-                continue;
-            }
             if self.next_estimate.is_some_and(|t| t <= now) {
                 self.report_estimate(now).await;
                 continue;
@@ -1565,237 +1472,30 @@ impl Driver {
                 self.emit(RtcEvent::Quality(quality)).await;
                 continue;
             }
-            let deadline = self.pc.poll_timeout().unwrap_or(now + IDLE_WAKE);
-            if deadline <= now {
-                self.pc.handle_timeout(now)?;
-                continue;
-            }
+            // The driver wakes for the engine's own timers; the loop's are these.
             let deadline = [
-                relay_deadline,
-                self.gather.as_ref().map(StunGather::wake),
+                self.describing.as_ref().map(|d| d.deadline),
                 self.next_estimate,
                 self.next_quality,
                 self.next_audio_release(),
-                self.retire_at,
             ]
             .into_iter()
             .flatten()
-            .fold(deadline, Instant::min);
+            .fold(now + IDLE_WAKE, Instant::min);
+            let wait = deadline.saturating_duration_since(now);
 
-            let start = self.next_sock;
+            // `step` waits for a datagram, a stream input or a timer and hands it to the
+            // engine; its only suspension point is that wait, so a command that comes first
+            // drops it without losing anything.
             let wake = tokio::select! {
                 biased;
                 command = commands.recv() => Wake::Command(command),
-                // The loop's next pass runs whichever timer is due.
-                _ = tokio::time::sleep_until(deadline.into()) => Wake::Timer,
-                (index, received) = recv_any(&self.socks, start, &mut buf) => {
-                    Wake::Datagram(index, received)
-                }
-                received = recv_optional(self.mdns.as_ref(), &mut mdns_buf) => Wake::Mdns(received),
+                stepped = self.driver.step(wait) => Wake::Stepped(stepped),
             };
             match wake {
                 Wake::Command(None | Some(Command::Close)) => return Ok(()),
                 Wake::Command(Some(command)) => self.handle_command(command).await?,
-                Wake::Timer => {}
-                Wake::Datagram(index, received) => {
-                    self.next_sock = index + 1;
-                    match received {
-                        Ok((n, peer_addr)) => {
-                            self.socks[index].errors = 0;
-                            self.on_datagram(index, peer_addr, &buf[..n]);
-                        }
-                        Err(err) => self.on_socket_error(index, err)?,
-                    }
-                }
-                Wake::Mdns(received) => {
-                    let (n, peer_addr) = received?;
-                    self.mdns_answers += 1;
-                    if self.mdns_answers == 1 {
-                        tracing::info!(%peer_addr, "mDNS traffic received");
-                    }
-                    let local_addr = self
-                        .mdns
-                        .as_ref()
-                        .and_then(|s| s.local_addr().ok())
-                        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], MDNS_PORT)));
-                    // Other hosts' mDNS traffic arrives here too; the engine ignores it.
-                    if let Err(err) = self.pc.handle_read(TaggedBytesMut {
-                        now: crate::now(),
-                        transport: TransportContext {
-                            local_addr,
-                            peer_addr,
-                            ecn: None,
-                            transport_protocol: TransportProtocol::UDP,
-                        },
-                        message: BytesMut::from(&mdns_buf[..n]),
-                    }) {
-                        tracing::trace!(%peer_addr, %err, "mDNS datagram rejected");
-                    }
-                }
-            }
-        }
-    }
-
-    /// A datagram on socket `index`: the TURN server's, a STUN server's answer to a gathering
-    /// round, or the peer's.
-    fn on_datagram(&mut self, index: usize, peer_addr: SocketAddr, data: &[u8]) {
-        let local_addr = self.socks[index].local;
-        if let Some(relay) = self
-            .relay
-            .iter_mut()
-            .chain(self.retired_relay.iter_mut())
-            .find(|r| r.server() == peer_addr && r.local() == local_addr)
-        {
-            relay.handle_datagram(data);
-            return;
-        }
-        if self.relay_only {
-            // Answering would show the sender our address.
-            return;
-        }
-        if let Some(gather) = self.gather.as_mut()
-            && gather.handle(local_addr, peer_addr, data)
-        {
-            return;
-        }
-        // A malformed or unexpected datagram is the peer's problem, not ours.
-        if let Err(err) = self.pc.handle_read(TaggedBytesMut {
-            now: now(),
-            transport: TransportContext {
-                local_addr,
-                peer_addr,
-                ecn: None,
-                transport_protocol: TransportProtocol::UDP,
-            },
-            message: BytesMut::from(data),
-        }) {
-            tracing::debug!(%peer_addr, %err, "datagram rejected");
-        }
-    }
-
-    /// A receive failed. One socket of several may go with its interface; the connection
-    /// goes on with the others (and an ICE restart replaces it). The last one failing for
-    /// good ends the connection.
-    fn on_socket_error(&mut self, index: usize, err: std::io::Error) -> Result<(), RtcError> {
-        let sock = &mut self.socks[index];
-        sock.errors += 1;
-        tracing::debug!(local = %sock.local, %err, errors = sock.errors, "receive failed");
-        if sock.errors < SOCKET_ERROR_LIMIT {
-            return Ok(());
-        }
-        if self.socks.len() == 1 {
-            return Err(RtcError::Io(err));
-        }
-        let gone = self.socks.remove(index);
-        if self
-            .retired_relay
-            .as_ref()
-            .is_some_and(|relay| relay.local() == gone.local)
-        {
-            self.retired_relay = None;
-        }
-        if self
-            .relay
-            .as_ref()
-            .is_some_and(|relay| relay.local() == gone.local)
-        {
-            self.relay = None;
-            if self.relay_only {
-                return Err(RtcError::Turn(
-                    "the socket of the relay allocation failed".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn sock_for(&self, local: SocketAddr) -> Option<&Sock> {
-        self.socks.iter().find(|s| s.local == local)
-    }
-
-    async fn flush_writes(&mut self) {
-        self.deliver_relayed();
-        while let Some(msg) = self.pc.poll_write() {
-            if let Some(relay) = self
-                .relay
-                .iter_mut()
-                .chain(self.retired_relay.iter_mut())
-                .find(|r| msg.transport.local_addr == r.relayed())
-            {
-                relay.send(now(), msg.message, msg.transport.peer_addr);
-                continue;
-            }
-            if self.relay_only {
-                continue;
-            }
-            if msg.transport.peer_addr.port() == MDNS_PORT
-                && msg.transport.peer_addr.ip().is_multicast()
-            {
-                // An mDNS query for a remote `.local` candidate.
-                if let Some(mdns) = self.mdns.as_ref()
-                    && let Err(err) = mdns.send_to(&msg.message, msg.transport.peer_addr).await
-                {
-                    tracing::debug!(%err, "mDNS query not sent");
-                }
-                continue;
-            }
-            // From the socket the engine names: the candidate pair's local end. A pair on a
-            // socket that is gone (its interface left) has nowhere to go.
-            let Some(sock) = self.sock_for(msg.transport.local_addr) else {
-                continue;
-            };
-            if let Err(err) =
-                net::send_to(sock.socket.as_ref(), &msg.message, msg.transport.peer_addr).await
-            {
-                tracing::debug!(peer = %msg.transport.peer_addr, %err, "send failed");
-            }
-        }
-        let mut outgoing = Vec::new();
-        for relay in self.relay.iter_mut().chain(self.retired_relay.iter_mut()) {
-            let local = relay.local();
-            let mut out = Vec::new();
-            while let Some(datagram) = relay.poll_write() {
-                out.push(datagram);
-            }
-            outgoing.push((local, out));
-        }
-        for (local, out) in outgoing {
-            if let Some(sock) = self.socks.iter().find(|s| s.local == local) {
-                for (data, to) in out {
-                    if let Err(err) = net::send_to(sock.socket.as_ref(), &data, to).await {
-                        tracing::debug!(%err, "send to the TURN server failed");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Hand the engine what peers sent to the relayed address (it arrives there as if on a
-    /// socket bound to that address).
-    fn deliver_relayed(&mut self) {
-        let now = now();
-        let mut inbound = Vec::new();
-        for relay in self.relay.iter_mut().chain(self.retired_relay.iter_mut()) {
-            let local_addr = relay.relayed();
-            inbound.extend(
-                relay
-                    .poll_inbound(now)
-                    .into_iter()
-                    .map(|(peer, message)| (local_addr, peer, message)),
-            );
-        }
-        for (local_addr, peer_addr, message) in inbound {
-            if let Err(err) = self.pc.handle_read(TaggedBytesMut {
-                now,
-                transport: TransportContext {
-                    local_addr,
-                    peer_addr,
-                    ecn: None,
-                    transport_protocol: TransportProtocol::UDP,
-                },
-                message,
-            }) {
-                tracing::debug!(%peer_addr, %err, "relayed datagram rejected");
+                Wake::Stepped(stepped) => stepped?,
             }
         }
     }
@@ -1816,7 +1516,12 @@ impl Driver {
             return;
         }
         for wait in std::mem::take(&mut self.ack_waits) {
-            match self.pc.data_channel(wait.id).map(|c| c.outstanding_bytes()) {
+            match self
+                .driver
+                .pc_mut()
+                .data_channel(wait.id)
+                .map(|c| c.outstanding_bytes())
+            {
                 Some(outstanding) if outstanding <= wait.after => {
                     let _ = wait.acked.send(());
                 }
@@ -1832,12 +1537,24 @@ impl Driver {
 
     /// Returns true when the connection failed or closed.
     async fn drain_events(&mut self) -> Result<bool, RtcError> {
-        while let Some(event) = self.pc.poll_event() {
+        self.note_mdns();
+        while let Some(event) = self.driver.poll_driver_event() {
+            match event {
+                PeerDriverEvent::MdnsUnavailable(failure) => {
+                    tracing::warn!(
+                        ?failure,
+                        "mDNS unavailable; .local candidates stay unresolved"
+                    );
+                }
+                other => tracing::debug!(?other, "driver event"),
+            }
+        }
+        while let Some(event) = self.driver.poll_event() {
             match event {
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
                     if state == RTCPeerConnectionState::Connected && !self.ever_connected {
                         self.ever_connected = true;
-                        let now = now();
+                        let now = self.now();
                         if let Some(cc) = self.congestion {
                             let bps = cc.initial_bps();
                             self.last_target = Some(bps);
@@ -1858,35 +1575,28 @@ impl Driver {
                     self.emit(RtcEvent::IceConnectionState(state)).await;
                 }
                 RTCPeerConnectionEvent::OnSelectedCandidatePairChange(_) => {
-                    if self.retire_at.is_none() && self.socks.iter().any(|s| s.retired) {
-                        self.retire_at = Some(now() + RETIRED_SOCKET_LINGER);
+                    // RTP now comes from another address, over a path of another delay: the
+                    // jitter buffers measure "on time" afresh (RFC 8445 section 12.2).
+                    if let Some(buffers) = self.audio_jitter.as_mut() {
+                        buffers
+                            .values_mut()
+                            .for_each(jitter::AudioJitterBuffer::rebase);
                     }
                     self.emit(RtcEvent::SelectedCandidatePairChanged).await;
                 }
-                // RFC 8842 section 5.1: a new DTLS association on a new 3-tuple. This driver
-                // binds the new sockets itself before it makes or answers the description
-                // that starts one (`renew_sockets`), so the candidates it adds are on new
-                // ports; the event is the engine's account of it.
+                // RFC 8842 section 5.1: a new DTLS association on a new 3-tuple. The driver
+                // has bound new sockets for it and added their candidates already (it
+                // reacts to the event in `flush`); the previous ones close once a pair on
+                // the new ones is selected.
                 RTCPeerConnectionEvent::OnLocalCandidatesNeeded(needed) => {
-                    let active: Vec<SocketAddr> = self
-                        .socks
-                        .iter()
-                        .filter(|s| !s.retired)
-                        .map(|s| s.local)
-                        .collect();
-                    let stale = needed
-                        .refused_addresses
-                        .iter()
-                        .filter(|a| active.contains(a))
-                        .count();
-                    if stale > 0 {
-                        tracing::warn!(
-                            reason = ?needed.reason,
-                            stale,
-                            "the engine refuses addresses this driver still gathers on"
-                        );
-                    } else {
-                        tracing::debug!(reason = ?needed.reason, "new local candidates needed");
+                    tracing::debug!(reason = ?needed.reason, "new local candidates gathered");
+                }
+                // Our description goes out once its gathering is complete.
+                RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(
+                    RTCIceGatheringState::Complete,
+                ) => {
+                    if self.describing.is_some() {
+                        self.describe().await?;
                     }
                 }
                 // SRTP re-keying (RFC 3711 section 9.2, RFC 5764 section 4.4). A key has a
@@ -1913,7 +1623,7 @@ impl Driver {
                         && n.established
                         && n.in_flight.is_none()
                         && !n.answering
-                        && self.gather.is_none()
+                        && self.describing.is_none()
                     {
                         tracing::debug!("the engine asks for a new DTLS association");
                         self.negotiation.wanted.rekey = true;
@@ -1928,7 +1638,8 @@ impl Driver {
                 }
                 RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
                     let label = self
-                        .pc
+                        .driver
+                        .pc_mut()
                         .data_channel(id)
                         .map(|dc| dc.label().to_owned())
                         .unwrap_or_default();
@@ -1944,11 +1655,9 @@ impl Driver {
                 ) => {
                     self.emit(RtcEvent::DataChannelBufferedLow { id }).await;
                 }
-                // The engine's own TURN links (rtci 0.2.1). This driver runs its own TURN
-                // client (`RelayGathering::Application`), so the engine makes no allocation
-                // and raises neither; logged should that change.
+                // The engine's TURN client (`RelayGathering::Engine`).
                 RTCPeerConnectionEvent::OnTurnAllocationReleased { url, .. } => {
-                    tracing::debug!(%url, "engine TURN allocation released");
+                    tracing::debug!(%url, "TURN allocation released");
                 }
                 RTCPeerConnectionEvent::OnTurnRequestRejected {
                     url,
@@ -1965,7 +1674,7 @@ impl Driver {
     }
 
     async fn drain_reads(&mut self) {
-        while let Some(TaggedRTCMessage { message, .. }) = self.pc.poll_read() {
+        while let Some(TaggedRTCMessage { message, .. }) = self.driver.pc_mut().poll_read() {
             match message {
                 RTCMessage::RtpPacket(track_id, packet) => {
                     let kind = self.report_track(&track_id).await;
@@ -1976,7 +1685,7 @@ impl Driver {
                         buffers
                             .entry(track_id)
                             .or_insert_with(|| jitter::AudioJitterBuffer::new(clock_rate))
-                            .push(now(), packet);
+                            .push(self.runtime.now(), packet);
                         continue;
                     }
                     let event = RtcEvent::Rtp { track_id, packet };
@@ -1989,7 +1698,12 @@ impl Driver {
                         p.as_any().is::<PictureLossIndication>()
                             || p.as_any().is::<FullIntraRequest>()
                     });
-                    if wants_keyframe && self.senders.contains_key(&MediaKind::Video) {
+                    let now = self.runtime.now();
+                    if wants_keyframe
+                        && self.senders.contains_key(&MediaKind::Video)
+                        && keyframe_request_due(self.last_keyframe_request, now)
+                    {
+                        self.last_keyframe_request = Some(now);
                         self.emit(RtcEvent::KeyframeRequested).await;
                     }
                 }
@@ -2036,7 +1750,7 @@ impl Driver {
     /// stream's SSRC is bound). Returns the track's kind.
     async fn report_track(&mut self, track_id: &MediaStreamTrackId) -> Option<RtpCodecKind> {
         let (receiver_id, reported) = self.tracks.get(track_id).copied()?;
-        let receiver = self.pc.rtp_receiver(receiver_id)?;
+        let receiver = self.driver.pc_mut().rtp_receiver(receiver_id)?;
         let track = receiver.track();
         let kind = track.kind();
         if reported {
@@ -2059,35 +1773,31 @@ impl Driver {
     }
 
     async fn handle_command(&mut self, command: Command) -> Result<(), RtcError> {
-        let now = now();
+        let now = self.now();
         match command {
             Command::CreateOffer => {
                 if self.negotiation.established || self.negotiation.in_flight.is_some() {
                     return Ok(());
                 }
                 if let Some(label) = self.data_channel.take() {
-                    self.pc.create_data_channel(&label, None)?;
+                    self.driver.pc_mut().create_data_channel(&label, None)?;
                 }
-                let offer = self.pc.create_offer(None)?;
-                self.pc.set_local_description(now, offer)?;
-                self.add_local_candidates()?;
+                let offer = self.driver.pc_mut().create_offer(None)?;
+                self.driver.pc_mut().set_local_description(now, offer)?;
                 self.negotiation.in_flight = Some(Wanted::default());
-                self.emit_local_description().await;
+                self.await_gathering(false);
             }
             Command::SetRemoteDescription(desc) => self.on_remote_description(*desc).await?,
             Command::AddRemoteCandidate(candidate) if candidate.candidate.is_empty() => {
                 // The peer's end of candidates. A stale one (another ICE generation, a media
                 // section the description does not have) changes nothing and is no reason to
                 // give the connection up (PNP-011-MUST-036, PNP-001-MUST-089).
-                if let Err(err) = self.pc.add_remote_candidate(candidate) {
+                if let Err(err) = self.driver.pc_mut().add_remote_candidate(candidate) {
                     tracing::debug!(%err, "end-of-candidates indication ignored");
                 }
             }
             Command::AddRemoteCandidate(candidate) => {
-                if has_mdns_candidate(&candidate.candidate) {
-                    self.open_mdns();
-                }
-                self.pc.add_remote_candidate(candidate)?;
+                self.driver.pc_mut().add_remote_candidate(candidate)?;
             }
             Command::RestartIce => {
                 self.negotiation.wanted.restart = true;
@@ -2101,21 +1811,24 @@ impl Driver {
             }
             Command::Rollback => {
                 if self.negotiation.established && self.negotiation.in_flight.take().is_some() {
-                    self.pc
+                    // An offer still gathering is not sent at all.
+                    self.describing.take_if(|d| !d.answer);
+                    self.driver
+                        .pc_mut()
                         .set_local_description(now, RTCSessionDescription::rollback(None)?)?;
                     self.forget_unnegotiated_tracks();
                     self.report_local_media().await;
                 }
             }
             Command::SendData { id, data } => {
-                if let Some(mut channel) = self.pc.data_channel(id) {
+                if let Some(mut channel) = self.driver.pc_mut().data_channel(id) {
                     let len = data.len();
                     channel.send(now, data)?;
                     self.note_sent(id, len);
                 }
             }
             Command::SendText { id, text } => {
-                if let Some(mut channel) = self.pc.data_channel(id) {
+                if let Some(mut channel) = self.driver.pc_mut().data_channel(id) {
                     let len = text.len();
                     channel.send_text(now, text)?;
                     self.note_sent(id, len);
@@ -2123,7 +1836,7 @@ impl Driver {
             }
             Command::SendTextAcked { id, text, acked } => {
                 // Without the channel `acked` is dropped here: not sent, not acknowledged.
-                if let Some(mut channel) = self.pc.data_channel(id) {
+                if let Some(mut channel) = self.driver.pc_mut().data_channel(id) {
                     let len = text.len();
                     channel.send_text(now, text)?;
                     self.note_sent(id, len);
@@ -2136,7 +1849,7 @@ impl Driver {
             }
             Command::RequestKeyframe { track_id } => {
                 if let Some((receiver_id, _)) = self.tracks.get(&track_id).copied()
-                    && let Some(mut receiver) = self.pc.rtp_receiver(receiver_id)
+                    && let Some(mut receiver) = self.driver.pc_mut().rtp_receiver(receiver_id)
                     && let Some(media_ssrc) = { receiver.track().ssrcs().next() }
                 {
                     receiver.write_rtcp(
@@ -2152,7 +1865,7 @@ impl Driver {
                 let tracks: Vec<MediaStreamTrackId> = self.tracks.keys().cloned().collect();
                 for track_id in tracks {
                     if let Some((receiver_id, _)) = self.tracks.get(&track_id).copied()
-                        && let Some(mut receiver) = self.pc.rtp_receiver(receiver_id)
+                        && let Some(mut receiver) = self.driver.pc_mut().rtp_receiver(receiver_id)
                         && receiver.track().kind() == RtpCodecKind::Video
                         && let Some(media_ssrc) = { receiver.track().ssrcs().next() }
                     {
@@ -2174,7 +1887,7 @@ impl Driver {
                 let receivers: Vec<RTCRtpReceiverId> =
                     self.tracks.values().map(|(id, _)| *id).collect();
                 for receiver_id in receivers {
-                    if let Some(mut receiver) = self.pc.rtp_receiver(receiver_id) {
+                    if let Some(mut receiver) = self.driver.pc_mut().rtp_receiver(receiver_id) {
                         receiver.set_nack_horizon(now, ssrc, oldest_useful)?;
                     }
                 }
@@ -2191,18 +1904,18 @@ impl Driver {
                 }
             }
             Command::Stats(reply) => {
-                let report = self.pc.get_stats(now, StatsSelector::None);
+                let report = self.driver.pc_mut().get_stats(now, StatsSelector::None);
                 let _ = reply.send((report, self.dropped_rtp));
             }
             // The commands below never end the connection: a channel that is gone, or a
             // message it cannot carry, is that channel's problem.
             Command::OpenDataChannel { label } => {
-                if let Err(err) = self.pc.create_data_channel(&label, None) {
+                if let Err(err) = self.driver.pc_mut().create_data_channel(&label, None) {
                     tracing::debug!(%err, "data channel not opened");
                 }
             }
             Command::CloseDataChannel { id } => {
-                if let Some(mut channel) = self.pc.data_channel(id)
+                if let Some(mut channel) = self.driver.pc_mut().data_channel(id)
                     && let Err(err) = channel.close()
                 {
                     tracing::debug!(id, %err, "data channel not closed");
@@ -2210,7 +1923,7 @@ impl Driver {
             }
             Command::SendDataFlow { id, data, reply } => {
                 let len = data.len();
-                let result = match self.pc.data_channel(id) {
+                let result = match self.driver.pc_mut().data_channel(id) {
                     Some(mut channel) => channel
                         .send(now, data)
                         .map(|()| channel.outstanding_bytes())
@@ -2223,13 +1936,14 @@ impl Driver {
                 let _ = reply.send(result);
             }
             Command::SetBufferedLow { id, bytes } => {
-                if let Some(mut channel) = self.pc.data_channel(id) {
+                if let Some(mut channel) = self.driver.pc_mut().data_channel(id) {
                     channel.set_buffered_amount_low_threshold(bytes);
                 }
             }
             Command::BufferedAmount { id, reply } => {
                 let amount = self
-                    .pc
+                    .driver
+                    .pc_mut()
                     .data_channel(id)
                     .map_or(0, |channel| channel.outstanding_bytes());
                 let _ = reply.send(amount);
@@ -2239,10 +1953,13 @@ impl Driver {
                 let _ = reply.send(quality);
             }
             Command::LocalAddrs(reply) => {
-                let _ = reply.send(self.socks.iter().map(|s| s.local).collect());
+                let _ = reply.send(self.driver.local_addresses());
+            }
+            Command::RelayedAddrs(reply) => {
+                let _ = reply.send(self.relayed_addrs());
             }
             Command::RemoteDescription(reply) => {
-                let _ = reply.send(self.pc.remote_description().cloned());
+                let _ = reply.send(self.driver.pc_mut().remote_description().cloned());
             }
             Command::Close => {}
         }
@@ -2254,18 +1971,15 @@ impl Driver {
     /// The peer's description: its answer to our offer, or an offer (the first one, a
     /// renegotiation or an ICE restart) that we answer.
     async fn on_remote_description(&mut self, desc: RTCSessionDescription) -> Result<(), RtcError> {
-        let now = now();
+        let now = self.now();
         match desc.sdp_type {
             RTCSdpType::Answer | RTCSdpType::Pranswer => {
                 if self.negotiation.in_flight.is_none() {
                     tracing::debug!("an answer nobody waits for; dropped");
                     return Ok(());
                 }
-                if has_mdns_candidate(&desc.sdp) {
-                    self.open_mdns();
-                }
                 let sdp = desc.sdp.clone();
-                self.pc.set_remote_description(now, desc)?;
+                self.driver.pc_mut().set_remote_description(now, desc)?;
                 self.negotiation.in_flight = None;
                 self.negotiation.established = true;
                 self.report_remote_media(&sdp).await;
@@ -2281,39 +1995,39 @@ impl Driver {
                         return Ok(());
                     }
                     tracing::debug!("the peer's offer crossed ours; taking theirs");
-                    self.pc
+                    self.driver
+                        .pc_mut()
                         .set_local_description(now, RTCSessionDescription::rollback(None)?)?;
                     self.negotiation.in_flight = None;
                     self.negotiation.wanted.restart |= ours.restart;
                     self.negotiation.wanted.media |= ours.media;
                     self.negotiation.wanted.rekey |= ours.rekey;
                 }
-                // Our own restart was still gathering: the peer's restart does its job.
-                self.gather = None;
-                if has_mdns_candidate(&desc.sdp) {
-                    self.open_mdns();
+                // Our own offer was still gathering: the peer's offer takes its place (what
+                // it wanted is in `wanted` again, or done by the peer's restart).
+                if let Some(describing) = self.describing.take()
+                    && !describing.answer
+                {
+                    tracing::debug!("our offer, still gathering, gives way to the peer's");
                 }
                 let first = !self.negotiation.established;
-                let restart = !first
-                    && self
-                        .pc
-                        .remote_description()
-                        .is_some_and(|current| ice_ufrag(&current.sdp) != ice_ufrag(&desc.sdp));
                 // The peer's offer starts a new DTLS association: new SRTP keys both ways, so
-                // a re-keying of ours is not needed any more.
+                // a re-keying of ours is not needed any more. The driver binds the new
+                // association's sockets itself (`OnLocalCandidatesNeeded`).
                 let new_association = !first
                     && self
-                        .pc
+                        .driver
+                        .pc_mut()
                         .remote_description()
                         .is_some_and(|current| tls_id(&current.sdp) != tls_id(&desc.sdp));
-                if new_association {
-                    self.renew_sockets()?;
-                    self.renew_relay().await?;
-                } else if restart {
-                    self.rebind()?;
-                }
+                let restart = !first
+                    && self
+                        .driver
+                        .pc_mut()
+                        .remote_description()
+                        .is_some_and(|current| ice_ufrag(&current.sdp) != ice_ufrag(&desc.sdp));
                 let sdp = desc.sdp.clone();
-                self.pc.set_remote_description(now, desc)?;
+                self.driver.pc_mut().set_remote_description(now, desc)?;
                 self.negotiation.answering = true;
                 self.report_remote_media(&sdp).await;
                 if new_association {
@@ -2322,12 +2036,18 @@ impl Driver {
                 }
                 if restart {
                     self.negotiation.wanted.restart = false;
-                    if let Some(gather) = self.start_gather(AfterGather::Answer) {
-                        self.gather = Some(gather);
-                        return Ok(());
-                    }
                 }
-                self.make_answer(first || restart, restart).await
+                let answer = self.driver.pc_mut().create_answer(None)?;
+                self.driver.pc_mut().set_local_description(now, answer)?;
+                self.negotiation.established = true;
+                self.report_local_media().await;
+                // The first answer and a restart's gather (non-trickle: the answer goes out
+                // with its candidates); any other answer goes out at once.
+                self.await_gathering(true);
+                if !(first || restart) {
+                    self.describe().await?;
+                }
+                Ok(())
             }
             other => {
                 tracing::debug!(?other, "remote description type not handled");
@@ -2336,238 +2056,121 @@ impl Driver {
         }
     }
 
-    /// Answer the peer's offer. `restart`: the offer restarts ICE.
-    async fn make_answer(&mut self, with_candidates: bool, restart: bool) -> Result<(), RtcError> {
-        let now = now();
-        if with_candidates && !restart {
-            self.add_local_candidates()?;
+    /// Our description was set and starts a gathering: send it once the gathering is
+    /// complete (`OnIceGatheringStateChangeEvent`), at the latest after
+    /// [`Driver::gather_timeout`]. The state still reads "complete" from the previous
+    /// generation until the driver has seen the new one begin, so the event decides, not the
+    /// state now. A description that gathers nothing is sent at once ([`Driver::describe`]).
+    fn await_gathering(&mut self, answer: bool) {
+        let deadline = self.now() + self.gather_timeout;
+        self.describing = Some(Describing { deadline, answer });
+    }
+
+    fn gathering_complete(&mut self) -> bool {
+        self.driver.pc_mut().ice_gathering_state() == RTCIceGatheringState::Complete
+    }
+
+    /// Send our description waiting for its gathering, as the connection has it now: its
+    /// candidates, and `a=end-of-candidates` once gathering is complete (PNP-011-MUST-035,
+    /// PNP-001-MUST-088: the driver ends every gathering, and the engine finishes it once its
+    /// STUN and TURN transactions are settled). A description sent at the deadline, before
+    /// then, lacks the candidates still to come and the end-of-candidates indication.
+    async fn describe(&mut self) -> Result<(), RtcError> {
+        let Some(describing) = self.describing.take() else {
+            return Ok(());
+        };
+        if !self.gathering_complete() {
+            tracing::warn!(
+                "gathering not complete in {:?}; the description goes without what has not come",
+                self.gather_timeout
+            );
         }
-        let answer = self.pc.create_answer(None)?;
-        self.pc.set_local_description(now, answer)?;
-        if with_candidates && restart {
-            // The answer applies the restart the offer staged, and with
-            // `with_discard_local_candidates_during_ice_restart` the candidates held until
-            // then are dropped with the old generation (engine v0.22.0+brainwires.6): the new
-            // generation's are added once it is applied, as the restart's offer does, and
-            // the answer emitted below lists them.
-            self.add_local_candidates()?;
+        if self.relay_only && self.relayed_addrs().is_empty() {
+            return Err(RtcError::Turn(
+                "no relay candidate: the TURN server did not allocate".into(),
+            ));
         }
-        self.negotiation.answering = false;
-        self.negotiation.established = true;
-        self.emit_local_description().await;
-        self.report_local_media().await;
-        // What we wanted while the peer's offer was in the way.
-        if self.negotiation.wanted.any() {
-            self.begin_offer().await?;
+        if let Some(desc) = self.driver.pc_mut().local_description() {
+            self.emit(RtcEvent::LocalDescription(Box::new(desc))).await;
+        }
+        if describing.answer {
+            self.negotiation.answering = false;
+            // What we wanted while the peer's offer was in the way.
+            if self.negotiation.wanted.any() {
+                self.make_offer()?;
+            }
         }
         Ok(())
     }
 
+    /// Logs the first mDNS datagram the driver received on its mDNS sockets (bound at the
+    /// connection's first query for a peer's `.local` name, RFC 6762 section 5.1; the engine
+    /// resolves the name from the answers, draft-ietf-mmusic-mdns-ice-candidates section
+    /// 3.2), and how many came since, at debug. The desktop interop check reads the first line.
+    fn note_mdns(&mut self) {
+        let received = self.driver.mdns_datagrams_received();
+        if received == self.mdns_received {
+            return;
+        }
+        if self.mdns_received == 0 {
+            tracing::info!(
+                received,
+                sent = self.driver.mdns_datagrams_sent(),
+                "mDNS traffic received"
+            );
+        } else {
+            tracing::debug!(received, "mDNS datagrams received");
+        }
+        self.mdns_received = received;
+    }
+
+    /// The relayed candidates' addresses of the current gathering.
+    fn relayed_addrs(&mut self) -> Vec<SocketAddr> {
+        let Some(local) = self.driver.pc_mut().local_description() else {
+            return Vec::new();
+        };
+        candidate_addresses(&local.sdp, "relay")
+    }
+
     /// Offer what is wanted (an ICE restart, a track change) once nothing else is in the
     /// way: the first exchange is done, no offer of ours is unanswered, no answer is being
-    /// made.
+    /// made, no description of ours is waiting for its gathering.
     async fn negotiate_if_ready(&mut self) -> Result<(), RtcError> {
         let n = &self.negotiation;
         if !n.established
             || n.in_flight.is_some()
             || n.answering
-            || self.gather.is_some()
+            || self.describing.is_some()
             || !n.wanted.any()
         {
             return Ok(());
         }
-        self.begin_offer().await
+        self.make_offer()
     }
 
-    async fn begin_offer(&mut self) -> Result<(), RtcError> {
-        if self.negotiation.wanted.rekey {
-            self.renew_sockets()?;
-            self.renew_relay().await?;
-        } else if self.negotiation.wanted.restart {
-            self.rebind()?;
-        }
-        if self.negotiation.wanted.restarts()
-            && let Some(gather) = self.start_gather(AfterGather::Offer)
-        {
-            self.gather = Some(gather);
-            return Ok(());
-        }
-        self.make_offer().await
-    }
-
-    async fn make_offer(&mut self) -> Result<(), RtcError> {
-        let now = now();
+    /// An offer of what is wanted. A restart (or a re-keying, which the engine makes an ICE
+    /// restart with a new DTLS association) gathers again: the driver binds the addresses the
+    /// machine has now, new ports for a new association, and the offer goes out with them.
+    fn make_offer(&mut self) -> Result<(), RtcError> {
+        let now = self.now();
         let wanted = std::mem::take(&mut self.negotiation.wanted);
         if wanted.rekey {
             self.rekey_warned = false;
         }
         if wanted.restarts() {
-            self.pc.restart_ice();
+            self.driver.pc_mut().restart_ice();
         }
-        let offer = self.pc.create_offer(None)?;
-        self.pc.set_local_description(now, offer)?;
-        if wanted.restarts() {
-            self.add_local_candidates()?;
-        }
+        let offer = self.driver.pc_mut().create_offer(None)?;
+        self.driver.pc_mut().set_local_description(now, offer)?;
         self.negotiation.in_flight = Some(wanted);
-        self.emit_local_description().await;
-        Ok(())
-    }
-
-    /// For an ICE restart: bind the addresses the machine has now, close the sockets whose
-    /// address is gone. A connection bound to one address keeps it.
-    fn rebind(&mut self) -> Result<(), RtcError> {
-        if self.gather_mode == Gather::Bound {
-            return Ok(());
-        }
-        let wanted = net::local_addresses(self.network.as_ref());
-        if wanted.is_empty() {
-            // No network right now: keep what there is; the restart is retried or fails.
-            return Ok(());
-        }
-        self.socks.retain(|s| wanted.contains(&s.local.ip()));
-        bind_all(self.network.as_ref(), &wanted, self.port, &mut self.socks)?;
-        self.next_sock = 0;
-        if let Some(relay) = self.relay.as_ref()
-            && self.sock_for(relay.local()).is_none()
+        self.await_gathering(false);
+        if !wanted.restarts()
+            && let Some(describing) = self.describing.as_mut()
         {
-            // The allocation belongs to the address that is gone.
-            self.relay = None;
-            if self.relay_only {
-                return Err(RtcError::Turn(
-                    "the relay allocation was lost with its network".into(),
-                ));
-            }
+            // Nothing to gather: the loop's next pass sends it.
+            describing.deadline = now;
         }
-        tracing::debug!(
-            addrs = ?self.socks.iter().map(|s| s.local).collect::<Vec<_>>(),
-            "sockets after a network change"
-        );
         Ok(())
-    }
-
-    /// For a new DTLS association (RFC 8842 section 5.1: "a new 3-tuple ... MUST be
-    /// allocated"): new sockets, on new ports, for the addresses the machine has now; the
-    /// sockets they replace are retired (they keep reading and sending for the pair in use
-    /// until the new generation selects one). The engine refuses the previous addresses for
-    /// the new generation's candidates.
-    fn renew_sockets(&mut self) -> Result<(), RtcError> {
-        self.rebind()?;
-        let mut addrs: Vec<(u16, IpAddr)> = self
-            .socks
-            .iter()
-            .filter(|s| !s.retired)
-            .map(|s| (s.preference, s.local.ip()))
-            .collect();
-        addrs.sort_by(|a, b| b.0.cmp(&a.0));
-        let addrs: Vec<IpAddr> = addrs.into_iter().map(|(_, ip)| ip).collect();
-        for sock in &mut self.socks {
-            sock.retired = true;
-        }
-        // Port 0: a port the previous association did not use.
-        bind_all(self.network.as_ref(), &addrs, 0, &mut self.socks)?;
-        self.next_sock = 0;
-        self.retire_at = None;
-        tracing::debug!(
-            addrs = ?self.socks.iter().filter(|s| !s.retired).map(|s| s.local).collect::<Vec<_>>(),
-            "new sockets for a new DTLS association"
-        );
-        Ok(())
-    }
-
-    /// For a new DTLS association with a TURN allocation: a new allocation from a new socket
-    /// (the engine refuses the previous relayed address with the previous association's
-    /// candidates). The previous one carries the session until the new generation selects a
-    /// pair and is released with the retired sockets. The loop waits for the allocation (an
-    /// exchange or two with the server, at most [`RtcConfig::turn_timeout`]), as the
-    /// description it goes into does. Without it a relay-only connection cannot go on; any
-    /// other goes on without a relay candidate.
-    async fn renew_relay(&mut self) -> Result<(), RtcError> {
-        let (Some(server), Some(previous)) = (self.turn.clone(), self.relay.as_ref()) else {
-            return Ok(());
-        };
-        let v4 = previous.local().is_ipv4();
-        let Some(sock) = self
-            .socks
-            .iter()
-            .find(|s| !s.retired && s.local.is_ipv4() == v4)
-        else {
-            return Ok(());
-        };
-        let allocated = turn::allocate(
-            sock.socket.as_ref(),
-            &server,
-            self.turn_timeout,
-            self.turn_keepalive,
-        )
-        .await;
-        match allocated {
-            Ok(relay) => {
-                tracing::debug!(relayed = %relay.relayed(), "new TURN allocation for a new DTLS association");
-                // A third association before the second's sockets closed: the oldest
-                // allocation expires on the server by its lifetime.
-                self.retired_relay = self.relay.replace(relay);
-                Ok(())
-            }
-            Err(err) if self.relay_only => Err(err),
-            Err(err) => {
-                tracing::warn!(%err, "no new relay candidate for the new DTLS association");
-                Ok(())
-            }
-        }
-    }
-
-    /// Close the retired sockets, except the one that holds the TURN allocation, and release
-    /// the previous association's allocation.
-    async fn close_retired_sockets(&mut self) {
-        self.retire_at = None;
-        if let Some(relay) = self.retired_relay.take()
-            && let Some(sock) = self.socks.iter().find(|s| s.local == relay.local())
-        {
-            relay.release(sock.socket.as_ref()).await;
-        }
-        let relay_local = self.relay.as_ref().map(turn::Relay::local);
-        self.socks
-            .retain(|s| !s.retired || Some(s.local) == relay_local);
-        self.next_sock = 0;
-    }
-
-    /// Ask the STUN servers again from the sockets that have no server-reflexive address
-    /// yet. `None` when there is nothing to ask.
-    fn start_gather(&mut self, then: AfterGather) -> Option<StunGather> {
-        if self.relay_only {
-            return None;
-        }
-        let fresh: Vec<&Sock> = self
-            .socks
-            .iter()
-            .filter(|s| s.srflx.is_empty() && !s.retired)
-            .collect();
-        StunGather::for_socks(&fresh, &self.stun_targets, self.stun_timeout, Some(then))
-    }
-
-    /// A gathering round is due: send its requests again, or finish it.
-    async fn drive_gather(&mut self, now: Instant) -> Result<(), RtcError> {
-        let Some(gather) = self.gather.as_mut() else {
-            return Ok(());
-        };
-        if !gather.done(now) {
-            for (local, target, raw) in gather.due(now) {
-                if let Some(sock) = self.socks.iter().find(|s| s.local == local) {
-                    let _ = net::send_to(sock.socket.as_ref(), &raw, target).await;
-                }
-            }
-            return Ok(());
-        }
-        let Some(gather) = self.gather.take() else {
-            return Ok(());
-        };
-        gather.apply(&mut self.socks);
-        match gather.then {
-            Some(AfterGather::Offer) => self.make_offer().await,
-            Some(AfterGather::Answer) => self.make_answer(true, true).await,
-            None => Ok(()),
-        }
     }
 
     /// Turn our track of `kind` on or off. Returns whether anything changed (and so has to
@@ -2579,7 +2182,7 @@ impl Driver {
             }
             sender.enabled = enabled;
             let id: RTCRtpTransceiverId = sender.id.into();
-            if let Some(mut transceiver) = self.pc.rtp_transceiver(id) {
+            if let Some(mut transceiver) = self.driver.pc_mut().rtp_transceiver(id) {
                 let receive = transceiver.direction().has_recv();
                 transceiver
                     .set_direction(RTCRtpTransceiverDirection::from_send_recv(enabled, receive))?;
@@ -2592,11 +2195,12 @@ impl Driver {
         // No sender of this kind yet. A transceiver the peer's offer created (it sends this
         // kind, we only receive it) gets our track; otherwise a new section is added.
         let track = local_track(kind, self.codecs.of(kind));
-        let ids: Vec<RTCRtpTransceiverId> = self.pc.get_transceivers().collect();
+        let ids: Vec<RTCRtpTransceiverId> = self.driver.pc_mut().get_transceivers().collect();
         let mut reusable = None;
         for id in ids {
             let Some((stopped, sender_id, receiver_id)) = self
-                .pc
+                .driver
+                .pc_mut()
                 .rtp_transceiver(id)
                 .map(|t| (t.stopped(), t.sender(), t.receiver()))
             else {
@@ -2605,7 +2209,7 @@ impl Driver {
             // Every transceiver has a sender now (W3C webrtc-pc 5.4): the one we can give our
             // track to is a transceiver whose sender has no track.
             let has_track = sender_id
-                .and_then(|sender| self.pc.rtp_sender(sender))
+                .and_then(|sender| self.driver.pc_mut().rtp_sender(sender))
                 .is_some_and(|sender| sender.track().is_some());
             if stopped || has_track {
                 continue;
@@ -2614,7 +2218,8 @@ impl Driver {
                 continue;
             };
             if self
-                .pc
+                .driver
+                .pc_mut()
                 .rtp_receiver(receiver_id)
                 .is_some_and(|r| r.track().kind() == kind.codec_kind())
             {
@@ -2623,8 +2228,8 @@ impl Driver {
             }
         }
         let id = match reusable {
-            Some(id) => self.pc.add_track_to_transceiver(id, track)?,
-            None => self.pc.add_track(track)?,
+            Some(id) => self.driver.pc_mut().add_track_to_transceiver(id, track)?,
+            None => self.driver.pc_mut().add_track(track)?,
         };
         self.senders.insert(
             kind,
@@ -2646,7 +2251,7 @@ impl Driver {
             .map(|(kind, sender)| (*kind, sender.id.into()))
             .collect();
         for (kind, id) in ids {
-            let Some(mut transceiver) = self.pc.rtp_transceiver(id) else {
+            let Some(mut transceiver) = self.driver.pc_mut().rtp_transceiver(id) else {
                 continue;
             };
             // `None` before any exchange negotiated the transceiver: not negotiated to send.
@@ -2667,12 +2272,22 @@ impl Driver {
         }
     }
 
-    /// Report which kinds the peer's description sends, when that changed.
+    /// Report which kinds the peer's description sends, and its Opus parameters, when that
+    /// changed.
     async fn report_remote_media(&mut self, sdp: &str) {
         for (kind, sending) in media_directions(sdp) {
             if self.remote_sending.insert(kind, sending) != Some(sending) {
                 self.emit(RtcEvent::RemoteMedia { kind, sending }).await;
             }
+        }
+        if let Some(fmtp) = opus_fmtp(sdp)
+            && self.remote_opus.as_deref() != Some(fmtp)
+        {
+            self.remote_opus = Some(fmtp.to_owned());
+            self.emit(RtcEvent::RemoteOpusParameters {
+                fmtp: fmtp.to_owned(),
+            })
+            .await;
         }
     }
 
@@ -2685,7 +2300,8 @@ impl Driver {
             .collect();
         for (kind, id, enabled) in kinds {
             let negotiated = self
-                .pc
+                .driver
+                .pc_mut()
                 .rtp_transceiver(id)
                 .is_some_and(|t| t.current_direction().is_some_and(|d| d.has_send()));
             let sending = enabled && negotiated;
@@ -2713,13 +2329,14 @@ impl Driver {
         // Only once the peer has agreed to receive it (a track added mid-call is not sent
         // before its answer; one turned off is not sent after it).
         if !self
-            .pc
+            .driver
+            .pc_mut()
             .rtp_transceiver(id)
             .is_some_and(|t| t.current_direction().is_some_and(|d| d.has_send()))
         {
             return Ok(());
         }
-        let Some(mut sender) = self.pc.rtp_sender(local.id) else {
+        let Some(mut sender) = self.driver.pc_mut().rtp_sender(local.id) else {
             return Ok(());
         };
         if local.packetizer.is_none() {
@@ -2758,141 +2375,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Open the mDNS multicast socket (once) so the engine's queries for remote `.local`
-    /// candidates go out and their answers come back. A failure (port in use without
-    /// `SO_REUSEPORT`, no multicast route) only costs those candidates.
-    fn open_mdns(&mut self) {
-        if !self.mdns_enabled || self.mdns.is_some() {
-            return;
-        }
-        let socket = MulticastSocket::new()
-            .into_std()
-            .and_then(UdpSocket::from_std);
-        match socket {
-            Ok(s) => {
-                tracing::debug!(local = ?s.local_addr().ok(), "mDNS socket open");
-                self.mdns = Some(s);
-            }
-            Err(err) => {
-                tracing::warn!(%err, "cannot open the mDNS socket; .local candidates stay unresolved");
-                self.mdns_enabled = false;
-            }
-        }
-    }
-
-    /// The candidates of a gathering, then its end: the descriptions made from here on carry
-    /// `a=end-of-candidates` (PNP-011-MUST-035, PNP-001-MUST-088). An ICE agent that follows
-    /// W3C webrtc-pc section 5.6.4 reports `failed` only once its peer has the indication,
-    /// and the engine finishes a generation's gathering on this empty candidate alone
-    /// ([`RTCPeerConnection::add_local_candidate`]); without it the gathering state stays
-    /// `gathering`. Every gathering ends here: the first offer and answer and those of an ICE
-    /// restart or re-keying. No candidate of the generation is added after it.
-    ///
-    /// [`RTCPeerConnection::add_local_candidate`]: rtci::peer_connection::RTCPeerConnection::add_local_candidate
-    fn add_local_candidates(&mut self) -> Result<(), RtcError> {
-        self.add_gathered_candidates()?;
-        self.add_candidate(RTCIceCandidateInit::default())
-    }
-
-    /// One host candidate per socket, the server-reflexive ones learned from STUN and the
-    /// relay candidate; the relay candidate alone when relay-only. Priorities follow the
-    /// sockets' order of preference.
-    fn add_gathered_candidates(&mut self) -> Result<(), RtcError> {
-        if let Some(relayed) = self.relay.as_ref().map(turn::Relay::relayed) {
-            // No related address: it would name the address the relay exists to hide.
-            let candidate = CandidateRelayConfig {
-                base_config: CandidateConfig {
-                    network: "udp".to_owned(),
-                    address: relayed.ip().to_string(),
-                    port: relayed.port(),
-                    component: 1,
-                    ..Default::default()
-                },
-                rel_addr: if relayed.is_ipv4() { "0.0.0.0" } else { "::" }.to_owned(),
-                rel_port: 0,
-                ..Default::default()
-            }
-            .new_candidate_relay()?;
-            let init = RTCIceCandidate::from(&candidate).to_json()?;
-            self.add_candidate(init)?;
-        }
-        if self.relay_only {
-            return Ok(());
-        }
-        // With one socket the engine's own priorities (RFC 8445's single-address values) are
-        // kept; with several each address gets its own local preference.
-        let several = self.socks.iter().filter(|s| !s.retired).count() > 1;
-        let locals: Vec<(SocketAddr, u16, Vec<SocketAddr>)> = self
-            .socks
-            .iter()
-            .filter(|s| !s.retired)
-            .map(|s| (s.local, s.preference, s.srflx.clone()))
-            .collect();
-        for (local, preference, srflx) in locals {
-            let priority = |type_preference| {
-                if several {
-                    net::candidate_priority(type_preference, preference)
-                } else {
-                    0
-                }
-            };
-            let candidate = CandidateHostConfig {
-                base_config: CandidateConfig {
-                    network: "udp".to_owned(),
-                    address: local.ip().to_string(),
-                    port: local.port(),
-                    component: 1,
-                    priority: priority(126),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-            .new_candidate_host()?;
-            let init = RTCIceCandidate::from(&candidate).to_json()?;
-            self.add_candidate(init)?;
-            for addr in srflx {
-                let candidate = CandidateServerReflexiveConfig {
-                    base_config: CandidateConfig {
-                        network: "udp".to_owned(),
-                        address: addr.ip().to_string(),
-                        port: addr.port(),
-                        component: 1,
-                        priority: priority(100),
-                        ..Default::default()
-                    },
-                    rel_addr: local.ip().to_string(),
-                    rel_port: local.port(),
-                    ..Default::default()
-                }
-                .new_candidate_server_reflexive()?;
-                let init = RTCIceCandidate::from(&candidate).to_json()?;
-                self.add_candidate(init)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Add one local candidate. One on an address of the previous DTLS association is refused
-    /// by the engine (RFC 8842 section 5.1) and left out: the relay candidate when no new
-    /// allocation could be made (`renew_relay`).
-    fn add_candidate(&mut self, init: RTCIceCandidateInit) -> Result<(), RtcError> {
-        match self.pc.add_local_candidate(init) {
-            Err(rtci::shared::error::Error::ErrICECandidateAddressOfPreviousDtlsAssociation(
-                addr,
-            )) => {
-                tracing::warn!(%addr, "candidate of the previous DTLS association left out");
-                Ok(())
-            }
-            other => Ok(other?),
-        }
-    }
-
-    async fn emit_local_description(&mut self) {
-        if let Some(desc) = self.pc.local_description() {
-            self.emit(RtcEvent::LocalDescription(Box::new(desc))).await;
-        }
-    }
-
     // ── Estimate and statistics ───────────────────────────────────
 
     /// Read the congestion controller's estimate and report it when it moved.
@@ -2913,7 +2395,7 @@ impl Driver {
 
     /// The statistics digest; rates and inbound loss cover the time since the last one.
     fn digest(&mut self, now: Instant) -> ConnectionQuality {
-        let report = self.pc.get_stats(now, StatsSelector::None);
+        let report = self.driver.pc_mut().get_stats(now, StatsSelector::None);
         let base = &mut self.quality_base;
         let elapsed = base.at.map(|at| now.saturating_duration_since(at));
         if elapsed.is_some_and(|d| d < Duration::from_millis(200)) {
@@ -3009,6 +2491,12 @@ fn selected_pair(
     }
 }
 
+/// Whether a keyframe request of the peer that arrives at `now` reaches the encoder, the last
+/// one having been delivered at `last` ([`KEYFRAME_REQUEST_INTERVAL`]).
+fn keyframe_request_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_REQUEST_INTERVAL)
+}
+
 /// The `a=ice-ufrag` of a description (the first one: every section carries the same under
 /// BUNDLE).
 pub fn ice_ufrag(sdp: &str) -> Option<&str> {
@@ -3066,15 +2554,54 @@ pub fn media_directions(sdp: &str) -> Vec<(MediaKind, bool)> {
     out
 }
 
-/// Receive on an optional socket; never resolves without one.
-async fn recv_optional(
-    socket: Option<&UdpSocket>,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
-    match socket {
-        Some(s) => s.recv_from(buf).await,
-        None => std::future::pending().await,
+/// The parameters (`a=fmtp:<pt> <parameters>`) of the Opus format of a description's audio
+/// section: of the first payload type of its `m=audio` line whose `a=rtpmap` is Opus. `""`
+/// for an Opus format without an `a=fmtp` line, `None` when there is no Opus format.
+pub fn opus_fmtp(sdp: &str) -> Option<&str> {
+    let mut formats: Vec<&str> = Vec::new();
+    let mut rtpmaps: Vec<(&str, &str)> = Vec::new();
+    let mut fmtps: Vec<(&str, &str)> = Vec::new();
+    let mut in_audio = false;
+    for line in sdp.lines() {
+        let line = line.trim();
+        if let Some(media) = line.strip_prefix("m=") {
+            if in_audio {
+                break; // the first audio section is the one we send on
+            }
+            let mut parts = media.split_ascii_whitespace();
+            in_audio = parts.next() == Some("audio");
+            if in_audio {
+                formats = parts.skip(2).collect();
+            }
+        } else if in_audio {
+            if let Some((pt, encoding)) = line
+                .strip_prefix("a=rtpmap:")
+                .and_then(|rest| rest.split_once(' '))
+            {
+                rtpmaps.push((pt, encoding.trim()));
+            } else if let Some((pt, parameters)) = line
+                .strip_prefix("a=fmtp:")
+                .and_then(|rest| rest.split_once(' '))
+            {
+                fmtps.push((pt, parameters.trim()));
+            }
+        }
     }
+    let opus = formats.into_iter().find(|pt| {
+        rtpmaps.iter().any(|(p, encoding)| {
+            p == pt
+                && encoding
+                    .split('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("opus"))
+        })
+    })?;
+    Some(
+        fmtps
+            .iter()
+            .find(|(pt, _)| *pt == opus)
+            .map_or("", |(_, parameters)| parameters),
+    )
 }
 
 /// True when an SDP blob or a single candidate line names an mDNS (`*.local`) host
@@ -3145,248 +2672,147 @@ pub fn stun_host_port(uri: &str) -> Option<String> {
     }
 }
 
-/// The addresses of the STUN servers, every family each name resolves to (a socket asks the
-/// ones of its own family). Names that do not resolve within `timeout` are skipped.
-async fn resolve_stun(servers: &[String], timeout: Duration) -> Vec<SocketAddr> {
-    let mut targets = Vec::new();
-    for server in servers {
-        let Some(host_port) = stun_host_port(server) else {
-            continue;
-        };
-        let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(host_port));
-        if let Ok(Ok(addrs)) = lookup.await {
-            // One address per family and server is enough.
-            let addrs: Vec<SocketAddr> = addrs.collect();
-            for v4 in [true, false] {
-                if let Some(addr) = addrs.iter().find(|a| a.is_ipv4() == v4)
-                    && !targets.contains(addr)
-                {
-                    targets.push(*addr);
-                }
+/// The addresses of the candidates of type `typ` (`host`, `srflx`, `relay`) in a description.
+pub fn candidate_addresses(sdp: &str, typ: &str) -> Vec<SocketAddr> {
+    sdp.lines()
+        .filter_map(|line| line.trim().strip_prefix("a=candidate:"))
+        .filter_map(|rest| {
+            let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
+            // foundation component transport priority address port typ <type> ...
+            if fields.len() < 8 || fields[6] != "typ" || fields[7] != typ {
+                return None;
             }
-        }
-    }
-    targets
-}
-
-/// How often unanswered binding requests are sent again.
-const STUN_RESEND: Duration = Duration::from_millis(400);
-/// Once servers have answered, the round ends when no further answer came for this long: a
-/// socket on an interface without a route to the servers (a virtual machine's bridge, a
-/// tethering interface that is down) never gets one, and must not cost every connection the
-/// whole timeout.
-const STUN_SETTLE: Duration = Duration::from_millis(250);
-/// That early end waits for a first answer in each address family that was asked, but no
-/// longer than this from the start: a family without a route (IPv6 on a network that only
-/// hands out local addresses) must not hold the other one up for the whole timeout either.
-const STUN_FAMILY_WAIT: Duration = Duration::from_millis(600);
-
-/// One round of STUN gathering (RFC 5389 binding requests): every socket asks every server
-/// address of its own family for its mapped address. It runs before the connection's loop
-/// starts, and inside the loop for an ICE restart.
-struct StunGather {
-    /// (the asking socket, the server, the request)
-    requests: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
-    /// transaction id → (the asking socket, the server asked)
-    pending: HashMap<[u8; 12], (SocketAddr, SocketAddr)>,
-    /// (the socket, its mapped address)
-    found: Vec<(SocketAddr, SocketAddr)>,
-    deadline: Instant,
-    next_send: Instant,
-    started: Instant,
-    /// When the last answer came.
-    last_answer: Option<Instant>,
-    /// Per family (IPv4, IPv6): whether any request went out, and whether any was answered.
-    asked: [bool; 2],
-    answered: [bool; 2],
-    then: Option<AfterGather>,
-}
-
-impl StunGather {
-    fn new(
-        socks: &[Sock],
-        targets: &[SocketAddr],
-        timeout: Duration,
-        then: Option<AfterGather>,
-    ) -> Option<StunGather> {
-        let socks: Vec<&Sock> = socks.iter().collect();
-        Self::for_socks(&socks, targets, timeout, then)
-    }
-
-    fn for_socks(
-        socks: &[&Sock],
-        targets: &[SocketAddr],
-        timeout: Duration,
-        then: Option<AfterGather>,
-    ) -> Option<StunGather> {
-        use rtci::stun::message::{BINDING_REQUEST, Message, TransactionId};
-
-        let mut requests = Vec::new();
-        let mut pending = HashMap::new();
-        let mut asked = [false; 2];
-        for sock in socks {
-            for target in targets
-                .iter()
-                .filter(|t| t.is_ipv4() == sock.local.is_ipv4())
-            {
-                // A random transaction id per request: it is what ties an answer to its
-                // socket and server, and what an off-path sender cannot guess.
-                let mut msg = Message::new();
-                if msg
-                    .build(&[Box::new(TransactionId::new()), Box::new(BINDING_REQUEST)])
-                    .is_err()
-                {
-                    continue;
-                }
-                pending.insert(msg.transaction_id.0, (sock.local, *target));
-                requests.push((sock.local, *target, msg.raw.clone()));
-                asked[usize::from(sock.local.is_ipv6())] = true;
-            }
-        }
-        if requests.is_empty() {
-            return None;
-        }
-        let now = now();
-        Some(StunGather {
-            requests,
-            pending,
-            found: Vec::new(),
-            deadline: now + timeout,
-            next_send: now,
-            started: now,
-            last_answer: None,
-            asked,
-            answered: [false; 2],
-            then,
+            let ip: IpAddr = fields[4].parse().ok()?;
+            let port: u16 = fields[5].parse().ok()?;
+            Some(SocketAddr::new(ip, port))
         })
-    }
-
-    /// When the round may end although requests are unanswered: [`STUN_SETTLE`] after the
-    /// last answer, once every family that was asked has one (or [`STUN_FAMILY_WAIT`] has
-    /// passed). `None` while nothing was answered: then only the timeout ends it.
-    fn settled_at(&self) -> Option<Instant> {
-        let last = self.last_answer?;
-        let every_family = (0..2).all(|f| !self.asked[f] || self.answered[f]);
-        let from = if every_family {
-            last
-        } else {
-            last.max(self.started + STUN_FAMILY_WAIT)
-        };
-        Some(from + STUN_SETTLE)
-    }
-
-    fn done(&self, now: Instant) -> bool {
-        self.pending.is_empty()
-            || now >= self.deadline
-            || self.settled_at().is_some_and(|at| now >= at)
-    }
-
-    /// When the round next needs attention.
-    fn wake(&self) -> Instant {
-        let wake = self.next_send.min(self.deadline);
-        if self.pending.is_empty() {
-            // Finished: now.
-            return wake.min(now());
-        }
-        self.settled_at().map_or(wake, |at| at.min(wake))
-    }
-
-    /// The requests to (re)send now, when a resend is due.
-    fn due(&mut self, now: Instant) -> Vec<(SocketAddr, SocketAddr, Vec<u8>)> {
-        if now < self.next_send {
-            return Vec::new();
-        }
-        self.next_send = now + STUN_RESEND;
-        let pending = &self.pending;
-        self.requests
-            .iter()
-            .filter(|(local, target, _)| pending.values().any(|(l, t)| l == local && t == target))
-            .cloned()
-            .collect()
-    }
-
-    /// A datagram that arrived on the socket bound to `local`. True when it was a server's
-    /// answer to one of this round's requests (it is consumed); anything else is the
-    /// connection's.
-    fn handle(&mut self, local: SocketAddr, from: SocketAddr, data: &[u8]) -> bool {
-        use rtci::stun::message::{Getter as _, Message};
-        use rtci::stun::xoraddr::XorMappedAddress;
-
-        if !self.requests.iter().any(|(_, target, _)| *target == from) {
-            return false;
-        }
-        let mut msg = Message::new();
-        msg.raw = data.to_vec();
-        if msg.decode().is_err() {
-            return false;
-        }
-        let Some((asked_from, server)) = self.pending.get(&msg.transaction_id.0).copied() else {
-            return false;
-        };
-        if asked_from != local || server != from {
-            return false;
-        }
-        self.pending.remove(&msg.transaction_id.0);
-        self.last_answer = Some(now());
-        self.answered[usize::from(local.is_ipv6())] = true;
-        let mut xor = XorMappedAddress::default();
-        if xor.get_from(&msg).is_ok() {
-            let mapped = SocketAddr::new(xor.ip, xor.port);
-            // A mapped address equal to the socket's own is the host candidate again.
-            if mapped != local && !self.found.contains(&(local, mapped)) {
-                self.found.push((local, mapped));
-            }
-        }
-        true
-    }
-
-    /// Run the round to its end on `socks`, before the connection's loop reads them.
-    async fn run(&mut self, socks: &[Sock]) {
-        let mut buf = vec![0u8; 1500];
-        let mut start = 0;
-        loop {
-            let now = now();
-            if self.done(now) {
-                return;
-            }
-            for (local, target, raw) in self.due(now) {
-                if let Some(sock) = socks.iter().find(|s| s.local == local) {
-                    let _ = net::send_to(sock.socket.as_ref(), &raw, target).await;
-                }
-            }
-            let wake = tokio::time::Instant::from_std(self.wake());
-            match tokio::time::timeout_at(wake, recv_any(socks, start, &mut buf)).await {
-                Ok((index, Ok((n, from)))) => {
-                    start = index + 1;
-                    if !self.handle(socks[index].local, from, &buf[..n]) {
-                        tracing::debug!(%from, "ignoring a non-matching datagram during STUN gathering");
-                    }
-                }
-                Ok((_, Err(err))) => {
-                    tracing::debug!(%err, "STUN receive failed");
-                    // Do not spin on a socket that keeps failing.
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    /// Record what the round learned on the sockets.
-    fn apply(&self, socks: &mut [Sock]) {
-        for (local, mapped) in &self.found {
-            if let Some(sock) = socks.iter_mut().find(|s| s.local == *local)
-                && !sock.srflx.contains(mapped)
-            {
-                sock.srflx.push(*mapped);
-            }
-        }
-    }
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{has_mdns_candidate, stun_host_port};
+    use super::*;
+
+    #[test]
+    fn a_relay_failure_is_told_from_other_errors() {
+        assert!(is_relay_failure(
+            &RtcError::Turn("no relay candidate".into()).to_string()
+        ));
+        assert!(!is_relay_failure(&RtcError::NoInterface.to_string()));
+        assert!(!is_relay_failure(
+            &RtcError::TurnUri("x".into()).to_string()
+        ));
+    }
+
+    #[test]
+    fn candidates_are_read_by_type() {
+        let sdp = "v=0\r\n\
+                   a=candidate:1 1 udp 2130706431 10.0.0.1 5000 typ host\r\n\
+                   a=candidate:2 1 udp 1694498815 203.0.113.7 6000 typ srflx raddr 10.0.0.1 rport 5000\r\n\
+                   a=candidate:3 1 udp 16777215 198.51.100.9 7000 typ relay raddr 0.0.0.0 rport 0\r\n\
+                   a=candidate:4 1 udp 16777215 [::1] 7001 typ relay\r\n";
+        assert_eq!(
+            candidate_addresses(sdp, "relay"),
+            vec!["198.51.100.9:7000".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            candidate_addresses(sdp, "host"),
+            vec!["10.0.0.1:5000".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    /// The STUN servers and the TURN server become the engine's ICE servers; a relay-only
+    /// connection asks no STUN server.
+    #[test]
+    fn stun_and_turn_servers_become_ice_servers() {
+        let mut config = RtcConfig {
+            stun_servers: vec!["stun:stun.example.org".into(), "turn:nope".into()],
+            turn: Some(TurnServer {
+                uri: "turn:turn.example.org:3479".into(),
+                username: "pat".into(),
+                password: "secret".into(),
+            }),
+            ..Default::default()
+        };
+        let servers = ice_servers(&config).unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(
+            servers[0].urls,
+            vec!["stun:stun.example.org:3478".to_owned()]
+        );
+        assert_eq!(
+            servers[1].urls,
+            vec!["turn:turn.example.org:3479?transport=udp".to_owned()]
+        );
+        assert_eq!(
+            (servers[1].username.as_str(), servers[1].credential.as_str()),
+            ("pat", "secret")
+        );
+        config.ice_policy = IcePolicy::Relay;
+        let servers = ice_servers(&config).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert!(servers[0].urls[0].starts_with("turn:"));
+    }
+
+    /// A burst of keyframe requests reaches the encoder once per interval (RFC 4585 section
+    /// 6.3.1.1, RFC 5104 section 4.3.1.2: the reaction considers congestion control).
+    #[test]
+    fn keyframe_requests_reach_the_encoder_at_most_once_per_interval() {
+        let start = Instant::now();
+        assert!(keyframe_request_due(None, start));
+        let mut last = None;
+        let mut delivered = Vec::new();
+        // One request every 20 ms for a second (a receiver asking on every packet).
+        for i in 0..50u64 {
+            let now = start + Duration::from_millis(20 * i);
+            if keyframe_request_due(last, now) {
+                last = Some(now);
+                delivered.push(now - start);
+            }
+        }
+        let interval = KEYFRAME_REQUEST_INTERVAL;
+        assert_eq!(
+            delivered,
+            vec![Duration::ZERO, interval, 2 * interval, 3 * interval],
+            "{delivered:?}"
+        );
+        // A request once the interval has passed is delivered at once.
+        assert!(keyframe_request_due(Some(start), start + interval));
+        assert!(!keyframe_request_due(
+            Some(start),
+            start + interval - Duration::from_millis(1)
+        ));
+    }
+
+    /// The peer's Opus parameters are those of the first Opus format of its audio section,
+    /// not of another format (RED, which carries Opus) or another section.
+    #[test]
+    fn the_opus_parameters_are_read_from_the_audio_section() {
+        let browser = "v=0\r\n\
+                       m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0\r\n\
+                       a=rtpmap:63 red/48000/2\r\n\
+                       a=fmtp:63 111/111\r\n\
+                       a=rtpmap:111 opus/48000/2\r\n\
+                       a=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=20000\r\n\
+                       a=rtpmap:0 PCMU/8000\r\n\
+                       m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                       a=rtpmap:96 VP8/90000\r\n\
+                       a=fmtp:111 maxplaybackrate=8000\r\n";
+        assert_eq!(
+            opus_fmtp(browser),
+            Some("minptime=10;useinbandfec=1;maxaveragebitrate=20000")
+        );
+        // An Opus format without parameters, and a description without Opus.
+        assert_eq!(
+            opus_fmtp("m=audio 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 OPUS/48000/2\r\n"),
+            Some("")
+        );
+        assert_eq!(
+            opus_fmtp("m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n"),
+            None
+        );
+        assert_eq!(opus_fmtp("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
+    }
 
     #[test]
     fn mdns_candidates_are_recognized() {

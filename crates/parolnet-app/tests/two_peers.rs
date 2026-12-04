@@ -1439,7 +1439,9 @@ async fn pairing_chat_and_a_call_on_every_interface() {
     // macOS's local-network privacy drops datagrams between a process's own sockets on the
     // machine's LAN and global addresses unless the process has that permission (a test run
     // from an agent or over SSH has not); loopback always works. Nothing to test there.
-    let addresses = parolnet_rtc::net::local_addresses(&parolnet_rtc::SystemNetwork);
+    let addresses = parolnet_rtc::monitor::local_addresses(
+        &parolnet_rtc::rtci_stream_driver::runtime::TokioRuntime::new(),
+    );
     let delivers = |ip: std::net::IpAddr| {
         let bind = |ip| std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0));
         let (Ok(a), Ok(b)) = (bind(ip), bind(ip)) else {

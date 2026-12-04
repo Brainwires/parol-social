@@ -13,7 +13,7 @@ use parolnet_app::TurnSettings;
 use parolnet_app::ice::stun_uris_from_answer;
 use parolnet_app::reconnect::{ProbeSchedule, RELAY_SIGNALING_PER_HOUR, ReconnectConfig};
 use parolnet_clause::clause;
-use parolnet_rtc::{IcePolicy, RtcConfig, RtcError, TurnServer};
+use parolnet_rtc::{IcePolicy, RtcConfig, RtcError, RtcEvent, TurnServer};
 
 #[clause("PNP-001-MUST-082")]
 #[test]
@@ -95,10 +95,11 @@ async fn relay_only_never_falls_back_to_a_direct_connection() {
     .expect("relay-only without a TURN server must not start");
     assert!(matches!(err, RtcError::Turn(_)), "{err:?}");
 
-    // Relay-only with a TURN server that never answers: no relay candidate, so no
-    // connection (and so no host or server-reflexive candidate is ever signalled).
+    // Relay-only with a TURN server that never answers: no relay candidate, so the
+    // connection ends before it describes anything (and so no host or server-reflexive
+    // candidate is ever signalled). The engine allocates when the first description gathers.
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let err = parolnet_rtc::spawn(RtcConfig {
+    let (handle, mut events) = parolnet_rtc::spawn(RtcConfig {
         ice_policy: IcePolicy::Relay,
         turn: Some(TurnServer {
             uri: format!("turn:{}", silent.local_addr().unwrap()),
@@ -106,13 +107,23 @@ async fn relay_only_never_falls_back_to_a_direct_connection() {
             password: "secret".into(),
         }),
         turn_timeout: Duration::from_millis(500),
+        stun_timeout: Duration::from_millis(500),
+        data_channel: Some("pn-test".into()),
         ..Default::default()
     })
     .await
-    .err()
-    .expect("relay-only without a relay candidate must not start");
-    assert!(matches!(err, RtcError::Turn(_)), "{err:?}");
-    assert!(!err.to_string().contains("secret"));
+    .expect("starts");
+    handle.create_offer().unwrap();
+    let error = loop {
+        match events.recv().await.expect("events") {
+            RtcEvent::LocalDescription(desc) => panic!("described without a relay: {}", desc.sdp),
+            RtcEvent::Closed { error } => break error.expect("an error"),
+            _ => {}
+        }
+    };
+    assert!(parolnet_rtc::is_relay_failure(&error), "{error}");
+    assert!(!error.contains("secret"));
+    handle.close().await;
 }
 
 #[clause("PNP-001-SHOULD-019")]

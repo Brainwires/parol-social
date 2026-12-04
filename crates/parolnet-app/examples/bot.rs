@@ -163,6 +163,10 @@ async fn run_media(call_id: String, media: CallMedia, video: Arc<AtomicBool>) {
                     "event": "track", "call_id": call_id, "kind": format!("{kind:?}"), "mime_type": mime_type
                 })),
                 Some(MediaEvent::KeyframeRequested) => {}
+                // Reported only: the bot's test tone is a fixed 64 kbit/s fullband stream.
+                Some(MediaEvent::RemoteOpusParameters { fmtp }) => out(json!({
+                    "event": "opus", "call_id": call_id, "fmtp": fmtp
+                })),
                 Some(MediaEvent::TargetBitrate { bps }) => out(json!({
                     "event": "bitrate", "call_id": call_id, "bps": bps
                 })),

@@ -8,12 +8,12 @@ description = "Async driver for the sans-I/O rtci peer connection (native only)"
 
 [dependencies]
 rtci.workspace = true
+rtci-stream-driver.workspace = true
 bytes = "1.12"
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
-if-addrs = "0.15"
 
 [features]
 # A minimal in-process TURN server (UDP, long-term credentials) for tests: this crate's and
@@ -22,6 +22,7 @@ test-turn = []
 
 [dev-dependencies]
 parolnet-rtc = { path = ".", features = ["test-turn"] }
+rtci-stream-driver = { workspace = true, features = ["runtime-mock"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -6,7 +6,8 @@
 
 mod support;
 
-use parolnet_rtc::net::{SystemNetwork, local_addresses};
+use parolnet_rtc::monitor::local_addresses;
+use parolnet_rtc::rtci_stream_driver::runtime::TokioRuntime;
 use parolnet_rtc::{Gather, RtcConfig};
 use support::{Pair, delivers_to_itself, host_addresses};
 
@@ -23,7 +24,7 @@ fn config(offerer: bool) -> RtcConfig {
 
 #[tokio::test]
 async fn two_connections_on_the_machines_own_interfaces() {
-    let addresses = local_addresses(&SystemNetwork);
+    let addresses = local_addresses(&TokioRuntime::new());
     eprintln!("usable addresses: {addresses:?}");
     assert!(!addresses.is_empty(), "at least loopback");
     if !addresses.iter().any(|ip| delivers_to_itself(*ip)) {
@@ -31,12 +32,13 @@ async fn two_connections_on_the_machines_own_interfaces() {
         return;
     }
     let mut pair = Pair::new(config(true), config(false)).await;
-    let bound = pair.a.handle.local_addrs().await.unwrap();
-    eprintln!("bound: {bound:?}");
-    assert!(!bound.is_empty());
     pair.a.handle.create_offer().unwrap();
     pair.until("the offer", 10, |p| !p.a.seen.descriptions.is_empty())
         .await;
+    // Bound when the offer gathered.
+    let bound = pair.a.handle.local_addrs().await.unwrap();
+    eprintln!("bound: {bound:?}");
+    assert!(!bound.is_empty());
     let offer = pair.a.seen.descriptions[0].sdp.clone();
     eprintln!(
         "{}",

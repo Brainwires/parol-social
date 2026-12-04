@@ -250,6 +250,11 @@ pub enum MediaEvent {
     },
     /// The contact asked for a keyframe of our video.
     KeyframeRequested,
+    /// The contact's Opus parameters (its description's `a=fmtp` for Opus): the audio
+    /// encoder keeps within them (RFC 7587 section 7.1: `maxaveragebitrate`,
+    /// `maxplaybackrate`; `parolnet_media::opus::OpusSendLimits` reads them). Once the
+    /// contact's first description is applied, and again when a renegotiation changes them.
+    RemoteOpusParameters { fmtp: String },
     /// What the path carries for everything we send, in bits per second, as the congestion
     /// controller estimates it: once when media starts and on every change. The video
     /// encoder's rate has to follow it ([`video_bitrate_for`]).

@@ -69,6 +69,18 @@ impl AudioJitterBuffer {
         self.late_drops
     }
 
+    /// The packets now come over another path (the selected candidate pair changed): forget
+    /// its shortest delay and how late packets were over the old one, so that "on time" is
+    /// measured on the new path from its first packet (RFC 8445 section 12.2: "it is
+    /// RECOMMENDED that the agent readjust its jitter buffers"). Without it a path longer
+    /// than the old one by more than `MAX_HOLD` (400 ms) would leave every packet late,
+    /// released as it comes with no de-jittering. Held packets and the hold stay: nothing is
+    /// skipped, and the hold comes down at its usual pace if the new path is steadier.
+    pub fn rebase(&mut self) {
+        self.anchor = None;
+        self.lateness.clear();
+    }
+
     fn extend(&mut self, seq: u16) -> u64 {
         let extended = match self.highest {
             None => u64::from(seq) + (1 << 32),
@@ -288,6 +300,49 @@ mod tests {
             buffer.hold()
         );
         assert!(out.len() >= 690);
+    }
+
+    /// A path 600 ms longer than the old one (beyond [`MAX_HOLD`]): after `rebase` its
+    /// packets are de-jittered again, evenly spaced, none dropped.
+    #[test]
+    fn a_new_path_is_measured_afresh_after_a_rebase() {
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        let start = Instant::now();
+        // 50 packets over a 30 ms path, then 100 over a 630 ms path with 0 to 40 ms of
+        // jitter; `rebase` when the path changes (before the first packet over the new one).
+        let mut arrivals: Vec<(u64, u16)> = (0..50u16)
+            .map(|i| (u64::from(i) * 20 + 30, 65_530u16.wrapping_add(i)))
+            .collect();
+        arrivals.extend((50..150u16).map(|i| {
+            let jitter = (u64::from(i) * 37) % 41;
+            (u64::from(i) * 20 + 630 + jitter, 65_530u16.wrapping_add(i))
+        }));
+        arrivals.sort();
+        let rebase_at = 50 * 20 + 630;
+        let mut out = Vec::new();
+        let mut next = 0;
+        for ms in 0..5_000u64 {
+            let now = start + Duration::from_millis(ms);
+            if ms == rebase_at {
+                buffer.rebase();
+            }
+            while next < arrivals.len() && arrivals[next].0 == ms {
+                buffer.push(now, packet(arrivals[next].1));
+                next += 1;
+            }
+            while let Some(p) = buffer.pop(now) {
+                out.push((p.header.sequence_number.wrapping_sub(65_530), ms));
+            }
+        }
+        assert_eq!(out.len(), 150, "none dropped");
+        assert_eq!(buffer.late_drops(), 0);
+        // Once the hold covers the new path's jitter, packets leave 20 ms apart again.
+        let settled: Vec<&(u16, u64)> = out.iter().filter(|(seq, _)| *seq >= 70).collect();
+        for pair in settled.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1);
+            let apart = pair[1].1 - pair[0].1;
+            assert!((15..=25).contains(&apart), "evenly spaced: {apart} ms");
+        }
     }
 
     #[test]
