@@ -597,6 +597,38 @@ async fn presence_lists_the_devices_between_mutual_watchers() {
     );
 }
 
+// An account may watch itself: a device then hears which of the account's devices are
+// registered (itself included) as they come and go, so siblings find each other without
+// probing. The pair is mutual by itself; nobody else learns anything from it.
+#[clause("PNP-014-MUST-061")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_watching_its_own_account_hears_its_siblings() {
+    let relay = Relay::start(&[]).await;
+    let x = Account::new();
+    let (x1, x2) = (x.device(), x.device());
+    let mut xw1 = online(&relay, &x, &x1).await;
+    ws_send(&mut xw1, json!({"type": "watch", "peer_ids": [x.peer_id]})).await;
+    let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    assert_eq!(p["peer_id"], x.peer_id);
+    assert_eq!(p["online"], true);
+    assert_eq!(p["devices"], json!([x1.id()]), "alone so far");
+
+    // The sibling registers: the push names both.
+    let xw2 = online(&relay, &x, &x2).await;
+    let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    let mut got: Vec<String> = serde_json::from_value(p["devices"].clone()).unwrap();
+    got.sort();
+    let mut want = vec![x1.id(), x2.id()];
+    want.sort();
+    assert_eq!(got, want);
+
+    // And leaves.
+    drop(xw2);
+    let p = ws_recv_type(&mut xw1, "presence", T).await.unwrap();
+    assert_eq!(p["online"], true);
+    assert_eq!(p["devices"], json!([x1.id()]));
+}
+
 // ---- §8.4 revocation ------------------------------------------------------------------
 
 // An AK-signed `device_revoke` from a device of the account is answered `revoked`; the

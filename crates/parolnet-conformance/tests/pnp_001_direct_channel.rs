@@ -254,9 +254,39 @@ async fn undeliverable_envelopes_are_dropped_silently() {
     assert!(sent.is_empty());
 }
 
+/// The data-channel frames the app sends within `window`, decrypted under the peer's session
+/// where they are envelopes: `(msg_type, or None for a frame that is no envelope)`.
+async fn frames_within(peer: &mut RawPeer, window: Duration) -> Vec<Option<u8>> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut out = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, peer.events.recv()).await {
+        let parolnet_rtc::RtcEvent::DataChannelMessage { payload, .. } = ev else {
+            continue;
+        };
+        let v: Option<serde_json::Value> = serde_json::from_slice(&payload).ok();
+        let envelope = v
+            .as_ref()
+            .filter(|v| v["type"] == "chat")
+            .and_then(|v| v["payload"].as_str())
+            .and_then(|h| hex::decode(h).ok());
+        match envelope {
+            Some(bytes) => {
+                let d = parolnet_core::envelope::decrypt_from_envelope(&mut peer.session, &bytes)
+                    .expect("an envelope from the app decrypts");
+                out.push(Some(d.msg_type));
+            }
+            None => out.push(None),
+        }
+    }
+    out
+}
+
 // On a direct path the client sends no cover traffic unless asked to: an idle verified
-// channel stays silent.
-#[clause("PNP-006-SHOULD-015")]
+// channel stays silent. The one frame that follows the channel's verification is the
+// session's opening push of the client's device list (PNP-014-MUST-021: the responder of a
+// handshake sends its list once the initiator's first message, the peer's, has arrived), and
+// a reconnection of an existing session carries no list again.
+#[clause("PNP-006-SHOULD-015", "PNP-014-MUST-021")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_direct_channel_carries_no_decoys() {
     let relay = Relay::start(&[]).await;
@@ -267,18 +297,31 @@ async fn an_idle_direct_channel_carries_no_decoys() {
     app.wait("a direct path", 10, |e| is_path(e, PathState::Direct))
         .await;
 
-    let mut frames = 0usize;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, peer.events.recv()).await {
-        if matches!(ev, parolnet_rtc::RtcEvent::DataChannelMessage { .. }) {
-            frames += 1;
-        }
-    }
+    // What the client owes the session once: its device list, and nothing else.
+    let opening = frames_within(&mut peer, Duration::from_secs(3)).await;
     assert_eq!(
-        frames, 0,
-        "the client sent {frames} frame(s) nobody asked for"
+        opening,
+        [Some(0x16)],
+        "after the path turned direct the client sent exactly its DEVICE_LIST (PNP-014-MUST-021), got {opening:?}"
+    );
+    // Then silence.
+    let idle = frames_within(&mut peer, Duration::from_secs(8)).await;
+    assert!(
+        idle.is_empty(),
+        "the client sent {} frame(s) nobody asked for: {idle:?}",
+        idle.len()
     );
     // Nor does it send anything to the relay but keepalives: the relay would refuse a decoy
     // `message` frame, and its log would say so.
     assert!(!relay.log().contains("signaling_only"));
+
+    // A new connection for the session that exists: the client's identity frame and its
+    // binding, and no list again (nothing changed).
+    peer.reconnect().await;
+    let mut reopened = frames_within(&mut peer, Duration::from_secs(5)).await;
+    reopened.retain(|f| f.is_some() && *f != Some(CHANNEL_BINDING));
+    assert!(
+        reopened.is_empty(),
+        "a reconnection of an existing session carried {reopened:?}"
+    );
 }

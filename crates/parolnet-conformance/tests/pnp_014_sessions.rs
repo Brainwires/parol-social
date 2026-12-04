@@ -1561,6 +1561,7 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
     let a2_new = SessionKey::device(new_peer, alice[1].device);
     assert!(alice[0].sessions.has_session_keyed(&a2_new));
     let stray_recert = parolnet_protocol::device::DeviceLinkMessage::Recert {
+        ak: None,
         cert: a2_cert.clone(),
         list: rotation.new_list.clone(),
     }
@@ -1650,6 +1651,7 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
     let body = parolnet_protocol::device::DeviceLinkMessage::Recert {
         cert: wrong,
         list: wrong_list,
+        ak: None,
     }
     .to_cbor()
     .unwrap();
@@ -1665,6 +1667,126 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
     let r = alice[1].receive(new_a1, &env, NOW + 2);
     assert_eq!(r.kind, ReceivedKind::Discarded(Discard::Malformed));
     assert_eq!(alice[1].engine.peer_id(), new_peer);
+}
+
+// The Recert to a sibling that is link-capable on the new list carries the new account key
+// (as a Grant does, MUST-042): the sibling installs it and can issue lists again; a sibling
+// that is not link-capable gets none and stays without the key.
+#[clause("PNP-014-MUST-100", "PNP-014-MUST-042", "PNP-014-MUST-003")]
+#[test]
+fn a_recert_hands_the_new_account_key_to_link_capable_siblings_only() {
+    let mut alice = account(2, 1);
+    mesh(&mut alice, &mut []);
+    let (a1, a2, a3) = (alice[0].key(), alice[1].key(), alice[2].key());
+    let old_ak = alice[0].account_public();
+    assert!(alice[1].engine.own().is_link_capable());
+    assert!(!alice[2].engine.own().is_link_capable());
+
+    let rotation = alice[0].rotate_account(NOW + 1).unwrap();
+    let new_peer = alice[0].engine.peer_id();
+    let new_ak = alice[0].account_public();
+    let out = sends(&rotation.actions);
+    // On the wire: the link-capable sibling's Recert carries `ak`, the other's does not.
+    for (to, link) in [(a2, true), (a3, false)] {
+        let recert = out
+            .iter()
+            .find(|o| o.to == to && o.kind == OutboundKind::DeviceLink)
+            .expect("a Recert per sibling");
+        let node = find(&mut alice, to);
+        let rotate = out
+            .iter()
+            .find(|o| o.to == to && o.kind == OutboundKind::IdentityRotate)
+            .unwrap();
+        let r = node.receive(a1, &rotate.envelope, NOW + 1);
+        let ReceivedKind::Content { body, .. } = &r.kind else {
+            panic!()
+        };
+        let json: parolnet_core::identity_rotation::PayloadJson =
+            serde_json::from_slice(body).unwrap();
+        let payload =
+            parolnet_protocol::identity_rotation::IdentityRotationPayload::try_from(&json).unwrap();
+        verify_identity_rotation(&payload, &old_ak).unwrap();
+        node.engine
+            .on_sibling_rotation_announced(a1, payload.new_ed25519_pub);
+        let list = out
+            .iter()
+            .find(|o| o.to == to && o.kind == OutboundKind::DeviceList)
+            .unwrap();
+        let _ = node.receive(a1, &list.envelope, NOW + 1);
+        // Decrypt a copy of the Recert to look at its body.
+        let r = node.receive(a1, &recert.envelope, NOW + 1);
+        assert_eq!(r.kind, ReceivedKind::DeviceList);
+        assert_eq!(node.engine.peer_id(), new_peer);
+        assert_eq!(node.engine.own().account_public(), new_ak);
+        assert_eq!(node.engine.own().is_link_capable(), link);
+        if link {
+            // It holds the new key: it can issue the next list.
+            let (next, _) = node
+                .engine
+                .add_device(
+                    &node.sessions,
+                    DeviceEntry::new(
+                        DeviceKeyPair::generate().public_key_bytes(),
+                        Some("fourth".into()),
+                        NOW + 2,
+                        false,
+                    ),
+                    NOW + 2,
+                )
+                .expect("a link-capable sibling issues under the new key");
+            assert_eq!(next.version, 2);
+            next.verify(&new_ak).unwrap();
+        } else {
+            assert!(matches!(
+                node.engine.rotate_account(&node.sessions, NOW + 2),
+                Err(parolnet_core::CoreError::NotLinkCapable)
+            ));
+        }
+    }
+    // The body itself: `ak` present for the link-capable sibling only, and the secret is
+    // the new account's.
+    let recert_body = |to: SessionKey| -> parolnet_protocol::device::DeviceLinkMessage {
+        let o = out
+            .iter()
+            .find(|o| o.to == to && o.kind == OutboundKind::DeviceLink)
+            .unwrap();
+        // The sender's copy of the session cannot decrypt its own envelope; rebuild the body
+        // the engine put in it instead.
+        let _ = o;
+        let link = alice[0]
+            .engine
+            .own_list()
+            .unwrap()
+            .entry(&to.device_id.unwrap())
+            .unwrap()
+            .link;
+        parolnet_protocol::device::DeviceLinkMessage::Recert {
+            cert: rotation
+                .certificates
+                .iter()
+                .find(|c| parolnet_crypto::device::device_id(&c.dk) == to.device_id.unwrap())
+                .unwrap()
+                .clone(),
+            list: rotation.new_list.clone(),
+            ak: link.then(|| {
+                parolnet_protocol::device::AccountKeySecret(
+                    alice[0].engine.own().account_key().unwrap().secret_bytes(),
+                )
+            }),
+        }
+    };
+    let with_key = recert_body(a2).to_cbor().unwrap();
+    let without = recert_body(a3).to_cbor().unwrap();
+    let back = parolnet_protocol::device::DeviceLinkMessage::from_cbor(&with_key).unwrap();
+    let parolnet_protocol::device::DeviceLinkMessage::Recert { ak: Some(ak), .. } = back else {
+        panic!("the link-capable sibling's Recert carries the key");
+    };
+    assert_eq!(ak.to_identity().public_key_bytes(), new_ak);
+    let back = parolnet_protocol::device::DeviceLinkMessage::from_cbor(&without).unwrap();
+    assert!(matches!(
+        back,
+        parolnet_protocol::device::DeviceLinkMessage::Recert { ak: None, .. }
+    ));
 }
 
 // ── Persistence: the stored forms, and a single-device store's migration ────

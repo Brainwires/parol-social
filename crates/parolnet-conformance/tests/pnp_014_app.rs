@@ -347,6 +347,96 @@ async fn the_client_registers_per_device_and_pairs_as_a_device() {
     app.handle.shutdown().await;
 }
 
+// A device pairs with a client of an earlier revision (PNP-014 §9.7), whichever side shows
+// the code: the device falls back to PNP-002's bundle, signed by the account key it holds,
+// the session is the contact's one unnamed device's, and content flows both ways with no
+// device list sent to it. (The web client pairs this way: it is a single-device client.)
+#[clause("PNP-014-MUST-074", "PNP-003-MUST-023")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_pairs_with_a_single_device_client_both_ways() {
+    let relay = Relay::start(&[]).await;
+
+    // The single-device client scans the device's code.
+    let mut app = App::start(&relay).await;
+    let code = app.handle.create_pairing_code().await.unwrap();
+    let mut peer = RawPeer::connect_legacy(&relay, &code).await;
+    peer.send_bootstrap();
+    peer.receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    app.wait("the pairing to complete", 20, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    assert_eq!(peer.sas_verified, Some(false), "the pairing ran to the end");
+    let snap = app.handle.snapshot().await.unwrap();
+    assert_eq!(snap.contacts.len(), 1);
+    assert!(
+        snap.contacts[0].devices.is_empty(),
+        "a contact of the single-device kind has no device list"
+    );
+    peer.send(TEXT, b"from the old client");
+    app.wait("the text", 20, |e| is_text(e, "from the old client"))
+        .await;
+    app.handle
+        .send_text(&peer.id.peer_id, "to the old client")
+        .await
+        .unwrap();
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(got.last().unwrap().plaintext, b"to the old client");
+    assert!(
+        peer.lists.is_empty(),
+        "no DEVICE_LIST to a single-device client"
+    );
+    app.handle.shutdown().await;
+
+    // The device scans the single-device client's code.
+    let mut app = App::start(&relay).await;
+    let (mut peer, seed, first) = RawPeer::presented_legacy(&relay, &app).await;
+    let init: parolnet_core::bootstrap::pairing::BootstrapHandshake =
+        ciborium::from_reader(first.plaintext.as_slice()).unwrap();
+    assert!(
+        init.prekey_bundle.is_device(),
+        "the device offers its own bundle first"
+    );
+    peer.respond(&seed, &first.plaintext, false);
+    // The device saw PNP-002's bundle in the answer and fell back: its HandshakeInit is on
+    // the identity keys, which the single-device client's pairing takes.
+    peer.receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    assert_eq!(peer.sas_verified, Some(false), "the pairing ran to the end");
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    app.wait("the pairing to complete", 20, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    app.handle
+        .send_text(&peer.id.peer_id, "hello old client")
+        .await
+        .unwrap();
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(got.last().unwrap().plaintext, b"hello old client");
+    peer.send(TEXT, b"hello device");
+    app.wait("the text", 20, |e| is_text(e, "hello device"))
+        .await;
+    assert!(
+        peer.lists.is_empty(),
+        "no DEVICE_LIST to a single-device client"
+    );
+    assert!(
+        app.handle.snapshot().await.unwrap().contacts[0]
+            .devices
+            .is_empty()
+    );
+    app.handle.shutdown().await;
+}
+
 // A store written before PNP-014 holds an identity, a contact and a session keyed by the
 // contact's PeerId. The client starts as the first device of an account whose key is that
 // identity (the PeerId does not change), issues version 1 naming itself, and goes on with the

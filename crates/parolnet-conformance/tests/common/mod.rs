@@ -601,8 +601,18 @@ impl RawPeer {
     /// Scan `code` (the app's pairing code), register on the relay, offer a connection to
     /// the app and wait for the data channel. Nothing is sent on the channel yet.
     pub async fn connect(relay: &Relay, code: &str) -> RawPeer {
+        RawPeer::connect_as(relay, code, true).await
+    }
+
+    /// [`RawPeer::connect`] as a client of an earlier revision (PNP-014 §9.7): no device,
+    /// the plain identity frame, PNP-002's bundle in the pairing.
+    pub async fn connect_legacy(relay: &Relay, code: &str) -> RawPeer {
+        RawPeer::connect_as(relay, code, false).await
+    }
+
+    async fn connect_as(relay: &Relay, code: &str, as_device: bool) -> RawPeer {
         let id = Identity::new();
-        let device = RawDevice::first_of(&id);
+        let device = as_device.then(|| RawDevice::first_of(&id));
         let qr = parolnet_core::bootstrap::parse_qr_text(code).expect("pairing code");
         let app_ik: [u8; 32] = qr.ik.as_slice().try_into().unwrap();
         let seed: [u8; 32] = qr.seed.as_slice().try_into().unwrap();
@@ -613,13 +623,16 @@ impl RawPeer {
         let session = DoubleRatchetSession::initialize_initiator(bs, &rk).unwrap();
 
         let mut ws = relay.ws().await;
-        let r = register_device(&mut ws, &id, &device).await;
+        let r = match &device {
+            Some(d) => register_device(&mut ws, &id, d).await,
+            None => register(&mut ws, &id).await,
+        };
         assert_eq!(r["type"], "registered", "{r}");
 
-        let link = Link::offer(&mut ws, &id, Some(&device), &hex::encode(app_peer.0)).await;
+        let link = Link::offer(&mut ws, &id, device.as_ref(), &hex::encode(app_peer.0)).await;
         RawPeer {
             id,
-            device: Some(device),
+            device,
             lists: Vec::new(),
             app_peer,
             session,
@@ -921,13 +934,32 @@ impl RawPeer {
     /// read its bootstrap-completing envelope. Returns the peer (holding the bootstrap
     /// session, no pairing yet), the seed of the code and the app's BootstrapHandshake.
     pub async fn presented(relay: &Relay, app: &App) -> (RawPeer, [u8; 32], DecryptedEnvelope) {
+        RawPeer::presented_as(relay, app, true).await
+    }
+
+    /// [`RawPeer::presented`] as a client of an earlier revision (PNP-014 §9.7).
+    pub async fn presented_legacy(
+        relay: &Relay,
+        app: &App,
+    ) -> (RawPeer, [u8; 32], DecryptedEnvelope) {
+        RawPeer::presented_as(relay, app, false).await
+    }
+
+    async fn presented_as(
+        relay: &Relay,
+        app: &App,
+        as_device: bool,
+    ) -> (RawPeer, [u8; 32], DecryptedEnvelope) {
         use parolnet_protocol::ProtocolCodec as _;
         let id = Identity::new();
-        let device = RawDevice::first_of(&id);
+        let device = as_device.then(|| RawDevice::first_of(&id));
         let qr =
             parolnet_core::bootstrap::generate_qr_payload_with_ratchet(&id.public, None).unwrap();
         let mut ws = relay.ws().await;
-        let r = register_device(&mut ws, &id, &device).await;
+        let r = match &device {
+            Some(d) => register_device(&mut ws, &id, d).await,
+            None => register(&mut ws, &id).await,
+        };
         assert_eq!(r["type"], "registered", "{r}");
         app.handle
             .pair_with_code(&qr.text)
@@ -938,7 +970,7 @@ impl RawPeer {
             .unwrap()
             .try_into()
             .unwrap();
-        let mut link = Link::answer(&mut ws, &id, Some(&device), &app_hex).await;
+        let mut link = Link::answer(&mut ws, &id, device.as_ref(), &app_hex).await;
         // The app's first envelope: its identity key as source hint.
         let bytes = loop {
             let ev = next_rtc(&mut link.events, 20).await;
@@ -969,7 +1001,7 @@ impl RawPeer {
             .expect("the app's bootstrap envelope decrypts under the code's session");
         let peer = RawPeer {
             id,
-            device: Some(device),
+            device,
             lists: Vec::new(),
             app_peer: PeerId::from_public_key(&app_ik),
             session,
