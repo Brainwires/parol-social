@@ -9,7 +9,7 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | Spec | Title | Version | Status | MUST | SHOULD | MAY | Total | Coverage |
 |------|-------|---------|--------|------|--------|-----|-------|----------|
 | PNP-001 | Wire Protocol & Message Format | 0.21 | CANDIDATE | 89 | 19 | 6 | 114 | M 86/89 · S 18/19 · MAY 2/6 |
-| PNP-002 | Handshake Protocol | 0.9 | CANDIDATE | 62 | 15 | 5 | 82 | M 48/62 · S 12/15 · MAY 1/5 |
+| PNP-002 | Handshake Protocol | 0.10 | CANDIDATE | 62 | 15 | 5 | 82 | M 48/62 · S 12/15 · MAY 1/5 |
 | PNP-003 | Bootstrap Protocol | 0.4 | CANDIDATE | 52 | 8 | 3 | 63 | M 41/52 · S 5/8 · MAY 3/3 |
 | PNP-004 | Relay Circuit Construction | 0.3 | CANDIDATE | 59 | 7 | 1 | 67 | M 59/59 · S 7/7 · MAY 0/1 |
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
@@ -20,7 +20,7 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.5 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
 | PNP-014 | Multi-Device Accounts | 0.2 | DRAFT | 111 | 13 | 4 | 128 | M 74/111 · S 3/13 · MAY 2/4 |
-| PNP-015 | Post-Quantum Ratchet | 0.1 | DRAFT | 24 | 1 | 2 | 27 | M 0/24 · S 0/1 · MAY 0/2 |
+| PNP-015 | Post-Quantum Ratchet | 0.2 | DRAFT | 24 | 1 | 2 | 27 | M 0/24 · S 0/1 · MAY 0/2 |
 | **Totals** | — | — | — | **839** | **141** | **42** | **1022** | **M 744/839 · S 115/141 · MAY 11/42** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
@@ -65,3 +65,5 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 99 MUST, 12 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
 - **2026-12-04** — PNP-014 clarifications from the core implementation: MUST-100 (`Recert` after an identity rotation), MUST-101 (receiving during a fork), MUST-102 (a rotated contact's old-key devices stay known); MUST-020, MUST-089, MUST-094 and §4.4 amended. 102 MUST.
 - **2026-12-04** — PNP-014 clarifications from the app wiring: MUST-103 (carrying a device-to-device handshake), MAY-003 / MUST-104 (`State{contacts}` to siblings outside linking), MUST-105 (an account watching its own PeerId), MUST-106 (`Recert` carries the new account key to link-capable siblings), MUST-107 (a link-capable device still pairs with a single-device peer), MUST-109 / MUST-110 (a device without the account key is read-only towards such a peer; DEVICE_SYNC `Received`), MUST-108 / MAY-004 (a fanned-out message counts as sent on the first acknowledgment); forward references at PNP-002-MUST-009 and PNP-001-MUST-076. 110 MUST, 12 SHOULD, 4 MAY.
+- **2026-12-04** — Post-quantum, spec first: PNP-002 v0.9 adds §11 PQXDH (MUST-049 to MUST-062, SHOULD-013 to SHOULD-015, MAY-005; §3 to §10 unchanged); PNP-015 (Post-Quantum Ratchet) v0.1 DRAFT added: 24 MUST, 1 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-015/` and `specs/vectors/PNP-002/`. PNP-014 v0.2 adds the `pq` device-list flag (MUST-111, SHOULD-013). Forward references without clause changes in PNP-001 v0.21, PNP-003 v0.4, PNP-010 v0.3, PNP-011 v0.5. The crypto and protocol layer followed in PR #88.
+- **2026-12-05** — PNP-015 v0.2: MUST-014 amended in place (the ciphertext is also repeated after any peer message under an older epoch; the chain-start-only repeat of v0.1 deadlocked after a loss) and SHOULD-001 rewritten (the encapsulator sends an empty CONTROL to carry a due repeat); PNP-002 v0.10: implementation note and the MUST-057 reading for a post-quantum init against a classical SPK generation. No clause ids added or removed.
