@@ -16,6 +16,7 @@ use parolnet_clause::clause;
 fn entry(peer: &str, id: u64, created_ms: u64) -> QueuedEnvelope {
     QueuedEnvelope {
         peer_id: peer.to_owned(),
+        device_id: None,
         envelope: format!("{id:08x}"),
         created_ms,
         message_id: Some(id),

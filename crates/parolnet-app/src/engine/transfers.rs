@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use parolnet_core::envelope::encrypt_for_peer;
+use parolnet_core::envelope::encrypt_for_key;
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_transfer::{
     CancelReason, ChannelAdmission, Control, FileKey, MAX_CONCURRENT_PER_CONNECTION,
@@ -15,7 +15,7 @@ use parolnet_transfer::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Engine, Input, Timer, now_secs, peer_id_of};
+use super::{Engine, Input, Route, Timer, now_secs};
 use crate::transfer::{
     Attachment, ChannelEvent, Hashed, PendingControl, ReceiveJob, SendJob, StoredPhase,
     StoredTransfer, TransferInfo, WorkerCmd, WorkerEvent, hash_file, part_path, run_receiver,
@@ -116,12 +116,21 @@ impl Engine {
             .collect()
     }
 
-    fn verified_epoch(&self, peer: &str) -> Option<u64> {
-        self.peers
-            .get(peer)
+    /// The contact's connection transfers run over (PNP-014 §11 is phase 4c: one device's
+    /// connection for now) and its epoch, when it is verified.
+    fn verified_route(&self, peer: &str) -> Option<(Route, u64)> {
+        let route = self.primary_route(peer)?;
+        let epoch = self
+            .peers
+            .get(&route)
             .and_then(|p| p.conn.as_ref())
             .filter(|c| c.is_verified())
-            .map(|c| c.epoch)
+            .map(|c| c.epoch)?;
+        Some((route, epoch))
+    }
+
+    fn verified_epoch(&self, peer: &str) -> Option<u64> {
+        self.verified_route(peer).map(|(_, epoch)| epoch)
     }
 
     /// Whether a control message can be handed to the contact's connection now: it is
@@ -130,8 +139,8 @@ impl Engine {
     /// with it if no path is found, and nothing would send it again: so it waits in the
     /// transfer's row until the connection is connected again or a new one verified.
     fn control_path(&self, peer: &str) -> bool {
-        self.peers
-            .get(peer)
+        self.primary_route(peer)
+            .and_then(|r| self.peers.get(&r))
             .and_then(|p| p.conn.as_ref())
             .is_some_and(|c| {
                 c.is_verified() && c.last_state == Some(RTCPeerConnectionState::Connected)
@@ -150,7 +159,7 @@ impl Engine {
     ) {
         let refused = if !self.is_contact(&peer) {
             Some(AppError::UnknownContact(peer.clone()))
-        } else if !peer_id_of(&peer).is_some_and(|pid| self.client.has_session(&pid)) {
+        } else if !self.can_send_to(&peer) {
             Some(AppError::NoSession(peer.clone()))
         } else {
             None
@@ -230,7 +239,7 @@ impl Engine {
         self.save();
         if self.verified_epoch(peer).is_none() {
             // Like a queued message: the contact is looked for until the offer is delivered.
-            self.connect(peer, false);
+            self.connect_peer(peer);
             self.arm_probe_wake();
         }
         self.emit_transfer(&id);
@@ -252,7 +261,7 @@ impl Engine {
         self.pump_transfers(&peer);
         self.save();
         if self.verified_epoch(&peer).is_none() {
-            self.connect(&peer, false);
+            self.connect_peer(&peer);
             self.arm_probe_wake();
         }
         self.emit_transfer(id);
@@ -322,16 +331,17 @@ impl Engine {
 
     // ── Control messages ──────────────────────────────────────────
 
-    /// Seal a control message for the contact, if there is a verified path to send it on.
-    fn seal_control(&mut self, peer: &str, control: &Control) -> Option<String> {
-        let pid = peer_id_of(peer)?;
-        if !self.control_path(peer) {
+    /// Seal a control message for the contact in the session of the connection it goes over
+    /// (`route`), if that connection is a verified path.
+    fn seal_control(&mut self, route: &Route, control: &Control) -> Option<String> {
+        if !self.control_path(&route.peer) {
             return None;
         }
+        let key = self.session_key_of(route)?;
         let mut body = control.encode().ok()?;
-        let sealed = encrypt_for_peer(
+        let sealed = encrypt_for_key(
             self.client.sessions(),
-            &pid,
+            &key,
             MSG_TYPE_FILE_TRANSFER,
             &body,
             now_secs(),
@@ -339,7 +349,7 @@ impl Engine {
         );
         zeroize::Zeroize::zeroize(&mut body);
         match sealed {
-            Ok(e) => Some(hex::encode(e)),
+            Ok((e, _)) => Some(hex::encode(e)),
             Err(e) => {
                 tracing::warn!(%e, "file-transfer message encrypt failed");
                 None
@@ -350,10 +360,13 @@ impl Engine {
     /// Seal a control message nothing is owed for (the decline of a refused offer) and give
     /// it to the verified channel: it leaves in the channel's next send slot.
     fn send_control(&mut self, peer: &str, control: &Control) -> bool {
-        let Some(envelope) = self.seal_control(peer, control) else {
+        let Some((route, _)) = self.verified_route(peer) else {
             return false;
         };
-        let ok = self.send_on_channel(peer, &envelope);
+        let Some(envelope) = self.seal_control(&route, control) else {
+            return false;
+        };
+        let ok = self.send_on_channel(&route, &envelope);
         self.persist_sessions();
         ok
     }
@@ -367,6 +380,9 @@ impl Engine {
         if !self.control_path(peer) {
             return;
         }
+        let Some((route, _)) = self.verified_route(peer) else {
+            return;
+        };
         let owed: Vec<String> = self
             .state
             .transfers
@@ -375,7 +391,7 @@ impl Engine {
             .map(|t| t.id.clone())
             .collect();
         for id in owed {
-            if !self.queue_transfer_control(peer, &id) {
+            if !self.queue_transfer_control(&route, &id) {
                 break;
             }
         }
@@ -385,12 +401,12 @@ impl Engine {
     /// The send slot asked for by `flush_transfer_controls` has come up: send what transfer
     /// `id` owes the contact now, if it still owes something and the path is still there.
     /// True when a message left in this slot.
-    pub(super) fn send_owed_transfer_control(&mut self, peer: &str, id: &str) -> bool {
-        let sent = self.write_owed_transfer_control(peer, id);
+    pub(super) fn send_owed_transfer_control(&mut self, route: &Route, id: &str) -> bool {
+        let sent = self.write_owed_transfer_control(route, id);
         // `complete` first, then the channel (the worker left it open for this). Without a
         // path for the message the channel is closed all the same.
         if let Some((epoch, dc)) = self.xfer.closing.remove(id)
-            && let Some(h) = self.conn_mut(peer, epoch).and_then(|c| c.handle.as_ref())
+            && let Some(h) = self.conn_mut(route, epoch).and_then(|c| c.handle.as_ref())
         {
             let _ = h.close_data_channel(dc);
         }
@@ -398,13 +414,13 @@ impl Engine {
             self.save();
             self.emit_transfer(id);
             // The accept has left: its channel can be opened (PNP-010-MUST-010).
-            self.pump_transfers(peer);
+            self.pump_transfers(&route.peer);
         }
         sent
     }
 
-    fn write_owed_transfer_control(&mut self, peer: &str, id: &str) -> bool {
-        let Some(t) = self.transfer(id).filter(|t| t.peer_id == peer) else {
+    fn write_owed_transfer_control(&mut self, route: &Route, id: &str) -> bool {
+        let Some(t) = self.transfer(id).filter(|t| t.peer_id == route.peer) else {
             return false;
         };
         let (Some(pending), Some(tid)) = (t.pending, t.transfer_id()) else {
@@ -430,10 +446,10 @@ impl Engine {
             },
             PendingControl::Complete => Control::Complete { id: tid },
         };
-        let Some(envelope) = self.seal_control(peer, &control) else {
+        let Some(envelope) = self.seal_control(route, &control) else {
             return false;
         };
-        let ok = self.write_in_slot(peer, &envelope);
+        let ok = self.write_in_slot(route, &envelope);
         self.persist_sessions();
         if ok && let Some(t) = self.transfer_mut(id) {
             t.pending = None;
@@ -596,7 +612,7 @@ impl Engine {
     /// Open channels for the accepted transfers we receive from `peer`, up to four at once
     /// (PNP-010-MUST-033).
     pub(super) fn pump_transfers(&mut self, peer: &str) {
-        let Some(epoch) = self.verified_epoch(peer) else {
+        let Some((route, epoch)) = self.verified_route(peer) else {
             return;
         };
         let wanted: Vec<String> = self
@@ -639,7 +655,7 @@ impl Engine {
             };
             let asked = self
                 .peers
-                .get(peer)
+                .get(&route)
                 .and_then(|p| p.conn.as_ref())
                 .and_then(|c| c.handle.as_ref())
                 .is_some_and(|h| h.open_data_channel(label).is_ok());
@@ -721,13 +737,14 @@ impl Engine {
     /// contact opened (PNP-010 §5.1).
     pub(super) fn on_file_channel(
         &mut self,
-        peer: &str,
+        route: &Route,
         epoch: u64,
         dc: usize,
         label: &str,
         rx: mpsc::Receiver<ChannelEvent>,
     ) {
-        let Some(conn) = self.conn_mut(peer, epoch) else {
+        let peer = route.peer.as_str();
+        let Some(conn) = self.conn_mut(route, epoch) else {
             return;
         };
         let verified = conn.is_verified();
@@ -776,7 +793,7 @@ impl Engine {
                 })
                 .count();
             if admit_channel(label, verified, open, |_| known) != ChannelAdmission::Transfer(tid) {
-                tracing::debug!(peer = %crate::short_id(peer), "closing a transfer channel that is not admitted");
+                tracing::debug!(peer = %route, "closing a transfer channel that is not admitted");
                 close(&data);
                 return;
             }
@@ -895,7 +912,7 @@ impl Engine {
                     if self.transfer_control_queued(&peer, id) {
                         self.xfer.closing.insert(id.to_owned(), (epoch, dc));
                     } else if let Some(h) =
-                        self.conn_mut(&peer, epoch).and_then(|c| c.handle.as_ref())
+                        self.conn_by_epoch(epoch).and_then(|c| c.handle.as_ref())
                     {
                         let _ = h.close_data_channel(dc);
                     }

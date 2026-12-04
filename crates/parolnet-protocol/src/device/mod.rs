@@ -20,10 +20,11 @@ pub use list::{
     MAX_LIST_VERSION, MAX_SUPERSEDES, MIN_SUPERSEDES,
 };
 pub use messages::{
-    AccountKeySecret, DeviceLinkGrant, DeviceLinkMessage, DeviceListMessage, DeviceSyncSent,
-    GrantError, LINK_CODE_PREFIX, LINK_PAYLOAD_MAX_AGE_SECS, LinkBundle, LinkCodeError,
-    LinkHandshake, LinkHandshakeType, LinkPayload, LinkSasConfirm, MAX_STATE_DATA, StateKind,
-    decode_link_code, encode_link_code, is_link_code, link_code_for_copying,
+    AccountKeySecret, DeviceLinkGrant, DeviceLinkMessage, DeviceListMessage, DeviceSyncMessage,
+    DeviceSyncReceived, DeviceSyncSent, GrantError, LINK_CODE_PREFIX, LINK_PAYLOAD_MAX_AGE_SECS,
+    LinkBundle, LinkCodeError, LinkHandshake, LinkHandshakeType, LinkPayload, LinkSasConfirm,
+    MAX_STATE_DATA, StateKind, decode_link_code, encode_link_code, is_link_code,
+    link_code_for_copying,
 };
 pub use register::{
     DEVICE_REGISTER_LABEL, DEVICE_REVOKE_LABEL, RegisterError, device_register_signable,

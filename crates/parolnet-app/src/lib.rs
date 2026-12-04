@@ -4,7 +4,15 @@
 //! shells later) build on: commands in, observable state out, no UI types.
 //!
 //! M1:
-//! - **Identity**: an Ed25519 key (`PeerId = SHA-256(pubkey)`).
+//! - **Identity**: an Ed25519 key (`PeerId = SHA-256(pubkey)`). Under PNP-014 it is the
+//!   **account key**: this client is one *device* of the account, with a device key, a
+//!   certificate the account key signed and the account's signed device list
+//!   ([`Snapshot::devices`]). A store written before PNP-014 adopts its identity as the
+//!   account key on first start (the PeerId does not change) and becomes the account's first,
+//!   link-capable device. Sessions are per remote device, content is fanned out to every
+//!   device of a contact and copied to the account's other devices (shown as sent there),
+//!   and a contact's device changes are reported ([`AppEvent::ContactDeviceAdded`]). Linking
+//!   a second device, calls and transfers across devices and the UI are later phases.
 //! - **Storage** ([`store`]): the identity, contacts, sessions, history and queue live in an
 //!   encrypted database in the data directory (`parolnet-store`: SQLite with SQLCipher); its
 //!   key is kept where [`AppConfig::key_storage`] says. [`delete_all_data`] removes both.
@@ -112,6 +120,18 @@ pub enum AppError {
     CannotRenegotiate,
     #[error("no pairing with {0} is waiting for a SAS confirmation")]
     NoPairing(String),
+    /// This device does not hold the account key (PNP-014-MUST-015): it cannot issue device
+    /// lists or rotate the account.
+    #[error("this device does not hold the account key")]
+    NotLinkCapable,
+    /// This device was removed from its account (PNP-014-MUST-049): it sends nothing any more.
+    #[error("this device was removed from the account")]
+    DeviceRemoved,
+    /// The contact's app runs on one device and this device does not hold the account key
+    /// (PNP-014-MUST-109): the contact is read-only here; messages to it go from a device of
+    /// this account that can link.
+    #[error("messages to {0} go from a device of this account that can link")]
+    ReadOnlyViaSibling(String),
     #[error("the app core has stopped")]
     Stopped,
 }
@@ -264,6 +284,20 @@ pub enum PathState {
     BindingFailed,
 }
 
+/// A device of an account (PNP-014 §3.3), as a client shows it. `label` is text the
+/// account's user chose and is untrusted (PNP-014-MUST-008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceView {
+    pub device_id: String,
+    pub label: Option<String>,
+    /// Unix seconds the device was added (for display only).
+    pub added_secs: u64,
+    /// The device holds the account key and can add or remove devices.
+    pub link_capable: bool,
+    /// This very device (own account only).
+    pub this_device: bool,
+}
+
 /// The home relay connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayState {
@@ -314,6 +348,12 @@ pub enum AppEvent {
         peer_id: String,
         reason: String,
     },
+    /// The contact's app is a single-device client (PNP-014 §9.7) and this device does not
+    /// hold the account key, which such a pairing needs: tell the user to pair from a device
+    /// of the account that can link (a link-capable one). [`AppEvent::PairingFailed`] follows.
+    PairingNeedsLinkCapableDevice {
+        peer_id: String,
+    },
     Path {
         peer_id: String,
         state: PathState,
@@ -336,23 +376,90 @@ pub enum AppEvent {
         call_id: String,
         quality: CallQuality,
     },
+    /// A contact's accepted device list names a device the one held did not
+    /// (PNP-014-MUST-020): show it in the conversation with the contact, with the label (or
+    /// "unnamed device") and when it was added. The same text goes out as a
+    /// [`AppEvent::Notice`].
+    ContactDeviceAdded {
+        peer_id: String,
+        device: DeviceView,
+    },
+    /// A contact's accepted list no longer names a device (PNP-014-MUST-020, the SHOULD).
+    ContactDeviceRemoved {
+        peer_id: String,
+        device: DeviceView,
+    },
+    /// A contact's device list was accepted (the first one too): its devices now.
+    ContactDevices {
+        peer_id: String,
+        version: u64,
+        devices: Vec<DeviceView>,
+    },
+    /// A contact's device lists forked with no device in common (PNP-014-MUST-094): nothing
+    /// new is sent to the contact until a merge arrives; what is sent waits.
+    ContactDevicesInConflict {
+        peer_id: String,
+    },
+    /// This account's device list changed (a list was accepted or issued): the devices now.
+    OwnDevices {
+        version: u64,
+        devices: Vec<DeviceView>,
+    },
+    /// This account's lists forked (PNP-014 §5.6). With `needs_user` a link-capable device
+    /// must have the user decide the merge (PNP-014-MUST-093, MUST-095); with
+    /// `on_every_branch` false this device is absent from a branch and sends nothing new
+    /// until a merge names it.
+    OwnDevicesForked {
+        on_every_branch: bool,
+        needs_user: bool,
+    },
+    /// This device was removed from its account (PNP-014-MUST-019, MUST-049): every session,
+    /// contact and message was erased and nothing is sent any more. The client tells the
+    /// user, shuts the core down and calls [`delete_all_data`] to remove the keys from disk.
+    OwnDeviceRemoved,
+    /// The account key was rotated (PNP-002 §8, PNP-014 §13), here or on a sibling: this
+    /// account's new PeerId.
+    AccountRotated {
+        peer_id: String,
+    },
+    /// A contact rotated its account key: its new PeerId, and the old one its history was
+    /// kept under until now.
+    ContactRotated {
+        old_peer_id: String,
+        new_peer_id: String,
+    },
 }
 
 /// A contact with its live state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContactView {
     pub contact: Contact,
+    /// The best path to any of the contact's devices.
     pub path: PathState,
+    /// Messages waiting for the contact (each once, however many devices still owe a copy).
     pub queued: usize,
-    /// ICE restarts completed on the contact's current connection (a diagnostic: the
-    /// connection followed that many network changes without being rebuilt).
+    /// ICE restarts completed on the contact's current connections (a diagnostic: the
+    /// connections followed that many network changes without being rebuilt).
     pub ice_restarts: u32,
+    /// The contact's devices, from the newest list held (PNP-014 §5.2); empty for a contact
+    /// of the single-device kind (§9.7).
+    pub devices: Vec<DeviceView>,
+    /// The contact's app runs on one device and this device does not hold the account key
+    /// (PNP-014-MUST-109): the conversation is read-only here, made of the copies the
+    /// account's link-capable device sends (MUST-110); [`AppHandle::send_text`] refuses with
+    /// [`AppError::ReadOnlyViaSibling`].
+    pub read_only_via_sibling: bool,
 }
 
 /// A consistent picture of the core's state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
+    /// The account's PeerId (hex); changes with an account rotation.
     pub peer_id: String,
+    /// This device's id (hex, PNP-014 §3.1).
+    pub device_id: String,
+    /// This account's devices (PNP-014 §3.3), from the newest list held.
+    pub devices: Vec<DeviceView>,
     pub relay: RelayState,
     pub contacts: Vec<ContactView>,
     pub pairing_open: bool,
@@ -457,6 +564,7 @@ pub(crate) enum Command {
     DeclineTransfer(String, oneshot::Sender<Result<TransferInfo, AppError>>),
     CancelTransfer(String, oneshot::Sender<Result<TransferInfo, AppError>>),
     Transfers(Option<String>, oneshot::Sender<Vec<TransferInfo>>),
+    RotateAccount(oneshot::Sender<Result<String, AppError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -466,17 +574,23 @@ pub struct AppHandle {
     tx: mpsc::UnboundedSender<engine::Input>,
     peer_id: String,
     public_key: String,
+    device_id: String,
 }
 
 impl AppHandle {
-    /// Our PeerId (hex).
+    /// Our PeerId (hex) as the core started; [`Snapshot::peer_id`] follows a rotation.
     pub fn peer_id(&self) -> &str {
         &self.peer_id
     }
 
-    /// Our Ed25519 identity public key (hex).
+    /// Our Ed25519 account (identity) public key (hex) as the core started.
     pub fn public_key(&self) -> &str {
         &self.public_key
+    }
+
+    /// This device's id (hex, PNP-014 §3.1).
+    pub fn device_id(&self) -> &str {
+        &self.device_id
     }
 
     /// The safety number to compare with `peer_id` out of band (PNP-002 §10).
@@ -713,13 +827,25 @@ impl AppHandle {
         self.ask(|tx| Command::Transfers(p, tx)).await
     }
 
+    /// Rotate the account key (PNP-002 §8 under PNP-014 §13): a new account key and PeerId,
+    /// announced in every session, a certificate for every device of the account under the
+    /// new key and a new version 1 device list. Only a link-capable device can
+    /// ([`AppError::NotLinkCapable`]). Returns the new PeerId; [`AppEvent::AccountRotated`]
+    /// follows.
+    pub async fn rotate_account(&self) -> Result<String, AppError> {
+        self.ask(Command::RotateAccount).await?
+    }
+
     /// Close every connection, save state and stop the core.
     pub async fn shutdown(&self) {
         let _ = self.ask(Command::Shutdown).await;
     }
 }
 
-/// Start the core: load or create the identity, open the store, connect to the relay.
+/// Start the core: load or create the identity, open the store, connect to the relay. A
+/// store without a device identity (a new install, or one written before PNP-014) makes one:
+/// its identity becomes the account key, a device key and certificate are made and the
+/// version 1 device list issued (PNP-014-MUST-016).
 pub async fn start(
     config: AppConfig,
 ) -> Result<(AppHandle, mpsc::UnboundedReceiver<AppEvent>), AppError> {
