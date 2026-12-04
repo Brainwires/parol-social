@@ -14,6 +14,14 @@ Audited against rtci `train/40` at `114aa499e` (`v0.6.1-108`), with ParolNet on 
 processing) and `apps/desktop` (devices, playout, user interface). `parolnet-core`'s PNP-007 /
 PNP-009 media does not run on rtci and is out of scope.
 
+Since then ParolNet moved to rtci 0.6.3, and the engine findings of this audit shipped in rtci
+0.6.2: every audio section states `a=maxptime` by default (the engine's own value, 120 for Opus;
+the value ParolNet sets is written once in its place, so RFC9429-5.2.1-29 is met either way),
+`DefaultInterceptorOptions::key_frame_request_min_interval` limits delivered key-frame requests
+in the engine (ParolNet keeps its own 300 ms limit in `parolnet-rtc` for now), and
+`RTCRtpSender::send_codec` gives the codec an encoding is sent with, with the remote description's
+parameters.
+
 ## How the rows were chosen
 
 Every `n/a` row of the audit whose note assigns the clause to the application layer: its
