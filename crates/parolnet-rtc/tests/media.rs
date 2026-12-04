@@ -22,11 +22,13 @@ fn config() -> RtcConfig {
     }
 }
 
-async fn description(rx: &mut Receiver<RtcEvent>) -> RTCSessionDescription {
+/// The next local description from `rx`; the events before it go to `seen` (the answerer reports
+/// the offer's Opus parameters before its answer is ready).
+async fn description(rx: &mut Receiver<RtcEvent>, seen: &mut Seen) -> RTCSessionDescription {
     loop {
         match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
             Ok(Some(RtcEvent::LocalDescription(d))) => return *d,
-            Ok(Some(_)) => {}
+            Ok(Some(ev)) => note(seen, ev),
             other => panic!("no local description: {other:?}"),
         }
     }
@@ -69,19 +71,19 @@ async fn send_some(h: &RtcHandle) {
 async fn vp8_and_opus_flow_both_ways() {
     let (a, mut a_rx) = parolnet_rtc::spawn(config()).await.unwrap();
     let (b, mut b_rx) = parolnet_rtc::spawn(config()).await.unwrap();
+    let (mut sa, mut sb) = (Seen::default(), Seen::default());
     a.create_offer().unwrap();
-    let offer = description(&mut a_rx).await;
+    let offer = description(&mut a_rx, &mut sa).await;
     assert_eq!(offer.sdp_type, RTCSdpType::Offer);
     assert!(offer.sdp.contains("m=audio") && offer.sdp.contains("m=video"));
     assert!(offer.sdp.contains("a=sendrecv"));
     // The audio section states the longest packet we take (RFC 9429 sections 5.2.1, 5.3.1).
     assert!(offer.sdp.contains("a=maxptime:120"), "{}", offer.sdp);
     b.set_remote_description(offer).unwrap();
-    let answer = description(&mut b_rx).await;
+    let answer = description(&mut b_rx, &mut sb).await;
     assert!(answer.sdp.contains("a=maxptime:120"), "{}", answer.sdp);
     a.set_remote_description(answer).unwrap();
 
-    let (mut sa, mut sb) = (Seen::default(), Seen::default());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
