@@ -744,6 +744,19 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                 kv_put(tx, KV_DEVICE_CERT, &d.certificate)?;
                 kv_put(tx, KV_DEVICE_PREKEYS, d.prekeys.as_slice())?;
             }
+            Op::ReplaceIdentitySecret(secret) => kv_put(tx, KV_IDENTITY, secret.as_slice())?,
+            Op::WipeKeys => {
+                for key in [
+                    KV_IDENTITY,
+                    KV_DEVICE_SECRET,
+                    KV_ACCOUNT_PUBLIC,
+                    KV_DEVICE_CERT,
+                    KV_DEVICE_PREKEYS,
+                ] {
+                    tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?
+                        .execute([key])?;
+                }
+            }
         }
     }
     Ok(())

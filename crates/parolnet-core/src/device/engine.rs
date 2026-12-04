@@ -718,6 +718,96 @@ impl DeviceEngine {
         Ok(fanout)
     }
 
+    /// One copy of a content message to one device: the copy a fan-out could not make because
+    /// the session with the device was missing or could not send yet
+    /// ([`Fanout::missing_sessions`]), made once it can. `contact` is the account the message
+    /// is to and `message_id` the fan-out's logical id (§4.4); `to` is a device of the
+    /// contact on its sending set (or the contact's one legacy session), which gets the
+    /// content envelope with `dest_device_id` and `dlv` (PNP-014-MUST-068), or one of this
+    /// account's own siblings, which gets the DEVICE_SYNC `Sent` (PNP-014-MUST-070, with the
+    /// same `id` as the copies made before). `Ok(None)` when the session still cannot send,
+    /// or when `to` is no longer sent to (it left the list, MUST-069).
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_to(
+        &self,
+        sessions: &SessionManager,
+        contact: PeerId,
+        to: SessionKey,
+        msg_type: u8,
+        body: &[u8],
+        message_id: [u8; 16],
+        now_secs: u64,
+    ) -> Result<Option<Outbound>, CoreError> {
+        if self.removed {
+            return Err(CoreError::DeviceRemoved);
+        }
+        if self.in_conflict() {
+            return Err(CoreError::DeviceInConflict);
+        }
+        if !is_content(msg_type) {
+            return Err(CoreError::SessionError(format!(
+                "message type {msg_type:#04x} is not fanned out as content"
+            )));
+        }
+        let r = if to.peer_id == self.own.peer_id() {
+            let Some(sibling) = to.device_id else {
+                return Ok(None);
+            };
+            if !is_synced(msg_type) || !self.sibling_ids().contains(&sibling) {
+                return Ok(None);
+            }
+            let sent = DeviceSyncSent {
+                to: contact.0,
+                mt: msg_type,
+                id: message_id,
+                ts: now_secs,
+                body: body.to_vec(),
+            }
+            .to_cbor()
+            .map_err(CoreError::Protocol)?;
+            self.to_device(
+                sessions,
+                to,
+                MT_DEVICE_SYNC,
+                &sent,
+                now_secs,
+                self.own_lists.version(),
+                OutboundKind::DeviceSync,
+            )?
+        } else {
+            if to.peer_id != contact {
+                return Err(CoreError::SessionError(
+                    "the device is not the contact's".into(),
+                ));
+            }
+            let dlv = match (self.contacts.get(&contact), to.device_id) {
+                (None, None) => None,
+                (Some(lists), Some(device)) => {
+                    if !lists.sending_set().is_some_and(|set| set.contains(&device)) {
+                        return Ok(None);
+                    }
+                    lists.version()
+                }
+                // A legacy session with a PNP-014 contact, or a device session with a
+                // single-device contact: neither is sent to.
+                _ => return Ok(None),
+            };
+            self.to_device(
+                sessions,
+                to,
+                msg_type,
+                body,
+                now_secs,
+                dlv,
+                OutboundKind::Content,
+            )?
+        };
+        Ok(match r {
+            Encrypted::Sent(out, _) => Some(out),
+            Encrypted::NoSession(_) | Encrypted::NotReady(_) => None,
+        })
+    }
+
     /// The envelopes carrying `lists` to `to`, or the request to open the session.
     fn lists_to(
         &mut self,

@@ -144,6 +144,9 @@ fn reason(e: &PairingError) -> &'static str {
         PairingError::Malformed | PairingError::BadPreKeyBundle | PairingError::Handshake(_) => {
             "failed"
         }
+        // The web client pairs as a single-device client; a PNP-014 device does not pair
+        // with it (§9.7).
+        PairingError::LegacyPeer => "multi-device-peer",
     }
 }
 

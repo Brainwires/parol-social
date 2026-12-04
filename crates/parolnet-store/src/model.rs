@@ -206,6 +206,13 @@ pub enum Op {
     },
     /// Insert or replace this device's own PNP-014 identity.
     PutOwnDevice(OwnDeviceRecord),
+    /// Replace the identity secret: the account key after a rotation (PNP-014 §13). Unlike
+    /// [`crate::Database::set_identity_secret`] it overwrites an existing one.
+    ReplaceIdentitySecret(Zeroizing<[u8; 32]>),
+    /// Erase every key this device holds: the identity (account) secret and the own device
+    /// (PNP-014-MUST-049, a device removed from its account). The tables are emptied by the
+    /// other operations.
+    WipeKeys,
 }
 
 impl fmt::Debug for Op {
@@ -230,6 +237,8 @@ impl fmt::Debug for Op {
             Op::PutDeviceLists(_) => "PutDeviceLists",
             Op::DeleteDeviceLists { .. } => "DeleteDeviceLists",
             Op::PutOwnDevice(_) => "PutOwnDevice",
+            Op::ReplaceIdentitySecret(_) => "ReplaceIdentitySecret",
+            Op::WipeKeys => "WipeKeys",
         })
     }
 }
