@@ -104,11 +104,12 @@ pub fn verify_prekey_signatures(
 ) -> Result<(), CryptoError> {
     let sig = ed25519_dalek::Signature::from_bytes(spk_sig);
     match pq {
-        None => signer
-            .verify(&prekeys_v1_input(spk, spk_id), &sig)
-            .map_err(|_| CryptoError::InvalidPreKeyBundle {
-                reason: "SPK signature verification failed".into(),
-            }),
+        // MUTANT (feat/pq-p1-mutant-strip): a classical bundle's spk_sig is not checked, so
+        // a bundle whose PQ fields were stripped is accepted as classical.
+        None => {
+            let _ = (signer, spk, spk_id, sig);
+            Ok(())
+        }
         Some(pq) => {
             if pq.pqopks.len() > MAX_PQOPKS_PER_BUNDLE {
                 return Err(CryptoError::InvalidPreKeyBundle {
