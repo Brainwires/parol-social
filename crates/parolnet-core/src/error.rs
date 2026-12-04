@@ -41,6 +41,29 @@ pub enum CoreError {
     #[error("group version {version} is past the limit of {limit}")]
     GroupVersionOutOfRange { version: u64, limit: u64 },
 
+    /// A device list could not be issued or does not verify (PNP-014 §3.3, §5.1).
+    #[error("device list: {0}")]
+    DeviceList(#[source] parolnet_protocol::device::DeviceListError),
+
+    /// Only a link-capable device, which holds the account key, may do this
+    /// (PNP-014-MUST-015, MUST-048).
+    #[error("this device does not hold the account key")]
+    NotLinkCapable,
+
+    /// No device list is held for the contact yet: there is no set of devices to send to
+    /// (PNP-014-MUST-068).
+    #[error("no device list is held for the contact")]
+    NoDeviceList,
+
+    /// This device was removed from its account (PNP-014-MUST-049): it sends nothing more.
+    #[error("this device was removed from the account")]
+    DeviceRemoved,
+
+    /// This device is absent from a branch of its own account's fork (PNP-014-MUST-089): it
+    /// sends nothing new until a merge names it.
+    #[error("this device is on no common branch of its account's forked device list")]
+    DeviceInConflict,
+
     #[cfg(feature = "native")]
     #[error("transport error: {0}")]
     Transport(#[from] parolnet_transport::TransportError),
@@ -72,6 +95,11 @@ impl CoreError {
             CoreError::GroupFull => "group full",
             CoreError::GroupVersionExhausted => "group version exhausted",
             CoreError::GroupVersionOutOfRange { .. } => "group version out of range",
+            CoreError::DeviceList(_) => "device list error",
+            CoreError::NotLinkCapable => "not link-capable",
+            CoreError::NoDeviceList => "no device list",
+            CoreError::DeviceRemoved => "device removed",
+            CoreError::DeviceInConflict => "device in conflict",
             #[cfg(feature = "native")]
             CoreError::Transport(_) => "transport error",
             #[cfg(feature = "native")]

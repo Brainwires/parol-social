@@ -19,6 +19,7 @@ pub mod call;
 pub mod client;
 pub mod config;
 pub mod decoy;
+pub mod device;
 pub mod envelope;
 pub mod error;
 pub mod ffi;
@@ -291,12 +292,14 @@ impl ParolNet {
         &self.group_file_manager
     }
 
-    /// Export all session state for persistence.
+    /// Export the state of every legacy (PeerId-keyed, PNP-014 §9.7) session for
+    /// persistence. Sessions with the devices of PNP-014 accounts are exported by
+    /// [`session::SessionManager::export_all_keyed`].
     pub fn export_sessions(&self) -> Vec<([u8; 32], Vec<u8>)> {
         self.sessions.export_all()
     }
 
-    /// Restore sessions from previously exported state. Returns count restored.
+    /// Restore legacy sessions from previously exported state. Returns count restored.
     pub fn import_sessions(&self, data: Vec<([u8; 32], Vec<u8>)>) -> Result<usize, CoreError> {
         self.sessions.import_all(data)
     }
