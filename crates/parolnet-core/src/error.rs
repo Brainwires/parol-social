@@ -11,6 +11,12 @@ pub enum CoreError {
     #[error("no active session with peer")]
     NoSession,
 
+    /// The message is under the next post-quantum epoch and this side cannot derive its key
+    /// yet: it is held in the session until the epoch's ciphertext arrives (PNP-015 §6.3).
+    /// Nothing changed.
+    #[error("the message is held until its post-quantum epoch key arrives")]
+    HeldForEpoch,
+
     #[error("panic wipe failed: {0}")]
     WipeFailed(String),
 
@@ -86,6 +92,7 @@ impl CoreError {
             CoreError::BootstrapFailed(_) => "bootstrap failed",
             CoreError::SessionError(_) => "session error",
             CoreError::NoSession => "no session",
+            CoreError::HeldForEpoch => "held for epoch key",
             CoreError::WipeFailed(_) => "wipe failed",
             CoreError::Crypto(_) => "crypto error",
             CoreError::Protocol(_) => "protocol error",

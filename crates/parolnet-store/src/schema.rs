@@ -77,6 +77,15 @@ const MIGRATIONS: &[&str] = &[
         state   BLOB NOT NULL
     ) WITHOUT ROWID;
     ",
+    // 3 → 4: post-quantum sessions (PNP-002 §11, PNP-015). A session's `data` is the client's
+    // tagged export (`parolnet_core::session::Ratchet::export_bytes`): one byte for the kind of
+    // session (0xA0 classical, 0xA1 post-quantum; PNP-002-MUST-060), then the kind's own state.
+    // A post-quantum session's PNP-015 epoch state is inside the same blob as its Double
+    // Ratchet state, so the two are always written together (PNP-015-MUST-024). Every row so far
+    // is a classical session's untagged Double Ratchet export: the tag is put in front of it.
+    "
+    UPDATE sessions SET data = X'A0' || data;
+    ",
 ];
 
 /// The schema version this build reads and writes.
@@ -222,5 +231,35 @@ mod tests {
             params!["aa", vec![1u8, 2, 3]],
         )
         .unwrap();
+    }
+
+    /// PNP-002-MUST-060, PNP-015-MUST-024: a session row of a store written before
+    /// post-quantum sessions is a classical session; the migration tags it so, in front of
+    /// the Double Ratchet export it held, and touches nothing else of the row.
+    #[test]
+    fn stored_sessions_are_tagged_classical() {
+        let mut conn = database_at(3);
+        conn.execute(
+            "INSERT INTO sessions (peer_id, device_id, data) VALUES ('aa', '', x'01aabb'), ('aa', 'd1', x'01cc')",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+        let mut stmt = conn
+            .prepare("SELECT peer_id, device_id, data FROM sessions ORDER BY device_id")
+            .unwrap();
+        let rows: Vec<(String, String, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("aa".into(), String::new(), vec![0xA0, 0x01, 0xaa, 0xbb]),
+                ("aa".into(), "d1".into(), vec![0xA0, 0x01, 0xcc]),
+            ]
+        );
     }
 }
