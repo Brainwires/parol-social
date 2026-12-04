@@ -166,6 +166,11 @@ pub enum Action {
     Send(Outbound),
     /// Open a session with this device first (PNP-014 §9.2) and retry what produced this.
     OpenSession(SessionKey),
+    /// A session with this device exists but cannot send yet: this device answered the
+    /// handshake and the initiator's first message has not arrived (PNP-002 §5.4). The
+    /// engine sends its lists to the device as soon as that message is received; anything
+    /// else is retried then.
+    AwaitSession(SessionKey),
     /// Drop the queue of this device: it left the list (PNP-014-MUST-069).
     DropQueue(SessionKey),
     /// A held envelope whose sender is now on the list (PNP-014-MUST-026): feed it to
@@ -195,8 +200,9 @@ pub struct Fanout {
     /// One envelope per device of the contact on its sending set (dest_device_id, dlv) and
     /// one DEVICE_SYNC per own sibling.
     pub envelopes: Vec<Outbound>,
-    /// Devices on the set this device has no session with: open one (§9.2), then send the
-    /// message to it (the caller keeps the plaintext for that).
+    /// Devices on the set this device has no session with, or whose session cannot send yet
+    /// (the initiator's first message has not arrived): open one (§9.2) or wait for it, then
+    /// send the message (the caller keeps the plaintext for that).
     pub missing_sessions: Vec<SessionKey>,
     pub blocked: Option<FanoutBlocked>,
 }
@@ -280,6 +286,19 @@ pub struct Rotation {
     pub certificates: Vec<DeviceCertificate>,
     /// Per session: the IDENTITY_ROTATE envelope, then (to device sessions) the DEVICE_LIST.
     pub actions: Vec<Action>,
+    /// Sessions that could not send yet (see [`Action::AwaitSession`]): the caller sends them
+    /// the rotation ([`IdentityRotationPayload`], as [`crate::identity_rotation::PayloadJson`])
+    /// once they can; the list follows from the engine.
+    pub not_ready: Vec<SessionKey>,
+}
+
+/// What encrypting to one device gave.
+enum Encrypted {
+    Sent(Outbound, [u8; 16]),
+    /// No session with the device.
+    NoSession(SessionKey),
+    /// A session that cannot send until the initiator's first message arrives.
+    NotReady(SessionKey),
 }
 
 /// The stored form of the lists held for one account.
@@ -302,6 +321,9 @@ pub struct DeviceEngine {
     /// were on the list under the old key, and the first list under the new key arrives from
     /// one of them. Cleared when a list is accepted.
     carried_over: HashMap<PeerId, BTreeSet<DeviceId>>,
+    /// Sessions a list could not be sent to because they could not send yet: the lists go
+    /// out when the first message from the device arrives.
+    pending_push: BTreeSet<SessionKey>,
     dlv_replied: HashMap<SessionKey, u64>,
     list_requested: HashMap<PeerId, u64>,
     synced_seen: VecDeque<([u8; 32], [u8; 16])>,
@@ -359,6 +381,7 @@ impl DeviceEngine {
             contacts,
             held: HeldEnvelopes::new(),
             carried_over: HashMap::new(),
+            pending_push: BTreeSet::new(),
             dlv_replied: HashMap::new(),
             list_requested: HashMap::new(),
             synced_seen: VecDeque::new(),
@@ -529,7 +552,7 @@ impl DeviceEngine {
 
     // ── Sending ───────────────────────────────────────────────────────────
 
-    /// Encrypt `body` to the session under `to`, or ask for the session.
+    /// Encrypt `body` to the session under `to`, or say why it cannot be done now.
     #[allow(clippy::too_many_arguments)]
     fn to_device(
         &self,
@@ -540,12 +563,38 @@ impl DeviceEngine {
         now_secs: u64,
         dlv: Option<u64>,
         kind: OutboundKind,
-    ) -> Result<Result<(Outbound, [u8; 16]), SessionKey>, CoreError> {
-        if !sessions.has_session_keyed(&to) {
-            return Ok(Err(to));
+    ) -> Result<Encrypted, CoreError> {
+        match sessions.can_send(&to) {
+            None => return Ok(Encrypted::NoSession(to)),
+            Some(false) => return Ok(Encrypted::NotReady(to)),
+            Some(true) => {}
         }
         let (envelope, id) = encrypt_for_key(sessions, &to, msg_type, body, now_secs, dlv)?;
-        Ok(Ok((Outbound { to, envelope, kind }, id)))
+        Ok(Encrypted::Sent(Outbound { to, envelope, kind }, id))
+    }
+
+    /// A session with `key` was opened (§9.2): keep it, and when this device initiated,
+    /// send the first message of the session now (PNP-002-MUST-021): the own account's
+    /// newest list (PNP-014-MUST-021: the push rides on the new session). A responder sends
+    /// nothing until that first message arrives (it has no sending chain before it,
+    /// PNP-002 §5.4); the engine sends it its lists then.
+    pub fn session_opened(
+        &mut self,
+        sessions: &SessionManager,
+        key: SessionKey,
+        session: parolnet_crypto::double_ratchet::DoubleRatchetSession,
+        initiator: bool,
+        now_secs: u64,
+    ) -> Result<Vec<Action>, CoreError> {
+        sessions.add_session_keyed(key, session);
+        let mut actions = Vec::new();
+        if initiator {
+            let branches = self.own_lists.branches().to_vec();
+            self.lists_to(sessions, key, &branches, now_secs, &mut actions)?;
+        } else {
+            self.pending_push.insert(key);
+        }
+        Ok(actions)
     }
 
     /// Send a content message to contact `to` (PNP-014 §9.3, §9.4): one envelope per device
@@ -582,14 +631,14 @@ impl DeviceEngine {
             blocked: None,
         };
         let mut first_id: Option<[u8; 16]> = None;
-        let push = |r: Result<(Outbound, [u8; 16]), SessionKey>,
-                    fanout: &mut Fanout,
-                    first_id: &mut Option<[u8; 16]>| match r {
-            Ok((out, id)) => {
+        let push = |r: Encrypted, fanout: &mut Fanout, first_id: &mut Option<[u8; 16]>| match r {
+            Encrypted::Sent(out, id) => {
                 first_id.get_or_insert(id);
                 fanout.envelopes.push(out);
             }
-            Err(key) => fanout.missing_sessions.push(key),
+            Encrypted::NoSession(key) | Encrypted::NotReady(key) => {
+                fanout.missing_sessions.push(key)
+            }
         };
 
         match self.contacts.get(&to) {
@@ -666,7 +715,7 @@ impl DeviceEngine {
 
     /// The envelopes carrying `lists` to `to`, or the request to open the session.
     fn lists_to(
-        &self,
+        &mut self,
         sessions: &SessionManager,
         to: SessionKey,
         lists: &[DeviceList],
@@ -691,9 +740,14 @@ impl DeviceEngine {
                 None,
                 OutboundKind::DeviceList,
             )? {
-                Ok((out, _)) => actions.push(Action::Send(out)),
-                Err(key) => {
+                Encrypted::Sent(out, _) => actions.push(Action::Send(out)),
+                Encrypted::NoSession(key) => {
                     actions.push(Action::OpenSession(key));
+                    return Ok(());
+                }
+                Encrypted::NotReady(key) => {
+                    self.pending_push.insert(key);
+                    actions.push(Action::AwaitSession(key));
                     return Ok(());
                 }
             }
@@ -717,7 +771,7 @@ impl DeviceEngine {
     /// session: to each sibling and to every contact device (PNP-014-MUST-021). A contact
     /// device with no session yet is asked for one; the push then rides on the new session.
     pub fn push_own_list(
-        &self,
+        &mut self,
         sessions: &SessionManager,
         now_secs: u64,
     ) -> Result<Vec<Action>, CoreError> {
@@ -760,8 +814,9 @@ impl DeviceEngine {
                 None,
                 OutboundKind::DeviceList,
             )? {
-                Ok((out, _)) => Action::Send(out),
-                Err(key) => Action::OpenSession(key),
+                Encrypted::Sent(out, _) => Action::Send(out),
+                Encrypted::NoSession(key) => Action::OpenSession(key),
+                Encrypted::NotReady(key) => Action::AwaitSession(key),
             },
         )
     }
@@ -788,6 +843,7 @@ impl DeviceEngine {
             .filter(|k| {
                 k.device_id
                     .is_some_and(|d| self.names_device(&of, &d) == Some(true))
+                    && sessions.can_send(k) == Some(true)
             })
             .collect();
         keys.sort();
@@ -851,6 +907,27 @@ impl DeviceEngine {
 
         let d = decrypt_for_key(sessions, &from, envelope)?;
         let own_account = from.peer_id == self.own.peer_id();
+        // The first message from a device this one answered the handshake of gives the
+        // session its sending chain: the lists that waited for it go out now.
+        let mut pending_actions = Vec::new();
+        if self.pending_push.remove(&from) && !from.is_legacy() {
+            let branches = self.own_lists.branches().to_vec();
+            self.lists_to(sessions, from, &branches, now_secs, &mut pending_actions)?;
+        }
+        let mut received = self.dispatch(sessions, from, d, own_account, now_secs)?;
+        pending_actions.append(&mut received.actions);
+        received.actions = pending_actions;
+        Ok(received)
+    }
+
+    fn dispatch(
+        &mut self,
+        sessions: &SessionManager,
+        from: SessionKey,
+        d: crate::envelope::DecryptedEnvelope,
+        own_account: bool,
+        now_secs: u64,
+    ) -> Result<Received, CoreError> {
         match d.msg_type {
             MT_DEVICE_LIST => self.on_device_list(sessions, from, &d.plaintext, now_secs),
             MT_DEVICE_SYNC => {
@@ -1397,7 +1474,7 @@ impl DeviceEngine {
             }
             .to_cbor()
             .map_err(CoreError::Protocol)?;
-            if let Ok((out, _)) = self.to_device(
+            match self.to_device(
                 sessions,
                 key,
                 MT_DEVICE_LINK,
@@ -1406,7 +1483,9 @@ impl DeviceEngine {
                 None,
                 OutboundKind::DeviceLink,
             )? {
-                actions.push(Action::Send(out));
+                Encrypted::Sent(out, _) => actions.push(Action::Send(out)),
+                Encrypted::NoSession(_) => {}
+                Encrypted::NotReady(k) => actions.push(Action::AwaitSession(k)),
             }
         }
         self.issue_own_list(sessions, list.clone(), now_secs, &mut actions)?;
@@ -1450,9 +1529,15 @@ impl DeviceEngine {
             .map_err(|e| CoreError::SessionError(format!("rotation payload JSON: {e}")))?;
 
         let mut actions = Vec::new();
+        let mut not_ready = Vec::new();
         let mut keys = sessions.session_keys();
         keys.sort();
         for key in keys {
+            if sessions.can_send(&key) != Some(true) {
+                not_ready.push(key);
+                self.pending_push.insert(key);
+                continue;
+            }
             let (envelope, _) = encrypt_for_key(
                 sessions,
                 &key,
@@ -1480,7 +1565,11 @@ impl DeviceEngine {
             .find(|c| c.dk == self.own.device_key().public_key_bytes())
             .cloned()
             .ok_or_else(|| CoreError::SessionError("this device is not on its own list".into()))?;
+        let old_peer = self.own.peer_id();
         self.own.rotate_to(new_ak, own_cert);
+        // The sessions with the siblings are keyed by the own account's PeerId: they follow it
+        // (PNP-002 §8.5, per device).
+        sessions.move_peer(&old_peer, self.own.peer_id());
         let mut own_lists = AccountLists::new(self.own.account_public());
         match own_lists.receive(new_list.clone()) {
             Outcome::Accepted(_) => {}
@@ -1499,6 +1588,7 @@ impl DeviceEngine {
             new_list,
             certificates,
             actions,
+            not_ready,
         })
     }
 
@@ -1529,9 +1619,11 @@ impl DeviceEngine {
 
     /// A sibling rotated the account (PNP-014 §13): this device installs the certificate it
     /// was issued under the new key, and holds lists for the new account from here on. The
-    /// sessions with contacts are keyed by *their* accounts and are unchanged.
+    /// sessions with the siblings follow the account's PeerId (PNP-002 §8.5, per device);
+    /// those with contacts are keyed by *their* accounts and are unchanged.
     pub fn on_account_rotated(
         &mut self,
+        sessions: &SessionManager,
         certificate: DeviceCertificate,
     ) -> Result<Vec<Action>, CoreError> {
         let known: BTreeSet<DeviceId> = self
@@ -1540,7 +1632,9 @@ impl DeviceEngine {
             .iter()
             .flat_map(|b| b.device_ids())
             .collect();
+        let old_peer = self.own.peer_id();
         self.own.install_certificate(certificate)?;
+        sessions.move_peer(&old_peer, self.own.peer_id());
         self.carried_over.insert(self.own.peer_id(), known);
         self.own_lists = AccountLists::new(self.own.account_public());
         Ok(vec![

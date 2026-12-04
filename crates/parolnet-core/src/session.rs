@@ -126,6 +126,13 @@ impl SessionManager {
         self.lock().contains_key(key)
     }
 
+    /// Whether the session under `key` can encrypt now: `None` without a session,
+    /// `Some(false)` for a responder that has not received the initiator's first message yet
+    /// ([`DoubleRatchetSession::can_send`]).
+    pub fn can_send(&self, key: &SessionKey) -> Option<bool> {
+        self.lock().get(key).map(|s| s.ratchet.can_send())
+    }
+
     /// Remove the session under `key`; `true` when one was held. The dropped session zeroizes
     /// its key material.
     pub fn remove_session_keyed(&self, key: &SessionKey) -> bool {

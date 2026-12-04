@@ -102,6 +102,12 @@ impl Node {
     fn on_contact_rotated(&mut self, old: &PeerId, new_ak: [u8; 32]) -> Vec<Action> {
         self.engine.on_contact_rotated(&self.sessions, old, new_ak)
     }
+
+    fn on_account_rotated(&mut self, cert: DeviceCertificate) -> Vec<Action> {
+        self.engine
+            .on_account_rotated(&self.sessions, cert)
+            .unwrap()
+    }
 }
 
 /// An account of `links` link-capable devices followed by `plain` devices without the key,
@@ -142,6 +148,20 @@ fn account(links: usize, plain: usize) -> Vec<Node> {
 
 /// Open a session between two devices (§9.2): `a` initiates on `b`'s bundle.
 fn connect(a: &mut Node, b: &mut Node) {
+    let first = connect_silent(a, b);
+    // The initiator's first message (its list, PNP-002-MUST-021, PNP-014-MUST-021) gives
+    // the responder its sending chain.
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, OutboundKind::DeviceList);
+    assert_eq!(b.sessions.can_send(&a.key()), Some(false));
+    b.receive(a.key(), &first[0].envelope, NOW);
+    assert_eq!(b.sessions.can_send(&a.key()), Some(true));
+}
+
+/// The handshake alone: the initiator's first message is returned, not delivered, so the
+/// responder cannot send yet (the relay-mailbox case of §5.5 where nothing but an envelope
+/// has arrived).
+fn connect_silent(a: &mut Node, b: &mut Node) -> Vec<Outbound> {
     let (pending, init) = initiate(
         a.engine.own(),
         b.key(),
@@ -150,10 +170,18 @@ fn connect(a: &mut Node, b: &mut Node) {
     )
     .unwrap();
     let (b_session, resp) = respond(b.engine.own_mut(), a.key(), &init).unwrap();
-    b.sessions.add_session_keyed(a.key(), b_session);
+    let none = b
+        .engine
+        .session_opened(&b.sessions, a.key(), b_session, false, NOW)
+        .unwrap();
+    assert!(none.is_empty(), "a responder sends nothing first");
     let (key, a_session) = complete(pending, &resp).unwrap();
     assert_eq!(key, b.key());
-    a.sessions.add_session_keyed(key, a_session);
+    let actions = a
+        .engine
+        .session_opened(&a.sessions, key, a_session, true, NOW)
+        .unwrap();
+    sends(&actions).into_iter().cloned().collect()
 }
 
 /// `a` learns `b`'s account and its newest list (as the `identity` frame carries it).
@@ -494,7 +522,7 @@ fn a_removed_device_is_sent_nothing_new_and_wipes_on_the_list_that_drops_it() {
     );
 
     let (v3, actions) = alice[0].remove_device(&a3_id, NOW + 10).unwrap();
-    assert_eq!(v3.version, 3);
+    assert_eq!(v3.version, 4, "three devices were three lists");
     assert!(!v3.names(&a3_id));
     // The Unlink goes to the removed device, the list to every other device session, and the
     // removed device's queue and session go (MUST-047, MUST-069).
@@ -533,7 +561,7 @@ fn a_removed_device_is_sent_nothing_new_and_wipes_on_the_list_that_drops_it() {
     // The sibling accepts the list the same way.
     let to_a2: Outbound = (**out.iter().find(|o| o.to == a2).unwrap()).clone();
     let r = deliver(&mut alice, a1, &to_a2, NOW + 10);
-    assert!(events(&r.actions).iter().any(|e| matches!(e, DeviceEvent::OwnListAccepted { version: 3, removed, .. } if removed.len() == 1)));
+    assert!(events(&r.actions).iter().any(|e| matches!(e, DeviceEvent::OwnListAccepted { version: 4, removed, .. } if removed.len() == 1)));
     assert!(!alice[1].sessions.has_session_keyed(&a3));
 
     // The removed device, on the Unlink naming it: wipes and sends nothing more (MUST-049).
@@ -634,7 +662,7 @@ fn an_envelope_from_a_device_not_on_the_list_is_held_until_a_list_names_it() {
     know(&mut alice[1], &bob[0]);
     // The relay-profile case: Bob's end of a session with A2 exists (derived from A2's
     // handshake) but Bob holds no list naming A2.
-    connect(&mut alice[1], &mut bob[0]);
+    let _first = connect_silent(&mut alice[1], &mut bob[0]);
     assert_eq!(
         bob[0]
             .engine
@@ -719,7 +747,7 @@ fn held_envelopes_are_bounded_and_dropped_after_sixty_seconds() {
         sessions: SessionManager::new(),
     };
     know(&mut stray, &bob[0]);
-    connect(&mut stray, &mut bob[0]);
+    let _first = connect_silent(&mut stray, &mut bob[0]);
 
     let bob_key = bob[0].key();
     let envelope = |n: u8, now: u64| {
@@ -950,7 +978,7 @@ fn while_a_fork_lasts_only_the_intersection_is_sent_to_and_a_link_capable_device
     let a4_id = parolnet_crypto::device::device_id(&dk4.public_key_bytes());
     let entry = DeviceEntry::new(dk4.public_key_bytes(), Some("new".into()), NOW + 1, false);
     let (branch_add, _) = alice[1].add_device(entry, NOW + 1).unwrap();
-    assert_eq!((branch_remove.version, branch_add.version), (3, 3));
+    assert_eq!((branch_remove.version, branch_add.version), (4, 4));
 
     // Bob receives both: a fork; he sends only to the devices on every branch.
     for (from, list) in [(a1, &branch_remove), (a2, &branch_add)] {
@@ -1036,7 +1064,7 @@ fn while_a_fork_lasts_only_the_intersection_is_sent_to_and_a_link_capable_device
             assert!(
                 events(&r.actions)
                     .iter()
-                    .any(|e| matches!(e, DeviceEvent::OwnListIssued { version: 4 }))
+                    .any(|e| matches!(e, DeviceEvent::OwnListIssued { version: 5 }))
             );
             let issued = node.engine.own_list().unwrap().clone();
             assert!(issued.is_merge());
@@ -1072,7 +1100,7 @@ fn while_a_fork_lasts_only_the_intersection_is_sent_to_and_a_link_capable_device
     assert!(
         events(&r.actions)
             .iter()
-            .any(|e| matches!(e, DeviceEvent::ContactListAccepted { version: 4, .. }))
+            .any(|e| matches!(e, DeviceEvent::ContactListAccepted { version: 5, .. }))
     );
     let lists = bob[0].engine.contact_lists(&alice[0].peer).unwrap();
     assert!(!lists.is_forked());
@@ -1107,7 +1135,7 @@ fn while_a_fork_lasts_only_the_intersection_is_sent_to_and_a_link_capable_device
     sup.sort();
     let resurrecting = DeviceList::issue(
         &ak,
-        4,
+        5,
         NOW + 6,
         Some(branch_add.hash().unwrap()),
         Some(sup),
@@ -1135,7 +1163,7 @@ fn while_a_fork_lasts_only_the_intersection_is_sent_to_and_a_link_capable_device
             .contact_lists(&alice[0].peer)
             .unwrap()
             .version(),
-        Some(4)
+        Some(5)
     );
 }
 
@@ -1442,7 +1470,12 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
         .find(|o| o.to == b1 && o.kind == OutboundKind::DeviceList)
         .unwrap())
     .clone();
-    let r = bob[0].receive(a1, &list_env.envelope, NOW + 1);
+    let early = DeviceListMessage::List(rotation.new_list.clone())
+        .to_cbor()
+        .unwrap();
+    let (early, _) =
+        encrypt_for_key(&alice[0].sessions, &b1, DEVICE_LIST, &early, NOW + 1, None).unwrap();
+    let r = bob[0].receive(a1, &early, NOW + 1);
     assert_eq!(
         r.kind,
         ReceivedKind::Discarded(Discard::Malformed),
@@ -1480,7 +1513,19 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
         .find(|c| c.dk == alice[1].engine.own().device_key().public_key_bytes())
         .unwrap()
         .clone();
-    alice[1].engine.on_account_rotated(cert).unwrap();
+    alice[1].on_account_rotated(cert);
+    // The sibling's session with the rotating device follows the account (PNP-002 §8.5).
+    assert!(
+        alice[1]
+            .sessions
+            .has_session_keyed(&SessionKey::device(new_peer, alice[0].device))
+    );
+    assert!(alice[1].sessions.sessions_with(&old_peer).is_empty());
+    assert!(
+        alice[0]
+            .sessions
+            .has_session_keyed(&SessionKey::device(new_peer, alice[1].device))
+    );
     assert_eq!(alice[1].engine.peer_id(), new_peer);
     let list_env: Outbound = (**out
         .iter()
