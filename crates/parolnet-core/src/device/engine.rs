@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceCertificate, device_id as device_id_of};
+use parolnet_crypto::pq_ratchet::PqSchedule;
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::device::{
     AccountKeySecret, AccountLists, DeviceEntry, DeviceLinkMessage, DeviceList, DeviceListMessage,
@@ -25,9 +26,9 @@ use serde_bytes::ByteBuf;
 use super::hold::HeldEnvelopes;
 use super::own::OwnDevice;
 use crate::CoreError;
-use crate::envelope::{decrypt_for_key, encrypt_for_key, peek_header};
+use crate::envelope::{EnvelopeReceipt, decrypt_for_key, encrypt_for_key, peek_header};
 use crate::identity_rotation::PayloadJson;
-use crate::session::{DeviceId, SessionKey, SessionManager};
+use crate::session::{DeviceId, Ratchet, SessionKey, SessionManager};
 
 /// A list is sent in answer to a stale `dlv` at most once per minute per sending device
 /// (PNP-014-MUST-024, the SHOULD).
@@ -37,6 +38,8 @@ pub const LIST_REQUEST_INTERVAL_SECS: u64 = 60;
 /// How many `(to, id)` pairs of synced messages are remembered for deduplication
 /// (PNP-014-MUST-071).
 const SYNCED_MEMORY: usize = 1024;
+/// A PNP-015-SHOULD-001 nudge goes to one session at most this often while its hold lasts.
+const PQ_NUDGE_INTERVAL_SECS: u64 = 60;
 
 const MT_TEXT: u8 = MessageType::Text as u8;
 const MT_CONTROL: u8 = MessageType::Control as u8;
@@ -265,6 +268,11 @@ pub enum ReceivedKind {
     /// The sender's device is not on its account's list: the envelope is held and the list
     /// requested (PNP-014-MUST-026).
     Held,
+    /// The envelope is under the next post-quantum epoch of its session and that key does
+    /// not exist yet: the session holds it (PNP-015 §6.3, MUST-019) and nothing changed; it
+    /// is dealt with, as [`Received::released`], when the message that completes the epoch
+    /// arrives.
+    HeldForEpoch,
     Discarded(Discard),
 }
 
@@ -272,6 +280,10 @@ pub enum ReceivedKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     pub kind: ReceivedKind,
+    /// What the envelopes a post-quantum session released with this one were
+    /// (PNP-015-MUST-019), in the order held, each dealt with as a newly arrived envelope;
+    /// their actions are in `actions`. Empty for a classical session.
+    pub released: Vec<ReceivedKind>,
     pub actions: Vec<Action>,
 }
 
@@ -279,6 +291,7 @@ impl Received {
     fn discarded(d: Discard) -> Self {
         Self {
             kind: ReceivedKind::Discarded(d),
+            released: Vec::new(),
             actions: Vec::new(),
         }
     }
@@ -343,6 +356,11 @@ pub struct DeviceEngine {
     /// `(from, id)` of the `Received` copies recorded (PNP-014-MUST-110).
     synced_received_seen: VecDeque<([u8; 32], [u8; 16])>,
     removed: bool,
+    /// The PNP-015 epoch schedule of the post-quantum sessions this engine adds
+    /// (PNP-015-MAY-001).
+    pq_schedule: PqSchedule,
+    /// When each session was last sent the nudge of PNP-015-SHOULD-001.
+    pq_nudged: HashMap<SessionKey, u64>,
 }
 
 impl DeviceEngine {
@@ -403,7 +421,20 @@ impl DeviceEngine {
             synced_seen: VecDeque::new(),
             synced_received_seen: VecDeque::new(),
             removed: false,
+            pq_schedule: PqSchedule::DEFAULT,
+            pq_nudged: HashMap::new(),
         }
+    }
+
+    /// Use `schedule` for the epochs of every post-quantum session added from now on
+    /// (PNP-015-MAY-001; the default is the specification's).
+    pub fn set_pq_schedule(&mut self, schedule: PqSchedule) {
+        self.pq_schedule = schedule;
+    }
+
+    /// The epoch schedule post-quantum sessions are added with.
+    pub fn pq_schedule(&self) -> PqSchedule {
+        self.pq_schedule
     }
 
     // ── State ─────────────────────────────────────────────────────────────
@@ -599,11 +630,13 @@ impl DeviceEngine {
         &mut self,
         sessions: &SessionManager,
         key: SessionKey,
-        session: parolnet_crypto::double_ratchet::DoubleRatchetSession,
+        session: impl Into<Ratchet>,
         initiator: bool,
         now_secs: u64,
     ) -> Result<Vec<Action>, CoreError> {
+        let session = session.into().with_pq_schedule(self.pq_schedule);
         sessions.add_session_keyed(key, session);
+        self.pq_nudged.remove(&key);
         let mut actions = Vec::new();
         if initiator {
             let branches = self.own_lists.branches().to_vec();
@@ -1105,13 +1138,24 @@ impl DeviceEngine {
                     self.request_list_from_any(sessions, from.peer_id, now_secs, &mut actions)?;
                     return Ok(Received {
                         kind: ReceivedKind::Held,
+                        released: Vec::new(),
                         actions,
                     });
                 }
             }
         }
 
-        let d = decrypt_for_key(sessions, &from, envelope)?;
+        let (d, released) = match decrypt_for_key(sessions, &from, envelope, now_secs)? {
+            EnvelopeReceipt::Decrypted { envelope, released } => (envelope, released),
+            // PNP-015-MUST-019: the session holds it; nothing changed.
+            EnvelopeReceipt::Held => {
+                return Ok(Received {
+                    kind: ReceivedKind::HeldForEpoch,
+                    released: Vec::new(),
+                    actions: Vec::new(),
+                });
+            }
+        };
         let own_account = from.peer_id == self.own.peer_id();
         // The first message from a device this one answered the handshake of gives the
         // session its sending chain: the lists that waited for it go out now.
@@ -1122,8 +1166,111 @@ impl DeviceEngine {
         }
         let mut received = self.dispatch(sessions, from, d, own_account, now_secs)?;
         pending_actions.append(&mut received.actions);
+        // The messages that waited for this one's epoch, each as a newly arrived envelope
+        // (PNP-015-MUST-019).
+        for d in released {
+            let mut more = self.dispatch(sessions, from, d, own_account, now_secs)?;
+            pending_actions.append(&mut more.actions);
+            received.released.push(more.kind);
+        }
         received.actions = pending_actions;
         Ok(received)
+    }
+
+    /// The post-quantum ratchets' housekeeping (PNP-015 §5.4, §6.3): for every session that
+    /// is due to repeat a pending ciphertext and has nothing else to carry it (`idle`), or
+    /// that has held a message for `PQ_HOLD_NUDGE` seconds and is its epoch's holder
+    /// (PNP-015-SHOULD-001), an empty CONTROL message (PNP-001 §3.4, 0x03) to that device,
+    /// so that the epoch completes without waiting for the next message the user sends. The
+    /// nudge goes at most once a minute per session while the hold lasts.
+    pub fn pq_maintenance(
+        &mut self,
+        sessions: &SessionManager,
+        now_secs: u64,
+        idle: impl Fn(&SessionKey) -> bool,
+    ) -> Result<Vec<Action>, CoreError> {
+        let mut actions = Vec::new();
+        if self.removed {
+            return Ok(actions);
+        }
+        for key in sessions.pq_due(now_secs) {
+            if !idle(&key) {
+                continue;
+            }
+            let (repeat, nudge) = sessions
+                .with_session_keyed_mut(&key, |r| Ok((r.pq_repeat_due(), r.pq_nudge_due(now_secs))))
+                .unwrap_or((false, false));
+            let nudge_fresh = nudge
+                && self
+                    .pq_nudged
+                    .get(&key)
+                    .is_none_or(|t| now_secs.saturating_sub(*t) >= PQ_NUDGE_INTERVAL_SECS);
+            if !repeat && !nudge_fresh {
+                continue;
+            }
+            // The `dlv` of a content envelope to this device (PNP-014-MUST-068), none for a
+            // legacy session.
+            let dlv = match (key.peer_id == self.own.peer_id(), key.device_id) {
+                (_, None) => None,
+                (true, Some(_)) => self.own_lists.version(),
+                (false, Some(_)) => self.contacts.get(&key.peer_id).and_then(|l| l.version()),
+            };
+            if let Encrypted::Sent(out, _) = self.to_device(
+                sessions,
+                key,
+                MT_CONTROL,
+                &[],
+                now_secs,
+                dlv,
+                OutboundKind::Content,
+            )? {
+                actions.push(Action::Send(out));
+                if nudge {
+                    self.pq_nudged.insert(key, now_secs);
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    /// A sibling's `identity` frame showed a bundle of the other kind than the newest list
+    /// says (PNP-014-SHOULD-013): a link-capable device issues the next list with the entry's
+    /// `pq` set from what the sibling publishes (MUST-111). `Ok(None)` when nothing is to be
+    /// issued (the list agrees, this device cannot issue, or the lists are forked).
+    pub fn set_sibling_pq(
+        &mut self,
+        sessions: &SessionManager,
+        device: &DeviceId,
+        pq: bool,
+        now_secs: u64,
+    ) -> Result<Option<(DeviceList, Vec<Action>)>, CoreError> {
+        if !self.own.is_link_capable() || self.own_lists.is_forked() || self.removed {
+            return Ok(None);
+        }
+        let Some(newest) = self.own_lists.held() else {
+            return Ok(None);
+        };
+        let Some(entry) = newest.entry(device) else {
+            return Ok(None);
+        };
+        if entry.pq == pq {
+            return Ok(None);
+        }
+        let devices: Vec<DeviceEntry> = newest
+            .devices
+            .iter()
+            .map(|d| {
+                if d.id == *device {
+                    d.clone().with_pq(pq)
+                } else {
+                    d.clone()
+                }
+            })
+            .collect();
+        let list = self.own.issue_next(newest, now_secs, devices)?;
+        let mut actions = Vec::new();
+        self.issue_own_list(sessions, list.clone(), now_secs, &mut actions)?;
+        Ok(Some((list, actions)))
     }
 
     fn dispatch(
@@ -1152,6 +1299,7 @@ impl DeviceEngine {
                         self.synced_seen.push_back(key);
                         Ok(Received {
                             kind: ReceivedKind::Synced { from_device, sent },
+                            released: Vec::new(),
                             actions: Vec::new(),
                         })
                     }
@@ -1178,6 +1326,7 @@ impl DeviceEngine {
                                 from_device,
                                 received,
                             },
+                            released: Vec::new(),
                             actions: Vec::new(),
                         })
                     }
@@ -1217,6 +1366,7 @@ impl DeviceEngine {
                         message_id: d.message_id,
                         timestamp: d.timestamp,
                     },
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1277,6 +1427,7 @@ impl DeviceEngine {
                 self.lists_to(sessions, from, &lists, now_secs, &mut actions)?;
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1293,6 +1444,7 @@ impl DeviceEngine {
                 }
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1622,6 +1774,7 @@ impl DeviceEngine {
                 }
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1657,6 +1810,7 @@ impl DeviceEngine {
                 self.on_own_list(sessions, Some(from), list, now_secs, &mut actions)?;
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1675,6 +1829,7 @@ impl DeviceEngine {
                 actions.push(Action::Event(DeviceEvent::SiblingLeft { device_id }));
                 Ok(Received {
                     kind: ReceivedKind::DeviceList,
+                    released: Vec::new(),
                     actions,
                 })
             }
@@ -1683,6 +1838,7 @@ impl DeviceEngine {
                     from_device,
                     message: other,
                 },
+                released: Vec::new(),
                 actions,
             }),
         }

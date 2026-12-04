@@ -15,13 +15,14 @@ use parolnet_core::device::{
     Received, ReceivedKind, complete, initiate, respond,
 };
 use parolnet_core::envelope::{
-    decrypt_for_peer, decrypt_from_envelope, encrypt_for_key, encrypt_into_envelope, peek_header,
-    try_bootstrap_and_decrypt,
+    EnvelopeReceipt, decrypt_for_peer, decrypt_from_envelope, encrypt_for_key,
+    encrypt_into_envelope, peek_header, try_bootstrap_and_decrypt,
 };
 use parolnet_core::session::{DeviceId, SessionKey, SessionManager};
 use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
+use parolnet_crypto::pqxdh::PqPolicy;
 use parolnet_protocol::PeerId;
 use parolnet_protocol::device::{
     DeviceEntry, DeviceList, DeviceListMessage, DeviceSyncSent, MergeOutcome,
@@ -161,9 +162,12 @@ fn connect_silent(a: &mut Node, b: &mut Node) -> Vec<Outbound> {
         b.key(),
         &b.engine.own().bundle(),
         &b.account_public(),
+        PqPolicy::Required,
+        None,
+        NOW,
     )
     .unwrap();
-    let (b_session, resp) = respond(b.engine.own_mut(), a.key(), &init).unwrap();
+    let (b_session, resp) = respond(b.engine.own_mut(), a.key(), &init, NOW).unwrap();
     let none = b
         .engine
         .session_opened(&b.sessions, a.key(), b_session, false, NOW)
@@ -1561,12 +1565,12 @@ fn a_bootstrap_session_is_rekeyed_to_the_scanners_device() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        parolnet_core::envelope::decrypt_for_key(&sessions, &key, &env)
-            .unwrap()
-            .plaintext,
-        b"next"
-    );
+    let EnvelopeReceipt::Decrypted { envelope: d, .. } =
+        parolnet_core::envelope::decrypt_for_key(&sessions, &key, &env, NOW).unwrap()
+    else {
+        panic!("a classical session holds nothing");
+    };
+    assert_eq!(d.plaintext, b"next");
 }
 
 // ── §13: identity rotation ──────────────────────────────────────────────────

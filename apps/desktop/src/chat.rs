@@ -287,7 +287,13 @@ enum DeviceKind {
 struct ContactRow {
     contact: Contact,
     path: PathState,
+    /// A session with one of the contact's devices is classical, not post-quantum
+    /// (PNP-002-MUST-060, SHOULD-015): the conversation says so.
+    classical: bool,
 }
+
+/// The marker on a conversation whose session is classical (PNP-002-SHOULD-015).
+const CLASSICAL_SESSION_TEXT: &str = "This conversation is not post-quantum protected.";
 
 /// How long a pairing code is shown (the core's default pairing window).
 const PAIRING_CODE_MINUTES: u64 = 10;
@@ -416,6 +422,7 @@ impl ChatView {
                     .contacts
                     .into_iter()
                     .map(|c| ContactRow {
+                        classical: c.classical_session,
                         contact: c.contact,
                         path: c.path,
                     })
@@ -474,6 +481,7 @@ impl ChatView {
                         self.contacts.push(ContactRow {
                             contact: c,
                             path: PathState::Unknown,
+                            classical: false,
                         });
                         // A contact who just scanned our code: open the chat.
                         if matches!(self.pane, Pane::Pair) {
@@ -491,6 +499,9 @@ impl ChatView {
                 {
                     row.path = state;
                 }
+                // A new connection may come with a new session (PNP-002-SHOULD-014 replaces a
+                // classical one when the device's bundle turned post-quantum).
+                self.refresh_session_kinds(cx);
             }
             AppEvent::Call(info) => {
                 self.on_call(info);
@@ -547,6 +558,7 @@ impl ChatView {
                 if self.sas.as_ref().is_some_and(|s| s.peer_id == peer_id) {
                     self.sas = None;
                 }
+                self.refresh_session_kinds(cx);
                 if sas_verified {
                     self.notice = Some("Verification code confirmed on both devices.".into());
                 }
@@ -555,6 +567,42 @@ impl ChatView {
                 if self.sas.as_ref().is_some_and(|s| s.peer_id == peer_id) {
                     self.sas = None;
                 }
+                // The kinds of the sessions that remain (SHOULD-014 may have replaced one).
+                self.refresh_session_kinds(cx);
+            }
+            // PNP-002-MUST-060 / SHOULD-015: a classical session was established with one of
+            // the contact's devices (`pq_policy` allowed); the conversation shows it.
+            AppEvent::ClassicalSession { peer_id, device_id } => {
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.classical = true;
+                }
+                tracing::info!(peer = %parolnet_app::short_id(&peer_id), device = ?device_id, "classical session");
+            }
+            // PNP-002-MUST-060 (`pq_policy` required) or MUST-061: no session was made with a
+            // device that offers no post-quantum key. A pairing that ran into it fails: its
+            // SAS goes, as for PairingFailed, and the user is told why.
+            AppEvent::NoPostQuantumKey { peer_id, device_id } => {
+                if self.sas.as_ref().is_some_and(|s| s.peer_id == peer_id) {
+                    self.sas = None;
+                }
+                let name = self
+                    .contacts
+                    .iter()
+                    .find(|r| r.contact.peer_id == peer_id)
+                    .map(|r| r.contact.name.clone())
+                    .unwrap_or_else(|| parolnet_app::short_id(&peer_id));
+                self.notice = Some(match device_id {
+                    Some(_) => format!(
+                        "No secure session with a device of {name}: it offers no post-quantum key, and this app requires one."
+                    ),
+                    None => format!(
+                        "Pairing with {name} failed: their app offers no post-quantum key, and this app requires one."
+                    ),
+                });
             }
             AppEvent::Transfer(t) => self.on_transfer(t),
             // The device layer's events (PNP-014): shown in the UI in phase 4d.
@@ -570,6 +618,30 @@ impl ChatView {
             | AppEvent::ContactRotated { .. } => {}
         }
         cx.notify();
+    }
+
+    /// Read from the core which contacts hold a classical session (PNP-002-SHOULD-015): the
+    /// mark comes off when a post-quantum session replaced it (SHOULD-014).
+    fn refresh_session_kinds(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(snapshot) = app.snapshot().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                for c in snapshot.contacts {
+                    if let Some(row) = view
+                        .contacts
+                        .iter_mut()
+                        .find(|r| r.contact.peer_id == c.contact.peer_id)
+                    {
+                        row.classical = c.classical_session;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn queued(&self, peer: &str) -> usize {
@@ -1531,6 +1603,7 @@ impl ChatView {
             .map(|r| r.contact.name.clone())
             .unwrap_or_else(|| parolnet_app::short_id(peer));
         let path = row.map(|r| r.path).unwrap_or(PathState::Unknown);
+        let classical = row.is_some_and(|r| r.classical);
         let status = path_text(path, &name, self.queued(peer));
         let peer_owned = peer.to_owned();
 
@@ -1557,7 +1630,15 @@ impl ChatView {
                             .text_xs()
                             .text_color(rgb(path_badge(path).1))
                             .child(status),
-                    ),
+                    )
+                    .when(classical, |c| {
+                        c.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xd29922))
+                                .child(CLASSICAL_SESSION_TEXT),
+                        )
+                    }),
             )
             .child(div().w(px(180.)).child(Input::new(&self.name_input)))
             .child(

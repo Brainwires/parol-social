@@ -274,6 +274,7 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
   const { contact } = view;
   const name = shownName(contact);
   const line = lineState(view.path, store.selfOnline.value);
+  const needsPairing = contact.restoredMs !== undefined;
   const blocker = callBlocker(line);
   const fail = (error: unknown) => setProblem(errorText(error, { name }));
 
@@ -360,11 +361,6 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
         {blocker && callHint ? t(blocker, { name }) : ""}
       </p>
       {asksForName(contact) && <NamePrompt key={peerId} peerId={peerId} />}
-      {contact.restoredMs !== undefined && line !== "blocked" && (
-        <p className="conversation__verify" role="note" data-testid="restored-note">
-          {t("restored.note", { name })}
-        </p>
-      )}
       {!isVerified(contact) && (
         <div className="conversation__verify" data-testid="verify-prompt">
           <span>{t("verify.prompt")}</span>
@@ -386,7 +382,28 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
         onProblem={fail}
       />
 
-      {line === "no-path" && (
+      {needsPairing && (
+        // Restored from a backup, which holds no secure session (backup.md, format 2): the
+        // two have to add each other again before anything can be sent.
+        <div className="conversation__panel">
+          <Panel
+            tone="amber"
+            testId="panel-repair"
+            title={t("panel.repair.title", { name })}
+            actions={[
+              {
+                label: t("panel.repair.action"),
+                testId: "panel-repair-add",
+                primary: true,
+                onClick: () => navigate({ name: "add" }),
+              },
+            ]}
+          >
+            {t("panel.repair.body", { name })}
+          </Panel>
+        </div>
+      )}
+      {line === "no-path" && !needsPairing && (
         <div className="conversation__panel">
           <Panel
             tone="amber"
@@ -410,28 +427,7 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
           </Panel>
         </div>
       )}
-      {line === "blocked" && contact.restoredMs !== undefined && (
-        // The contact came from a backup and the connection failed its check: the backup's
-        // session is older than the one their device has. Trying again cannot help.
-        <div className="conversation__panel">
-          <Panel
-            tone="red"
-            testId="panel-restored"
-            title={t("panel.restored.title", { name })}
-            actions={[
-              {
-                label: t("details.remove"),
-                testId: "panel-restored-remove",
-                primary: true,
-                onClick: () => setSheet("remove"),
-              },
-            ]}
-          >
-            {t("panel.restored.body", { name })}
-          </Panel>
-        </div>
-      )}
-      {line === "blocked" && contact.restoredMs === undefined && (
+      {line === "blocked" && !needsPairing && (
         <div className="conversation__panel">
           <Panel
             tone="red"

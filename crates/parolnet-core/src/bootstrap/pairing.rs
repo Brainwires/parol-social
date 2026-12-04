@@ -14,7 +14,7 @@
 //!   [SAS requested by either: both show the SAS, each user confirms]
 //!   SAS_CONFIRM {sas_mac, nonce} ◀──────────────────────────────────▶  SAS_CONFIRM
 //!                       CONTACT_ESTABLISHED on both sides
-//!   PNP-002 HandshakeInit (X3DH on the responder's bundle) ──────────▶
+//!   PNP-002 HandshakeInit (PQXDH on the responder's bundle) ─────────▶
 //!                 ◀────────── PNP-002 HandshakeResponse {ratchet_key}
 //!   first Double Ratchet message ────────────────────────────────────▶
 //!                 ESTABLISHED: seed and Bootstrap Secret are erased
@@ -23,9 +23,19 @@
 //! Any failure aborts the pairing: its state becomes [`PairingState::Aborted`] and the
 //! Bootstrap Secret and every key it held are erased (§4: "Abort, erase BS").
 //!
+//! **Post-quantum (PNP-002 §11, PNP-003 v0.4).** The bundle in a `BootstrapHandshake` carries
+//! the ML-KEM-768 pre-keys of PNP-002 §11.1 (the last-resort key signed with the SPK, one
+//! one-time key: this bundle serves exactly one handshake, PNP-002-SHOULD-013), and the
+//! handshake after the proof is PQXDH (§11.8): the session that results is a post-quantum
+//! one ([`Ratchet::PostQuantum`]) and runs the ratchet of PNP-015. A peer whose bundle is
+//! classical gets what `pq_policy` says (§11.7, [`PairingOptions::pq_policy`]): refused under
+//! `Required` ([`PairingError::PostQuantumRequired`]), a classical session under `Allowed`,
+//! which the caller records and shows as such ([`Pairing::session_kind`]). A classical
+//! `HandshakeInit` against this side's post-quantum bundle is refused (PNP-002-MUST-058).
+//!
 //! **Under PNP-014 (§9.6)** a pairing runs between one *device* of each account: `ik`, the
 //! Bootstrap Secret, the proofs and the SAS stay the account's, but `prekey_bundle` is the
-//! device's [`DevicePreKeyBundle`] (pre-keys signed by the device key, the certificate
+//! device's `DevicePreKeyBundle` (pre-keys signed by the device key, the certificate
 //! inside), the PNP-002 handshake runs X3DH on the device keys (`ik_a` / `ik_b` carry them,
 //! PNP-014 §9.2) and the session is keyed by `(PeerId, device_id)`
 //! ([`Pairing::peer_device_id`]). A pairing started with [`Pairing::initiate_as_device`] /
@@ -42,15 +52,28 @@
 
 use super::{compute_bootstrap_proof, sas_digits, sas_emoji, sas_material};
 use crate::CoreError;
+use crate::session::Ratchet;
 use parolnet_crypto::aead::ChaCha20Poly1305Cipher;
-use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
+use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
 use parolnet_crypto::kdf::hkdf_sha256;
+use parolnet_crypto::pq_ratchet::PqRatchetSession;
+pub use parolnet_crypto::pqxdh::PqPolicy;
+use parolnet_crypto::pqxdh::{
+    DevicePqxdhKeyAgreement, DevicePreKeyBundleKind, PqOneTimePreKeyPair, PqPreKeyBundle,
+    PqPreKeyRef, PqPreKeys, PqSignedPreKey, PqxdhHeader, PqxdhKeyAgreement, PreKeyBundleKind,
+    handshake_ad_init, handshake_ad_response, initiator_session_kind, responder_session_kind,
+    verify_prekey_signatures,
+};
 use parolnet_crypto::x3dh::{DeviceX3dhKeyAgreement, X3dhKeyAgreement};
 use parolnet_crypto::{
-    Aead as _, IdentityKeyPair, KeyAgreement as _, OneTimePreKey, PreKeyBundle, X3dhHeader,
+    Aead as _, CryptoError, IdentityKeyPair, KeyAgreement as _, MlKemDecapsulationKey,
+    MlKemEncapsulationKey, OneTimePreKey, PreKeyBundle, SessionKind, X3dhHeader,
 };
+use parolnet_protocol::device::LinkBundle;
+pub use parolnet_protocol::prekey::WireHandshakeInit as HandshakeInit;
+use parolnet_protocol::prekey::WirePreKeyBundle;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -105,6 +128,14 @@ pub enum PairingError {
         "the contact's app is a single-device client, and this device does not hold the account key it would pair with"
     )]
     LegacyPeer,
+    /// The peer's bundle offers no post-quantum key and the local `pq_policy` is `required`
+    /// (PNP-002-MUST-060): no session is established.
+    #[error("the contact's device offers no post-quantum key")]
+    PostQuantumRequired,
+    /// A classical `HandshakeInit` against this side's post-quantum bundle
+    /// (PNP-002-MUST-058): a downgrade attempt or a peer of an earlier revision.
+    #[error("classical handshake against a post-quantum pre-key bundle")]
+    ClassicalInitRefused,
 }
 
 impl From<CoreError> for PairingError {
@@ -115,177 +146,166 @@ impl From<CoreError> for PairingError {
 
 impl From<parolnet_crypto::CryptoError> for PairingError {
     fn from(e: parolnet_crypto::CryptoError) -> Self {
-        PairingError::Handshake(e.to_string())
-    }
-}
-
-/// One-time pre-key of a [`WirePreKeyBundle`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WireOneTimePreKey {
-    pub id: u32,
-    #[serde(with = "serde_bytes")]
-    pub key: Vec<u8>,
-}
-
-/// A device certificate as the CBOR map of PNP-014 §3.2 (keys `ak`, `dk`, `created`, `sig`),
-/// inside a [`WirePreKeyBundle`] of the device kind.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WireDeviceCert {
-    #[serde(with = "serde_bytes")]
-    pub ak: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub dk: Vec<u8>,
-    pub created: u64,
-    #[serde(with = "serde_bytes")]
-    pub sig: Vec<u8>,
-}
-
-/// The pre-key bundle as it goes on the wire: PNP-002 §3.1's (`ik`, `spk`, `spk_id`,
-/// `spk_sig`, `opks`) for a single-device client, or PNP-014 §3.4's `DevicePreKeyBundle`
-/// (`dk`, `spk`, `spk_id`, `spk_sig`, `opks`, `cert`) for a device of an account. The kind
-/// shows in which of `ik` and `dk` is present.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WirePreKeyBundle {
-    /// The identity key (single-device kind); empty for a device bundle.
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
-    pub ik: Vec<u8>,
-    /// The device key (PNP-014 kind).
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
-    pub dk: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub spk: Vec<u8>,
-    pub spk_id: u32,
-    #[serde(with = "serde_bytes")]
-    pub spk_sig: Vec<u8>,
-    pub opks: Vec<WireOneTimePreKey>,
-    /// The device's certificate (PNP-014 kind).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert: Option<WireDeviceCert>,
-}
-
-/// A peer's verified bundle, of either kind.
-enum PeerBundle {
-    Legacy(PreKeyBundle),
-    Device(DevicePreKeyBundle),
-}
-
-impl WirePreKeyBundle {
-    fn from_bundle(b: &PreKeyBundle) -> Self {
-        WirePreKeyBundle {
-            ik: b.identity_key.to_vec(),
-            dk: Vec::new(),
-            spk: b.signed_prekey.to_vec(),
-            spk_id: b.signed_prekey_id,
-            spk_sig: b.signed_prekey_sig.clone(),
-            opks: b
-                .one_time_prekeys
-                .iter()
-                .map(|o| WireOneTimePreKey {
-                    id: o.id,
-                    key: o.key.to_vec(),
-                })
-                .collect(),
-            cert: None,
+        match e {
+            CryptoError::PostQuantumRequired | CryptoError::DeviceListedPostQuantum => {
+                PairingError::PostQuantumRequired
+            }
+            CryptoError::ClassicalInitAgainstPostQuantumBundle => {
+                PairingError::ClassicalInitRefused
+            }
+            other => PairingError::Handshake(other.to_string()),
         }
     }
+}
 
-    fn from_device_bundle(b: &DevicePreKeyBundle) -> Self {
-        WirePreKeyBundle {
-            ik: Vec::new(),
-            dk: b.device_key.to_vec(),
-            spk: b.signed_prekey.to_vec(),
-            spk_id: b.signed_prekey_id,
-            spk_sig: b.signed_prekey_sig.to_vec(),
-            opks: b
-                .one_time_prekeys
-                .iter()
-                .map(|o| WireOneTimePreKey {
-                    id: o.id,
-                    key: o.key.to_vec(),
-                })
-                .collect(),
-            cert: Some(WireDeviceCert {
-                ak: b.cert.ak.to_vec(),
-                dk: b.cert.dk.to_vec(),
-                created: b.cert.created,
-                sig: b.cert.sig.to_vec(),
-            }),
-        }
+impl From<parolnet_protocol::ProtocolError> for PairingError {
+    fn from(_: parolnet_protocol::ProtocolError) -> Self {
+        PairingError::Malformed
     }
+}
 
+/// The pre-key bundle as it goes on the wire in a `BootstrapHandshake`: PNP-002 §3.1's
+/// (`ik`, `spk`, `spk_id`, `spk_sig`, `opks`, and the post-quantum fields of §11.1) for a
+/// single-device client, or PNP-014 §3.4's `DevicePreKeyBundle` (`dk`, ..., `cert`) for a
+/// device of an account. The kind shows in which of `ik` and `dk` is present; each is the
+/// CBOR map its specification gives.
+///
+/// The variants differ in size (a device bundle carries four 1184-byte PQ pre-keys); a
+/// bundle is one transient value per handshake, never stored in numbers.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BootstrapBundle {
+    /// A device's bundle (PNP-014 §3.4, §9.6), certificate inside.
+    Device(LinkBundle),
+    /// The bundle of PNP-002 §3.1 (a single-device client, PNP-014 §9.7).
+    Single(WirePreKeyBundle),
+}
+
+impl BootstrapBundle {
     /// Whether this is a device's bundle (PNP-014 §3.4).
     pub fn is_device(&self) -> bool {
-        !self.dk.is_empty() || self.cert.is_some()
+        matches!(self, BootstrapBundle::Device(_))
     }
 
-    /// The device bundle, once its lengths are right, its certificate verifies under
-    /// `account_key` (the `ik` of the peer) and is for its `dk`, and its signed pre-key is
-    /// signed by that device key (PNP-014-MUST-009).
+    /// Whether the bundle carries the post-quantum pre-keys (PNP-002 §11.1).
+    pub fn is_post_quantum(&self) -> bool {
+        match self {
+            BootstrapBundle::Device(b) => b.is_post_quantum(),
+            BootstrapBundle::Single(b) => b.is_post_quantum(),
+        }
+    }
+
+    /// The device key of a device bundle (`dk`).
+    pub fn device_key(&self) -> Option<[u8; 32]> {
+        match self {
+            BootstrapBundle::Device(b) => Some(b.dk),
+            BootstrapBundle::Single(_) => None,
+        }
+    }
+
+    /// The identity key of a single-device bundle (`ik`), when it is 32 bytes.
+    pub fn identity_key(&self) -> Option<[u8; 32]> {
+        match self {
+            BootstrapBundle::Device(_) => None,
+            BootstrapBundle::Single(b) => b.ik.as_slice().try_into().ok(),
+        }
+    }
+
+    /// The device bundle, verified under `account_key` (PNP-014-MUST-009, PNP-002-MUST-052);
+    /// [`PairingError::BadPreKeyBundle`] for a single-device bundle or one that fails.
     pub fn verified_device(
         &self,
         account_key: &[u8; 32],
-    ) -> Result<DevicePreKeyBundle, PairingError> {
-        let bad = || PairingError::BadPreKeyBundle;
-        let cert = self.cert.as_ref().ok_or_else(bad)?;
-        if self.opks.len() > 8 {
-            return Err(bad());
+    ) -> Result<DevicePreKeyBundleKind, PairingError> {
+        match self {
+            BootstrapBundle::Device(b) => verified_device(b, account_key),
+            BootstrapBundle::Single(_) => Err(PairingError::BadPreKeyBundle),
         }
-        let mut one_time_prekeys = Vec::with_capacity(self.opks.len());
-        for o in &self.opks {
-            one_time_prekeys.push(OneTimePreKey {
-                id: o.id,
-                key: o.key.as_slice().try_into().map_err(|_| bad())?,
-            });
-        }
-        let bundle = DevicePreKeyBundle {
-            device_key: self.dk.as_slice().try_into().map_err(|_| bad())?,
-            signed_prekey: self.spk.as_slice().try_into().map_err(|_| bad())?,
-            signed_prekey_id: self.spk_id,
-            signed_prekey_sig: self.spk_sig.as_slice().try_into().map_err(|_| bad())?,
-            one_time_prekeys,
-            cert: DeviceCertificate {
-                ak: cert.ak.as_slice().try_into().map_err(|_| bad())?,
-                dk: cert.dk.as_slice().try_into().map_err(|_| bad())?,
-                created: cert.created,
-                sig: cert.sig.as_slice().try_into().map_err(|_| bad())?,
-            },
-        };
-        bundle.verify(account_key).map_err(|_| bad())?;
-        Ok(bundle)
     }
 
-    /// The bundle, once its lengths are right, its identity key is `sender_ik` and its
-    /// signed pre-key is signed by that key (PNP-002-MUST-003).
-    pub fn verified(&self, sender_ik: &[u8; 32]) -> Result<PreKeyBundle, PairingError> {
-        use ed25519_dalek::Verifier as _;
-        let bad = || PairingError::BadPreKeyBundle;
-        let ik: [u8; 32] = self.ik.as_slice().try_into().map_err(|_| bad())?;
-        let spk: [u8; 32] = self.spk.as_slice().try_into().map_err(|_| bad())?;
-        let sig: [u8; 64] = self.spk_sig.as_slice().try_into().map_err(|_| bad())?;
-        if ik != *sender_ik || self.opks.len() > 8 {
-            return Err(bad());
+    /// The single-device bundle, verified under `sender_ik` (PNP-002-MUST-003, MUST-052).
+    pub fn verified(&self, sender_ik: &[u8; 32]) -> Result<PreKeyBundleKind, PairingError> {
+        match self {
+            BootstrapBundle::Single(b) => verified_single(b, sender_ik),
+            BootstrapBundle::Device(_) => Err(PairingError::BadPreKeyBundle),
         }
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&ik).map_err(|_| bad())?;
-        let mut signed = [0u8; 36];
-        signed[..32].copy_from_slice(&spk);
-        signed[32..].copy_from_slice(&self.spk_id.to_be_bytes());
-        key.verify(&signed, &ed25519_dalek::Signature::from_bytes(&sig))
-            .map_err(|_| bad())?;
-        let mut one_time_prekeys = Vec::with_capacity(self.opks.len());
-        for o in &self.opks {
-            one_time_prekeys.push(OneTimePreKey {
-                id: o.id,
-                key: o.key.as_slice().try_into().map_err(|_| bad())?,
-            });
-        }
-        Ok(PreKeyBundle {
-            identity_key: ik,
-            signed_prekey: spk,
-            signed_prekey_id: self.spk_id,
-            signed_prekey_sig: sig.to_vec(),
-            one_time_prekeys,
-        })
     }
+}
+
+/// A peer's verified bundle, of either kind.
+#[allow(clippy::large_enum_variant)]
+enum PeerBundle {
+    Legacy(PreKeyBundleKind),
+    Device(DevicePreKeyBundleKind),
+}
+
+impl PeerBundle {
+    fn is_post_quantum(&self) -> bool {
+        match self {
+            PeerBundle::Legacy(b) => b.is_post_quantum(),
+            PeerBundle::Device(b) => b.is_post_quantum(),
+        }
+    }
+}
+
+/// The most classical one-time pre-keys a bundle in a bootstrap carries.
+const MAX_OPKS: usize = 8;
+
+/// The device bundle, once its lengths are right, its certificate verifies under
+/// `account_key` (the `ik` of the peer) and is for its `dk`, and its pre-keys are signed by
+/// that device key with the input of its kind (PNP-014-MUST-009, PNP-002-MUST-052).
+fn verified_device(
+    wire: &LinkBundle,
+    account_key: &[u8; 32],
+) -> Result<DevicePreKeyBundleKind, PairingError> {
+    let bad = || PairingError::BadPreKeyBundle;
+    if wire.opks.len() > MAX_OPKS {
+        return Err(bad());
+    }
+    let bundle = wire.certified_kind().ok_or_else(bad)?;
+    match &bundle {
+        DevicePreKeyBundleKind::Classical(b) => b.verify(account_key).map_err(|_| bad())?,
+        DevicePreKeyBundleKind::PostQuantum(b) => {
+            b.verify(account_key).map(|_| ()).map_err(|_| bad())?
+        }
+    }
+    Ok(bundle)
+}
+
+/// The bundle, once its lengths are right, its identity key is `sender_ik` and its pre-keys
+/// are signed by that key with the input of its kind (PNP-002-MUST-003, MUST-052).
+fn verified_single(
+    wire: &WirePreKeyBundle,
+    sender_ik: &[u8; 32],
+) -> Result<PreKeyBundleKind, PairingError> {
+    let bad = || PairingError::BadPreKeyBundle;
+    let bundle = wire.clone().into_kind().map_err(|_| bad())?;
+    if bundle.identity_key() != sender_ik {
+        return Err(bad());
+    }
+    match &bundle {
+        PreKeyBundleKind::Classical(b) => {
+            if b.one_time_prekeys.len() > MAX_OPKS {
+                return Err(bad());
+            }
+            let ik = ed25519_dalek::VerifyingKey::from_bytes(&b.identity_key).map_err(|_| bad())?;
+            let sig: [u8; 64] = b
+                .signed_prekey_sig
+                .as_slice()
+                .try_into()
+                .map_err(|_| bad())?;
+            verify_prekey_signatures(&ik, &b.signed_prekey, b.signed_prekey_id, &sig, None)
+                .map_err(|_| bad())?;
+        }
+        PreKeyBundleKind::PostQuantum(b) => {
+            if b.one_time_prekeys.len() > MAX_OPKS {
+                return Err(bad());
+            }
+            b.verify().map(|_| ()).map_err(|_| bad())?;
+        }
+    }
+    Ok(bundle)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -310,8 +330,8 @@ pub struct BootstrapHandshake {
     /// 128-bit random nonce.
     #[serde(with = "serde_bytes")]
     pub nonce: Vec<u8>,
-    /// Sender's pre-key bundle (PNP-002 §3.1).
-    pub prekey_bundle: WirePreKeyBundle,
+    /// Sender's pre-key bundle (PNP-002 §3.1 with §11.1, or PNP-014 §3.4).
+    pub prekey_bundle: BootstrapBundle,
     /// The sender requests SAS verification (§5.5 step 1). Not one of §3.3's fields: the
     /// spec has no message that tells a peer the other one requested (or skipped) the SAS,
     /// and both must agree on it to reach CONTACT_ESTABLISHED together. A receiver that does
@@ -333,25 +353,6 @@ pub struct SasVerify {
     /// 128-bit random nonce.
     #[serde(with = "serde_bytes")]
     pub nonce: Vec<u8>,
-}
-
-/// PNP-002 HandshakeInit (§3.2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct HandshakeInit {
-    #[serde(rename = "type")]
-    pub msg_type: u8,
-    #[serde(with = "serde_bytes")]
-    pub ik_a: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub ek_a: Vec<u8>,
-    pub spk_id_b: u32,
-    pub opk_id_b: Option<u32>,
-    #[serde(with = "serde_bytes")]
-    pub nonce: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub ciphertext: Vec<u8>,
-    #[serde(default)]
-    pub aead_algo: u8,
 }
 
 /// PNP-002 HandshakeResponse (§3.3).
@@ -466,8 +467,9 @@ pub enum PairingOutput {
     ShowSas(Sas),
     /// The PNP-002 session: use it for the peer from now on, in place of any earlier one.
     /// For the initiator it comes with [`PairingOutput::Established`], and its first message
-    /// must be sent now (PNP-002-MUST-021).
-    Session(Box<DoubleRatchetSession>),
+    /// must be sent now (PNP-002-MUST-021). Post-quantum when the handshake was PQXDH,
+    /// classical otherwise ([`Pairing::session_kind`]; PNP-002-MUST-060).
+    Session(Box<Ratchet>),
     /// The PNP-002 session is ESTABLISHED and the bootstrap is over.
     Established {
         /// Both users confirmed the SAS.
@@ -510,10 +512,43 @@ impl PairingDevice {
     }
 }
 
+/// What a pairing is started with besides its keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairingOptions {
+    /// Request SAS verification (PNP-003 §5.5 step 1).
+    pub request_sas: bool,
+    /// What an initiator does with a classical bundle (PNP-002 §11.7, MUST-060). The default
+    /// is `Required`.
+    pub pq_policy: PqPolicy,
+    /// Publish a classical bundle (no PQ pre-keys) and accept a classical `HandshakeInit`:
+    /// what a peer of an earlier revision does. For interoperability tests; a client never
+    /// sets it (PNP-002 §11.8).
+    pub classical_bundle: bool,
+}
+
+impl PairingOptions {
+    /// The defaults with `request_sas` as given.
+    pub fn sas(request_sas: bool) -> Self {
+        Self {
+            request_sas,
+            ..Self::default()
+        }
+    }
+}
+
 /// One bootstrap between two peers. See the module documentation.
 pub struct Pairing {
     role: Role,
     state: PairingState,
+    options: PairingOptions,
+    /// The kind of session the handshake makes (PNP-002-MUST-060), once decided.
+    session_kind: Option<SessionKind>,
+    /// The last-resort PQ pre-key of our bundle, `None` with `classical_bundle`.
+    pqspk: Option<PqSignedPreKey>,
+    /// The one-time PQ pre-key of our bundle (PNP-002-SHOULD-013), used once.
+    pqopk: Option<PqOneTimePreKeyPair>,
+    /// `AD_init` of a post-quantum handshake (PNP-002 §11.5) while it is under way.
+    pq_ad: Option<Vec<u8>>,
     /// The account key's secret: the single-device kind (it signs the pre-keys and runs
     /// X3DH). `None` for a device.
     identity: Option<IdentityKeyPair>,
@@ -617,30 +652,61 @@ enum Us<'a> {
     },
 }
 
+/// The initiator's key agreement output: the classical header, or the post-quantum one with
+/// the PQ pre-key encapsulated to (for the associated data). One value per handshake.
+#[allow(clippy::large_enum_variant)]
+enum Init {
+    Classical(X3dhHeader),
+    PostQuantum(PqxdhHeader, MlKemEncapsulationKey),
+}
+
 impl Pairing {
     fn new(
         role: Role,
         us: Us<'_>,
         bs: [u8; 32],
         their_ik: [u8; 32],
-        request_sas: bool,
+        options: PairingOptions,
         now_ms: u64,
     ) -> Result<Pairing, PairingError> {
         let spk_id = u32::from_be_bytes(random());
-        let (our_ik, identity, device, cert, account, spk) = match us {
-            Us::Identity(identity) => (
-                identity.public_key_bytes(),
-                Some(clone_identity(identity)),
-                None,
-                None,
-                None,
-                SignedPreKey::generate(spk_id, identity)?,
-            ),
+        // PNP-002 §11.1, §11.8: the bundle carries a last-resort PQ pre-key, signed with the
+        // SPK (MUST-050), and one one-time PQ pre-key (SHOULD-013).
+        let pqspk = (!options.classical_bundle)
+            .then(|| PqSignedPreKey::generate(u32::from_be_bytes(random())));
+        let pqopk_id = u32::from_be_bytes(random());
+        let (our_ik, identity, device, cert, account, spk, pqopk) = match us {
+            Us::Identity(identity) => {
+                let spk = match &pqspk {
+                    Some(pqspk) => SignedPreKey::generate_with_pq(spk_id, identity, pqspk)?,
+                    None => SignedPreKey::generate(spk_id, identity)?,
+                };
+                let pqopk = pqspk
+                    .as_ref()
+                    .map(|_| PqOneTimePreKeyPair::generate(pqopk_id, identity));
+                (
+                    identity.public_key_bytes(),
+                    Some(clone_identity(identity)),
+                    None,
+                    None,
+                    None,
+                    spk,
+                    pqopk,
+                )
+            }
             Us::Device {
                 account_public,
                 device,
             } => {
-                let spk = SignedPreKey::generate_for_device(spk_id, &device.device)?;
+                let spk = match &pqspk {
+                    Some(pqspk) => {
+                        SignedPreKey::generate_with_pq_for_device(spk_id, &device.device, pqspk)?
+                    }
+                    None => SignedPreKey::generate_for_device(spk_id, &device.device)?,
+                };
+                let pqopk = pqspk
+                    .as_ref()
+                    .map(|_| PqOneTimePreKeyPair::generate_for_device(pqopk_id, &device.device));
                 if device
                     .account
                     .as_ref()
@@ -655,6 +721,7 @@ impl Pairing {
                     Some(device.cert),
                     device.account,
                     spk,
+                    pqopk,
                 )
             }
         };
@@ -662,6 +729,11 @@ impl Pairing {
         Ok(Pairing {
             role,
             state: PairingState::SecretShared,
+            options,
+            session_kind: None,
+            pqspk,
+            pqopk,
+            pq_ad: None,
             our_ik,
             identity,
             device,
@@ -675,7 +747,7 @@ impl Pairing {
             opk: Some(opk),
             peer_bundle: None,
             peer_dk: None,
-            request_sas,
+            request_sas: options.request_sas,
             sas_in_play: false,
             sas: None,
             local_confirmed: false,
@@ -696,24 +768,39 @@ impl Pairing {
             id: opk.id,
             key: *opk.public_key.as_bytes(),
         }];
+        // PNP-002 §11.1: the three post-quantum fields, or none for a classical bundle.
+        let pq = self.pqspk.as_ref().map(|pqspk| PqPreKeys {
+            pqspk: pqspk.public.clone(),
+            pqspk_id: pqspk.id,
+            pqopks: self.pqopk.iter().map(|o| o.published()).collect(),
+        });
         // PNP-014 §9.6: a device's bundle is its DevicePreKeyBundle, certificate inside.
         let prekey_bundle = match (&self.device, &self.cert) {
-            (Some(device), Some(cert)) => {
-                WirePreKeyBundle::from_device_bundle(&DevicePreKeyBundle {
-                    device_key: device.public_key_bytes(),
+            (Some(device), Some(cert)) => BootstrapBundle::Device(LinkBundle {
+                dk: device.public_key_bytes(),
+                spk: *spk.public_key.as_bytes(),
+                spk_id: spk.id,
+                spk_sig: spk.signature,
+                opks: one_time_prekeys,
+                pq,
+                cert: Some(cert.clone()),
+            }),
+            _ => BootstrapBundle::Single(match pq {
+                Some(pq) => WirePreKeyBundle::from_post_quantum(&PqPreKeyBundle {
+                    identity_key: self.our_ik,
                     signed_prekey: *spk.public_key.as_bytes(),
                     signed_prekey_id: spk.id,
                     signed_prekey_sig: spk.signature,
                     one_time_prekeys,
-                    cert: cert.clone(),
-                })
-            }
-            _ => WirePreKeyBundle::from_bundle(&PreKeyBundle {
-                identity_key: self.our_ik,
-                signed_prekey: *spk.public_key.as_bytes(),
-                signed_prekey_id: spk.id,
-                signed_prekey_sig: spk.signature.to_vec(),
-                one_time_prekeys,
+                    pq,
+                }),
+                None => WirePreKeyBundle::from_classical(&PreKeyBundle {
+                    identity_key: self.our_ik,
+                    signed_prekey: *spk.public_key.as_bytes(),
+                    signed_prekey_id: spk.id,
+                    signed_prekey_sig: spk.signature.to_vec(),
+                    one_time_prekeys,
+                }),
             }),
         };
         to_cbor(&BootstrapHandshake {
@@ -732,17 +819,20 @@ impl Pairing {
     /// (PNP-014 §9.7), else cannot pair ([`PairingError::LegacyPeer`]); a single-device client
     /// keeps a device's bundle as it is (it computes nothing on it as the responder, and the
     /// device answers it with a bundle of its own kind). Remembers the peer's device key.
-    fn take_peer_bundle(&mut self, wire: &WirePreKeyBundle) -> Result<(), PairingError> {
+    fn take_peer_bundle(&mut self, wire: &BootstrapBundle) -> Result<(), PairingError> {
         let their_ik = self.their_ik;
         if self.device.is_some() && !wire.is_device() {
             self.fall_back_to_single_device()?;
         }
-        if wire.is_device() {
-            let bundle = wire.verified_device(&their_ik)?;
-            self.peer_dk = Some(bundle.device_key);
-            self.peer_bundle = Some(PeerBundle::Device(bundle));
-        } else {
-            self.peer_bundle = Some(PeerBundle::Legacy(wire.verified(&their_ik)?));
+        match wire {
+            BootstrapBundle::Device(wire) => {
+                let bundle = verified_device(wire, &their_ik)?;
+                self.peer_dk = Some(*bundle.device_key());
+                self.peer_bundle = Some(PeerBundle::Device(bundle));
+            }
+            BootstrapBundle::Single(wire) => {
+                self.peer_bundle = Some(PeerBundle::Legacy(verified_single(wire, &their_ik)?));
+            }
         }
         Ok(())
     }
@@ -755,10 +845,15 @@ impl Pairing {
         let Some(account) = self.account.take() else {
             return Err(PairingError::LegacyPeer);
         };
-        self.spk = Some(SignedPreKey::generate(
-            u32::from_be_bytes(random()),
-            &account,
-        )?);
+        // The pre-keys are signed by the account key now (PNP-002 §11.2 inputs as before).
+        let spk_id = u32::from_be_bytes(random());
+        self.spk = Some(match &self.pqspk {
+            Some(pqspk) => SignedPreKey::generate_with_pq(spk_id, &account, pqspk)?,
+            None => SignedPreKey::generate(spk_id, &account)?,
+        });
+        if let Some(old) = self.pqopk.take() {
+            self.pqopk = Some(PqOneTimePreKeyPair::generate(old.id, &account));
+        }
         self.device = None; // zeroized on drop
         self.cert = None;
         self.identity = Some(account);
@@ -776,7 +871,24 @@ impl Pairing {
         request_sas: bool,
         now_ms: u64,
     ) -> Result<(Pairing, Vec<u8>), PairingError> {
-        Self::initiate_with(Us::Identity(identity), bs, their_ik, request_sas, now_ms)
+        Self::initiate_with_options(
+            identity,
+            bs,
+            their_ik,
+            PairingOptions::sas(request_sas),
+            now_ms,
+        )
+    }
+
+    /// [`Pairing::initiate`] with every option (the `pq_policy` of PNP-002 §11.7 among them).
+    pub fn initiate_with_options(
+        identity: &IdentityKeyPair,
+        bs: &mut [u8; 32],
+        their_ik: [u8; 32],
+        options: PairingOptions,
+        now_ms: u64,
+    ) -> Result<(Pairing, Vec<u8>), PairingError> {
+        Self::initiate_with(Us::Identity(identity), bs, their_ik, options, now_ms)
     }
 
     /// [`Pairing::initiate`] as a device of a PNP-014 account (§9.6): `account_public` is
@@ -788,7 +900,7 @@ impl Pairing {
         device: PairingDevice,
         bs: &mut [u8; 32],
         their_ik: [u8; 32],
-        request_sas: bool,
+        options: PairingOptions,
         now_ms: u64,
     ) -> Result<(Pairing, Vec<u8>), PairingError> {
         Self::initiate_with(
@@ -798,7 +910,7 @@ impl Pairing {
             },
             bs,
             their_ik,
-            request_sas,
+            options,
             now_ms,
         )
     }
@@ -807,10 +919,10 @@ impl Pairing {
         us: Us<'_>,
         bs: &mut [u8; 32],
         their_ik: [u8; 32],
-        request_sas: bool,
+        options: PairingOptions,
         now_ms: u64,
     ) -> Result<(Pairing, Vec<u8>), PairingError> {
-        let pairing = Pairing::new(Role::Initiator, us, *bs, their_ik, request_sas, now_ms);
+        let pairing = Pairing::new(Role::Initiator, us, *bs, their_ik, options, now_ms);
         bs.zeroize();
         let pairing = pairing?;
         let init = pairing.our_handshake(BOOTSTRAP_INIT)?;
@@ -843,7 +955,29 @@ impl Pairing {
             init,
             expected_ik,
             nonces,
-            request_sas,
+            PairingOptions::sas(request_sas),
+            now_ms,
+        )
+    }
+
+    /// [`Pairing::respond`] with every option.
+    #[allow(clippy::too_many_arguments)]
+    pub fn respond_with_options(
+        identity: &IdentityKeyPair,
+        key: &BootstrapKey<'_>,
+        init: &[u8],
+        expected_ik: Option<&[u8; 32]>,
+        nonces: &mut super::NonceTracker,
+        options: PairingOptions,
+        now_ms: u64,
+    ) -> Result<(Pairing, Vec<PairingOutput>), PairingError> {
+        Self::respond_with(
+            Us::Identity(identity),
+            key,
+            init,
+            expected_ik,
+            nonces,
+            options,
             now_ms,
         )
     }
@@ -859,7 +993,7 @@ impl Pairing {
         init: &[u8],
         expected_ik: Option<&[u8; 32]>,
         nonces: &mut super::NonceTracker,
-        request_sas: bool,
+        options: PairingOptions,
         now_ms: u64,
     ) -> Result<(Pairing, Vec<PairingOutput>), PairingError> {
         Self::respond_with(
@@ -871,7 +1005,7 @@ impl Pairing {
             init,
             expected_ik,
             nonces,
-            request_sas,
+            options,
             now_ms,
         )
     }
@@ -883,7 +1017,7 @@ impl Pairing {
         init: &[u8],
         expected_ik: Option<&[u8; 32]>,
         nonces: &mut super::NonceTracker,
-        request_sas: bool,
+        options: PairingOptions,
         now_ms: u64,
     ) -> Result<(Pairing, Vec<PairingOutput>), PairingError> {
         let msg: BootstrapHandshake = from_cbor(init)?;
@@ -912,7 +1046,7 @@ impl Pairing {
             bs.zeroize();
             return Err(e);
         }
-        let pairing = Pairing::new(Role::Responder, us, bs, their_ik, request_sas, now_ms);
+        let pairing = Pairing::new(Role::Responder, us, bs, their_ik, options, now_ms);
         bs.zeroize();
         let mut pairing = pairing?;
         // The bundle is checked once the proof is: a bundle of the wrong kind or signature
@@ -972,43 +1106,92 @@ impl Pairing {
         if self.role == Role::Responder {
             return Ok(());
         }
+        // PNP-002 §11.7: a post-quantum bundle gets PQXDH (MUST-059); a classical one what
+        // `pq_policy` says (MUST-060). The device list's `pq` flag (MUST-061) is not known
+        // here: a pairing adds the contact, whose list arrives with it.
+        let Some(peer_bundle) = &self.peer_bundle else {
+            return Err(PairingError::WrongState);
+        };
+        let kind =
+            initiator_session_kind(peer_bundle.is_post_quantum(), self.options.pq_policy, None)?;
         // PNP-014 §9.2: between devices the device keys take the identity keys' place in
-        // X3DH and in `ik_a`.
-        let (sk, header, ik_a) = match (&self.identity, &self.device, &self.peer_bundle) {
-            (Some(identity), None, Some(PeerBundle::Legacy(bundle))) => {
+        // the key agreement and in `ik_a`.
+        let (ik_a, ik_b) = self.handshake_keys();
+        let (sk, init) = match (&self.identity, &self.device, peer_bundle) {
+            (Some(identity), None, PeerBundle::Legacy(PreKeyBundleKind::Classical(bundle))) => {
                 let agreement = X3dhKeyAgreement {
                     identity: clone_identity(identity),
                 };
                 let (sk, header) = agreement.initiate(bundle)?;
-                (sk, header, self.our_ik)
+                (sk, Init::Classical(header))
             }
-            (None, Some(device), Some(PeerBundle::Device(bundle))) => {
+            (Some(identity), None, PeerBundle::Legacy(PreKeyBundleKind::PostQuantum(bundle))) => {
+                let agreement = PqxdhKeyAgreement {
+                    identity: clone_identity(identity),
+                };
+                let (sk, header) = agreement.initiate(bundle)?;
+                let pqpk = bundle
+                    .pq
+                    .key_for(header.pq_prekey)
+                    .ok_or(PairingError::WrongState)?
+                    .clone();
+                (sk, Init::PostQuantum(header, pqpk))
+            }
+            (None, Some(device), PeerBundle::Device(DevicePreKeyBundleKind::Classical(bundle))) => {
                 let agreement = DeviceX3dhKeyAgreement {
                     device: clone_device(device),
                 };
                 let (sk, header) = agreement.initiate(bundle, &self.their_ik)?;
-                (sk, header, device.public_key_bytes())
+                (sk, Init::Classical(header))
             }
-            // A single-device client cannot run X3DH on a device's bundle (the device
-            // answers a single-device client with a bundle of its kind, so this is a device
-            // that could not fall back).
-            (Some(_), None, Some(PeerBundle::Device(_))) => return Err(PairingError::LegacyPeer),
+            (
+                None,
+                Some(device),
+                PeerBundle::Device(DevicePreKeyBundleKind::PostQuantum(bundle)),
+            ) => {
+                let agreement = DevicePqxdhKeyAgreement {
+                    device: clone_device(device),
+                };
+                let (sk, header) = agreement.initiate(bundle, &self.their_ik)?;
+                let pqpk = bundle
+                    .pq
+                    .key_for(header.pq_prekey)
+                    .ok_or(PairingError::WrongState)?
+                    .clone();
+                (sk, Init::PostQuantum(header, pqpk))
+            }
+            // A single-device client cannot run the key agreement on a device's bundle (the
+            // device answers a single-device client with a bundle of its kind, so this is a
+            // device that could not fall back).
+            (Some(_), None, PeerBundle::Device(_)) => return Err(PairingError::LegacyPeer),
             _ => return Err(PairingError::WrongState),
         };
+        debug_assert_eq!(
+            matches!(init, Init::PostQuantum(..)),
+            kind == SessionKind::PostQuantum
+        );
         let (key, iv) = handshake_key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
-        let ciphertext =
-            ChaCha20Poly1305Cipher::new(&key)?.encrypt(&iv, b"", &self.handshake_aad(&[]))?;
+        let nonce: [u8; 16] = random();
+        let wire = match init {
+            Init::Classical(header) => {
+                let ciphertext = ChaCha20Poly1305Cipher::new(&key)?.encrypt(
+                    &iv,
+                    b"",
+                    &self.handshake_aad(&[]),
+                )?;
+                HandshakeInit::classical(&header, &nonce, &ciphertext, 0x01)
+            }
+            Init::PostQuantum(header, pqpk) => {
+                // PNP-002-MUST-055: AD_init binds the PQ pre-key encapsulated to.
+                let ad = handshake_ad_init(&ik_a, &ik_b, &pqpk);
+                let ciphertext = ChaCha20Poly1305Cipher::new(&key)?.encrypt(&iv, b"", &ad)?;
+                self.pq_ad = Some(ad);
+                HandshakeInit::post_quantum(&header, &nonce, &ciphertext, 0x01)
+            }
+        };
+        self.session_kind = Some(kind);
         self.sk = Some(Zeroizing::new(sk.0));
-        out.push(PairingOutput::Send(to_cbor(&HandshakeInit {
-            msg_type: HANDSHAKE_INIT,
-            ik_a: ik_a.to_vec(),
-            ek_a: header.ephemeral_key.to_vec(),
-            spk_id_b: header.signed_prekey_id,
-            opk_id_b: header.one_time_prekey_id,
-            nonce: random::<16>().to_vec(),
-            ciphertext,
-            aead_algo: 0x01,
-        })?));
+        out.push(PairingOutput::Send(wire.to_cbor()?));
         Ok(())
     }
 
@@ -1118,20 +1301,22 @@ impl Pairing {
         Ok(out)
     }
 
-    /// PNP-002 §5.3, as Bob.
+    /// PNP-002 §5.3, as Bob (§11.6 for a post-quantum init).
     fn on_handshake_init(
         &mut self,
         payload: &[u8],
         now_ms: u64,
         out: &mut Vec<PairingOutput>,
     ) -> Result<(), PairingError> {
-        let msg: HandshakeInit = from_cbor(payload)?;
-        let ik_a: [u8; 32] = arr(&msg.ik_a)?;
-        let ek_a: [u8; 32] = arr(&msg.ek_a)?;
+        let msg = HandshakeInit::from_cbor(payload)?;
+        if msg.msg_type != HANDSHAKE_INIT {
+            return Err(PairingError::Malformed);
+        }
+        let x3dh = msg.x3dh_header()?;
         arr::<16>(&msg.nonce)?;
         let bad = |what: &str| PairingError::Handshake(what.into());
-        let (_, their_key) = self.handshake_keys();
-        if ik_a != their_key {
+        let (our_key, their_key) = self.handshake_keys();
+        if x3dh.identity_key != their_key {
             return Err(bad("HandshakeInit from another identity"));
         }
         // 0x00 / absent and 0x01 are ChaCha20-Poly1305, the one cipher this client speaks.
@@ -1141,67 +1326,120 @@ impl Pairing {
         let Some(spk) = &self.spk else {
             return Err(PairingError::WrongState);
         };
-        if msg.spk_id_b != spk.id {
+        if x3dh.signed_prekey_id != spk.id {
             return Err(bad("unknown signed pre-key"));
         }
+        // PNP-002-MUST-058: a classical init against our post-quantum bundle is refused;
+        // a post-quantum init against a classical one names keys we never published.
+        let pq = msg.pq()?;
+        let kind = responder_session_kind(pq.is_some(), self.pqspk.is_some())?;
         // The one-time pre-key is used for this handshake and deleted with it.
         let opk = self.opk.take();
-        let opk_secret = match (msg.opk_id_b, &opk) {
+        let opk_secret = match (x3dh.one_time_prekey_id, &opk) {
             (None, _) => None,
             (Some(id), Some(opk)) if opk.id == id => Some(&opk.private_key),
             _ => return Err(bad("unknown one-time pre-key")),
         };
-        let header = X3dhHeader {
-            identity_key: ik_a,
-            ephemeral_key: ek_a,
-            signed_prekey_id: msg.spk_id_b,
-            one_time_prekey_id: msg.opk_id_b,
+        // PNP-002-MUST-057: the PQ pre-key the init names is ours, a one-time one unused.
+        let pq_secret = match pq {
+            None => None,
+            Some((PqPreKeyRef::OneTime(id), _)) => {
+                // Taken out: used once, deleted with the handshake (PNP-002-MUST-062).
+                let opk = self
+                    .pqopk
+                    .take()
+                    .filter(|o| o.id == id)
+                    .ok_or_else(|| bad("unknown one-time PQ pre-key"))?;
+                Some((
+                    MlKemDecapsulationKey::from_seed(opk.secret.seed()),
+                    opk.public.clone(),
+                ))
+            }
+            Some((PqPreKeyRef::LastResort(id), _)) => {
+                let pqspk = self
+                    .pqspk
+                    .as_ref()
+                    .filter(|k| k.id == id)
+                    .ok_or_else(|| bad("unknown last-resort PQ pre-key"))?;
+                Some((
+                    MlKemDecapsulationKey::from_seed(pqspk.secret.seed()),
+                    pqspk.public.clone(),
+                ))
+            }
         };
-        let (sk, ik_b) = match (&self.identity, &self.device) {
-            (Some(identity), None) => {
+        let header = pq.map(|(pq_prekey, pq_ciphertext)| PqxdhHeader {
+            x3dh: x3dh.clone(),
+            pq_prekey,
+            pq_ciphertext,
+        });
+        let sk = match (&self.identity, &self.device, &header, &pq_secret) {
+            (Some(identity), None, None, None) => {
                 let agreement = X3dhKeyAgreement {
                     identity: clone_identity(identity),
                 };
-                (
-                    agreement.respond(&header, &spk.private_key, opk_secret)?,
-                    self.our_ik,
-                )
+                agreement.respond(&x3dh, &spk.private_key, opk_secret)?
             }
-            (None, Some(device)) => {
+            (Some(identity), None, Some(header), Some((dk, _))) => {
+                let agreement = PqxdhKeyAgreement {
+                    identity: clone_identity(identity),
+                };
+                agreement.respond(header, &spk.private_key, opk_secret, dk)?
+            }
+            (None, Some(device), None, None) => {
                 let agreement = DeviceX3dhKeyAgreement {
                     device: clone_device(device),
                 };
-                (
-                    agreement.respond(&header, &spk.private_key, opk_secret)?,
-                    device.public_key_bytes(),
-                )
+                agreement.respond(&x3dh, &spk.private_key, opk_secret)?
+            }
+            (None, Some(device), Some(header), Some((dk, _))) => {
+                let agreement = DevicePqxdhKeyAgreement {
+                    device: clone_device(device),
+                };
+                agreement.respond(header, &spk.private_key, opk_secret, dk)?
             }
             _ => return Err(PairingError::WrongState),
         };
+        // PNP-002-MUST-055: the associated data of a post-quantum handshake binds the PQ
+        // pre-key; a classical one is `IK_a || IK_b`.
+        let ad_init = match &pq_secret {
+            Some((_, pqpk)) => handshake_ad_init(&their_key, &our_key, pqpk),
+            None => self.handshake_aad(&[]),
+        };
         let (key, iv) = handshake_key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
         ChaCha20Poly1305Cipher::new(&key)?
-            .decrypt(&iv, &msg.ciphertext, &self.handshake_aad(&[]))
+            .decrypt(&iv, &msg.ciphertext, &ad_init)
             .map_err(|_| bad("HandshakeInit does not verify"))?;
 
         let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();
+        let ad_response = match &pq_secret {
+            Some((_, pqpk)) => handshake_ad_response(&their_key, &our_key, pqpk, &ratchet_key),
+            None => self.handshake_aad(&ratchet_key),
+        };
         let (key, iv) = handshake_key_iv(&sk.0, b"ParolNet_resp_key", b"ParolNet_resp_iv")?;
-        let ciphertext = ChaCha20Poly1305Cipher::new(&key)?.encrypt(
-            &iv,
-            b"",
-            &self.handshake_aad(&ratchet_key),
-        )?;
-        let session = DoubleRatchetSession::initialize_responder(sk.0, ratchet_secret)?;
+        let ciphertext = ChaCha20Poly1305Cipher::new(&key)?.encrypt(&iv, b"", &ad_response)?;
+        let session = match kind {
+            SessionKind::Classical => Ratchet::Classical(
+                DoubleRatchetSession::initialize_responder(sk.0, ratchet_secret)?,
+            ),
+            // PNP-015-MUST-020: epoch 0 from SK; the responder holds the even epochs.
+            SessionKind::PostQuantum => Ratchet::PostQuantum(
+                PqRatchetSession::initialize_responder(&sk, ratchet_secret, now_ms / 1000)?,
+            ),
+        };
         out.push(PairingOutput::Send(to_cbor(&HandshakeResponse {
             msg_type: HANDSHAKE_RESPONSE,
-            ik_b: ik_b.to_vec(),
+            ik_b: our_key.to_vec(),
             ek_b: fresh_public_key().to_vec(),
             nonce: random::<16>().to_vec(),
             ciphertext,
             ratchet_key: ratchet_key.to_vec(),
         })?));
         out.push(PairingOutput::Session(Box::new(session)));
+        self.session_kind = Some(kind);
         self.spk = None;
+        self.pqspk = None;
+        self.pqopk = None;
         self.state = PairingState::Accepted;
         self.deadline_ms = now_ms + HANDSHAKE_TIMEOUT_MS;
         Ok(())
@@ -1226,11 +1464,33 @@ impl Pairing {
         let Some(sk) = self.sk.take() else {
             return Err(PairingError::WrongState);
         };
+        // PNP-002-MUST-055: AD_response = AD_init || ratchet_key in a post-quantum handshake.
+        let ad = match self.pq_ad.take() {
+            Some(mut ad) => {
+                ad.extend_from_slice(&ratchet_key);
+                ad
+            }
+            None => self.handshake_aad(&ratchet_key),
+        };
         let (key, iv) = handshake_key_iv(&sk, b"ParolNet_resp_key", b"ParolNet_resp_iv")?;
         ChaCha20Poly1305Cipher::new(&key)?
-            .decrypt(&iv, &msg.ciphertext, &self.handshake_aad(&ratchet_key))
+            .decrypt(&iv, &msg.ciphertext, &ad)
             .map_err(|_| bad("HandshakeResponse does not verify"))?;
-        let session = DoubleRatchetSession::initialize_initiator(*sk, &ratchet_key)?;
+        let session = match self.session_kind {
+            Some(SessionKind::PostQuantum) => {
+                // PNP-015-MUST-020: epoch 0 from SK; the initiator holds the odd epochs.
+                let sk = parolnet_crypto::SharedSecret(*sk);
+                Ratchet::PostQuantum(PqRatchetSession::initialize_initiator(
+                    &sk,
+                    &ratchet_key,
+                    self.deadline_ms.saturating_sub(HANDSHAKE_TIMEOUT_MS) / 1000,
+                )?)
+            }
+            _ => Ratchet::Classical(DoubleRatchetSession::initialize_initiator(
+                *sk,
+                &ratchet_key,
+            )?),
+        };
         out.push(PairingOutput::Session(Box::new(session)));
         self.established(out);
         Ok(())
@@ -1311,6 +1571,9 @@ impl Pairing {
         self.sk = None;
         self.spk = None;
         self.opk = None;
+        self.pqspk = None; // zeroized on drop (PNP-002-MUST-062)
+        self.pqopk = None;
+        self.pq_ad = None;
         self.identity = None;
         self.device = None; // zeroized on drop
         self.cert = None;
@@ -1344,6 +1607,18 @@ impl Pairing {
         self.device.is_some() || self.cert.is_some()
     }
 
+    /// The kind of the session this pairing makes (PNP-002-MUST-060): decided when the
+    /// handshake starts, `None` before. A classical session is to be recorded and shown as
+    /// such.
+    pub fn session_kind(&self) -> Option<SessionKind> {
+        self.session_kind
+    }
+
+    /// The options this pairing was started with.
+    pub fn options(&self) -> PairingOptions {
+        self.options
+    }
+
     /// The SAS, from AUTHENTICATED on.
     pub fn sas(&self) -> Option<&Sas> {
         self.sas.as_ref()
@@ -1363,6 +1638,13 @@ impl Pairing {
     /// aborted.
     pub fn holds_bootstrap_secret(&self) -> bool {
         self.bs.is_some()
+    }
+
+    /// Whether this pairing still holds the pre-keys of its bundle (PNP-003 §3.3: the SPK, the
+    /// one-time pre-keys and the PQ pre-keys made for this pairing alone). False once they were
+    /// used or the pairing ended: they never outlive it (PNP-002-MUST-031, MUST-062).
+    pub fn holds_prekeys(&self) -> bool {
+        self.spk.is_some() || self.opk.is_some() || self.pqspk.is_some() || self.pqopk.is_some()
     }
 
     /// The `bs_hint` of this bootstrap (§3.5), while the Bootstrap Secret is held.

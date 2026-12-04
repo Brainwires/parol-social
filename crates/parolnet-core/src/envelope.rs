@@ -42,13 +42,13 @@
 use parolnet_crypto::RatchetSession;
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_protocol::address::PeerId;
-use parolnet_protocol::codec::{CborCodec, encode_header};
+use parolnet_protocol::codec::{CborCodec, decode_header, encode_header};
 use parolnet_protocol::envelope::{CleartextHeader, Envelope, PayloadContent};
 use parolnet_protocol::message::MessageFlags;
 use parolnet_protocol::{BUCKET_SIZES, ProtocolCodec};
 use rand::RngCore;
 
-use crate::session::{DeviceId, SessionKey};
+use crate::session::{DeviceId, EnvelopeSession, RatchetReceipt, SessionKey};
 use crate::{CoreError, session::SessionManager};
 
 /// Default TTL for outbound envelopes per PNP-001-SHOULD-002.
@@ -132,7 +132,7 @@ fn decode_device_plaintext(plaintext: &[u8]) -> Result<(Vec<u8>, Option<u64>), C
 /// carries the scanner's 32-byte Ed25519 identity public key packed as a
 /// PeerId so the presenter can materialize the responder session (§5.3.1).
 pub fn encrypt_into_envelope(
-    session: &mut DoubleRatchetSession,
+    session: &mut impl EnvelopeSession,
     dest_peer_id: &PeerId,
     msg_type: u8,
     plaintext: &[u8],
@@ -159,7 +159,7 @@ pub fn encrypt_into_envelope(
 /// envelope's `message_id`, which the sender's own devices learn in a DEVICE_SYNC.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_into_device_envelope(
-    session: &mut DoubleRatchetSession,
+    session: &mut impl EnvelopeSession,
     dest_peer_id: &PeerId,
     dest_device_id: Option<DeviceId>,
     msg_type: u8,
@@ -193,9 +193,11 @@ pub fn encrypt_into_device_envelope(
     // 2. Serialize cleartext header for AAD binding.
     let header_bytes = encode_header(&cleartext_header)?;
 
-    // 3. AEAD-encrypt with header bytes bound as extra AAD.
+    // 3. AEAD-encrypt with header bytes bound as extra AAD. In a post-quantum session the
+    //    ratchet header also carries the PNP-015 elements this session is due to send
+    //    (PNP-015-MUST-022: those of this session and no other).
     let (ratchet_header, ciphertext) = session
-        .encrypt(plaintext, &header_bytes)
+        .encrypt_at(plaintext, &header_bytes, now_secs)
         .map_err(CoreError::Crypto)?;
 
     // 4. Assemble envelope with zero padding and measure.
@@ -257,17 +259,33 @@ fn pad_len_for(delta: usize) -> Option<usize> {
     }
 }
 
-/// Decrypt and unpack a PNP-001 envelope previously produced by
-/// `encrypt_into_envelope`.
+/// What receiving one envelope gave ([`receive_envelope`]).
+#[derive(Debug)]
+pub enum EnvelopeReceipt {
+    /// The envelope decrypted. `released` holds the envelopes of a post-quantum session that
+    /// waited for the epoch this one completed (PNP-015-MUST-019), in the order held; empty
+    /// for a classical session.
+    Decrypted {
+        envelope: DecryptedEnvelope,
+        released: Vec<DecryptedEnvelope>,
+    },
+    /// The envelope is under the next post-quantum epoch and its key does not exist yet: the
+    /// session holds it (PNP-015 §6.3) and nothing changed.
+    Held,
+}
+
+/// Decrypt and unpack a PNP-001 envelope previously produced by `encrypt_into_envelope`,
+/// at `now_secs` (the caller's clock, Unix seconds; a post-quantum session's schedule and
+/// hold timer run on it).
 ///
-/// The caller MUST verify that `envelope_bytes.len()` equals one of the
-/// bucket sizes *before* calling this function (PNP-001-MUST-036). The helper
-/// re-checks in debug mode but does not enforce in release; length-based
-/// rejection is a transport-layer responsibility.
-pub fn decrypt_from_envelope(
-    session: &mut DoubleRatchetSession,
+/// The caller MUST verify that `envelope_bytes.len()` equals one of the bucket sizes
+/// *before* calling this function (PNP-001-MUST-036). The helper re-checks in debug mode but
+/// does not enforce in release; length-based rejection is a transport-layer responsibility.
+pub fn receive_envelope(
+    session: &mut impl EnvelopeSession,
     envelope_bytes: &[u8],
-) -> Result<DecryptedEnvelope, CoreError> {
+    now_secs: u64,
+) -> Result<EnvelopeReceipt, CoreError> {
     if !BUCKET_SIZES.contains(&envelope_bytes.len()) {
         return Err(CoreError::Protocol(
             parolnet_protocol::ProtocolError::InvalidEnvelopeLength(envelope_bytes.len()),
@@ -280,15 +298,57 @@ pub fn decrypt_from_envelope(
     // the sender bound into the AEAD tag.
     let header_bytes = encode_header(&envelope.cleartext_header)?;
 
-    let plaintext = session
-        .decrypt(
+    let receipt = session
+        .decrypt_at(
             &envelope.ratchet_header,
             &envelope.encrypted_payload,
             &header_bytes,
+            now_secs,
         )
         .map_err(CoreError::Crypto)?;
+    match receipt {
+        RatchetReceipt::Held => Ok(EnvelopeReceipt::Held),
+        RatchetReceipt::Plaintext {
+            plaintext,
+            released,
+        } => {
+            let envelope = decoded(&envelope.cleartext_header, plaintext)?;
+            // A held message was kept with the AAD it arrived with: the encoded cleartext
+            // header of its envelope, which is read back here.
+            let released = released
+                .into_iter()
+                .map(|r| {
+                    let header = decode_header(&r.extra_aad)?;
+                    decoded(&header, r.plaintext)
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            Ok(EnvelopeReceipt::Decrypted { envelope, released })
+        }
+    }
+}
 
-    decoded(&envelope.cleartext_header, plaintext)
+/// [`receive_envelope`] at the current time, for a session that holds nothing: the one
+/// envelope, or [`CoreError::HeldForEpoch`] when a post-quantum session held it instead.
+/// Envelopes a post-quantum session releases are not returned here; a receiver of such a
+/// session uses [`receive_envelope`].
+pub fn decrypt_from_envelope(
+    session: &mut impl EnvelopeSession,
+    envelope_bytes: &[u8],
+) -> Result<DecryptedEnvelope, CoreError> {
+    match receive_envelope(
+        session,
+        envelope_bytes,
+        crate::time_compat::now_epoch_secs(),
+    )? {
+        EnvelopeReceipt::Decrypted { envelope, released } => {
+            debug_assert!(
+                released.is_empty(),
+                "a session that held messages is read with receive_envelope"
+            );
+            Ok(envelope)
+        }
+        EnvelopeReceipt::Held => Err(CoreError::HeldForEpoch),
+    }
 }
 
 /// The decrypted envelope: an envelope to a device carries the §3.3 map, every other one
@@ -343,6 +403,19 @@ pub fn decrypt_for_peer(
     })
 }
 
+/// Session-manager variant of [`receive_envelope`] keyed by source peer (the §9.7 legacy
+/// session): the envelope, the envelopes it released, or that it is held.
+pub fn receive_for_peer(
+    sessions: &SessionManager,
+    source_peer_id: &PeerId,
+    envelope_bytes: &[u8],
+    now_secs: u64,
+) -> Result<EnvelopeReceipt, CoreError> {
+    sessions.with_session_mut(source_peer_id, |ratchet| {
+        receive_envelope(ratchet, envelope_bytes, now_secs)
+    })
+}
+
 /// Encrypt for the session under `key` (PNP-014-MUST-066): a device session gets the
 /// device's id in `dest_device_id` and `dlv` in its plaintext map, a legacy session the
 /// legacy form. Returns the wire bytes and the `message_id`.
@@ -368,14 +441,15 @@ pub fn encrypt_for_key(
     })
 }
 
-/// Decrypt with the session under `key`.
+/// Decrypt with the session under `key` at `now_secs` ([`receive_envelope`]).
 pub fn decrypt_for_key(
     sessions: &SessionManager,
     key: &SessionKey,
     envelope_bytes: &[u8],
-) -> Result<DecryptedEnvelope, CoreError> {
+    now_secs: u64,
+) -> Result<EnvelopeReceipt, CoreError> {
     sessions.with_session_keyed_mut(key, |ratchet| {
-        decrypt_from_envelope(ratchet, envelope_bytes)
+        receive_envelope(ratchet, envelope_bytes, now_secs)
     })
 }
 

@@ -696,6 +696,22 @@ impl From<&DevicePreKeyBundleKind> for LinkBundle {
     }
 }
 
+/// A `LinkBundle` serializes as its CBOR map of PNP-014 §3.4 wherever it is a field of a larger
+/// map (the `prekey_bundle` of a PNP-003 `BootstrapHandshake`, §9.6).
+impl Serialize for LinkBundle {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WireBundle::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LinkBundle {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        WireBundle::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl LinkBundle {
     /// Whether the bundle carries the post-quantum pre-keys (PNP-002 §11.1).
     pub fn is_post_quantum(&self) -> bool {

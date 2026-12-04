@@ -82,6 +82,7 @@ class FakeEngine implements EnginePort {
     turnConfigured: false,
     relayOnly: false,
     call: null,
+    pqPolicy: "required",
   };
   history = new Map<string, ChatMessage[]>();
   files = new Map<string, TransferInfo[]>();

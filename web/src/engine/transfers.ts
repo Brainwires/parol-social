@@ -111,6 +111,8 @@ export interface TransferHost {
   platform: Platform;
   isContact(peer: string): boolean;
   hasSession(peer: string): boolean;
+  /** The contact came back from a backup and has to be paired again (no session). */
+  needsPairing?(peer: string): boolean;
   /** The contact's verified connection as an opaque token, or null. */
   verified(peer: string): object | null;
   /** Open a reliable, ordered channel on that connection. */
@@ -407,6 +409,9 @@ export class TransferManager {
       throw new EngineError("UnknownContact", `unknown contact ${shortId(peer)}`);
     }
     if (!this.host.hasSession(peer)) {
+      if (this.host.needsPairing?.(peer)) {
+        throw new EngineError("NeedsPairing", `${shortId(peer)} has to be paired again`);
+      }
       throw new EngineError("NoSession", `no secure session with ${shortId(peer)}`);
     }
     let o: TransferControl;

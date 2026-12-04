@@ -20,7 +20,7 @@ use parolnet_core::bootstrap::pairing::{
 };
 use parolnet_core::bootstrap::{self, compute_sas, parse_qr_text};
 use parolnet_core::envelope::decrypt_from_envelope;
-use parolnet_crypto::double_ratchet::DoubleRatchetSession;
+use parolnet_core::session::Ratchet;
 use sha2::Sha256;
 
 const TEXT: u8 = 0x01;
@@ -53,8 +53,8 @@ fn is_complete(ev: &AppEvent) -> bool {
 }
 
 /// A copy of a ratchet session as it is now.
-fn snapshot(session: &DoubleRatchetSession) -> DoubleRatchetSession {
-    DoubleRatchetSession::import_bytes(&session.export_bytes()).unwrap()
+fn snapshot(session: &Ratchet) -> Ratchet {
+    Ratchet::import_bytes(&session.export_bytes()).unwrap()
 }
 
 /// The scripted peer scans the app's code and the pairing runs to the end, bindings
@@ -119,7 +119,10 @@ async fn the_scanning_client_sends_a_bootstrap_handshake_and_moves_to_pnp002() {
     let parsed: HandshakeInit = from_cbor(&handshake_init);
     // PNP-014 §9.2: between devices `ik_a` is the device key, the one the app's bundle
     // (certified by its account key) named.
-    assert_eq!(parsed.ik_a, init.prekey_bundle.dk);
+    assert_eq!(
+        parsed.ik_a.as_slice(),
+        init.prekey_bundle.device_key().expect("a device bundle")
+    );
     assert!(
         init.prekey_bundle.verified_device(&peer.app_ik).is_ok(),
         "the app's bundle is its device's, certified by its account key (PNP-014-MUST-009)"

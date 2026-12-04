@@ -31,4 +31,7 @@ pub use engine::{
 };
 pub use handshake::{PendingDeviceHandshake, complete, initiate, initiator_device, respond};
 pub use hold::{HOLD_PER_CONTACT, HOLD_SECS, HOLD_TOTAL, HeldEnvelopes};
-pub use own::{ONE_TIME_PREKEYS, OwnDevice, StoredDevice};
+pub use own::{
+    NamedGeneration, ONE_TIME_PREKEYS, OwnDevice, SPK_ROTATION_MAX_SECS, SPK_ROTATION_SECS,
+    StoredDevice,
+};

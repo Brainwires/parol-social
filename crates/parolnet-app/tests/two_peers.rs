@@ -1491,3 +1491,58 @@ async fn pairing_chat_and_a_call_on_every_interface() {
     bob.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PNP-002 §11.8, PNP-015-MUST-020: two native clients pair over PQXDH (every bundle a device
+/// publishes carries ML-KEM-768 pre-keys), so the session is post-quantum on both sides, shown
+/// so per device (PNP-002-SHOULD-015), and stays so across a restart (the epoch state is
+/// persisted with the Double Ratchet state, PNP-015-MUST-024).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_sessions_are_post_quantum_and_survive_a_restart() {
+    let relay = start_relay().await;
+    let dir = unique_dir("pq");
+    let ((alice, mut alice_rx), (bob, mut bob_rx)) = paired_pair(&relay, &dir).await;
+    for (app, other) in [(&alice, bob.peer_id()), (&bob, alice.peer_id())] {
+        let snap = app.snapshot().await.unwrap();
+        assert_eq!(snap.pq_policy, parolnet_app::PqPolicy::Required);
+        let c = snap
+            .contacts
+            .iter()
+            .find(|c| c.contact.peer_id == other)
+            .expect("the contact");
+        assert_eq!(
+            c.sessions.len(),
+            1,
+            "one session with the contact's one device"
+        );
+        assert!(c.sessions[0].post_quantum, "PQXDH: a post-quantum session");
+        assert_eq!(c.sessions[0].pq_epoch, Some(0));
+        assert!(
+            c.sessions[0].device_id.is_some(),
+            "keyed by the device (PNP-014)"
+        );
+        assert!(!c.classical_session);
+    }
+
+    // A message each way, then Bob restarts: the session the store kept is the post-quantum
+    // one, and it still reads Alice's next message.
+    alice.send_text(bob.peer_id(), "pq hello").await.unwrap();
+    received(&mut bob_rx, alice.peer_id(), "pq hello").await;
+    bob.send_text(alice.peer_id(), "pq back").await.unwrap();
+    received(&mut alice_rx, bob.peer_id(), "pq back").await;
+    bob.shutdown().await;
+    let (bob, mut bob_rx) = start(config(&dir, &relay, "bob")).await;
+    registered(&mut bob_rx).await;
+    let snap = bob.snapshot().await.unwrap();
+    assert!(
+        snap.contacts[0].sessions[0].post_quantum,
+        "restored as post-quantum"
+    );
+    alice
+        .send_text(bob.peer_id(), "after restart")
+        .await
+        .unwrap();
+    received(&mut bob_rx, alice.peer_id(), "after restart").await;
+    alice.shutdown().await;
+    bob.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

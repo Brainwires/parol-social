@@ -1,12 +1,16 @@
 # PNP-015: Post-Quantum Ratchet
 
 ### Status: DRAFT
-### Version: 0.2
+### Version: 0.3
 ### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.3 (2026-12-05) — Implementation note**
+
+- No clause changes. The Implementation Note says where MUST-023 is met: the native client has no backup, and the web app's backup (`docs/web-port/backup.md`) is format 2, which holds no session; a format 1 file's sessions are dropped when it is read, and every contact of a restored device is shown as needing a new pairing.
 
 **v0.2 (2026-12-05) — Amendments from the phase-1 implementation**
 
@@ -25,7 +29,7 @@
 
 ## Implementation Note
 
-The ratchet itself is implemented: `parolnet-crypto` carries the epoch protocol, the keys of section 4 and the receiving rules of section 6 in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2), and `parolnet-protocol` the six-element ratchet header and its associated data (phase 1, PR #88; conformance tests in `crates/parolnet-conformance/tests/pnp_015_pq_ratchet.rs`, which reproduce `specs/vectors/PNP-015/`). What is not yet done is the wiring: `parolnet-core`, `parolnet-app` and the web client still establish classical sessions and run the Double Ratchet alone, so no session a client makes today runs this ratchet. It depends on PQXDH (PNP-002 §11): a session that was not established with PQXDH has no epoch 0 key and does not run it. The Double Ratchet itself (PNP-002 §5.4 to §5.9) is unchanged by this specification: the construction wraps it.
+Implemented: `parolnet-crypto::pq_ratchet::PqRatchetSession` carries the ratchet in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2), around an unchanged Double Ratchet (PNP-002 §5.4 to §5.9); `parolnet-core::session::Ratchet` is a session of either kind, and every session PQXDH (PNP-002 §11) established in the native and web clients runs this ratchet, one per `(PeerId, device_id)` session (section 7.3), with its epoch state persisted in the same record as the Double Ratchet state (section 7.5). A session that was not established with PQXDH has no epoch 0 key and does not run it. The empty CONTROL messages of section 6.3 are sent by the client layer (`DeviceEngine::pq_maintenance`, the web engine's `pqMaintenance`). No epoch state reaches a backup (MUST-023): the native client has no backup, and the web app's backup file (`docs/web-port/backup.md`, format 2) holds no session of either kind; the sessions in a format 1 file are dropped when it is read (PNP-014-MUST-084), and a restored device opens new sessions by pairing again with each contact.
 
 ---
 

@@ -10,7 +10,7 @@
 
 **v0.4 (2026-12-04) — Forward references to the post-quantum handshake (PNP-002 §11)**
 
-- No clause changes. The `prekey_bundle` of a `BootstrapHandshake` (§3.3) is a post-quantum bundle under PNP-002 §11.1 (an ML-KEM-768 last-resort pre-key, signed with the SPK, and one-time PQ pre-keys; a bundle handed over directly like this one SHOULD carry at least one, PNP-002-SHOULD-013), and the PNP-002 handshake that follows the proof (§5.4 step 4) is PQXDH (PNP-002 §11.8). The bundle travels under the bootstrap secret, so nothing on the path can strip it; a pairing with a device that publishes only classical bundles follows PNP-002 §11.7's policy. The handshake envelope grows from the 1024 bucket to the 4096 one (PNP-001 §3.6). Nothing implements it yet.
+- No clause changes. The `prekey_bundle` of a `BootstrapHandshake` (§3.3) is a post-quantum bundle under PNP-002 §11.1 (an ML-KEM-768 last-resort pre-key, signed with the SPK, and one-time PQ pre-keys; a bundle handed over directly like this one SHOULD carry at least one, PNP-002-SHOULD-013), and the PNP-002 handshake that follows the proof (§5.4 step 4) is PQXDH (PNP-002 §11.8). The bundle travels under the bootstrap secret, so nothing on the path can strip it; a pairing with a device that publishes only classical bundles follows PNP-002 §11.7's policy. The handshake envelope grows from the 1024 bucket to the 4096 one (PNP-001 §3.6). Implemented in `parolnet-core::bootstrap::pairing` (the bundle is `BootstrapBundle`: the PNP-002 §3.1 map or PNP-014's `DevicePreKeyBundle`, both with the §11.1 fields).
 
 **v0.3 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
 

@@ -178,6 +178,11 @@ pub struct State {
     /// another (PNP-006-MUST-003).
     #[serde(default)]
     pub bandwidth_mode: parolnet_protocol::shaping::BandwidthMode,
+    /// The `pq_policy` the user chose (PNP-002 §11.7): `Some(true)` for `allowed`,
+    /// `Some(false)` for `required`; `None` until they choose, when the configuration's
+    /// applies.
+    #[serde(default)]
+    pub pq_policy_allowed: Option<bool>,
     /// File transfers (PNP-010): offers with their keys, phases and progress, so that a
     /// transfer survives a lost connection and a restart.
     #[serde(default)]

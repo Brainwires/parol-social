@@ -9,6 +9,7 @@ export const PAIRING_FAILED: Record<PairingFailure, MessageKey> = {
   SasMismatch: "pairing.failed.sasMismatch",
   Timeout: "pairing.failed.timeout",
   ConnectionLost: "pairing.failed.connectionLost",
+  NoPostQuantumKey: "pairing.failed.noPostQuantumKey",
   Failed: "pairing.failed.other",
   Cancelled: "pairing.failed.other",
 };
@@ -25,6 +26,7 @@ const WORDS: Partial<Record<EngineError["code"], MessageKey>> = {
   Busy: "call.error.busy",
   Transfer: "error.transfer",
   NoSession: "error.noSession",
+  NeedsPairing: "error.needsPairing",
   UnknownContact: "error.unknownContact",
   UnknownTransfer: "error.unknownTransfer",
 };

@@ -1,4 +1,4 @@
-//! Session management — wraps Double Ratchet sessions.
+//! Session management — wraps the ratchet sessions.
 //!
 //! A session is between two devices and is keyed by the remote device: `(PeerId, device_id)`
 //! (PNP-014 §9.1, PNP-014-MUST-066). A contact of the single-device kind (a client that does
@@ -7,9 +7,16 @@
 //! session made before PNP-014 is keyed. The PeerId-only methods of [`SessionManager`] are
 //! that legacy path and nothing else; sessions with devices of a PNP-014 account go through the
 //! `_keyed` methods.
+//!
+//! A session is of one of two kinds, decided when it is established and fixed for its
+//! lifetime (PNP-002-MUST-060): a **classical** one is the Double Ratchet of PNP-002 §5 as it
+//! stands; a **post-quantum** one, established by PQXDH (PNP-002 §11), also runs the ratchet
+//! of PNP-015. [`Ratchet`] is a session of either kind; the kind is the mark of
+//! PNP-002-MUST-060 and travels with the session's exported state.
 
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
-use parolnet_crypto::{RatchetHeader, RatchetSession};
+use parolnet_crypto::pq_ratchet::{PqReceive, PqSchedule, Released};
+use parolnet_crypto::{CryptoError, PqRatchetSession, RatchetHeader, RatchetSession, SessionKind};
 use parolnet_protocol::address::PeerId;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -73,10 +80,275 @@ impl std::fmt::Debug for SessionKey {
     }
 }
 
+// ── A session of either kind ─────────────────────────────────────────────────
+
+/// What decrypting one message gave (see [`EnvelopeSession::decrypt_at`]).
+#[derive(Debug)]
+pub enum RatchetReceipt {
+    /// The message authenticated. `released` holds the messages of a post-quantum session
+    /// that waited for the epoch this one completed (PNP-015-MUST-019), in the order held;
+    /// always empty for a classical session.
+    Plaintext {
+        plaintext: Vec<u8>,
+        released: Vec<Released>,
+    },
+    /// The message is under the next post-quantum epoch and its key does not exist yet: it
+    /// is held in the session (PNP-015 §6.3) and nothing changed. Never for a classical
+    /// session.
+    Held,
+}
+
+/// What the envelope layer needs of a session: encrypt and decrypt with the caller's clock
+/// (Unix seconds), which only a post-quantum session uses (PNP-015 §5.2, §6.3).
+pub trait EnvelopeSession {
+    fn encrypt_at(
+        &mut self,
+        plaintext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<(RatchetHeader, Vec<u8>), CryptoError>;
+
+    fn decrypt_at(
+        &mut self,
+        header: &RatchetHeader,
+        ciphertext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<RatchetReceipt, CryptoError>;
+}
+
+impl EnvelopeSession for DoubleRatchetSession {
+    fn encrypt_at(
+        &mut self,
+        plaintext: &[u8],
+        extra_aad: &[u8],
+        _now_secs: u64,
+    ) -> Result<(RatchetHeader, Vec<u8>), CryptoError> {
+        RatchetSession::encrypt(self, plaintext, extra_aad)
+    }
+
+    fn decrypt_at(
+        &mut self,
+        header: &RatchetHeader,
+        ciphertext: &[u8],
+        extra_aad: &[u8],
+        _now_secs: u64,
+    ) -> Result<RatchetReceipt, CryptoError> {
+        if header.pq.is_some() {
+            // PNP-015-MUST-021: a classical session carries no post-quantum header.
+            return Err(CryptoError::RatchetError {
+                reason: "post-quantum ratchet header in a classical session".into(),
+            });
+        }
+        Ok(RatchetReceipt::Plaintext {
+            plaintext: RatchetSession::decrypt(self, header, ciphertext, extra_aad)?,
+            released: Vec::new(),
+        })
+    }
+}
+
+impl EnvelopeSession for PqRatchetSession {
+    fn encrypt_at(
+        &mut self,
+        plaintext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<(RatchetHeader, Vec<u8>), CryptoError> {
+        self.encrypt(plaintext, extra_aad, now_secs)
+    }
+
+    fn decrypt_at(
+        &mut self,
+        header: &RatchetHeader,
+        ciphertext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<RatchetReceipt, CryptoError> {
+        Ok(
+            match self.decrypt(header, ciphertext, extra_aad, now_secs)? {
+                PqReceive::Plaintext {
+                    plaintext,
+                    released,
+                } => RatchetReceipt::Plaintext {
+                    plaintext,
+                    released,
+                },
+                PqReceive::Held => RatchetReceipt::Held,
+            },
+        )
+    }
+}
+
+/// First byte of [`Ratchet::export_bytes`]: a classical session's Double Ratchet state follows.
+pub const RATCHET_TAG_CLASSICAL: u8 = 0xA0;
+/// First byte of [`Ratchet::export_bytes`]: a post-quantum session's state follows
+/// (PNP-015-MUST-024: the epoch state with the Double Ratchet state, as one value).
+pub const RATCHET_TAG_POST_QUANTUM: u8 = 0xA1;
+
+/// A session of either kind (PNP-002-MUST-060): the kind is decided by the handshake that
+/// made it and never changes; a post-quantum session is never made out of a classical one in
+/// place (PNP-015-MUST-021).
+///
+/// The variants differ in size (a post-quantum session holds its epoch keys and, while an
+/// epoch is in flight, a KEM key); a session is one value per remote device, never many.
+#[allow(clippy::large_enum_variant)]
+pub enum Ratchet {
+    /// X3DH and the Double Ratchet of PNP-002 §5.
+    Classical(DoubleRatchetSession),
+    /// PQXDH (PNP-002 §11) and the Double Ratchet with the PNP-015 ratchet beside it.
+    PostQuantum(PqRatchetSession),
+}
+
+impl From<DoubleRatchetSession> for Ratchet {
+    fn from(s: DoubleRatchetSession) -> Self {
+        Ratchet::Classical(s)
+    }
+}
+
+impl From<PqRatchetSession> for Ratchet {
+    fn from(s: PqRatchetSession) -> Self {
+        Ratchet::PostQuantum(s)
+    }
+}
+
+impl Ratchet {
+    /// Which kind of session this is (PNP-002-MUST-060).
+    pub fn kind(&self) -> SessionKind {
+        match self {
+            Ratchet::Classical(_) => SessionKind::Classical,
+            Ratchet::PostQuantum(_) => SessionKind::PostQuantum,
+        }
+    }
+
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Ratchet::PostQuantum(_))
+    }
+
+    /// Whether this session can encrypt now ([`DoubleRatchetSession::can_send`]).
+    pub fn can_send(&self) -> bool {
+        match self {
+            Ratchet::Classical(s) => s.can_send(),
+            Ratchet::PostQuantum(s) => s.can_send(),
+        }
+    }
+
+    /// The current PNP-015 epoch of a post-quantum session; `None` for a classical one.
+    pub fn pq_epoch(&self) -> Option<u32> {
+        match self {
+            Ratchet::Classical(_) => None,
+            Ratchet::PostQuantum(s) => Some(s.epoch()),
+        }
+    }
+
+    /// Whether the next message this side sends is due to carry a pending PNP-015
+    /// ciphertext (MUST-014 and its repeat rule); an empty CONTROL message carries it when
+    /// nothing else is to be sent (the counterpart of PNP-015-SHOULD-001).
+    pub fn pq_repeat_due(&self) -> bool {
+        match self {
+            Ratchet::Classical(_) => false,
+            Ratchet::PostQuantum(s) => s.repeat_due(),
+        }
+    }
+
+    /// Whether the nudge of PNP-015-SHOULD-001 is due: a message has waited for an epoch
+    /// key for `PQ_HOLD_NUDGE` seconds and this side holds that epoch.
+    pub fn pq_nudge_due(&self, now_secs: u64) -> bool {
+        match self {
+            Ratchet::Classical(_) => false,
+            Ratchet::PostQuantum(s) => s.nudge_due(now_secs),
+        }
+    }
+
+    /// Messages held while they wait for an epoch key (PNP-015 §6.3).
+    pub fn pq_held_count(&self) -> usize {
+        match self {
+            Ratchet::Classical(_) => 0,
+            Ratchet::PostQuantum(s) => s.held_count(),
+        }
+    }
+
+    /// Use a shorter epoch schedule in a post-quantum session (PNP-015-MAY-001); a no-op for
+    /// a classical one.
+    pub fn with_pq_schedule(self, schedule: PqSchedule) -> Self {
+        match self {
+            Ratchet::PostQuantum(s) => Ratchet::PostQuantum(s.with_schedule(schedule)),
+            other => other,
+        }
+    }
+
+    /// Export the session for persistence: a kind tag, then the kind's own format. Secret key
+    /// material. A post-quantum session's epoch state is in the same bytes as its Double
+    /// Ratchet state (PNP-015-MUST-024).
+    pub fn export_bytes(&self) -> Vec<u8> {
+        let (tag, inner) = match self {
+            Ratchet::Classical(s) => (RATCHET_TAG_CLASSICAL, s.export_bytes()),
+            Ratchet::PostQuantum(s) => (RATCHET_TAG_POST_QUANTUM, s.export_bytes()),
+        };
+        let mut out = Vec::with_capacity(1 + inner.len());
+        out.push(tag);
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    /// Restore from [`Self::export_bytes`]. Bytes without a tag, as a store written before
+    /// post-quantum sessions holds them, are a classical session's Double Ratchet state.
+    pub fn import_bytes(data: &[u8]) -> Result<Self, CryptoError> {
+        match data.first() {
+            Some(&RATCHET_TAG_CLASSICAL) => {
+                DoubleRatchetSession::import_bytes(&data[1..]).map(Ratchet::Classical)
+            }
+            Some(&RATCHET_TAG_POST_QUANTUM) => {
+                PqRatchetSession::import_bytes(&data[1..]).map(Ratchet::PostQuantum)
+            }
+            // The Double Ratchet's own version byte: an untagged export of an earlier build.
+            Some(0x01) => DoubleRatchetSession::import_bytes(data).map(Ratchet::Classical),
+            _ => Err(CryptoError::RatchetError {
+                reason: "invalid session export data".into(),
+            }),
+        }
+    }
+}
+
+impl EnvelopeSession for Ratchet {
+    fn encrypt_at(
+        &mut self,
+        plaintext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<(RatchetHeader, Vec<u8>), CryptoError> {
+        match self {
+            Ratchet::Classical(s) => s.encrypt_at(plaintext, extra_aad, now_secs),
+            Ratchet::PostQuantum(s) => s.encrypt_at(plaintext, extra_aad, now_secs),
+        }
+    }
+
+    fn decrypt_at(
+        &mut self,
+        header: &RatchetHeader,
+        ciphertext: &[u8],
+        extra_aad: &[u8],
+        now_secs: u64,
+    ) -> Result<RatchetReceipt, CryptoError> {
+        match self {
+            Ratchet::Classical(s) => s.decrypt_at(header, ciphertext, extra_aad, now_secs),
+            Ratchet::PostQuantum(s) => s.decrypt_at(header, ciphertext, extra_aad, now_secs),
+        }
+    }
+}
+
+/// What a client shows of one session (PNP-002-SHOULD-015): its kind and, for a post-quantum
+/// one, its PNP-015 epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub key: SessionKey,
+    pub kind: SessionKind,
+    pub pq_epoch: Option<u32>,
+}
+
 /// Internal session state for a conversation with a remote device.
 pub struct Session {
     pub key: SessionKey,
-    pub ratchet: DoubleRatchetSession,
+    pub ratchet: Ratchet,
 }
 
 /// Manages all active sessions.
@@ -105,8 +377,14 @@ impl SessionManager {
 
     /// Register a session with a remote device (or, with a legacy key, with a legacy peer),
     /// replacing any session held under the key.
-    pub fn add_session_keyed(&self, key: SessionKey, ratchet: DoubleRatchetSession) {
-        self.lock().insert(key, Session { key, ratchet });
+    pub fn add_session_keyed(&self, key: SessionKey, ratchet: impl Into<Ratchet>) {
+        self.lock().insert(
+            key,
+            Session {
+                key,
+                ratchet: ratchet.into(),
+            },
+        );
     }
 
     /// Get a mutable handle on the session under `key` via a closure, holding the internal
@@ -114,7 +392,7 @@ impl SessionManager {
     pub fn with_session_keyed_mut<T>(
         &self,
         key: &SessionKey,
-        f: impl FnOnce(&mut DoubleRatchetSession) -> Result<T, crate::CoreError>,
+        f: impl FnOnce(&mut Ratchet) -> Result<T, crate::CoreError>,
     ) -> Result<T, crate::CoreError> {
         let mut sessions = self.lock();
         let session = sessions.get_mut(key).ok_or(crate::CoreError::NoSession)?;
@@ -131,6 +409,52 @@ impl SessionManager {
     /// ([`DoubleRatchetSession::can_send`]).
     pub fn can_send(&self, key: &SessionKey) -> Option<bool> {
         self.lock().get(key).map(|s| s.ratchet.can_send())
+    }
+
+    /// The kind of the session under `key` (PNP-002-MUST-060), `None` without one.
+    pub fn session_kind(&self, key: &SessionKey) -> Option<SessionKind> {
+        self.lock().get(key).map(|s| s.ratchet.kind())
+    }
+
+    /// What the client shows of the sessions with account `peer_id` (PNP-002-SHOULD-015),
+    /// in key order.
+    pub fn session_infos(&self, peer_id: &PeerId) -> Vec<SessionInfo> {
+        let mut infos: Vec<SessionInfo> = self
+            .lock()
+            .values()
+            .filter(|s| s.key.peer_id == *peer_id)
+            .map(|s| SessionInfo {
+                key: s.key,
+                kind: s.ratchet.kind(),
+                pq_epoch: s.ratchet.pq_epoch(),
+            })
+            .collect();
+        infos.sort_by_key(|i| i.key);
+        infos
+    }
+
+    /// The sessions a post-quantum repeat or nudge is due in (see [`Ratchet::pq_repeat_due`],
+    /// [`Ratchet::pq_nudge_due`]) and that can send now, in key order.
+    pub fn pq_due(&self, now_secs: u64) -> Vec<SessionKey> {
+        let mut keys: Vec<SessionKey> = self
+            .lock()
+            .values()
+            .filter(|s| {
+                s.ratchet.can_send()
+                    && (s.ratchet.pq_repeat_due() || s.ratchet.pq_nudge_due(now_secs))
+            })
+            .map(|s| s.key)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Whether any post-quantum session holds a message or has a repeat pending: the caller
+    /// then runs [`Self::pq_due`] again after `PQ_HOLD_NUDGE` seconds.
+    pub fn pq_attention_wanted(&self) -> bool {
+        self.lock()
+            .values()
+            .any(|s| s.ratchet.pq_held_count() > 0 || s.ratchet.pq_repeat_due())
     }
 
     /// Remove the session under `key`; `true` when one was held. The dropped session zeroizes
@@ -166,7 +490,8 @@ impl SessionManager {
     }
 
     /// Re-key every session with account `old` to account `new`, keeping the device ids
-    /// (PNP-002 §8.5 under PNP-014 §9.1). Returns how many moved.
+    /// (PNP-002 §8.5 under PNP-014 §9.1). Returns how many moved. The sessions' ratchets,
+    /// epoch state included, are untouched (PNP-015 §7.2).
     pub fn move_peer(&self, old: &PeerId, new: PeerId) -> usize {
         let mut sessions = self.lock();
         let keys: Vec<SessionKey> = sessions
@@ -201,7 +526,8 @@ impl SessionManager {
             .collect()
     }
 
-    /// Export every session as `(key, session_bytes)`. The bytes are secret key material.
+    /// Export every session as `(key, session_bytes)` ([`Ratchet::export_bytes`]). The bytes
+    /// are secret key material.
     pub fn export_all_keyed(&self) -> Vec<(SessionKey, Vec<u8>)> {
         self.lock()
             .iter()
@@ -215,14 +541,13 @@ impl SessionManager {
     }
 
     /// Import one session under `key`, replacing any held there. Nothing changes when the
-    /// bytes do not parse.
+    /// bytes do not parse (an inconsistent post-quantum state among them, PNP-015-MUST-024).
     pub fn import_session_keyed(
         &self,
         key: SessionKey,
         session_bytes: &[u8],
     ) -> Result<(), crate::CoreError> {
-        let ratchet =
-            DoubleRatchetSession::import_bytes(session_bytes).map_err(crate::CoreError::Crypto)?;
+        let ratchet = Ratchet::import_bytes(session_bytes).map_err(crate::CoreError::Crypto)?;
         self.add_session_keyed(key, ratchet);
         Ok(())
     }
@@ -235,8 +560,8 @@ impl SessionManager {
         let mut sessions = self.lock();
         let mut count = 0;
         for (key, session_bytes) in data {
-            let ratchet = DoubleRatchetSession::import_bytes(&session_bytes)
-                .map_err(crate::CoreError::Crypto)?;
+            let ratchet =
+                Ratchet::import_bytes(&session_bytes).map_err(crate::CoreError::Crypto)?;
             sessions.insert(key, Session { key, ratchet });
             count += 1;
         }
@@ -246,11 +571,11 @@ impl SessionManager {
     // ── Keyed by PeerId alone: the §9.7 legacy path ───────────────────────
 
     /// Register the one session with a legacy peer (PNP-014 §9.7).
-    pub fn add_session(&self, peer_id: PeerId, ratchet: DoubleRatchetSession) {
+    pub fn add_session(&self, peer_id: PeerId, ratchet: impl Into<Ratchet>) {
         self.add_session_keyed(SessionKey::legacy(peer_id), ratchet);
     }
 
-    /// Encrypt a message for a legacy peer using its Double Ratchet session.
+    /// Encrypt a message for a legacy peer using its session.
     ///
     /// `extra_aad` is bound into the AEAD additional-authenticated-data after
     /// the ratchet header. Callers with no external context (e.g., simple
@@ -263,14 +588,18 @@ impl SessionManager {
         plaintext: &[u8],
         extra_aad: &[u8],
     ) -> Result<(RatchetHeader, Vec<u8>), crate::CoreError> {
+        let now = crate::time_compat::now_epoch_secs();
         self.with_session_keyed_mut(&SessionKey::legacy(*peer_id), |ratchet| {
             ratchet
-                .encrypt(plaintext, extra_aad)
+                .encrypt_at(plaintext, extra_aad, now)
                 .map_err(crate::CoreError::Crypto)
         })
     }
 
-    /// Decrypt a message from a legacy peer using its Double Ratchet session.
+    /// Decrypt a message from a legacy peer using its session. A message of a post-quantum
+    /// session that is held for its epoch key is [`crate::CoreError::HeldForEpoch`]; the
+    /// envelope layer ([`crate::envelope::receive_for_peer`]) reports it and what it
+    /// releases.
     pub fn decrypt(
         &self,
         peer_id: &PeerId,
@@ -278,10 +607,15 @@ impl SessionManager {
         ciphertext: &[u8],
         extra_aad: &[u8],
     ) -> Result<Vec<u8>, crate::CoreError> {
+        let now = crate::time_compat::now_epoch_secs();
         self.with_session_keyed_mut(&SessionKey::legacy(*peer_id), |ratchet| {
-            ratchet
-                .decrypt(header, ciphertext, extra_aad)
-                .map_err(crate::CoreError::Crypto)
+            match ratchet
+                .decrypt_at(header, ciphertext, extra_aad, now)
+                .map_err(crate::CoreError::Crypto)?
+            {
+                RatchetReceipt::Plaintext { plaintext, .. } => Ok(plaintext),
+                RatchetReceipt::Held => Err(crate::CoreError::HeldForEpoch),
+            }
         })
     }
 
@@ -292,7 +626,7 @@ impl SessionManager {
     pub fn with_session_mut<T>(
         &self,
         peer_id: &PeerId,
-        f: impl FnOnce(&mut DoubleRatchetSession) -> Result<T, crate::CoreError>,
+        f: impl FnOnce(&mut Ratchet) -> Result<T, crate::CoreError>,
     ) -> Result<T, crate::CoreError> {
         self.with_session_keyed_mut(&SessionKey::legacy(*peer_id), f)
     }
@@ -310,9 +644,9 @@ impl SessionManager {
 
     /// Remove all sessions (panic wipe).
     ///
-    /// Explicitly drops each session to trigger `DoubleRatchetSession::Drop`,
-    /// which zeroizes all secret key material (root keys, chain keys,
-    /// skipped message keys, DH keys) before releasing memory.
+    /// Explicitly drops each session to trigger its `Drop`, which zeroizes all secret key
+    /// material (root keys, chain keys, skipped message keys, DH keys, epoch keys) before
+    /// releasing memory.
     pub fn wipe_all(&self) {
         let mut sessions = self.lock();
         for (_key, session) in sessions.drain() {
@@ -381,6 +715,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parolnet_crypto::SharedSecret;
 
     fn ratchet(n: u8) -> DoubleRatchetSession {
         DoubleRatchetSession::initialize_initiator([n; 32], &[0x09; 32]).unwrap()
@@ -474,5 +809,39 @@ mod tests {
         let restored = SessionManager::new();
         assert_eq!(restored.import_all_keyed(exported).unwrap(), 2);
         assert_eq!(restored.session_count(), 2);
+    }
+
+    /// PNP-002-MUST-060, PNP-015-MUST-024: the kind travels with the exported state, a
+    /// post-quantum session's epoch state in the same bytes as its Double Ratchet state, and
+    /// an untagged export of an earlier build is a classical session.
+    #[test]
+    fn exports_are_tagged_by_kind_and_untagged_ones_are_classical() {
+        let classical = Ratchet::Classical(ratchet(1));
+        let bytes = classical.export_bytes();
+        assert_eq!(bytes[0], RATCHET_TAG_CLASSICAL);
+        let back = Ratchet::import_bytes(&bytes).unwrap();
+        assert_eq!(back.kind(), SessionKind::Classical);
+        assert_eq!(back.export_bytes(), bytes);
+        // The Double Ratchet's own format, as stored before this build.
+        let legacy = Ratchet::import_bytes(&bytes[1..]).unwrap();
+        assert_eq!(legacy.kind(), SessionKind::Classical);
+        assert_eq!(legacy.export_bytes(), bytes);
+
+        let pq = Ratchet::PostQuantum(
+            PqRatchetSession::initialize_initiator(&SharedSecret([7; 32]), &[0x09; 32], 1_000)
+                .unwrap(),
+        );
+        let bytes = pq.export_bytes();
+        assert_eq!(bytes[0], RATCHET_TAG_POST_QUANTUM);
+        let back = Ratchet::import_bytes(&bytes).unwrap();
+        assert_eq!(back.kind(), SessionKind::PostQuantum);
+        assert_eq!(back.pq_epoch(), Some(0));
+        assert_eq!(back.export_bytes(), bytes);
+
+        assert!(Ratchet::import_bytes(&[]).is_err());
+        assert!(Ratchet::import_bytes(&[0x55, 1, 2]).is_err());
+        let mut torn = pq.export_bytes();
+        torn.truncate(20);
+        assert!(Ratchet::import_bytes(&torn).is_err());
     }
 }

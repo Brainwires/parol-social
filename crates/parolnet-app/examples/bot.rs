@@ -336,6 +336,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     AppEvent::PairingComplete { peer_id, sas_verified } => out(json!({
                         "event": "paired", "peer_id": peer_id, "sas_verified": sas_verified
                     })),
+                    AppEvent::ClassicalSession { peer_id, device_id } => out(json!({
+                        "event": "classical_session", "peer_id": peer_id, "device_id": device_id
+                    })),
+                    AppEvent::NoPostQuantumKey { peer_id, device_id } => out(json!({
+                        "event": "no_post_quantum_key", "peer_id": peer_id, "device_id": device_id
+                    })),
                     AppEvent::PairingFailed { peer_id, reason } => out(json!({
                         "event": "pairing_failed", "peer_id": peer_id, "reason": reason
                     })),

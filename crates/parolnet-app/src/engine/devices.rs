@@ -27,10 +27,11 @@ use parolnet_core::device::{
 };
 use parolnet_core::envelope::encrypt_for_key;
 use parolnet_core::identity_rotation::PayloadJson;
-use parolnet_core::session::{DeviceId, SessionKey};
+use parolnet_core::session::{DeviceId, Ratchet, SessionKey};
 use parolnet_core::{CoreError, ParolNet};
-use parolnet_crypto::IdentityKeyPair;
-use parolnet_crypto::device::{DeviceKeyPair, DevicePreKeyBundle};
+use parolnet_crypto::device::{DeviceKeyPair, device_id};
+use parolnet_crypto::pqxdh::DevicePreKeyBundleKind;
+use parolnet_crypto::{CryptoError, IdentityKeyPair, SessionKind};
 use parolnet_protocol::PeerId;
 use parolnet_protocol::device::{
     DeviceEntry, DeviceLinkMessage, DeviceList, DeviceSyncReceived, DeviceSyncSent, LinkBundle,
@@ -50,7 +51,11 @@ const MT_DEVICE_LINK: u8 = MessageType::DeviceLink as u8;
 
 /// What a peer's identity frame said of its device (PNP-014 §4.5).
 pub(super) struct PeerDevice {
-    pub(super) bundle: DevicePreKeyBundle,
+    /// The device's bundle, post-quantum or classical (PNP-002 §11.1).
+    pub(super) bundle: DevicePreKeyBundleKind,
+    /// The user was told that no session can be made with this device under the policy
+    /// (PNP-002-MUST-060): once per connection.
+    pub(super) pq_refused: bool,
 }
 
 fn core_err(e: CoreError) -> AppError {
@@ -168,6 +173,7 @@ fn view(entry: &DeviceEntry, me: Option<&DeviceId>) -> DeviceView {
         added_secs: entry.added,
         link_capable: entry.link,
         this_device: me == Some(&entry.id),
+        post_quantum: entry.pq,
     }
 }
 
@@ -229,7 +235,7 @@ impl Engine {
             .is_some_and(|l| l.branches().iter().any(|b| b.names(&d)))
     }
 
-    fn contact_name(&self, peer: &str) -> String {
+    pub(super) fn contact_name(&self, peer: &str) -> String {
         self.state
             .contact(peer)
             .map(|c| c.name.clone())
@@ -521,7 +527,7 @@ impl Engine {
 
     /// This device's own identity changed (a pre-key was used, a certificate installed, the
     /// account rotated): store it, and follow the account's PeerId where it changed.
-    fn persist_own_device(&mut self) {
+    pub(super) fn persist_own_device(&mut self) {
         match self.devices.own().to_stored() {
             Ok(stored) => {
                 if let Err(e) = self.store.save_own_device(&stored) {
@@ -794,6 +800,9 @@ impl Engine {
             ReceivedKind::DeviceList => {}
             ReceivedKind::Held => {
                 tracing::debug!(peer = %route, "envelope held: the device is not on its list yet")
+            }
+            ReceivedKind::HeldForEpoch => {
+                tracing::debug!(peer = %route, "envelope held for its post-quantum epoch key")
             }
             ReceivedKind::Discarded(why) => {
                 tracing::debug!(peer = %route, ?why, "envelope discarded")
@@ -1125,20 +1134,114 @@ impl Engine {
                 }
                 let bundle = LinkBundle::from_cbor(&d.bundle)
                     .ok()
-                    .and_then(|b| b.certified())
-                    .filter(|b| hex::encode(b.device_id()) == d.device_id);
+                    .and_then(|b| b.certified_kind())
+                    .filter(|b| hex::encode(device_id(b.device_key())) == d.device_id);
                 let list = DeviceList::from_cbor(&d.list).ok();
                 let (Some(bundle), Some(list)) = (bundle, list) else {
                     tracing::warn!(peer = %route, "identity frame with an unreadable bundle or list; closing");
                     self.conn_failed(route, super::FailReason::Error);
                     return;
                 };
-                conn.peer_device = Some(Some(PeerDevice { bundle }));
+                let post_quantum = bundle.is_post_quantum();
+                conn.peer_device = Some(Some(PeerDevice {
+                    bundle,
+                    pq_refused: false,
+                }));
                 conn.stashed_list = Some(list);
                 self.on_contact_known(route);
+                // PNP-014-SHOULD-013: a sibling whose bundle is of the other kind than the
+                // newest list says gets a new list from a link-capable device (MUST-111).
+                if route.peer == self.me
+                    && let Some(sibling) = route.device.as_deref().and_then(decode_32)
+                {
+                    match self.devices.set_sibling_pq(
+                        self.client.sessions(),
+                        &sibling,
+                        post_quantum,
+                        now_secs(),
+                    ) {
+                        Ok(Some((list, actions))) => {
+                            tracing::info!(
+                                version = list.version,
+                                post_quantum,
+                                "the sibling's pq flag changed: list issued"
+                            );
+                            self.apply_actions(actions);
+                        }
+                        Ok(None) => {}
+                        Err(e) => tracing::debug!(%e, "the sibling's pq flag could not be updated"),
+                    }
+                }
             }
         }
         self.send_binding(route);
+    }
+
+    /// The `pq` flag of the device at `route` on the newest list held for its account
+    /// (PNP-014 §3.3), `None` when the device is not listed.
+    fn listed_pq(&self, route: &Route) -> Option<bool> {
+        let d = route.device.as_deref().and_then(decode_32)?;
+        let lists = if route.peer == self.me {
+            self.devices.own_lists()
+        } else {
+            self.devices.contact_lists(&peer_id_of(&route.peer)?)?
+        };
+        lists.held()?.entry(&d).map(|e| e.pq)
+    }
+
+    /// A session with `key` was established: record and show its kind
+    /// (PNP-002-MUST-060, SHOULD-015).
+    pub(super) fn note_session_kind(&mut self, key: &SessionKey, kind: SessionKind) {
+        let peer = hex::encode(key.peer_id.0);
+        match kind {
+            SessionKind::PostQuantum => {
+                tracing::info!(peer = %crate::short_id(&peer), "post-quantum session established")
+            }
+            SessionKind::Classical => {
+                tracing::warn!(peer = %crate::short_id(&peer), "classical session established (no post-quantum key)");
+                self.emit(AppEvent::Notice(format!(
+                    "The session with {}'s device is not post-quantum: its app offers no post-quantum key.",
+                    self.contact_name(&peer)
+                )));
+                self.emit(AppEvent::ClassicalSession {
+                    peer_id: peer,
+                    device_id: key.device_id.map(hex::encode),
+                });
+            }
+        }
+    }
+
+    /// No session can be made with the device at `route` under the policy
+    /// (PNP-002-MUST-060, MUST-061): tell the user, once per connection.
+    fn refuse_classical(&mut self, route: &Route, e: &CryptoError) {
+        let Some(pd) = self
+            .peers
+            .get_mut(route)
+            .and_then(|p| p.conn.as_mut())
+            .and_then(|c| c.peer_device.as_mut())
+            .and_then(|d| d.as_mut())
+        else {
+            return;
+        };
+        if pd.pq_refused {
+            return;
+        }
+        pd.pq_refused = true;
+        let what = match e {
+            CryptoError::DeviceListedPostQuantum => {
+                "its account says it has post-quantum keys, but its bundle has none"
+            }
+            _ => "its app offers no post-quantum key",
+        };
+        tracing::warn!(peer = %route, %e, "no session with the device");
+        self.emit(AppEvent::Notice(format!(
+            "No secure session with {}'s device: {what}.",
+            self.contact_name(&route.peer)
+        )));
+        self.emit(AppEvent::NoPostQuantumKey {
+            peer_id: route.peer.clone(),
+            device_id: route.device.clone(),
+        });
     }
 
     /// A `device_list` frame (PNP-014 §4.5): a list outside a session.
@@ -1217,8 +1320,7 @@ impl Engine {
         let Some(key) = route.session_key().filter(|k| !k.is_legacy()) else {
             return;
         };
-        if self.client.sessions().has_session_keyed(&key)
-            || self.pairings.contains_key(&route.peer)
+        if self.pairings.contains_key(&route.peer)
             || !self.designated_initiator(route)
             || !self.device_known(route)
         {
@@ -1236,7 +1338,34 @@ impl Engine {
         let Some(Some(pd)) = &conn.peer_device else {
             return;
         };
-        match initiate(self.devices.own(), key, &pd.bundle, &account_key) {
+        let bundle = pd.bundle.clone();
+        if self.client.sessions().has_session_keyed(&key) {
+            // PNP-002-SHOULD-014: a classical session with a device that now publishes a
+            // post-quantum bundle is closed and a post-quantum one established; a classical
+            // session is never upgraded in place (PNP-015-MUST-021).
+            let classical =
+                self.client.sessions().session_kind(&key) == Some(SessionKind::Classical);
+            if !(classical && bundle.is_post_quantum()) {
+                return;
+            }
+            tracing::info!(peer = %route, "the device's bundle is post-quantum now: replacing the classical session");
+            self.emit(AppEvent::Notice(format!(
+                "{}'s device now has post-quantum keys: a new session is being made.",
+                self.contact_name(&route.peer)
+            )));
+            self.client.sessions().remove_session_keyed(&key);
+            self.persist_sessions();
+        }
+        let listed_pq = self.listed_pq(route);
+        match initiate(
+            self.devices.own(),
+            key,
+            &bundle,
+            &account_key,
+            self.cfg.pq_policy,
+            listed_pq,
+            now_secs(),
+        ) {
             Ok((pending, init)) => {
                 if let Some(c) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
                     c.handshake = Some(pending);
@@ -1244,6 +1373,9 @@ impl Engine {
                 tracing::info!(peer = %route, "opening the session with the device");
                 self.send_frame(route, Outgoing::Frame(DcFrame::handshake(&init)));
             }
+            Err(CoreError::Crypto(
+                e @ (CryptoError::PostQuantumRequired | CryptoError::DeviceListedPostQuantum),
+            )) => self.refuse_classical(route, &e),
             Err(e) => tracing::warn!(peer = %route, %e, "the device's bundle does not verify"),
         }
     }
@@ -1261,6 +1393,7 @@ impl Engine {
         if let Some(pending) = pending {
             match complete(pending, payload) {
                 Ok((k, session)) if k == key => {
+                    let kind = session.kind();
                     match self.devices.session_opened(
                         self.client.sessions(),
                         k,
@@ -1273,6 +1406,7 @@ impl Engine {
                             tracing::warn!(peer = %route, %e, "the new session's first message failed")
                         }
                     }
+                    self.note_session_kind(&k, kind);
                     tracing::info!(peer = %route, "session with the device opened");
                     self.send_binding(route);
                     self.flush_pending_for(&key);
@@ -1304,8 +1438,9 @@ impl Engine {
             }
             return;
         }
-        match respond(self.devices.own_mut(), key, payload) {
+        match respond(self.devices.own_mut(), key, payload, now_secs()) {
             Ok((session, resp)) => {
+                let kind = session.kind();
                 self.send_frame(route, Outgoing::Frame(DcFrame::handshake(&resp)));
                 match self.devices.session_opened(
                     self.client.sessions(),
@@ -1317,6 +1452,7 @@ impl Engine {
                     Ok(actions) => self.apply_actions(actions),
                     Err(e) => tracing::warn!(peer = %route, %e, "session_opened failed"),
                 }
+                self.note_session_kind(&key, kind);
                 tracing::info!(peer = %route, "session with the device accepted");
                 // A one-time pre-key was used: the stored pre-keys changed.
                 self.persist_own_device();
@@ -1325,6 +1461,47 @@ impl Engine {
             }
             Err(e) => tracing::warn!(peer = %route, %e, "HandshakeInit refused"),
         }
+    }
+
+    // ── The post-quantum ratchets (PNP-015) ───────────────────────
+
+    /// The empty CONTROL messages the post-quantum ratchets owe (PNP-015-SHOULD-001 and the
+    /// repeat of MUST-014): a session that is due to repeat its ciphertext and has no
+    /// content waiting to carry it, or that has held a message long enough, is sent one now.
+    /// Arms a timer for the next look while a session holds or owes something.
+    pub(super) fn pq_maintenance(&mut self) {
+        let pending = &self.state.pending;
+        let idle = |key: &SessionKey| {
+            let r = session_ref(key);
+            !pending.iter().any(|p| p.devices.contains(&r))
+        };
+        let actions = match self
+            .devices
+            .pq_maintenance(self.client.sessions(), now_secs(), idle)
+        {
+            Ok(actions) => actions,
+            Err(e) => {
+                tracing::debug!(%e, "post-quantum maintenance failed");
+                Vec::new()
+            }
+        };
+        if !actions.is_empty() {
+            self.apply_actions(actions);
+            self.persist_sessions();
+        }
+        if self.client.sessions().pq_attention_wanted() && !self.pq_timer_armed {
+            self.pq_timer_armed = true;
+            self.after(
+                std::time::Duration::from_secs(parolnet_crypto::pq_ratchet::PQ_HOLD_NUDGE_SECS + 1),
+                super::Timer::PqMaintenance,
+            );
+        }
+    }
+
+    /// A session the pairing made for a contact of the single-device kind (PNP-014 §9.7),
+    /// with this client's epoch schedule.
+    pub(super) fn with_schedule(&self, session: Ratchet) -> Ratchet {
+        session.with_pq_schedule(self.cfg.pq_schedule)
     }
 
     // ── Identity rotation (§13) ───────────────────────────────────

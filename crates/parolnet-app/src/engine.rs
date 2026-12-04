@@ -21,6 +21,7 @@ use parolnet_core::device::DeviceEngine;
 use parolnet_core::envelope::{decrypt_for_key, encrypt_for_key, try_bootstrap_and_decrypt};
 use parolnet_core::session::SessionKey;
 use parolnet_core::{ParolNet, ParolNetConfig};
+use parolnet_crypto::pqxdh::PqPolicy;
 use parolnet_protocol::PeerId;
 use parolnet_protocol::ProtocolCodec as _;
 use parolnet_protocol::channel_binding::{BindingError, ChannelBinding};
@@ -292,6 +293,9 @@ pub(crate) enum Timer {
         id: String,
         epoch: u64,
     },
+    /// The post-quantum ratchets' housekeeping (PNP-015-SHOULD-001): a nudge or a repeat
+    /// that was due.
+    PqMaintenance,
 }
 
 #[path = "pairing.rs"]
@@ -551,6 +555,8 @@ struct Engine {
     turn_notice_at: Option<Instant>,
     /// File transfers: workers, progress and limits (see `transfers`).
     xfer: transfers::Transfers,
+    /// A `Timer::PqMaintenance` is under way.
+    pq_timer_armed: bool,
 }
 
 pub(crate) async fn start(
@@ -576,7 +582,32 @@ pub(crate) async fn start(
     // This device under PNP-014: restored, or made now from the identity (a new install, or
     // a store written before PNP-014: its identity becomes the account key, MUST-001, and
     // this device the account's first, MUST-016).
-    let devices = devices::boot(&store, &mut state, &client)?;
+    let mut devices = devices::boot(&store, &mut state, &client)?;
+    // PNP-015-MAY-001: a shorter epoch schedule where the configuration asks for one.
+    devices.set_pq_schedule(cfg.pq_schedule);
+    // PNP-002 §6.4, §11.9: signed pre-keys that came due while the client was off rotate
+    // before any bundle is shown.
+    if devices
+        .own_mut()
+        .rotate_signed_prekeys(now_secs(), cfg.prekey_rotation.as_secs())
+        .map_err(|e| AppError::Store(format!("pre-key rotation: {e}")))?
+    {
+        store.save_own_device(
+            &devices
+                .own()
+                .to_stored()
+                .map_err(|e| AppError::Store(format!("pre-keys: {e}")))?,
+        )?;
+    }
+    // PNP-002 §11.7: the user's stored choice of `pq_policy` over the configuration's.
+    let mut cfg = cfg;
+    if let Some(allowed) = state.pq_policy_allowed {
+        cfg.pq_policy = if allowed {
+            PqPolicy::Allowed
+        } else {
+            PqPolicy::Required
+        };
+    }
     let me = hex::encode(devices.peer_id().0);
     let my_pk = devices.own().account_public();
     let my_device = hex::encode(devices.device_id());
@@ -712,6 +743,7 @@ pub(crate) async fn start(
         probe_wake: None,
         turn_notice_at: None,
         xfer,
+        pq_timer_armed: false,
     };
     // Messages queued in an earlier run show as queued again.
     let queued: Vec<(String, u64)> = engine
@@ -1065,6 +1097,10 @@ impl Engine {
             Command::SetBandwidthMode(mode, reply) => {
                 let _ = reply.send(self.set_bandwidth_mode(mode));
             }
+            Command::SetPqPolicy(policy, reply) => {
+                self.set_pq_policy(policy);
+                let _ = reply.send(());
+            }
             Command::OfferFile(peer, path, reply) => self.offer_file(peer, path, reply),
             Command::AcceptTransfer(id, reply) => {
                 let _ = reply.send(self.accept_transfer(&id));
@@ -1121,6 +1157,15 @@ impl Engine {
                         .sum(),
                     devices: self.contact_devices(&c.peer_id),
                     read_only_via_sibling: self.read_only_via_sibling(&c.peer_id),
+                    sessions: self.session_views(&c.peer_id),
+                    classical_session: self
+                        .session_views(&c.peer_id)
+                        .iter()
+                        .any(|s| !s.post_quantum),
+                    below_policy: self
+                        .session_views(&c.peer_id)
+                        .iter()
+                        .any(|s| s.below_policy),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1129,6 +1174,80 @@ impl Engine {
             turn_configured: self.state.turn.is_some(),
             relay_only: self.state.turn.as_ref().is_some_and(|t| t.relay_only),
             bandwidth_mode: self.state.bandwidth_mode,
+            pq_policy: self.cfg.pq_policy,
+        }
+    }
+
+    /// The sessions with a contact's devices (PNP-002-SHOULD-015). A bootstrap session (a
+    /// pairing under way) is not a session of the contact's and is left out.
+    fn session_views(&self, peer: &str) -> Vec<crate::SessionView> {
+        let Some(pid) = peer_id_of(peer) else {
+            return Vec::new();
+        };
+        let bootstrapping = self.pairings.contains_key(peer);
+        self.client
+            .sessions()
+            .session_infos(&pid)
+            .into_iter()
+            .filter(|s| !(bootstrapping && s.key.is_legacy()))
+            .map(|s| crate::SessionView {
+                device_id: s.key.device_id.map(hex::encode),
+                post_quantum: s.kind == parolnet_crypto::SessionKind::PostQuantum,
+                pq_epoch: s.pq_epoch,
+                below_policy: s.kind == parolnet_crypto::SessionKind::Classical
+                    && self.cfg.pq_policy == PqPolicy::Required,
+            })
+            .collect()
+    }
+
+    /// The user chose a `pq_policy` (PNP-002 §11.7): store it and use it for every session
+    /// made from now on. Existing sessions keep their kind (MUST-060); under `Required` the
+    /// classical ones are marked below the policy (the snapshot's `below_policy`) and the
+    /// user is told how many there are.
+    fn set_pq_policy(&mut self, policy: PqPolicy) {
+        if self.cfg.pq_policy == policy && self.state.pq_policy_allowed.is_some() {
+            return;
+        }
+        self.cfg.pq_policy = policy;
+        self.state.pq_policy_allowed = Some(policy == PqPolicy::Allowed);
+        self.save();
+        tracing::info!(?policy, "pq_policy changed");
+        if policy == PqPolicy::Required {
+            let peers: Vec<String> = self
+                .state
+                .contacts
+                .iter()
+                .map(|c| c.peer_id.clone())
+                .collect();
+            let below: Vec<String> = peers
+                .into_iter()
+                .filter(|p| self.session_views(p).iter().any(|s| s.below_policy))
+                .collect();
+            if !below.is_empty() {
+                let names: Vec<String> = below.iter().map(|p| self.contact_name(p)).collect();
+                self.emit(AppEvent::Notice(format!(
+                    "Post-quantum sessions are now required. The conversation with {} still uses a classical session made before; it stays until that device publishes post-quantum keys or you pair again, and is marked as not post-quantum.",
+                    names.join(", ")
+                )));
+            }
+        }
+    }
+
+    /// Signed pre-keys that are due rotate (PNP-002 §6.4, §11.9): a new generation, the
+    /// previous one kept a period, older ones deleted; the device is stored when anything
+    /// changed. New connections carry the new bundle in their identity frame.
+    fn rotate_prekeys(&mut self) {
+        match self
+            .devices
+            .own_mut()
+            .rotate_signed_prekeys(now_secs(), self.cfg.prekey_rotation.as_secs())
+        {
+            Ok(true) => {
+                tracing::info!("signed pre-keys rotated");
+                self.persist_own_device();
+            }
+            Ok(false) => {}
+            Err(e) => tracing::error!(%e, "pre-key rotation failed"),
         }
     }
 
@@ -2863,6 +2982,10 @@ impl Engine {
             }
             Timer::TransferPump { peer } => self.pump_transfers(&peer),
             Timer::TransferOpen { id, epoch } => self.on_transfer_open_timeout(&id, epoch),
+            Timer::PqMaintenance => {
+                self.pq_timer_armed = false;
+                self.pq_maintenance();
+            }
         }
     }
 
@@ -2935,6 +3058,8 @@ impl Engine {
         }
         self.tick_pairings();
         self.expire_transfers();
+        self.pq_maintenance();
+        self.rotate_prekeys();
         if !self.registered {
             return;
         }
@@ -3066,8 +3191,11 @@ impl Engine {
             .get(peer)
             .is_some_and(|s| s.pairing.state() != PairingState::Accepted);
         if bootstrapping {
-            let d = match decrypt_for_key(sessions, &key, bytes) {
-                Ok(d) => d,
+            let d = match decrypt_for_key(sessions, &key, bytes, now_secs()) {
+                Ok(parolnet_core::envelope::EnvelopeReceipt::Decrypted { envelope, .. }) => {
+                    envelope
+                }
+                Ok(parolnet_core::envelope::EnvelopeReceipt::Held) => return,
                 Err(e) => {
                     tracing::debug!(peer = %route, %e, "decrypt failed during pairing");
                     return;
@@ -3096,6 +3224,7 @@ impl Engine {
         let decrypted = !matches!(
             received.kind,
             parolnet_core::device::ReceivedKind::Held
+                | parolnet_core::device::ReceivedKind::HeldForEpoch
                 | parolnet_core::device::ReceivedKind::Discarded(_)
         );
         if decrypted {
@@ -3112,11 +3241,18 @@ impl Engine {
         }
         self.apply_actions(received.actions);
         self.on_received(route, key, received.kind);
+        // The messages that waited for this one's post-quantum epoch (PNP-015-MUST-019).
+        for kind in received.released {
+            self.on_received(route, key, kind);
+        }
         if decrypted {
             // The device's first message gives a responder's session its sending chain:
             // what waited for it goes out.
             self.flush_pending_for(&key);
         }
+        // A pending PNP-015 ciphertext the peer showed it lacks goes out at once; a held
+        // message is nudged for after a while (PNP-015-SHOULD-001).
+        self.pq_maintenance();
         self.persist_sessions();
     }
 
