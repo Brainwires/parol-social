@@ -2355,6 +2355,30 @@ fn presence_frame(reg: &Registry<Socket>, peer_id: &str) -> OutgoingMessage {
     }
 }
 
+/// The `presence` frame an account's own socket `conn` gets for its account (PNP-014
+/// MUST-105): the account's OTHER registered devices, the watcher's own left out, and
+/// `online:false` when no other device (named or unnamed) is registered.
+fn own_presence_frame(reg: &Registry<Socket>, peer_id: &str, conn: u64) -> OutgoingMessage {
+    let mine = reg.slot_of_conn(peer_id, conn);
+    let others = reg
+        .device_count(peer_id)
+        .saturating_sub(usize::from(mine.is_some()));
+    let online = others > 0;
+    let devices: Vec<String> = reg
+        .device_ids(peer_id)
+        .iter()
+        .filter(|id| mine.and_then(|s| s.id().copied()).as_ref() != Some(id))
+        .map(hex::encode)
+        .collect();
+    OutgoingMessage {
+        msg_type: "presence".into(),
+        peer_id: Some(peer_id.to_string()),
+        online: Some(online),
+        devices: (online && !devices.is_empty()).then_some(devices),
+        ..Default::default()
+    }
+}
+
 /// Tell every account that is a mutual watcher of `peer_id` (PNP-014-MUST-061: at the
 /// account level) where `peer_id`'s registered devices now stand. The push goes to the
 /// watcher's sockets that watch `peer_id`.
@@ -2379,7 +2403,12 @@ async fn push_presence(peers: &PeerMap, watches: &Mutex<WatchRegistry>, peer_id:
             if let Ok(conn) = key.parse::<u64>()
                 && let Some(sock) = reg.by_conn(&other, conn)
             {
-                sock.send_text(&frame);
+                if other == peer_id {
+                    // The account's own device: its siblings, not itself (MUST-105).
+                    sock.send_text(&own_presence_frame(&reg, peer_id, conn).to_json());
+                } else {
+                    sock.send_text(&frame);
+                }
             }
         }
     }
@@ -3175,6 +3204,14 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     let sockets_back = watches.lock().await.sockets_watching(&other, &me_pid);
                     let reg = peers.lock().await;
                     if !reg.is_online(&other) {
+                        continue;
+                    }
+                    // An account watching itself hears which of its other
+                    // devices are registered (MUST-105).
+                    if other == me_pid {
+                        if let Ok(conn) = watch_key.parse::<u64>() {
+                            send_json(&tx, &own_presence_frame(&reg, &me_pid, conn));
+                        }
                         continue;
                     }
                     // Tell me the contact is online, and the contact that I

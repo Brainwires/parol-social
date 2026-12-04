@@ -371,7 +371,7 @@ pub(crate) struct Attachment {
 pub(crate) async fn forward_events(
     mut events: mpsc::Receiver<RtcEvent>,
     input: mpsc::UnboundedSender<Input>,
-    peer: String,
+    route: crate::engine::Route,
     epoch: u64,
 ) {
     let mut queues: HashMap<usize, mpsc::Sender<ChannelEvent>> = HashMap::new();
@@ -383,7 +383,7 @@ pub(crate) async fn forward_events(
                 let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
                 queues.insert(id, tx);
                 Input::FileChannel {
-                    peer: peer.clone(),
+                    route: route.clone(),
                     epoch,
                     dc: id,
                     label,
@@ -423,7 +423,7 @@ pub(crate) async fn forward_events(
                 continue;
             }
             event => Input::Rtc {
-                peer: peer.clone(),
+                route: route.clone(),
                 epoch,
                 event,
             },

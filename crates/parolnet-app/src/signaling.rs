@@ -1,8 +1,11 @@
 //! The relay WebSocket client: connects, registers by Ed25519 challenge, keeps the socket
-//! alive and reconnects with backoff. The answer to the challenge is signed for the relay
-//! this client dialed (PNP-001 §10.7), so it is of no use at any other relay. It forwards every relay frame to the app core and
-//! sends the frames the core gives it. Signaling frames are never queued here: a frame given
-//! while the socket is down is dropped (the core retries at its own level).
+//! alive and reconnects with backoff. Registration is per device (PNP-014 §8.1): the frame
+//! names the device and carries its certificate, and the answer to the challenge is the
+//! device key's signature over the device register message, made for the relay this client
+//! dialed (PNP-001 §10.7), so it is of no use at any other relay. It forwards every relay
+//! frame to the app core and sends the frames the core gives it. Signaling frames are never
+//! queued here: a frame given while the socket is down is dropped (the core retries at its
+//! own level).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +14,30 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
-use parolnet_protocol::relay_auth::{REGISTER_NONCE_LEN, RelayName, register_signable};
+use parolnet_protocol::device::device_register_signable;
+use parolnet_protocol::relay_auth::{REGISTER_NONCE_LEN, RelayName};
 
-use crate::wire::{ClientFrame, ServerFrame};
+use crate::wire::{CertJson, ClientFrame, ServerFrame};
 
-/// Signs a message with the identity key. The signaling task gives it the register message
-/// of PNP-001 §10.7 (label, the relay's nonce, the relay's name), never a bare nonce.
+/// Signs a message with the device key. The signaling task gives it the device register
+/// message of PNP-014 §8.1 (label, PeerId, device id, the relay's nonce, the relay's name),
+/// never a bare nonce.
 pub type Signer = Arc<dyn Fn(&[u8]) -> [u8; 64] + Send + Sync>;
+
+/// Who this device is to the relay (PNP-014-MUST-053): the account, the device, its key and
+/// its certificate.
+#[derive(Clone)]
+pub struct Registration {
+    /// The account's PeerId (hex).
+    pub peer_id: String,
+    /// This device's id (hex).
+    pub device_id: String,
+    /// This device's Ed25519 public key (hex).
+    pub device_key_hex: String,
+    /// The device's certificate.
+    pub cert: CertJson,
+    pub signer: Signer,
+}
 
 /// What the signaling task reports to the core.
 #[derive(Debug)]
@@ -129,9 +149,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 pub fn spawn(
     url: String,
     trust_anchors: Vec<Vec<u8>>,
-    peer_id: String,
-    public_key_hex: String,
-    signer: Signer,
+    registration: Registration,
     events: mpsc::UnboundedSender<SigEvent>,
 ) -> SigHandle {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -141,9 +159,7 @@ pub fn spawn(
         Target {
             url,
             trust_anchors,
-            peer_id,
-            public_key_hex,
-            signer,
+            registration,
         },
         events,
         rx,
@@ -164,9 +180,7 @@ struct Target {
     url: String,
     /// Extra TLS trust anchors for the relay's certificate (DER).
     trust_anchors: Vec<Vec<u8>>,
-    peer_id: String,
-    public_key_hex: String,
-    signer: Signer,
+    registration: Registration,
 }
 
 /// How one socket ended.
@@ -317,15 +331,19 @@ async fn serve(
     stop: &Notify,
     registered: &mut bool,
 ) -> Result<bool, String> {
-    let (peer_id, public_key_hex, signer) =
-        (&target.peer_id, &target.public_key_hex, &target.signer);
+    let reg = &target.registration;
+    let (peer_id, device_id) = (&reg.peer_id, &reg.device_id);
+    let peer_id_bytes = decode_id(peer_id).ok_or("the PeerId is not 32 bytes of hex")?;
+    let device_id_bytes = decode_id(device_id).ok_or("the device id is not 32 bytes of hex")?;
     let send = |frame: &ClientFrame| Message::Text(frame.to_json().into());
     ws.send(send(&ClientFrame::Register {
         peer_id: peer_id.to_owned(),
+        device_id: Some(device_id.to_owned()),
         pubkey: None,
         signature: None,
         nonce: None,
         relay: None,
+        cert: None,
     }))
     .await
     .map_err(|e| format!("send: {e}"))?;
@@ -358,20 +376,30 @@ async fn serve(
                 match frame {
                     ServerFrame::Challenge { nonce } => {
                         // A challenge that is not a 32-byte nonce is not answered: the
-                        // identity key signs the register message and nothing else here.
+                        // device key signs the register message and nothing else here.
                         let Some(nonce_bytes) = hex::decode(&nonce)
                             .ok()
                             .and_then(|b| <[u8; REGISTER_NONCE_LEN]>::try_from(b).ok())
                         else {
                             continue;
                         };
-                        let sig = signer(&register_signable(&nonce_bytes, relay_name, None));
+                        // PNP-014-MUST-053: the device key's signature over the device
+                        // register message, built for the relay that was dialed.
+                        let sig = (reg.signer)(&device_register_signable(
+                            &peer_id_bytes,
+                            &device_id_bytes,
+                            &nonce_bytes,
+                            relay_name,
+                            None,
+                        ));
                         ws.send(send(&ClientFrame::Register {
                             peer_id: peer_id.to_owned(),
-                            pubkey: Some(public_key_hex.to_owned()),
+                            device_id: Some(device_id.to_owned()),
+                            pubkey: Some(reg.device_key_hex.clone()),
                             signature: Some(hex::encode(sig)),
                             nonce: Some(nonce),
                             relay: Some(relay_name.as_str().to_owned()),
+                            cert: Some(reg.cert.clone()),
                         }))
                         .await
                         .map_err(|e| format!("send: {e}"))?;
@@ -427,12 +455,31 @@ async fn serve(
     }
 }
 
+fn decode_id(hex_text: &str) -> Option<[u8; 32]> {
+    hex::decode(hex_text).ok()?.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio::time::Instant;
+
+    /// A registration of fixed, meaningless keys for a relay that checks nothing.
+    fn dummy_registration(signer: Signer) -> Registration {
+        Registration {
+            peer_id: "00".repeat(32),
+            device_id: "11".repeat(32),
+            device_key_hex: "22".repeat(32),
+            cert: CertJson {
+                ak: "33".repeat(32),
+                created: 0,
+                sig: "44".repeat(64),
+            },
+            signer,
+        }
+    }
 
     #[test]
     fn keepalive_is_what_the_spec_requires() {
@@ -516,9 +563,7 @@ mod tests {
             Target {
                 url,
                 trust_anchors: Vec::new(),
-                peer_id: "00".repeat(32),
-                public_key_hex: "00".repeat(32),
-                signer,
+                registration: dummy_registration(signer),
             },
             events_tx,
             rx,
@@ -692,12 +737,14 @@ mod tests {
         task.abort();
     }
 
-    /// PNP-001 §10.7: the answer to a challenge is the identity key's signature over the
-    /// register message, which names the relay the client dialed. A relay that passes on
-    /// another relay's nonce gets a signature the other relay refuses.
+    /// PNP-001 §10.7 under PNP-014 §8.1: the answer to a challenge is the device key's
+    /// signature over the device register message, which names the account, the device and
+    /// the relay the client dialed. A relay that passes on another relay's nonce gets a
+    /// signature the other relay refuses.
     #[tokio::test]
     async fn the_challenge_answer_is_signed_for_the_relay_that_was_dialed() {
         use ed25519_dalek::{Signer as _, SigningKey, Verifier as _};
+        use parolnet_crypto::device::device_id;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -726,14 +773,20 @@ mod tests {
         let signer: Signer = Arc::new(move |m| key.sign(m).to_bytes());
         let (events_tx, _events) = mpsc::unbounded_channel();
         let (_tx, rx) = mpsc::unbounded_channel();
+        let peer_id = [0u8; 32];
+        let dev_id = device_id(&public.to_bytes());
         // Dialed with a path and a query: the name is the host and port alone.
         let task = tokio::spawn(run(
             Target {
                 url: format!("ws://{addr}/ws?probe=1"),
                 trust_anchors: Vec::new(),
-                peer_id: "00".repeat(32),
-                public_key_hex: hex::encode(public.to_bytes()),
-                signer,
+                registration: Registration {
+                    peer_id: hex::encode(peer_id),
+                    device_id: hex::encode(dev_id),
+                    device_key_hex: hex::encode(public.to_bytes()),
+                    cert: dummy_registration(Arc::new(|_| [0u8; 64])).cert,
+                    signer,
+                },
             },
             events_tx,
             rx,
@@ -752,6 +805,12 @@ mod tests {
         assert_eq!(answer["nonce"], hex::encode(nonce));
         let name = addr.to_string();
         assert_eq!(answer["relay"], name);
+        assert_eq!(answer["device_id"], hex::encode(dev_id));
+        assert_eq!(answer["pubkey"], hex::encode(public.to_bytes()));
+        assert!(
+            answer["cert"].is_object(),
+            "the certificate goes with the answer"
+        );
         let signature: [u8; 64] = hex::decode(answer["signature"].as_str().unwrap())
             .unwrap()
             .try_into()
@@ -759,13 +818,19 @@ mod tests {
         let signature = ed25519_dalek::Signature::from_bytes(&signature);
         let relay = RelayName::parse(&name).unwrap();
         public
-            .verify(&register_signable(&nonce, &relay, None), &signature)
-            .expect("signed over the register message for the dialed relay");
+            .verify(
+                &device_register_signable(&peer_id, &dev_id, &nonce, &relay, None),
+                &signature,
+            )
+            .expect("signed over the device register message for the dialed relay");
         // Not valid for another relay, and not a signature over the bare nonce.
         let other = RelayName::parse("relay-r.example:443").unwrap();
         assert!(
             public
-                .verify(&register_signable(&nonce, &other, None), &signature)
+                .verify(
+                    &device_register_signable(&peer_id, &dev_id, &nonce, &other, None),
+                    &signature
+                )
                 .is_err()
         );
         assert!(public.verify(&nonce, &signature).is_err());
@@ -885,14 +950,7 @@ mod tests {
         });
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let signer: Signer = Arc::new(|_| [0u8; 64]);
-        let mut handle = spawn(
-            url,
-            Vec::new(),
-            "00".repeat(32),
-            "00".repeat(32),
-            signer,
-            events_tx,
-        );
+        let mut handle = spawn(url, Vec::new(), dummy_registration(signer), events_tx);
         loop {
             if matches!(next_event(&mut events).await, SigEvent::Registered { .. }) {
                 break;

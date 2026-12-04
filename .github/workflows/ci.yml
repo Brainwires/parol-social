@@ -186,7 +186,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-conformance-
       - name: Conformance test suite
-        run: cargo test -p parolnet-conformance
+        # --no-fail-fast: a failing test binary does not keep the ones after it from running.
+        run: cargo test -p parolnet-conformance --no-fail-fast
       - name: Spec-clause coverage report
         # The gate (`--check`: every MUST and every SHOULD clause has a test) is
         # added once the clauses it lists are implemented or the specs change.

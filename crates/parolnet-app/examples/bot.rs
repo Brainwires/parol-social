@@ -289,6 +289,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     AppEvent::Message(_) | AppEvent::MessageState { .. } => {}
                     AppEvent::Notice(n) => out(json!({"event": "notice", "text": n})),
+                    // The device layer (PNP-014): reported as notices for a bot's log.
+                    AppEvent::PairingNeedsLinkCapableDevice { peer_id } => {
+                        out(json!({"event": "pairing_needs_link_capable_device", "peer_id": peer_id}))
+                    }
+                    AppEvent::ContactDeviceAdded { peer_id, device } => out(json!({
+                        "event": "contact_device_added", "peer_id": peer_id,
+                        "device_id": device.device_id, "label": device.label
+                    })),
+                    AppEvent::ContactDeviceRemoved { peer_id, device } => out(json!({
+                        "event": "contact_device_removed", "peer_id": peer_id,
+                        "device_id": device.device_id
+                    })),
+                    AppEvent::ContactDevices { peer_id, version, devices } => out(json!({
+                        "event": "contact_devices", "peer_id": peer_id, "version": version,
+                        "devices": devices.iter().map(|d| d.device_id.clone()).collect::<Vec<_>>()
+                    })),
+                    AppEvent::ContactDevicesInConflict { peer_id } => {
+                        out(json!({"event": "contact_devices_in_conflict", "peer_id": peer_id}))
+                    }
+                    AppEvent::OwnDevices { version, devices } => out(json!({
+                        "event": "own_devices", "version": version,
+                        "devices": devices.iter().map(|d| d.device_id.clone()).collect::<Vec<_>>()
+                    })),
+                    AppEvent::OwnDevicesForked { needs_user, .. } => {
+                        out(json!({"event": "own_devices_forked", "needs_user": needs_user}))
+                    }
+                    AppEvent::OwnDeviceRemoved => {
+                        out(json!({"event": "own_device_removed"}));
+                        break;
+                    }
+                    AppEvent::AccountRotated { peer_id } => {
+                        out(json!({"event": "account_rotated", "peer_id": peer_id}))
+                    }
+                    AppEvent::ContactRotated { old_peer_id, new_peer_id } => out(json!({
+                        "event": "contact_rotated", "old_peer_id": old_peer_id,
+                        "new_peer_id": new_peer_id
+                    })),
                     AppEvent::PairingCodeClosed => out(json!({"event": "code_closed"})),
                     AppEvent::ContactRemoved { peer_id } => {
                         out(json!({"event": "contact_removed", "peer_id": peer_id}))

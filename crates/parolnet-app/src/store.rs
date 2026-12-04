@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use parolnet_store::{
-    ContactRecord, Database, FileKeyProvider, MessageRecord, Op, QueuedRecord, SessionRecord,
-    Writer,
+    ContactRecord, Database, DeviceListsRecord, FileKeyProvider, MessageRecord, Op,
+    OwnDeviceRecord, QueuedRecord, SessionRecord, Writer,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -76,15 +76,59 @@ impl From<parolnet_store::StoreError> for AppError {
     }
 }
 
-/// An envelope waiting for the contact's data channel to open.
+/// What a session is with: an account (hex PeerId) and one of its devices (hex device id),
+/// or the account alone for the one unnamed device of a peer that does not implement PNP-014
+/// (`parolnet_core::session::SessionKey`).
+pub type SessionRef = (String, Option<String>);
+
+/// An envelope waiting for the data channel to the device it is for. The queue is per device
+/// (PNP-014-MUST-069).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueuedEnvelope {
     pub peer_id: String,
+    /// The device of `peer_id` the envelope is for (hex); `None` for a contact of the
+    /// single-device kind (PNP-014 §9.7).
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// Hex of the padded PNP-001 envelope (already ratchet-encrypted).
     pub envelope: String,
     pub created_ms: u64,
     /// The chat message this envelope carries, if any.
     pub message_id: Option<u64>,
+}
+
+/// A content message not yet encrypted to every device it is for: the fan-out found no
+/// session with these devices (PNP-014 §9.3, `Fanout::missing_sessions`), so the plaintext
+/// waits here, in the encrypted store, and each copy is made once the session exists.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingContent {
+    /// The contact the message is to.
+    pub peer_id: String,
+    /// The chat message, if it is one.
+    pub message_id: Option<u64>,
+    /// The fan-out's logical message id (hex), which the DEVICE_SYNC copies name (§4.4).
+    pub logical_id: String,
+    pub msg_type: u8,
+    /// The plaintext body, hex.
+    pub body: String,
+    pub created_ms: u64,
+    /// The devices (of the contact, or own siblings) still owed a copy.
+    pub devices: Vec<SessionRef>,
+    /// A message *received* from a single-device contact, copied to the siblings as a
+    /// DEVICE_SYNC `Received` (PNP-014-MUST-110); `peer_id` is then whom it came from.
+    #[serde(default)]
+    pub received: bool,
+}
+
+/// A device-layer envelope (a DEVICE_LINK to a sibling, an IDENTITY_ROTATE) that waits for a
+/// session that can send to its device (PNP-002 §5.4: a responder sends nothing before the
+/// initiator's first message): encrypted and queued once it can.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRaw {
+    pub to: SessionRef,
+    pub msg_type: u8,
+    /// The plaintext body, hex.
+    pub body: String,
 }
 
 /// Message changes since the last save (see [`State::push_message`]).
@@ -113,9 +157,14 @@ pub struct State {
     pub version: u32,
     #[serde(skip)]
     pub contacts: Vec<Contact>,
-    /// peer id hex → exported Double Ratchet session hex (`SessionManager::export_all`).
+    /// (peer id hex, device id hex) → exported Double Ratchet session hex
+    /// (`SessionManager::export_all_keyed`).
     #[serde(skip)]
-    pub sessions: BTreeMap<String, String>,
+    pub sessions: BTreeMap<SessionRef, String>,
+    /// The device lists held for each account (PNP-014 §5.2): peer id hex → the engine's
+    /// encoding (`DeviceEngine::lists_state`). The own account's are under our own PeerId.
+    #[serde(skip)]
+    pub device_lists: BTreeMap<String, Vec<u8>>,
     #[serde(skip)]
     pub queue: VecDeque<QueuedEnvelope>,
     #[serde(skip)]
@@ -133,6 +182,13 @@ pub struct State {
     /// transfer survives a lost connection and a restart.
     #[serde(default)]
     pub(crate) transfers: Vec<crate::transfer::StoredTransfer>,
+    /// Content waiting for a session with some device of its contact (or an own sibling)
+    /// before it can be encrypted to it.
+    #[serde(default)]
+    pub pending: Vec<PendingContent>,
+    /// Device-layer envelopes waiting for a session that can send (see [`PendingRaw`]).
+    #[serde(default)]
+    pub pending_raw: Vec<PendingRaw>,
     #[serde(skip)]
     changes: Mutex<MessageChanges>,
 }
@@ -146,6 +202,15 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl State {
+    /// A state with nothing in it (what a device removed from its account keeps,
+    /// PNP-014-MUST-049).
+    pub fn empty() -> State {
+        State {
+            version: 1,
+            ..Default::default()
+        }
+    }
+
     /// Append to the queue, evicting by age, then the peer's oldest entries, then the oldest
     /// overall. Returns the message ids of evicted envelopes.
     pub fn enqueue(&mut self, entry: QueuedEnvelope, now_ms: u64) -> Vec<u64> {
@@ -183,7 +248,7 @@ impl State {
         self.queue.push_front(entry);
     }
 
-    /// Remove and return the peer's queued envelopes, oldest first.
+    /// Remove and return the peer's queued envelopes (to every device of it), oldest first.
     pub fn take_queue_for(&mut self, peer_id: &str) -> Vec<QueuedEnvelope> {
         let (mine, rest): (VecDeque<_>, VecDeque<_>) =
             self.queue.drain(..).partition(|e| e.peer_id == peer_id);
@@ -191,18 +256,78 @@ impl State {
         mine.into_iter().collect()
     }
 
+    /// Remove and return the envelopes queued for one device (PNP-014-MUST-069: the queue of
+    /// a device that left the list is dropped), oldest first.
+    pub fn take_queue_for_device(
+        &mut self,
+        peer_id: &str,
+        device_id: Option<&str>,
+    ) -> Vec<QueuedEnvelope> {
+        let (mine, rest): (VecDeque<_>, VecDeque<_>) = self
+            .queue
+            .drain(..)
+            .partition(|e| e.peer_id == peer_id && e.device_id.as_deref() == device_id);
+        self.queue = rest;
+        mine.into_iter().collect()
+    }
+
+    /// How many messages wait for the contact: each queued message once, however many of
+    /// the contact's devices still owe it a copy. Envelopes that carry no message (the
+    /// device layer's lists and syncs, a session's first message) are not messages and are
+    /// not counted; [`State::waits_for`] still waits for them.
     pub fn queued_for(&self, peer_id: &str) -> usize {
-        self.queue.iter().filter(|e| e.peer_id == peer_id).count()
+        let ids: BTreeSet<u64> = self
+            .queue
+            .iter()
+            .filter(|e| e.peer_id == peer_id)
+            .filter_map(|e| e.message_id)
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(|p| p.peer_id == peer_id)
+                    .filter_map(|p| p.message_id),
+            )
+            .collect();
+        ids.len()
     }
 
     /// Something waits on this device for a verified connection to the contact: queued
     /// messages, or a file transfer that has a message to deliver or records to move.
     pub fn waits_for(&self, peer_id: &str) -> bool {
-        self.queued_for(peer_id) > 0
+        self.queue.iter().any(|e| e.peer_id == peer_id)
+            || self
+                .pending
+                .iter()
+                .any(|p| p.devices.iter().any(|(peer, _)| peer == peer_id))
+            || self.pending_raw.iter().any(|p| p.to.0 == peer_id)
             || self
                 .transfers
                 .iter()
                 .any(|t| t.peer_id == peer_id && t.wants_connection())
+    }
+
+    /// The devices of `peer_id` (its own, or own siblings when `peer_id` is this account)
+    /// that something waits for: a queued envelope or a pending copy.
+    pub fn waiting_devices(&self, peer_id: &str) -> BTreeSet<Option<String>> {
+        let mut out: BTreeSet<Option<String>> = self
+            .queue
+            .iter()
+            .filter(|e| e.peer_id == peer_id)
+            .map(|e| e.device_id.clone())
+            .collect();
+        for p in &self.pending {
+            for (peer, device) in &p.devices {
+                if peer == peer_id {
+                    out.insert(device.clone());
+                }
+            }
+        }
+        for p in &self.pending_raw {
+            if p.to.0 == peer_id {
+                out.insert(p.to.1.clone());
+            }
+        }
+        out
     }
 
     fn changes_mut(&mut self) -> &mut MessageChanges {
@@ -250,8 +375,9 @@ impl State {
             .filter_map(|c| c.pairing.map(|mark| (c.peer_id.clone(), mark)))
             .collect();
         for (peer, mark) in &marked {
-            self.sessions.remove(peer);
+            self.sessions.retain(|(p, _), _| p != peer);
             let _ = self.take_queue_for(peer);
+            self.pending.retain(|p| p.peer_id != *peer);
             match mark {
                 PairingMark::New => {
                     self.contacts.retain(|c| &c.peer_id != peer);
@@ -376,7 +502,8 @@ fn shape(list: &[ChatMessage]) -> Shape {
 #[derive(Default)]
 struct Shadow {
     contacts: HashMap<String, Contact>,
-    sessions: HashMap<String, Zeroizing<String>>,
+    sessions: HashMap<SessionRef, Zeroizing<String>>,
+    device_lists: HashMap<String, Vec<u8>>,
     /// The stored queue in order, with each row's position key.
     queue: Vec<(i64, QueuedEnvelope)>,
     messages: HashMap<String, Shape>,
@@ -399,6 +526,7 @@ impl Shadow {
                 .iter()
                 .map(|(p, s)| (p.clone(), Zeroizing::new(s.clone())))
                 .collect(),
+            device_lists: state.device_lists.clone().into_iter().collect(),
             queue: queue_seqs
                 .into_iter()
                 .zip(state.queue.iter().cloned())
@@ -421,7 +549,7 @@ fn queue_insert(seq: i64, e: &QueuedEnvelope, ops: &mut Vec<Op>) -> Result<(), A
         seq,
         record: QueuedRecord {
             peer_id: e.peer_id.clone(),
-            device_id: None,
+            device_id: e.device_id.clone(),
             envelope,
             created_ms: e.created_ms,
             message_id: e.message_id,
@@ -551,27 +679,49 @@ fn diff(shadow: &mut Shadow, state: &State, rewrite_messages: bool) -> Result<Ve
     }
 
     // Sessions: the ones whose ratchet moved.
-    for (peer_id, session_hex) in &state.sessions {
-        if shadow.sessions.get(peer_id).map(|s| s.as_str()) != Some(session_hex.as_str()) {
+    for (key, session_hex) in &state.sessions {
+        if shadow.sessions.get(key).map(|s| s.as_str()) != Some(session_hex.as_str()) {
             let data = hex::decode(session_hex)
                 .map_err(|_| AppError::Store("an exported session is not hex".into()))?;
             ops.push(Op::PutSession(SessionRecord {
-                peer_id: peer_id.clone(),
-                device_id: None,
+                peer_id: key.0.clone(),
+                device_id: key.1.clone(),
                 data: Zeroizing::new(data),
             }));
             shadow
                 .sessions
-                .insert(peer_id.clone(), Zeroizing::new(session_hex.clone()));
+                .insert(key.clone(), Zeroizing::new(session_hex.clone()));
         }
     }
     if shadow.sessions.len() > state.sessions.len() {
-        shadow.sessions.retain(|peer_id, _| {
-            let keep = state.sessions.contains_key(peer_id);
+        shadow.sessions.retain(|key, _| {
+            let keep = state.sessions.contains_key(key);
             if !keep {
                 ops.push(Op::DeleteSession {
+                    peer_id: key.0.clone(),
+                    device_id: key.1.clone(),
+                });
+            }
+            keep
+        });
+    }
+
+    // Device lists (PNP-014 §5.2): the accounts whose held lists changed.
+    for (peer_id, bytes) in &state.device_lists {
+        if shadow.device_lists.get(peer_id) != Some(bytes) {
+            ops.push(Op::PutDeviceLists(DeviceListsRecord {
+                peer_id: peer_id.clone(),
+                state: bytes.clone(),
+            }));
+            shadow.device_lists.insert(peer_id.clone(), bytes.clone());
+        }
+    }
+    if shadow.device_lists.len() > state.device_lists.len() {
+        shadow.device_lists.retain(|peer_id, _| {
+            let keep = state.device_lists.contains_key(peer_id);
+            if !keep {
+                ops.push(Op::DeleteDeviceLists {
                     peer_id: peer_id.clone(),
-                    device_id: None,
                 });
             }
             keep
@@ -666,13 +816,24 @@ fn load(db: &Database) -> Result<(State, Vec<i64>), AppError> {
     state.sessions = db
         .sessions()?
         .into_iter()
-        .map(|s| (s.peer_id.clone(), hex::encode(s.data.as_slice())))
+        .map(|s| {
+            (
+                (s.peer_id.clone(), s.device_id.clone()),
+                hex::encode(s.data.as_slice()),
+            )
+        })
+        .collect();
+    state.device_lists = db
+        .device_lists()?
+        .into_iter()
+        .map(|d| (d.peer_id, d.state))
         .collect();
     let mut queue_seqs = Vec::new();
     for (seq, q) in db.queue()? {
         queue_seqs.push(seq);
         state.queue.push_back(QueuedEnvelope {
             peer_id: q.peer_id,
+            device_id: q.device_id,
             envelope: hex::encode(q.envelope),
             created_ms: q.created_ms,
             message_id: q.message_id,
@@ -720,6 +881,41 @@ impl Store {
         self.writer
             .call(move |db| db.set_identity_secret(&secret))??;
         Ok(identity)
+    }
+
+    /// Replace the identity secret: the account key after a rotation (PNP-014 §13).
+    /// Committed with the next save.
+    pub fn replace_identity_secret(&self, secret: &[u8; 32]) -> Result<(), AppError> {
+        Ok(self
+            .writer
+            .submit(vec![Op::ReplaceIdentitySecret(Zeroizing::new(*secret))])?)
+    }
+
+    /// Erase every key this device holds (PNP-014-MUST-049): the account secret and the
+    /// device's own identity. The caller empties the rest through [`Store::save_state`].
+    pub fn wipe_keys(&self) -> Result<(), AppError> {
+        Ok(self.writer.submit(vec![Op::WipeKeys])?)
+    }
+
+    /// This device's PNP-014 identity (PNP-014 §3), if one was created. Waits for pending
+    /// writes first.
+    pub fn own_device(&self) -> Result<Option<OwnDeviceRecord>, AppError> {
+        Ok(self.writer.call(|db| db.own_device())??)
+    }
+
+    /// Store this device's PNP-014 identity (the device key, the certificate, the pre-keys;
+    /// the account key's secret is the identity secret). Committed with the next save.
+    pub fn save_own_device(
+        &self,
+        device: &parolnet_core::device::StoredDevice,
+    ) -> Result<(), AppError> {
+        let record = OwnDeviceRecord {
+            device_secret: Zeroizing::new(device.device_secret),
+            account_public: device.account_public,
+            certificate: device.certificate.clone(),
+            prekeys: Zeroizing::new(device.prekeys.clone()),
+        };
+        Ok(self.writer.submit(vec![Op::PutOwnDevice(record)])?)
     }
 
     /// Read everything. Waits for pending writes first, so it sees every earlier save.
@@ -788,10 +984,15 @@ mod tests {
     fn q(peer: &str, created: u64, id: u64) -> QueuedEnvelope {
         QueuedEnvelope {
             peer_id: peer.into(),
+            device_id: None,
             envelope: format!("{id:04x}"),
             created_ms: created,
             message_id: Some(id),
         }
+    }
+
+    fn legacy(peer: &str) -> SessionRef {
+        (peer.into(), None)
     }
 
     fn msg(peer: &str, id: u64, text: &str) -> ChatMessage {
@@ -834,13 +1035,14 @@ mod tests {
             contact("p", None),
         ];
         for peer in ["new", "old", "p"] {
-            st.sessions.insert(peer.into(), "0a".into());
+            st.sessions.insert(legacy(peer), "0a".into());
             let id = st.alloc_message_id();
             let m = msg(peer, id, "waiting");
             st.push_message(m.clone());
             st.enqueue(
                 QueuedEnvelope {
                     peer_id: peer.into(),
+                    device_id: None,
                     envelope: "00".into(),
                     created_ms: 1,
                     message_id: Some(m.id),
@@ -856,7 +1058,7 @@ mod tests {
         // A confirmed SAS is about the identity, not about one pairing: it stays.
         assert!(st.contact("old").unwrap().sas_verified);
         // Only the untouched contact keeps its session and its queue.
-        assert_eq!(st.sessions.keys().collect::<Vec<_>>(), ["p"]);
+        assert_eq!(st.sessions.keys().collect::<Vec<_>>(), [&legacy("p")]);
         assert_eq!(st.queued_for("new") + st.queued_for("old"), 0);
         assert_eq!(st.queued_for("p"), 1);
         assert!(!st.messages.contains_key("new"));
@@ -950,15 +1152,28 @@ mod tests {
         st.contacts.push(pat());
         let id = st.alloc_message_id();
         st.push_message(msg("p", id, "hi"));
-        st.sessions.insert("p".into(), "0a0b".into());
+        st.sessions.insert(legacy("p"), "0a0b".into());
+        st.sessions
+            .insert(("p".into(), Some("dd".into())), "0c0d".into());
+        st.device_lists.insert("p".into(), vec![1, 2, 3]);
         st.enqueue(q("p", 5, id), 5);
+        st.enqueue(
+            QueuedEnvelope {
+                device_id: Some("dd".into()),
+                ..q("p", 6, id)
+            },
+            6,
+        );
         store.save_state(&st).unwrap();
         let back = store.load_state().unwrap();
         assert_eq!(back.contacts, st.contacts);
         assert_eq!(back.messages["p"][0].text, "hi");
         assert_eq!(back.sessions, st.sessions);
+        assert_eq!(back.device_lists, st.device_lists);
         assert_eq!(back.queue, st.queue);
         assert_eq!(back.next_message_id, 1);
+        // One message, two devices owed it: counted once.
+        assert_eq!(back.queued_for("p"), 1);
         drop(store);
 
         // A restart: the same identity and state, from the database alone.
@@ -984,8 +1199,8 @@ mod tests {
             ..Default::default()
         };
         st.contacts.push(pat());
-        st.sessions.insert("p".into(), "00".into());
-        st.sessions.insert("x".into(), "01".into());
+        st.sessions.insert(legacy("p"), "00".into());
+        st.sessions.insert(legacy("x"), "01".into());
         for i in 1..=3 {
             let id = st.alloc_message_id();
             st.push_message(msg("p", id, &format!("m{i}")));
@@ -1003,7 +1218,7 @@ mod tests {
         // One more message and one ratchet step: three rows, however long the history is.
         let id = st.alloc_message_id();
         st.push_message(msg("p", id, "m4"));
-        st.sessions.insert("p".into(), "02".into());
+        st.sessions.insert(legacy("p"), "02".into());
         assert_eq!(
             kinds(&diff(&mut shadow, &st, false).unwrap()),
             ["PutSession", "PutMessage", "SetNextMessageId"]
@@ -1019,12 +1234,24 @@ mod tests {
         // The queue entry leaves, a rename, a contact's session goes.
         st.take_queue_for("p");
         st.contacts[0].name = "Patricia".into();
-        st.sessions.remove("x");
+        st.sessions.remove(&legacy("x"));
         assert_eq!(
             kinds(&diff(&mut shadow, &st, false).unwrap()),
             ["PutContact", "DeleteSession", "QueueDelete"]
         );
         assert!(diff(&mut shadow, &st, false).unwrap().is_empty());
+
+        // A contact's device lists: one row per account, written when they change.
+        st.device_lists.insert("p".into(), vec![9]);
+        assert_eq!(
+            kinds(&diff(&mut shadow, &st, false).unwrap()),
+            ["PutDeviceLists"]
+        );
+        st.device_lists.remove("p");
+        assert_eq!(
+            kinds(&diff(&mut shadow, &st, false).unwrap()),
+            ["DeleteDeviceLists"]
+        );
     }
 
     #[test]
@@ -1257,7 +1484,7 @@ mod tests {
         );
         let st = store.load_state().unwrap();
         assert_eq!(st.contacts, vec![pat()]);
-        assert_eq!(st.sessions["p"], "0a0b");
+        assert_eq!(st.sessions[&legacy("p")], "0a0b");
         assert_eq!(st.queue[0].envelope, "00ff");
         assert_eq!(st.messages["p"][0].text, "hi");
         assert_eq!(st.next_message_id, 2);

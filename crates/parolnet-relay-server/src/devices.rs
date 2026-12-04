@@ -158,6 +158,15 @@ impl<T> Registry<T> {
             .map(|e| &e.socket)
     }
 
+    /// The device slot of the socket with connection number `conn` under `peer`.
+    pub fn slot_of_conn(&self, peer: &str, conn: u64) -> Option<DeviceSlot> {
+        self.accounts
+            .get(peer)?
+            .iter()
+            .find(|e| e.conn == conn)
+            .map(|e| e.slot)
+    }
+
     /// The socket with connection number `conn` under `peer`.
     pub fn by_conn(&self, peer: &str, conn: u64) -> Option<&T> {
         self.accounts

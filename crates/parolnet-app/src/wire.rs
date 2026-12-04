@@ -1,18 +1,24 @@
 //! Wire formats the app shares with the PWA and the relay.
 //!
 //! - **Relay frames** (JSON over the relay's `/ws`, signaling-only profile, PNP-001 §10.5):
-//!   `register` (challenge-response), `watch`, `rtc_offer` / `rtc_answer` / `rtc_ice`,
-//!   `ping`; the relay answers `challenge`, `registered`, `presence`, `rtc_*`, `error`,
-//!   `pong`.
+//!   `register` (challenge-response, per device: `device_id` and `cert`, PNP-014 §8.1),
+//!   `watch`, `rtc_offer` / `rtc_answer` / `rtc_ice` (with `to_device`, PNP-014 §8.2),
+//!   `ping`; the relay answers `challenge`, `registered`, `presence` (with `devices`, PNP-014
+//!   §8.3), `rtc_*` (with `from_device`), `error`, `pong`.
 //! - **SDP payloads**: the JSON of a browser `RTCSessionDescription` (`{"type","sdp"}`),
 //!   non-trickle (candidates inside the SDP); late candidates as `RTCIceCandidateInit` JSON.
 //! - **Data-channel frames** on the `parolnet` channel: JSON text, `{"type":"identity",
-//!   "peerId"}` once on open and `{"type":"chat","payload":<envelope hex>}` for every PNP-001
-//!   envelope (chat, bootstrap, and later file and call signals). This is what
-//!   `pwa/src/webrtc.js` sends and accepts. Our identity frame also lists `"features"`:
-//!   [`FEATURE_ICE_RESTART`] says that a later `rtc_offer` for this connection is applied to
-//!   it (an ICE restart) instead of replacing it. A peer that lists nothing is never sent
-//!   one.
+//!   "peerId","deviceId","bundle","list"}` once on open (PNP-014 §4.5, MUST-013; a peer whose
+//!   frame has no `deviceId` is a client of an earlier revision, §9.7),
+//!   `{"type":"device_list","list"}` for a list sent outside a session,
+//!   `{"type":"handshake","payload":<hex CBOR>}` for the PNP-002 handshake that opens a
+//!   session between two devices that have none yet (PNP-014 §9.2; see
+//!   [`DcFrame::handshake`]), and `{"type":"chat","payload":<envelope hex>}` for every
+//!   PNP-001 envelope (chat, bootstrap, file and call signals, device lists in a session).
+//!   This is what `pwa/src/webrtc.js` sends and accepts. Our identity frame also lists
+//!   `"features"`: [`FEATURE_ICE_RESTART`] says that a later `rtc_offer` for this connection
+//!   is applied to it (an ICE restart) instead of replacing it. A peer that lists nothing is
+//!   never sent one.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +36,9 @@ pub mod msg_type {
     pub const HANDSHAKE: u8 = 0x05;
     /// 0x0B CALL_SIGNAL: call offer / answer / ice / hangup as JSON (the PWA's shapes).
     pub const CALL_SIGNAL: u8 = 0x0B;
+    /// 0x13 IDENTITY_ROTATE: the rotation payload of PNP-002 §8 (under PNP-014 §13 the
+    /// account key's), as JSON.
+    pub const IDENTITY_ROTATE: u8 = 0x13;
     /// 0x14 CHANNEL_BINDING: the data channel's DTLS fingerprints (PNP-001 §10.5.1).
     pub const CHANNEL_BINDING: u8 = 0x14;
 }
@@ -118,12 +127,25 @@ pub fn on_restart_expiry(connected: bool, answered: bool) -> RestartExpiry {
     }
 }
 
+/// A device certificate in a `register` frame (PNP-014 §8.1): `ak`, `created`, `sig`; the
+/// device key is the frame's `pubkey`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CertJson {
+    pub ak: String,
+    pub created: u64,
+    pub sig: String,
+}
+
 /// A frame the client sends to the relay.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     Register {
         peer_id: String,
+        /// The device this registration is for (PNP-014-MUST-053); the signature is the
+        /// device key's.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pubkey: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,20 +156,31 @@ pub enum ClientFrame {
         /// §10.7); the signature covers it.
         #[serde(skip_serializing_if = "Option::is_none")]
         relay: Option<String>,
+        /// The device's certificate (PNP-014 §8.1).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cert: Option<CertJson>,
     },
     Watch {
         peer_ids: Vec<String>,
     },
     RtcOffer {
         to: String,
+        /// The one device of `to` the offer is for (PNP-014-MUST-060); none for a peer of
+        /// the single-device kind (§9.7).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_device: Option<String>,
         payload: String,
     },
     RtcAnswer {
         to: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_device: Option<String>,
         payload: String,
     },
     RtcIce {
         to: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_device: Option<String>,
         payload: String,
     },
     Ping {
@@ -170,11 +203,23 @@ pub enum SignalKind {
 }
 
 impl SignalKind {
-    pub fn frame(self, to: String, payload: String) -> ClientFrame {
+    pub fn frame(self, to: String, to_device: Option<String>, payload: String) -> ClientFrame {
         match self {
-            SignalKind::Offer => ClientFrame::RtcOffer { to, payload },
-            SignalKind::Answer => ClientFrame::RtcAnswer { to, payload },
-            SignalKind::Ice => ClientFrame::RtcIce { to, payload },
+            SignalKind::Offer => ClientFrame::RtcOffer {
+                to,
+                to_device,
+                payload,
+            },
+            SignalKind::Answer => ClientFrame::RtcAnswer {
+                to,
+                to_device,
+                payload,
+            },
+            SignalKind::Ice => ClientFrame::RtcIce {
+                to,
+                to_device,
+                payload,
+            },
         }
     }
 }
@@ -192,16 +237,23 @@ pub enum ServerFrame {
     Presence {
         peer_id: String,
         online: bool,
+        /// The account's registered named devices (PNP-014-MUST-061). Empty with
+        /// `online:true` when its only device is unnamed: a single-device client (§9.7).
+        devices: Vec<String>,
     },
     Signal {
         kind: SignalKind,
         from: String,
+        /// The sender's registered device (PNP-014-MUST-059); none from an unnamed device.
+        from_device: Option<String>,
         payload: String,
     },
     Error {
         code: String,
         message: String,
         peer_id: Option<String>,
+        /// The device a `peer_offline` names (PNP-014-MUST-057).
+        device_id: Option<String>,
     },
     Pong,
     Other(String),
@@ -216,11 +268,17 @@ struct RawServerFrame {
     #[serde(default)]
     peer_id: Option<String>,
     #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
     online: Option<bool>,
     #[serde(default)]
+    devices: Option<Vec<String>>,
+    #[serde(default)]
     from: Option<String>,
+    #[serde(default)]
+    from_device: Option<String>,
     #[serde(default)]
     payload: Option<String>,
     #[serde(default)]
@@ -238,6 +296,7 @@ impl ServerFrame {
             Some(ServerFrame::Signal {
                 kind,
                 from: raw.from.clone()?,
+                from_device: raw.from_device.clone().filter(|d| is_peer_id(d)),
                 payload: raw.payload.clone()?,
             })
         };
@@ -250,6 +309,13 @@ impl ServerFrame {
             "presence" => Some(ServerFrame::Presence {
                 peer_id: raw.peer_id?,
                 online: raw.online.unwrap_or(false),
+                devices: raw
+                    .devices
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| is_peer_id(d))
+                    .take(8)
+                    .collect(),
             }),
             "rtc_offer" => signal(SignalKind::Offer),
             "rtc_answer" => signal(SignalKind::Answer),
@@ -258,6 +324,7 @@ impl ServerFrame {
                 code: raw.code.unwrap_or_default(),
                 message: raw.message.unwrap_or_default(),
                 peer_id: raw.peer_id,
+                device_id: raw.device_id.filter(|d| is_peer_id(d)),
             }),
             "pong" => Some(ServerFrame::Pong),
             other => Some(ServerFrame::Other(other.to_owned())),
@@ -273,15 +340,33 @@ pub struct SdpJson {
     pub sdp: String,
 }
 
+/// What a device says of itself in its `identity` frame (PNP-014 §4.5, MUST-013): its id,
+/// its current pre-key bundle and its account's newest device list, both as CBOR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub device_id: String,
+    pub bundle: Vec<u8>,
+    pub list: Vec<u8>,
+}
+
 /// A frame on the `parolnet` data channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DcFrame {
     /// Sent once by each side when the channel opens.
     Identity {
         peer_id: String,
+        /// The sender's device id, bundle and list (PNP-014 §4.5). `None`: a client that
+        /// does not implement PNP-014 (§9.7), or a frame that carries only some of them.
+        device: Option<DeviceIdentity>,
         /// What the peer's app supports on this connection (empty from the PWA).
         features: Vec<String>,
     },
+    /// A device list sent outside a session (PNP-014 §4.5), CBOR.
+    DeviceList { list: Vec<u8> },
+    /// A PNP-002 handshake message (CBOR) that opens a session between two devices
+    /// (PNP-014 §9.2): the one kind of message that cannot ride an envelope, since no
+    /// session exists yet.
+    Handshake { payload: Vec<u8> },
     /// A hex-encoded PNP-001 envelope.
     Envelope { hex: String },
     /// Anything else (the PWA's mesh `gossip` frames, future types).
@@ -294,6 +379,12 @@ struct RawDcFrame {
     msg_type: String,
     #[serde(default, rename = "peerId")]
     peer_id: Option<String>,
+    #[serde(default, rename = "deviceId")]
+    device_id: Option<String>,
+    #[serde(default)]
+    bundle: Option<String>,
+    #[serde(default)]
+    list: Option<String>,
     #[serde(default)]
     payload: Option<serde_json::Value>,
     #[serde(default)]
@@ -304,20 +395,43 @@ struct RawDcFrame {
 /// second `rtc_offer` with the connection's DTLS fingerprint and new ICE credentials.
 pub const FEATURE_ICE_RESTART: &str = "ice-restart";
 
+/// Hex of at most this many bytes is taken for a bundle or a list in a frame (a list of 8
+/// devices with 64-byte labels is under 2 KiB; a bundle with 8 one-time pre-keys under 1).
+const MAX_FRAME_CBOR: usize = 8192;
+
+fn frame_cbor(hex_text: Option<&str>) -> Option<Vec<u8>> {
+    let h = hex_text?;
+    if h.len() > MAX_FRAME_CBOR * 2 {
+        return None;
+    }
+    hex::decode(h).ok()
+}
+
 impl DcFrame {
-    /// The identity frame; with `ice_restart` it lists that feature, without it is exactly
-    /// the PWA's.
-    pub fn identity(peer_id: &str, ice_restart: bool) -> String {
+    /// The identity frame; with `ice_restart` it lists that feature, and with `device` it
+    /// carries this device's id, bundle and list (PNP-014-MUST-013). Without either it is
+    /// exactly the PWA's.
+    pub fn identity(peer_id: &str, ice_restart: bool, device: Option<&DeviceIdentity>) -> String {
+        let mut frame = serde_json::json!({ "type": "identity", "peerId": peer_id });
         if ice_restart {
-            serde_json::json!({
-                "type": "identity",
-                "peerId": peer_id,
-                "features": [FEATURE_ICE_RESTART],
-            })
-        } else {
-            serde_json::json!({ "type": "identity", "peerId": peer_id })
+            frame["features"] = serde_json::json!([FEATURE_ICE_RESTART]);
         }
-        .to_string()
+        if let Some(d) = device {
+            frame["deviceId"] = serde_json::Value::String(d.device_id.clone());
+            frame["bundle"] = serde_json::Value::String(hex::encode(&d.bundle));
+            frame["list"] = serde_json::Value::String(hex::encode(&d.list));
+        }
+        frame.to_string()
+    }
+
+    /// A device list outside a session (PNP-014 §4.5).
+    pub fn device_list(list_cbor: &[u8]) -> String {
+        serde_json::json!({ "type": "device_list", "list": hex::encode(list_cbor) }).to_string()
+    }
+
+    /// A handshake message between devices (PNP-014 §9.2), before a session exists.
+    pub fn handshake(payload_cbor: &[u8]) -> String {
+        serde_json::json!({ "type": "handshake", "payload": hex::encode(payload_cbor) }).to_string()
     }
 
     pub fn chat(envelope_hex: &str) -> String {
@@ -333,24 +447,52 @@ impl DcFrame {
         match serde_json::from_str::<RawDcFrame>(text) {
             Ok(raw) => match raw.msg_type.as_str() {
                 "identity" => match raw.peer_id {
-                    Some(peer_id) => DcFrame::Identity {
-                        peer_id,
-                        // A list of strings; anything else is no feature.
-                        features: raw
-                            .features
-                            .as_ref()
-                            .and_then(serde_json::Value::as_array)
-                            .map(|list| {
-                                list.iter()
-                                    .filter_map(serde_json::Value::as_str)
-                                    .filter(|f| !f.is_empty() && f.len() <= 32)
-                                    .take(16)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    },
+                    Some(peer_id) => {
+                        // PNP-014-MUST-013: all three or none; a frame with some of them is
+                        // taken as one of an earlier revision.
+                        let device = match (
+                            raw.device_id.filter(|d| is_peer_id(d)),
+                            frame_cbor(raw.bundle.as_deref()),
+                            frame_cbor(raw.list.as_deref()),
+                        ) {
+                            (Some(device_id), Some(bundle), Some(list)) => Some(DeviceIdentity {
+                                device_id,
+                                bundle,
+                                list,
+                            }),
+                            _ => None,
+                        };
+                        DcFrame::Identity {
+                            peer_id,
+                            device,
+                            // A list of strings; anything else is no feature.
+                            features: raw
+                                .features
+                                .as_ref()
+                                .and_then(serde_json::Value::as_array)
+                                .map(|list| {
+                                    list.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .filter(|f| !f.is_empty() && f.len() <= 32)
+                                        .take(16)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        }
+                    }
                     None => DcFrame::Other,
+                },
+                "device_list" => match frame_cbor(raw.list.as_deref()) {
+                    Some(list) => DcFrame::DeviceList { list },
+                    None => DcFrame::Other,
+                },
+                "handshake" => match raw.payload {
+                    Some(serde_json::Value::String(h)) => match frame_cbor(Some(&h)) {
+                        Some(payload) => DcFrame::Handshake { payload },
+                        None => DcFrame::Other,
+                    },
+                    _ => DcFrame::Other,
                 },
                 "chat" => match raw.payload {
                     Some(serde_json::Value::String(hex)) => DcFrame::Envelope { hex },
@@ -377,6 +519,25 @@ pub fn should_initiate(me: &str, them: &str) -> bool {
     a != b && a < b
 }
 
+/// The designated initiator between two devices (PNP-014-MUST-072): between devices of two
+/// accounts the device of the account with the lower PeerId offers, between two devices of
+/// one account the one with the lower device id.
+pub fn device_should_initiate(
+    me: &str,
+    my_device: &str,
+    them: &str,
+    their_device: Option<&str>,
+) -> bool {
+    if me.eq_ignore_ascii_case(them) {
+        match their_device {
+            Some(d) => should_initiate(my_device, d),
+            None => false,
+        }
+    } else {
+        should_initiate(me, them)
+    }
+}
+
 /// True for a 64-character hex peer id.
 pub fn is_peer_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -390,33 +551,47 @@ mod tests {
     fn client_frames_match_the_relay_protocol() {
         let f = ClientFrame::Register {
             peer_id: "ab".into(),
+            device_id: None,
             pubkey: None,
             signature: None,
             nonce: None,
             relay: None,
+            cert: None,
         };
         assert_eq!(f.to_json(), r#"{"type":"register","peer_id":"ab"}"#);
         let f = ClientFrame::Register {
             peer_id: "ab".into(),
+            device_id: Some("dd".into()),
             pubkey: Some("cd".into()),
             signature: Some("ef".into()),
             nonce: Some("01".into()),
             relay: Some("relay.example:443".into()),
+            cert: Some(CertJson {
+                ak: "aa".into(),
+                created: 7,
+                sig: "55".into(),
+            }),
         };
         assert_eq!(
             f.to_json(),
-            r#"{"type":"register","peer_id":"ab","pubkey":"cd","signature":"ef","nonce":"01","relay":"relay.example:443"}"#
+            r#"{"type":"register","peer_id":"ab","device_id":"dd","pubkey":"cd","signature":"ef","nonce":"01","relay":"relay.example:443","cert":{"ak":"aa","created":7,"sig":"55"}}"#
         );
         let f = ClientFrame::Watch {
             peer_ids: vec!["a".into()],
         };
         assert_eq!(f.to_json(), r#"{"type":"watch","peer_ids":["a"]}"#);
-        let f = SignalKind::Offer.frame("t".into(), "p".into());
+        let f = SignalKind::Offer.frame("t".into(), None, "p".into());
         assert_eq!(
             f.to_json(),
             r#"{"type":"rtc_offer","to":"t","payload":"p"}"#
         );
-        let f = SignalKind::Ice.frame("t".into(), "p".into());
+        // PNP-014-MUST-060: a frame to a device names it.
+        let f = SignalKind::Offer.frame("t".into(), Some("d".into()), "p".into());
+        assert_eq!(
+            f.to_json(),
+            r#"{"type":"rtc_offer","to":"t","to_device":"d","payload":"p"}"#
+        );
+        let f = SignalKind::Ice.frame("t".into(), None, "p".into());
         assert_eq!(f.to_json(), r#"{"type":"rtc_ice","to":"t","payload":"p"}"#);
         assert_eq!(
             ClientFrame::Ping { ts: 5 }.to_json(),
@@ -444,6 +619,20 @@ mod tests {
             Some(ServerFrame::Signal {
                 kind: SignalKind::Answer,
                 from: "f".into(),
+                from_device: None,
+                payload: "{}".into()
+            })
+        );
+        // PNP-014-MUST-059: the relay names the sender's device.
+        let d = "d".repeat(64);
+        assert_eq!(
+            ServerFrame::parse(&format!(
+                r#"{{"type":"rtc_offer","from":"f","from_device":"{d}","payload":"{{}}"}}"#
+            )),
+            Some(ServerFrame::Signal {
+                kind: SignalKind::Offer,
+                from: "f".into(),
+                from_device: Some(d.clone()),
                 payload: "{}".into()
             })
         );
@@ -454,14 +643,27 @@ mod tests {
             Some(ServerFrame::Error {
                 code: "peer_offline".into(),
                 message: "peer offline".into(),
-                peer_id: Some("p".into())
+                peer_id: Some("p".into()),
+                device_id: None,
             })
         );
         assert_eq!(
             ServerFrame::parse(r#"{"type":"presence","peer_id":"p","online":true}"#),
             Some(ServerFrame::Presence {
                 peer_id: "p".into(),
-                online: true
+                online: true,
+                devices: vec![],
+            })
+        );
+        // PNP-014-MUST-061: the push lists the account's devices.
+        assert_eq!(
+            ServerFrame::parse(&format!(
+                r#"{{"type":"presence","peer_id":"p","online":true,"devices":["{d}","x"]}}"#
+            )),
+            Some(ServerFrame::Presence {
+                peer_id: "p".into(),
+                online: true,
+                devices: vec![d],
             })
         );
         assert_eq!(
@@ -478,15 +680,51 @@ mod tests {
     #[test]
     fn data_channel_frames_match_the_pwa() {
         assert_eq!(
-            DcFrame::parse(DcFrame::identity("abc", true).as_bytes()),
+            DcFrame::parse(DcFrame::identity("abc", true, None).as_bytes()),
             DcFrame::Identity {
                 peer_id: "abc".into(),
+                device: None,
                 features: vec![FEATURE_ICE_RESTART.into()],
             }
         );
         assert_eq!(
-            DcFrame::identity("abc", false),
+            DcFrame::identity("abc", false, None),
             r#"{"peerId":"abc","type":"identity"}"#
+        );
+        // PNP-014-MUST-013: deviceId, bundle and list travel in the identity frame.
+        let device = DeviceIdentity {
+            device_id: "d".repeat(64),
+            bundle: vec![0xa1, 0x00],
+            list: vec![0xa2, 0x01, 0x02],
+        };
+        assert_eq!(
+            DcFrame::parse(DcFrame::identity("abc", true, Some(&device)).as_bytes()),
+            DcFrame::Identity {
+                peer_id: "abc".into(),
+                device: Some(device.clone()),
+                features: vec![FEATURE_ICE_RESTART.into()],
+            }
+        );
+        // Some of the three: a client of an earlier revision (§9.7).
+        assert_eq!(
+            DcFrame::parse(br#"{"type":"identity","peerId":"p","deviceId":"ab"}"#),
+            DcFrame::Identity {
+                peer_id: "p".into(),
+                device: None,
+                features: vec![],
+            }
+        );
+        assert_eq!(
+            DcFrame::parse(DcFrame::device_list(&device.list).as_bytes()),
+            DcFrame::DeviceList {
+                list: device.list.clone()
+            }
+        );
+        assert_eq!(
+            DcFrame::parse(DcFrame::handshake(&[1, 2, 3]).as_bytes()),
+            DcFrame::Handshake {
+                payload: vec![1, 2, 3]
+            }
         );
         assert_eq!(
             DcFrame::parse(DcFrame::chat("00ff").as_bytes()),
@@ -497,6 +735,7 @@ mod tests {
             DcFrame::parse(br#"{"type":"identity","peerId":"p"}"#),
             DcFrame::Identity {
                 peer_id: "p".into(),
+                device: None,
                 features: vec![],
             }
         );
@@ -505,6 +744,7 @@ mod tests {
             DcFrame::parse(br#"{"type":"identity","peerId":"p","features":"ice-restart"}"#),
             DcFrame::Identity {
                 peer_id: "p".into(),
+                device: None,
                 features: vec![],
             }
         );
@@ -512,6 +752,7 @@ mod tests {
             DcFrame::parse(br#"{"type":"identity","peerId":"p","features":["x",1,"ice-restart"]}"#),
             DcFrame::Identity {
                 peer_id: "p".into(),
+                device: None,
                 features: vec!["x".into(), "ice-restart".into()],
             }
         );
@@ -537,6 +778,18 @@ mod tests {
         assert!(!should_initiate("bb", "aa"));
         assert!(!should_initiate("aa", "AA"));
         assert!(should_initiate("AA", "bb"));
+    }
+
+    /// PNP-014-MUST-072: between accounts the lower PeerId's device offers, whatever the
+    /// device ids; between siblings the lower device id does.
+    #[test]
+    fn device_initiator_follows_the_account_then_the_device() {
+        assert!(device_should_initiate("aa", "ff", "bb", Some("00")));
+        assert!(!device_should_initiate("bb", "00", "aa", Some("ff")));
+        assert!(device_should_initiate("aa", "ff", "bb", None));
+        assert!(device_should_initiate("aa", "01", "aa", Some("02")));
+        assert!(!device_should_initiate("aa", "02", "aa", Some("01")));
+        assert!(!device_should_initiate("aa", "01", "aa", None));
     }
 
     #[test]
