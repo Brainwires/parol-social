@@ -197,6 +197,7 @@
   "pairing.failed.timeout": "연락처 추가에 시간이 너무 오래 걸렸습니다. 새 코드로 다시 시도하세요.",
   "pairing.failed.connectionLost": "연락처를 추가하는 중에 연결이 끊어졌습니다. 새 코드로 다시 시도하세요.",
   "pairing.failed.other": "연락처를 추가하지 못했습니다. 새 코드로 다시 시도하세요.",
+  "pairing.failed.noPostQuantumKey": "연락처의 앱이 양자내성 키를 제공하지 않지만 이 앱은 이를 필요로 합니다. 상대에게 앱을 업데이트하도록 요청하세요.",
   "name.title": "이 연락처의 이름 정하기",
   "name.bodyScan": "직접 만나서 상대방 코드를 스캔했으므로 이 연락처는 확인되었습니다.",
   "name.bodyPaste": "상대방 코드를 전달받았습니다. 가능할 때 상대방과 안전 번호를 비교하세요.",

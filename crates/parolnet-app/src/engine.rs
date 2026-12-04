@@ -292,6 +292,9 @@ pub(crate) enum Timer {
         id: String,
         epoch: u64,
     },
+    /// The post-quantum ratchets' housekeeping (PNP-015-SHOULD-001): a nudge or a repeat
+    /// that was due.
+    PqMaintenance,
 }
 
 #[path = "pairing.rs"]
@@ -551,6 +554,8 @@ struct Engine {
     turn_notice_at: Option<Instant>,
     /// File transfers: workers, progress and limits (see `transfers`).
     xfer: transfers::Transfers,
+    /// A `Timer::PqMaintenance` is under way.
+    pq_timer_armed: bool,
 }
 
 pub(crate) async fn start(
@@ -576,7 +581,9 @@ pub(crate) async fn start(
     // This device under PNP-014: restored, or made now from the identity (a new install, or
     // a store written before PNP-014: its identity becomes the account key, MUST-001, and
     // this device the account's first, MUST-016).
-    let devices = devices::boot(&store, &mut state, &client)?;
+    let mut devices = devices::boot(&store, &mut state, &client)?;
+    // PNP-015-MAY-001: a shorter epoch schedule where the configuration asks for one.
+    devices.set_pq_schedule(cfg.pq_schedule);
     let me = hex::encode(devices.peer_id().0);
     let my_pk = devices.own().account_public();
     let my_device = hex::encode(devices.device_id());
@@ -712,6 +719,7 @@ pub(crate) async fn start(
         probe_wake: None,
         turn_notice_at: None,
         xfer,
+        pq_timer_armed: false,
     };
     // Messages queued in an earlier run show as queued again.
     let queued: Vec<(String, u64)> = engine
@@ -1121,6 +1129,11 @@ impl Engine {
                         .sum(),
                     devices: self.contact_devices(&c.peer_id),
                     read_only_via_sibling: self.read_only_via_sibling(&c.peer_id),
+                    sessions: self.session_views(&c.peer_id),
+                    classical_session: self
+                        .session_views(&c.peer_id)
+                        .iter()
+                        .any(|s| !s.post_quantum),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1129,7 +1142,28 @@ impl Engine {
             turn_configured: self.state.turn.is_some(),
             relay_only: self.state.turn.as_ref().is_some_and(|t| t.relay_only),
             bandwidth_mode: self.state.bandwidth_mode,
+            pq_policy: self.cfg.pq_policy,
         }
+    }
+
+    /// The sessions with a contact's devices (PNP-002-SHOULD-015). A bootstrap session (a
+    /// pairing under way) is not a session of the contact's and is left out.
+    fn session_views(&self, peer: &str) -> Vec<crate::SessionView> {
+        let Some(pid) = peer_id_of(peer) else {
+            return Vec::new();
+        };
+        let bootstrapping = self.pairings.contains_key(peer);
+        self.client
+            .sessions()
+            .session_infos(&pid)
+            .into_iter()
+            .filter(|s| !(bootstrapping && s.key.is_legacy()))
+            .map(|s| crate::SessionView {
+                device_id: s.key.device_id.map(hex::encode),
+                post_quantum: s.kind == parolnet_crypto::SessionKind::PostQuantum,
+                pq_epoch: s.pq_epoch,
+            })
+            .collect()
     }
 
     /// The user chose a traffic-shaping mode (PNP-006-MUST-002): store it, move every
@@ -2857,6 +2891,10 @@ impl Engine {
             }
             Timer::TransferPump { peer } => self.pump_transfers(&peer),
             Timer::TransferOpen { id, epoch } => self.on_transfer_open_timeout(&id, epoch),
+            Timer::PqMaintenance => {
+                self.pq_timer_armed = false;
+                self.pq_maintenance();
+            }
         }
     }
 
@@ -2929,6 +2967,7 @@ impl Engine {
         }
         self.tick_pairings();
         self.expire_transfers();
+        self.pq_maintenance();
         if !self.registered {
             return;
         }
@@ -3060,8 +3099,11 @@ impl Engine {
             .get(peer)
             .is_some_and(|s| s.pairing.state() != PairingState::Accepted);
         if bootstrapping {
-            let d = match decrypt_for_key(sessions, &key, bytes) {
-                Ok(d) => d,
+            let d = match decrypt_for_key(sessions, &key, bytes, now_secs()) {
+                Ok(parolnet_core::envelope::EnvelopeReceipt::Decrypted { envelope, .. }) => {
+                    envelope
+                }
+                Ok(parolnet_core::envelope::EnvelopeReceipt::Held) => return,
                 Err(e) => {
                     tracing::debug!(peer = %route, %e, "decrypt failed during pairing");
                     return;
@@ -3090,6 +3132,7 @@ impl Engine {
         let decrypted = !matches!(
             received.kind,
             parolnet_core::device::ReceivedKind::Held
+                | parolnet_core::device::ReceivedKind::HeldForEpoch
                 | parolnet_core::device::ReceivedKind::Discarded(_)
         );
         if decrypted {
@@ -3106,11 +3149,18 @@ impl Engine {
         }
         self.apply_actions(received.actions);
         self.on_received(route, key, received.kind);
+        // The messages that waited for this one's post-quantum epoch (PNP-015-MUST-019).
+        for kind in received.released {
+            self.on_received(route, key, kind);
+        }
         if decrypted {
             // The device's first message gives a responder's session its sending chain:
             // what waited for it goes out.
             self.flush_pending_for(&key);
         }
+        // A pending PNP-015 ciphertext the peer showed it lacks goes out at once; a held
+        // message is nudged for after a while (PNP-015-SHOULD-001).
+        self.pq_maintenance();
         self.persist_sessions();
     }
 

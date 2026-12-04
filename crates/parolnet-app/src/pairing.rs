@@ -14,12 +14,19 @@
 //! PNP-002 session that results is keyed by the contact's device, and the contact's device
 //! list, carried in its identity frame, is accepted with it; the first message of the new
 //! session is this account's own list (PNP-014-MUST-073).
+//!
+//! The bundle this device puts in its BootstrapHandshake is post-quantum (PNP-002 §11.8) and
+//! the handshake PQXDH; a contact whose bundle is classical gets what
+//! `AppConfig::pq_policy` says (§11.7): the pairing fails under `Required`
+//! ([`AppEvent::NoPostQuantumKey`]) and makes a classical session, shown as such, under
+//! `Allowed` ([`AppEvent::ClassicalSession`]).
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
 use parolnet_core::bootstrap::pairing::{
-    BootstrapKey, Pairing, PairingDevice, PairingError, PairingOutput, PairingState, Role,
+    BootstrapKey, Pairing, PairingDevice, PairingError, PairingOptions, PairingOutput,
+    PairingState, Role,
 };
 use parolnet_core::bootstrap::{self, QrPayload};
 use parolnet_core::envelope::{DecryptedEnvelope, encrypt_for_peer};
@@ -62,6 +69,15 @@ impl Engine {
     /// This device for a pairing (PNP-014 §9.6): its device key and certificate, and the
     /// account key where it holds it (a link-capable device pairs with a single-device
     /// client too, §9.7, by falling back to the single-device kind).
+    /// The options of a pairing this device starts or answers.
+    fn pairing_options(&self) -> PairingOptions {
+        PairingOptions {
+            request_sas: self.cfg.request_sas,
+            pq_policy: self.cfg.pq_policy,
+            classical_bundle: false,
+        }
+    }
+
     fn pairing_device(&self) -> PairingDevice {
         let own = self.devices.own();
         match own.account_key() {
@@ -167,7 +183,7 @@ impl Engine {
                     self.pairing_device(),
                     &mut bs,
                     their_ik,
-                    self.cfg.request_sas,
+                    self.pairing_options(),
                     now_ms(),
                 )
                 .map_err(|e| AppError::Crypto(e.to_string()))
@@ -378,6 +394,7 @@ impl Engine {
         // The code is spent: strangers are no longer answered on its account.
         self.pairing_until = None;
         self.emit(AppEvent::PairingCodeClosed);
+        let options = self.pairing_options();
         let responded = if d.msg_type == msg_type::HANDSHAKE {
             Pairing::respond_as_device(
                 self.my_pk,
@@ -386,7 +403,7 @@ impl Engine {
                 &d.plaintext,
                 Some(&ik),
                 &mut self.nonces,
-                self.cfg.request_sas,
+                options,
                 now_ms(),
             )
         } else {
@@ -447,18 +464,34 @@ impl Engine {
         }
     }
 
-    /// The pairing failed because the contact's app is a single-device client and this
-    /// device does not hold the account key (PNP-014 §9.7): say what the user can do.
+    /// The pairing failed for a reason the user can act on: the contact's app is a
+    /// single-device client and this device does not hold the account key (PNP-014 §9.7), or
+    /// the contact's device offers no post-quantum key under `pq_policy` `required`
+    /// (PNP-002-MUST-060).
     fn needs_link_capable(&self, peer: &str, e: &PairingError) {
-        if matches!(e, PairingError::LegacyPeer) {
-            self.emit(AppEvent::PairingNeedsLinkCapableDevice {
-                peer_id: peer.to_owned(),
-            });
-            self.emit(AppEvent::Notice(
-                "The contact's app runs on one device only. Pair with them from a device of \
-                 this account that can link (one that holds the account key)."
-                    .into(),
-            ));
+        match e {
+            PairingError::LegacyPeer => {
+                self.emit(AppEvent::PairingNeedsLinkCapableDevice {
+                    peer_id: peer.to_owned(),
+                });
+                self.emit(AppEvent::Notice(
+                    "The contact's app runs on one device only. Pair with them from a device of \
+                     this account that can link (one that holds the account key)."
+                        .into(),
+                ));
+            }
+            PairingError::PostQuantumRequired => {
+                self.emit(AppEvent::NoPostQuantumKey {
+                    peer_id: peer.to_owned(),
+                    device_id: None,
+                });
+                self.emit(AppEvent::Notice(
+                    "The contact's app offers no post-quantum key, and this app requires one. \
+                     Ask them to update their app, or allow classical sessions in the settings."
+                        .into(),
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -520,9 +553,13 @@ impl Engine {
                         return;
                     };
                     let initiator = slot.pairing.role() == Role::Initiator;
+                    let kind = session.kind();
                     let Some(device) = slot.pairing.peer_device_id() else {
-                        // A single-device peer (not paired with here, PNP-014 §9.7).
-                        self.client.sessions().add_session(pid, *session);
+                        // A single-device peer (PNP-014 §9.7): its one session, keyed by the
+                        // PeerId, post-quantum when its bundle was (PNP-002 §11.8).
+                        let session = self.with_schedule(*session);
+                        self.client.sessions().add_session(pid, session);
+                        self.note_session_kind(&SessionKey::legacy(pid), kind);
                         self.persist_sessions();
                         continue;
                     };
@@ -574,6 +611,7 @@ impl Engine {
                             tracing::warn!(peer = %crate::short_id(peer), %e, "session_opened failed")
                         }
                     }
+                    self.note_session_kind(&key, kind);
                     self.persist_sessions();
                 }
                 PairingOutput::Established { sas_verified } => {

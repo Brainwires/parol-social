@@ -16,6 +16,7 @@ import {
 } from "./ice.ts";
 import type {
   DataChannel,
+  DecodedEnvelope,
   FileSource,
   IceCandidateInit,
   IceServer,
@@ -97,6 +98,8 @@ export const RETRY_MAX_ATTEMPTS = 8;
 export const OFFERS_PER_WINDOW = 3;
 export const OFFER_WINDOW_MS = 10_000;
 export const TICK_MS = 15_000;
+/** How long after a post-quantum session held a message the nudge of PNP-015-SHOULD-001 goes. */
+export const PQ_MAINTENANCE_MS = 6_000;
 const PENDING_ICE_MAX = 32;
 /** Late candidates sent as `rtc_ice` per attempt. */
 const LATE_ICE_MAX = 4;
@@ -175,6 +178,8 @@ function pairingFailure(error: unknown): PairingFailure {
       return "SasRejected";
     case "timeout":
       return "Timeout";
+    case "no-post-quantum-key":
+      return "NoPostQuantumKey";
     default:
       return "Failed";
   }
@@ -283,6 +288,8 @@ export class Engine {
   private readonly probes: ProbeSchedule;
   private probeWakeAt: number | null = null;
   private turnNoticeAt: number | null = null;
+  /** The `PQ_MAINTENANCE_MS` timer of the post-quantum sessions, while one is armed. */
+  private pqTimer: unknown = null;
   /** The sessions as last saved: what a failed decrypt is rolled back to. Secret. */
   private sessionsJson = "";
 
@@ -2701,6 +2708,7 @@ export class Engine {
       for (const peer of this.p.wasm.pairing_timeouts(this.p.clock.now())) {
         await this.abortPairing(String(peer).toLowerCase(), "Timeout");
       }
+      await this.pqMaintenance();
       if (!this.registered) return;
       for (const c of this.contacts.values()) {
         const st = this.peer(c.peerId);
@@ -2749,13 +2757,22 @@ export class Engine {
     const { wasm, log, clock } = this.p;
     let msgType: number | null = null;
     let plaintextHex = "";
+    let released: DecodedEnvelope[] = [];
 
     // Only the session of the channel's own peer may decrypt what arrives on it.
     if (wasm.has_session(peer)) {
       try {
         const d = wasm.envelope_decode(peer, envelopeHex);
+        if (d.held) {
+          // PNP-015 §6.3: the session holds it for its epoch key; nothing changed. The
+          // holder's nudge (SHOULD-001) follows from `pqMaintenance`.
+          log.debug(`[Engine] an envelope from ${shortId(peer)} waits for its epoch key`);
+          this.armPqMaintenance();
+          return;
+        }
         msgType = d.msg_type;
         plaintextHex = d.plaintext_hex;
+        released = d.released ?? [];
       } catch {
         log.debug(`[Engine] an envelope from ${shortId(peer)} did not decrypt`);
         this.rollbackSessions();
@@ -2784,6 +2801,25 @@ export class Engine {
       if (steps.length > 0) await this.applySteps(peer, steps);
     }
 
+    await this.onDecrypted(peer, conn, msgType, plaintextHex);
+    // The envelopes that waited for this one's post-quantum epoch (PNP-015-MUST-019), each
+    // as a newly arrived one.
+    for (const r of released) {
+      if (!this.live(peer, conn)) return;
+      await this.onDecrypted(peer, conn, r.msg_type, r.plaintext_hex);
+    }
+    // A pending PNP-015 ciphertext the peer showed it lacks goes out at once.
+    await this.pqMaintenance();
+  }
+
+  /** One decrypted envelope of the channel's peer, whatever it carried. */
+  private async onDecrypted(
+    peer: string,
+    conn: Conn,
+    msgType: number,
+    plaintextHex: string,
+  ): Promise<void> {
+    const { log } = this.p;
     const ops: WriteOp[] = [this.sessionsOp()];
     const events: AppEvent[] = [];
 
@@ -2852,8 +2888,53 @@ export class Engine {
         wipe(body);
       }
     }
-    // CONTROL carries nothing (the first message of a new session); DECOY and unknown types
-    // are discarded (PNP-001-MUST-008).
+    // CONTROL carries nothing (the first message of a new session, a post-quantum nudge or
+    // repeat); DECOY and unknown types are discarded (PNP-001-MUST-008).
+  }
+
+  // ── The post-quantum ratchets (PNP-015) ──────────────────────────
+
+  /**
+   * The empty CONTROL messages the post-quantum sessions owe (PNP-015-SHOULD-001 and the
+   * repeat of MUST-014): for every peer whose session is due and has no text queued to carry
+   * it, one on its verified channel. Looks again after a few seconds while a session holds a
+   * message or owes a repeat. A core without `pq_due` has only classical sessions.
+   */
+  private async pqMaintenance(): Promise<void> {
+    const { wasm } = this.p;
+    if (typeof wasm.pq_due !== "function") return;
+    for (const raw of wasm.pq_due(this.nowSecs())) {
+      const peer = String(raw).toLowerCase();
+      if (this.queuedFor(peer) > 0) continue;
+      const conn = this.verifiedConn(peer);
+      if (!conn) continue;
+      let envelope: string;
+      try {
+        envelope = wasm.envelope_encode(
+          peer,
+          MsgType.CONTROL,
+          new Uint8Array(0),
+          this.nowSecs(),
+          null,
+        );
+      } catch {
+        continue;
+      }
+      await this.save([this.sessionsOp()]);
+      if (this.verifiedConn(peer) === conn) this.sendRaw(conn, envelope);
+    }
+    this.armPqMaintenance();
+  }
+
+  /** Look at the post-quantum sessions again after the hold nudge interval, once. */
+  private armPqMaintenance(): void {
+    const { wasm } = this.p;
+    if (this.pqTimer !== null || typeof wasm.pq_attention_wanted !== "function") return;
+    if (!wasm.pq_attention_wanted()) return;
+    this.pqTimer = this.after(PQ_MAINTENANCE_MS, async () => {
+      this.pqTimer = null;
+      await this.pqMaintenance();
+    });
   }
 
   // ── Calls ────────────────────────────────────────────────────────

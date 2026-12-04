@@ -197,6 +197,7 @@
   "pairing.failed.timeout": "L’ajout du contact a pris trop de temps. Réessayez avec un nouveau code.",
   "pairing.failed.connectionLost": "La connexion a été perdue pendant l’ajout du contact. Réessayez avec un nouveau code.",
   "pairing.failed.other": "Le contact n’a pas pu être ajouté. Réessayez avec un nouveau code.",
+  "pairing.failed.noPostQuantumKey": "L’application de votre contact ne propose pas de clé post-quantique, et cette application en exige une. Demandez-lui de mettre à jour son application.",
   "name.title": "Nommer ce contact",
   "name.bodyScan": "Vous avez scanné son code en personne, ce contact est donc vérifié.",
   "name.bodyPaste": "Son code vous a été envoyé. Comparez les numéros de sécurité avec cette personne dès que possible.",

@@ -197,6 +197,7 @@
   "pairing.failed.timeout": "Agregar el contacto tardó demasiado. Inténtalo de nuevo con un código nuevo.",
   "pairing.failed.connectionLost": "Se perdió la conexión al agregar el contacto. Inténtalo de nuevo con un código nuevo.",
   "pairing.failed.other": "No se pudo agregar el contacto. Inténtalo de nuevo con un código nuevo.",
+  "pairing.failed.noPostQuantumKey": "La app de tu contacto no ofrece una clave poscuántica y esta app la exige. Pídele que actualice su app.",
   "name.title": "Ponle un nombre a este contacto",
   "name.bodyScan": "Escaneaste su código en persona, así que este contacto está verificado.",
   "name.bodyPaste": "Te enviaron su código. Compara los números de seguridad con esta persona cuando puedas.",

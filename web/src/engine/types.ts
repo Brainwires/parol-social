@@ -138,6 +138,8 @@ export type PairingFailure =
   | "SasMismatch"
   | "Timeout"
   | "ConnectionLost"
+  /** The contact's app offers no post-quantum key and this app requires one (PNP-002 §11.7). */
+  | "NoPostQuantumKey"
   | "Failed";
 
 /** Why a call ended (`CallEnd`). */

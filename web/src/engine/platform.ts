@@ -10,6 +10,16 @@ export interface DecodedEnvelope {
   msg_type: number;
   plaintext_hex: string;
   timestamp: number | bigint;
+  /**
+   * The envelope is under the next epoch of a post-quantum session and waits in the session
+   * for its key (PNP-015 §6.3): nothing else here means anything, and nothing changed.
+   */
+  held?: boolean;
+  /**
+   * Envelopes the session released with this one (PNP-015-MUST-019), in the order held; each
+   * is processed as a newly arrived envelope.
+   */
+  released?: DecodedEnvelope[];
 }
 
 /** `pairing_create_code`: a code to show, with its pending half kept in wasm memory. */
@@ -156,6 +166,21 @@ export interface WasmApi {
   panic_wipe?(): void;
   /** Drops one peer's session (its keys are zeroized). Feature-detected: older cores lack it. */
   remove_session?(peerIdHex: string): void;
+  /**
+   * The local `pq_policy` of PNP-002 §11.7: `false` (the default, `required`) makes no
+   * session with a contact whose bundle has no post-quantum key; `true` (`allowed`) makes a
+   * classical one, which `session_kind` reports. Feature-detected: older cores lack it.
+   */
+  set_pq_policy?(allowed: boolean): void;
+  /** `"post-quantum"`, `"classical"`, or `undefined` without a session (PNP-002-SHOULD-015). */
+  session_kind?(peerIdHex: string): string | undefined;
+  /**
+   * The peers whose post-quantum session owes an empty CONTROL message now
+   * (PNP-015-SHOULD-001 and the repeat of MUST-014): send one when nothing else is queued.
+   */
+  pq_due?(nowSecs: bigint): string[];
+  /** A session holds a message or owes a repeat: `pq_due` is to be asked again shortly. */
+  pq_attention_wanted?(): boolean;
   /** The pending bootstrap as a hex blob (secret), or undefined when there is none. */
   export_pending_bootstrap?(): string | undefined;
   /** Restores a pending bootstrap exported by `export_pending_bootstrap`. Throws on a bad blob. */

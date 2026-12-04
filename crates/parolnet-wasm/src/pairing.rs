@@ -21,13 +21,14 @@
 use std::collections::HashMap;
 
 use parolnet_core::bootstrap::pairing::{
-    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingError, PairingOutput, PairingState,
+    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingError, PairingOptions, PairingOutput,
+    PairingState,
 };
 use parolnet_core::bootstrap::passphrase::{self, PassphrasePayload, StretchedPassphrase};
 use parolnet_core::bootstrap::{self, NonceTracker, QrPayload};
 use parolnet_core::envelope::try_bootstrap_and_decrypt_from;
+use parolnet_core::session::Ratchet;
 use parolnet_crypto::IdentityKeyPair;
-use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_protocol::address::PeerId;
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
@@ -50,8 +51,9 @@ pub(crate) const ERR_WRONG_STATE: &str = "wrong-state";
 pub(crate) struct Pairings {
     /// One bootstrap per peer (keyed by PeerId).
     open: HashMap<[u8; 32], Pairing>,
-    /// PNP-002 sessions a pairing produced, until the caller installs them.
-    staged: HashMap<[u8; 32], Box<DoubleRatchetSession>>,
+    /// PNP-002 sessions a pairing produced, until the caller installs them (post-quantum
+    /// when the handshake was PQXDH, PNP-002 §11.8).
+    staged: HashMap<[u8; 32], Box<Ratchet>>,
     /// Handshake nonces of the last 60 minutes (PNP-003-MUST-043).
     nonces: NonceTracker,
     /// The stretched passphrase this device issued, until a peer bootstraps with it.
@@ -147,6 +149,8 @@ fn reason(e: &PairingError) -> &'static str {
         // The web client pairs as a single-device client; a PNP-014 device does not pair
         // with it (§9.7).
         PairingError::LegacyPeer => "multi-device-peer",
+        PairingError::PostQuantumRequired => "no-post-quantum-key",
+        PairingError::ClassicalInitRefused => "classical-handshake",
     }
 }
 
@@ -240,6 +244,11 @@ pub(crate) fn initiate_in(
     request_sas: bool,
     now_ms: u64,
 ) -> Result<Initiated, String> {
+    let options = PairingOptions {
+        request_sas,
+        pq_policy: state.pq_policy,
+        classical_bundle: false,
+    };
     let client = state.client.as_ref().ok_or(NOT_INITIALIZED)?;
     let our_ik = client.public_key();
     let payload = parse_code(text, now_ms / 1000)?;
@@ -257,7 +266,8 @@ pub(crate) fn initiate_in(
     let mut bs = bs.map_err(|e| e.to_string())?;
 
     let secret = parolnet_crypto::SharedSecret(bs);
-    let started = Pairing::initiate(&identity(client), &mut bs, their_ik, request_sas, now_ms);
+    let started =
+        Pairing::initiate_with_options(&identity(client), &mut bs, their_ik, options, now_ms);
     bs.zeroize();
     let (pairing, init) = started.map_err(|e| e.to_string())?;
     let peer = PeerId::from_public_key(&their_ik);
@@ -472,6 +482,11 @@ pub(crate) fn initiate_passphrase_in(
     request_sas: bool,
     now_ms: u64,
 ) -> Result<Initiated, String> {
+    let options = PairingOptions {
+        request_sas,
+        pq_policy: state.pq_policy,
+        classical_bundle: false,
+    };
     let client = state.client.as_ref().ok_or(NOT_INITIALIZED)?;
     let our_ik = client.public_key();
     let mut payload =
@@ -483,7 +498,8 @@ pub(crate) fn initiate_passphrase_in(
     // Erases the passphrase (PNP-003-MUST-016).
     let mut bs = passphrase::derive_bootstrap_secret(&mut payload.phrase, &our_ik, &their_ik)
         .map_err(|e| e.to_string())?;
-    let started = Pairing::initiate(&identity(client), &mut bs, their_ik, request_sas, now_ms);
+    let started =
+        Pairing::initiate_with_options(&identity(client), &mut bs, their_ik, options, now_ms);
     bs.zeroize();
     let (pairing, init) = started.map_err(|e| e.to_string())?;
     let peer = PeerId::from_public_key(&their_ik);
@@ -714,6 +730,7 @@ mod tests {
         panic_wipe, try_decode_32,
     };
     use parolnet_core::envelope::{decrypt_for_peer, decrypt_from_envelope, encrypt_into_envelope};
+    use parolnet_crypto::double_ratchet::DoubleRatchetSession;
     use serial_test::serial;
     use x25519_dalek::StaticSecret;
 
@@ -748,7 +765,7 @@ mod tests {
         identity: IdentityKeyPair,
         ik: [u8; 32],
         id: PeerId,
-        session: Option<DoubleRatchetSession>,
+        session: Option<Ratchet>,
         pairing: Option<Pairing>,
         nonces: NonceTracker,
     }
@@ -774,7 +791,11 @@ mod tests {
             let their_ik: [u8; 32] = qr.ik.as_slice().try_into().unwrap();
             let rk: [u8; 32] = qr.rk.as_slice().try_into().unwrap();
             let mut bs = bootstrap::derive_bootstrap_secret(&seed, &self.ik, &their_ik).unwrap();
-            self.session = Some(DoubleRatchetSession::initialize_initiator(bs, &rk).unwrap());
+            self.session = Some(
+                DoubleRatchetSession::initialize_initiator(bs, &rk)
+                    .unwrap()
+                    .into(),
+            );
             let (pairing, init) =
                 Pairing::initiate(&self.identity, &mut bs, their_ik, request_sas, now_ms())
                     .unwrap();
@@ -984,7 +1005,8 @@ mod tests {
                 bs,
                 StaticSecret::from(shown.ratchet_secret),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         let init = remote.open(&envelope);
         let (pairing, outputs) = Pairing::respond(

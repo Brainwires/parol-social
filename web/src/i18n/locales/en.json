@@ -196,6 +196,7 @@
   "pairing.failed.timeout": "Adding the contact took too long. Try again with a new code.",
   "pairing.failed.connectionLost": "The connection was lost while adding the contact. Try again with a new code.",
   "pairing.failed.other": "The contact could not be added. Try again with a new code.",
+  "pairing.failed.noPostQuantumKey": "Your contact's app offers no post-quantum key, and this app requires one. Ask them to update their app.",
   "name.title": "Name this contact",
   "name.bodyScan": "You scanned their code in person, so this contact is verified.",
   "name.bodyPaste": "Their code was sent to you. Compare safety numbers with them when you can.",

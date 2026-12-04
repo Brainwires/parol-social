@@ -66,6 +66,8 @@ struct WasmState {
     pending_bootstrap: Option<PendingBootstrap>,
     /// The pairings under way (PNP-003), see [`pairing`].
     pairings: pairing::Pairings,
+    /// What a pairing does with a contact whose bundle is classical (PNP-002 §11.7).
+    pq_policy: parolnet_crypto::pqxdh::PqPolicy,
 }
 
 static STATE: LazyLock<Mutex<WasmState>> = LazyLock::new(|| {
@@ -78,8 +80,89 @@ static STATE: LazyLock<Mutex<WasmState>> = LazyLock::new(|| {
         decoy_active: false,
         pending_bootstrap: None,
         pairings: pairing::Pairings::default(),
+        pq_policy: parolnet_crypto::pqxdh::PqPolicy::Required,
     })
 });
+
+/// The wall clock in Unix seconds: the post-quantum ratchet's schedule and hold timer run on
+/// it (PNP-015 §5.2, §6.3).
+#[cfg(target_arch = "wasm32")]
+fn clock_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Set the local `pq_policy` of PNP-002 §11.7 (MUST-060): with `allowed` false (the default,
+/// `required`) no session is made with a contact whose bundle offers no post-quantum key;
+/// with `allowed` true such a contact gets a classical session, which `session_kind` shows.
+#[wasm_bindgen]
+pub fn set_pq_policy(allowed: bool) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.pq_policy = if allowed {
+        parolnet_crypto::pqxdh::PqPolicy::Allowed
+    } else {
+        parolnet_crypto::pqxdh::PqPolicy::Required
+    };
+}
+
+/// The kind of the session with a peer (PNP-002-MUST-060, SHOULD-015): `"post-quantum"`,
+/// `"classical"`, or `undefined` without a session.
+#[wasm_bindgen]
+pub fn session_kind(peer_id_hex: &str) -> Option<String> {
+    let peer_id = parolnet_protocol::address::PeerId(try_decode_32(peer_id_hex).ok()?);
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let kind = state
+        .client
+        .as_ref()?
+        .sessions()
+        .session_kind(&parolnet_core::session::SessionKey::legacy(peer_id))?;
+    Some(
+        match kind {
+            parolnet_crypto::SessionKind::PostQuantum => "post-quantum",
+            parolnet_crypto::SessionKind::Classical => "classical",
+        }
+        .to_owned(),
+    )
+}
+
+/// The peers whose post-quantum session owes an empty CONTROL message now
+/// (PNP-015-SHOULD-001 and the repeat of MUST-014): the caller encodes one with
+/// `envelope_encode(peer, 0x03, [])` and sends it when nothing else is queued for the peer.
+/// Peers whose session cannot send yet are left out.
+#[wasm_bindgen]
+pub fn pq_due(now_secs: u64) -> Vec<String> {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .client
+        .as_ref()
+        .map(|c| {
+            c.sessions()
+                .pq_due(now_secs)
+                .into_iter()
+                .filter(|k| k.is_legacy())
+                .map(|k| hex::encode(k.peer_id.0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a post-quantum session holds a message or owes a repeat: `pq_due` is to be
+/// called again after a few seconds.
+#[wasm_bindgen]
+pub fn pq_attention_wanted() -> bool {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .client
+        .as_ref()
+        .is_some_and(|c| c.sessions().pq_attention_wanted())
+}
 
 /// Initialize the WASM module.
 #[wasm_bindgen(start)]
@@ -526,11 +609,70 @@ pub fn envelope_encode(
     Ok(hex::encode(bytes))
 }
 
+/// What `envelope_decode` and `trial_decrypt` return for one envelope.
+#[derive(serde::Serialize)]
+struct DecodedJs {
+    /// Only in a trial decrypt: the peer whose session decrypted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_peer_id: Option<String>,
+    source_hint: Option<String>,
+    msg_type: u8,
+    plaintext_hex: String,
+    timestamp: u64,
+    /// The envelope is under the next post-quantum epoch and is held in the session until
+    /// its key arrives (PNP-015 §6.3): nothing else in the object means anything, and
+    /// nothing changed.
+    held: bool,
+    /// Envelopes a post-quantum session released with this one (PNP-015-MUST-019), in the
+    /// order held; each is to be processed as a newly arrived envelope.
+    released: Vec<DecodedJs>,
+}
+
+impl DecodedJs {
+    fn held() -> Self {
+        DecodedJs {
+            source_peer_id: None,
+            source_hint: None,
+            msg_type: 0,
+            plaintext_hex: String::new(),
+            timestamp: 0,
+            held: true,
+            released: Vec::new(),
+        }
+    }
+
+    fn of(d: &parolnet_core::envelope::DecryptedEnvelope) -> Self {
+        DecodedJs {
+            source_peer_id: None,
+            source_hint: d.source_hint.map(|p| hex::encode(p.0)),
+            msg_type: d.msg_type,
+            plaintext_hex: hex::encode(&d.plaintext),
+            timestamp: d.timestamp,
+            held: false,
+            released: Vec::new(),
+        }
+    }
+
+    fn from_receipt(receipt: &parolnet_core::envelope::EnvelopeReceipt) -> Self {
+        use parolnet_core::envelope::EnvelopeReceipt;
+        match receipt {
+            EnvelopeReceipt::Held => Self::held(),
+            EnvelopeReceipt::Decrypted { envelope, released } => {
+                let mut out = Self::of(envelope);
+                out.released = released.iter().map(Self::of).collect();
+                out
+            }
+        }
+    }
+}
+
 /// Decode a PNP-001 envelope: unpad, CBOR-decode, and decrypt the payload
-/// using the Double Ratchet session keyed by `source_peer_id_hex`.
+/// using the session keyed by `source_peer_id_hex`.
 ///
-/// Returns an object `{ source_hint, msg_type, plaintext_hex, timestamp }`.
-/// `source_hint` is either the hex-encoded 32-byte sender hint or `null`.
+/// Returns an object `{ source_hint, msg_type, plaintext_hex, timestamp, held, released }`.
+/// `source_hint` is either the hex-encoded 32-byte sender hint or `null`. In a post-quantum
+/// session `held` says the envelope waits for its epoch key (PNP-015 §6.3) and `released`
+/// lists the envelopes this one let through (MUST-019).
 #[wasm_bindgen]
 pub fn envelope_decode(source_peer_id_hex: &str, envelope_hex: &str) -> Result<JsValue, JsError> {
     let peer_id_bytes = decode_32(source_peer_id_hex)?;
@@ -545,29 +687,16 @@ pub fn envelope_decode(source_peer_id_hex: &str, envelope_hex: &str) -> Result<J
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized — call initialize() first"))?;
 
-    let decoded = parolnet_core::envelope::decrypt_for_peer(
+    let receipt = parolnet_core::envelope::receive_for_peer(
         client.sessions(),
         &source_peer_id,
         &envelope_bytes,
+        clock_secs(),
     )
     .map_err(|e| JsError::new(&format!("{e}")))?;
 
-    #[derive(serde::Serialize)]
-    struct DecodedJs {
-        source_hint: Option<String>,
-        msg_type: u8,
-        plaintext_hex: String,
-        timestamp: u64,
-    }
-
-    let result = DecodedJs {
-        source_hint: decoded.source_hint.map(|p| hex::encode(p.0)),
-        msg_type: decoded.msg_type,
-        plaintext_hex: hex::encode(&decoded.plaintext),
-        timestamp: decoded.timestamp,
-    };
-
-    serde_wasm_bindgen::to_value(&result).map_err(|e| JsError::new(&format!("serialize: {e}")))
+    serde_wasm_bindgen::to_value(&DecodedJs::from_receipt(&receipt))
+        .map_err(|e| JsError::new(&format!("serialize: {e}")))
 }
 
 /// Sealed-sender trial decrypt: try every committed session on the envelope.
@@ -575,16 +704,17 @@ pub fn envelope_decode(source_peer_id_hex: &str, envelope_hex: &str) -> Result<J
 /// A pending pairing is not tried here: the scanner's bootstrap envelope goes to
 /// `pairing_respond`, which knows the peer it came from.
 ///
-/// Returns `{ source_peer_id, source_hint, msg_type, plaintext_hex, timestamp }`.
+/// Returns `{ source_peer_id, source_hint, msg_type, plaintext_hex, timestamp, held,
+/// released }` (see `envelope_decode`).
 #[wasm_bindgen]
 pub fn trial_decrypt(envelope_hex: &str) -> Result<JsValue, JsError> {
     let envelope_bytes =
         hex::decode(envelope_hex).map_err(|e| JsError::new(&format!("invalid hex: {e}")))?;
 
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let (peer_id, decoded) =
+    let (peer_id, receipt) =
         trial_decrypt_in(&mut state, &envelope_bytes).map_err(|e| JsError::new(&e))?;
-    serialize_trial_result(&peer_id, &decoded)
+    serialize_trial_result(&peer_id, &receipt)
 }
 
 const NOT_INITIALIZED: &str = "not initialized — call initialize() first";
@@ -597,19 +727,21 @@ fn trial_decrypt_in(
 ) -> Result<
     (
         parolnet_protocol::address::PeerId,
-        parolnet_core::envelope::DecryptedEnvelope,
+        parolnet_core::envelope::EnvelopeReceipt,
     ),
     String,
 > {
     let client = state.client.as_ref().ok_or(NOT_INITIALIZED)?;
 
     // A session that cannot authenticate the envelope is left exactly as it was
-    // (PNP-002-MUST-041), so trying every session is safe.
+    // (PNP-002-MUST-041), so trying every session is safe. A post-quantum session that holds
+    // the envelope for its epoch key (PNP-015 §6.3) is the one it belongs to.
+    let now = clock_secs();
     for pid in client.sessions().peer_ids() {
-        if let Ok(decoded) =
-            parolnet_core::envelope::decrypt_for_peer(client.sessions(), &pid, envelope_bytes)
+        if let Ok(receipt) =
+            parolnet_core::envelope::receive_for_peer(client.sessions(), &pid, envelope_bytes, now)
         {
-            return Ok((pid, decoded));
+            return Ok((pid, receipt));
         }
     }
     Err("no committed session decrypted the envelope".into())
@@ -617,23 +749,10 @@ fn trial_decrypt_in(
 
 fn serialize_trial_result(
     peer_id: &parolnet_protocol::address::PeerId,
-    decoded: &parolnet_core::envelope::DecryptedEnvelope,
+    receipt: &parolnet_core::envelope::EnvelopeReceipt,
 ) -> Result<JsValue, JsError> {
-    #[derive(serde::Serialize)]
-    struct TrialResult {
-        source_peer_id: String,
-        source_hint: Option<String>,
-        msg_type: u8,
-        plaintext_hex: String,
-        timestamp: u64,
-    }
-    let out = TrialResult {
-        source_peer_id: hex::encode(peer_id.0),
-        source_hint: decoded.source_hint.map(|p| hex::encode(p.0)),
-        msg_type: decoded.msg_type,
-        plaintext_hex: hex::encode(&decoded.plaintext),
-        timestamp: decoded.timestamp,
-    };
+    let mut out = DecodedJs::from_receipt(receipt);
+    out.source_peer_id = Some(hex::encode(peer_id.0));
     serde_wasm_bindgen::to_value(&out).map_err(|e| JsError::new(&format!("serialize: {e}")))
 }
 
@@ -2348,7 +2467,7 @@ pub fn token_unblind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parolnet_core::envelope::{decrypt_from_envelope, encrypt_into_envelope};
+    use parolnet_core::envelope::{EnvelopeReceipt, decrypt_from_envelope, encrypt_into_envelope};
     use parolnet_crypto::double_ratchet::DoubleRatchetSession;
     use parolnet_protocol::address::PeerId;
     use serial_test::serial;
@@ -2409,8 +2528,14 @@ mod tests {
         for (peer, theirs) in &mut peers {
             let before = sorted_sessions();
             let env = encrypt_into_envelope(theirs, &me, 0x01, b"hello", NOW, None).unwrap();
-            let (from, decoded) = trial_decrypt_in(&mut state(), &env).unwrap();
+            let (from, receipt) = trial_decrypt_in(&mut state(), &env).unwrap();
             assert_eq!(from, *peer);
+            let EnvelopeReceipt::Decrypted {
+                envelope: decoded, ..
+            } = receipt
+            else {
+                panic!("a classical session holds nothing");
+            };
             assert_eq!(decoded.plaintext, b"hello");
             for (b, a) in before.iter().zip(sorted_sessions().iter()) {
                 assert_eq!(b == a, PeerId(b.0) != *peer);
@@ -2450,7 +2575,13 @@ mod tests {
         import_session(&alice_hex, &blob).ok().unwrap();
         assert_eq!(sorted_sessions(), all);
         let env = encrypt_into_envelope(&mut alice_end, &me, 0x01, b"back", NOW, None).unwrap();
-        let (from, decoded) = trial_decrypt_in(&mut state(), &env).unwrap();
+        let (from, receipt) = trial_decrypt_in(&mut state(), &env).unwrap();
+        let EnvelopeReceipt::Decrypted {
+            envelope: decoded, ..
+        } = receipt
+        else {
+            panic!("a classical session holds nothing");
+        };
         assert_eq!((from, decoded.plaintext.as_slice()), (alice, &b"back"[..]));
     }
 }
