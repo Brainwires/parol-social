@@ -11,6 +11,7 @@
 **v0.8 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
 
 - No clause changes. Under PNP-014 (DRAFT) the identity key is the *account key* and is not on every device; each device has a device key that takes the identity key's place in X3DH (§5.1) and in the pre-key bundle (§3.1), which then carries a device certificate signed by the account key. Sessions are keyed by `(PeerId, device_id)` (§8.5). Identity rotation (§8) re-certifies every device under the new key (PNP-014 §13). Safety numbers (§10) are unchanged: they compare account keys. Forward references at each place; nothing a v0.7 implementation does changes.
+- §8.5 and §8.6 referred to "§7.4" and "§7" for the rotation rules, the section's number before v0.3 renumbered it; they now say §8.4 and §8.
 
 **v0.7 (2026-11-21) — Counter limits**
 
@@ -466,16 +467,16 @@ Upon receipt of an IDENTITY_ROTATE envelope decrypted successfully against the e
 
 1. Parse the `IdentityRotationPayload`.
 2. Look up the OLD Ed25519 pubkey associated with the sender's contact record.
-3. Run signature verification per §7.4 clauses 1–3. If any check fails, the frame MUST be treated as malformed and silently discarded (per PNP-001-MUST-008 behavior for unrecognized/invalid content).
+3. Run signature verification per §8.4 clauses 1–3. If any check fails, the frame MUST be treated as malformed and silently discarded (per PNP-001-MUST-008 behavior for unrecognized/invalid content).
 4. If all checks pass, auto-remap the contact record's `peer_id` field from `old_peer_id` to `new_peer_id`, retaining the Double Ratchet session (the session is keyed by peer identity, not PeerId, so no ratchet state changes). Under PNP-014 §9.1 the identity a session is keyed by is the device, `(PeerId, device_id)`, and the rotation is followed by a new device list under the new key (PNP-014 §13).
 5. Store the new Ed25519 pubkey as the contact's "current" key and retain the old one for at least the duration of the grace window to validate any in-flight rotation retransmissions.
-6. Surface the rotation to the user (§7.4 clause 6).
+6. Surface the rotation to the user (§8.4 clause 6).
 
 The X3DH handshake is NOT re-run. The session's forward/future secrecy guarantees (§6.1) carry over unchanged.
 
 ### 8.6 Security Considerations
 
-**Compromise of the OLD secret key**: If Alice's old Ed25519 secret key is compromised before rotation, the attacker can forge a rotation payload to her contacts, binding the attacker's new pubkey to her identity. Implementations SHOULD surface the rotation prominently enough that users can recognize a rotation they did not perform and revert via out-of-band re-verification. This is equivalent to the trust assumption of the original X3DH (§6.1): an attacker who compromises Alice's IK can impersonate Alice to new contacts; §7 extends that to existing contacts only during the rotation window.
+**Compromise of the OLD secret key**: If Alice's old Ed25519 secret key is compromised before rotation, the attacker can forge a rotation payload to her contacts, binding the attacker's new pubkey to her identity. Implementations SHOULD surface the rotation prominently enough that users can recognize a rotation they did not perform and revert via out-of-band re-verification. This is equivalent to the trust assumption of the original X3DH (§6.1): an attacker who compromises Alice's IK can impersonate Alice to new contacts; §8 extends that to existing contacts only during the rotation window.
 
 **Replay**: The `rotated_at` field is monotonically increasing from the user's perspective. A receiver MAY reject rotation payloads with `rotated_at` older than the already-recorded rotation timestamp for the same contact, though this is not normatively required because the signature is still valid and the payload still nominates a specific `new_peer_id`.
 

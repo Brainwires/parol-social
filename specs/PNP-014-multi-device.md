@@ -1,4 +1,4 @@
-# PNP-014: ParolNet Multi-Device Accounts
+# PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
 ### Version: 0.1
@@ -12,6 +12,7 @@
 
 - One account, several devices, without a server that holds anything about the account: the identity key of PNP-002 becomes the *account key*, each device gets a key of its own, the account key certifies devices and signs a versioned device list that contacts verify against the PeerId they already trust. Sessions are per pair of devices (the Sesame model); a message is encrypted once per device of the recipient and once per other device of the sender. Linking is a PNP-003-style exchange between the new device and a device that holds the account key, with its own labels and a short authentication string the user compares. Unlinking is a new list without the device. The relay registers devices, not accounts, and learns no more than it needs to route.
 - Allocates message types `0x16 DEVICE_LIST`, `0x17 DEVICE_LINK` and `0x18 DEVICE_SYNC` in the PNP-001 §3.4 registry, handshake sub-types `0x20`–`0x22` in the HANDSHAKE (`0x05`) payload, the call signals `answeredElsewhere`, `startedElsewhere` and `endedElsewhere` (PNP-011 §3.2), the file-transfer cancel reason `5 elsewhere` (PNP-010 §4.4), the optional eighth cleartext-header field `dest_device_id` and the optional plaintext-map key `dlv` (PNP-001 §3.2, §3.3), and the relay frames and fields of section 8.
+- Forks: two link-capable devices can issue the same version at once, and a removal must never be lost to that race. A receiver that holds two lists of one version encrypts only to the devices on every one of them until a merge arrives, and forwards the conflict; a link-capable device issues the merge (removal wins), which names the branches it supersedes (`supersedes`, section 3.3, section 5.6; PNP-014-MUST-089 to MUST-092, SHOULD-010).
 - Test vectors in `specs/vectors/PNP-014/`.
 
 ---
@@ -111,6 +112,8 @@ DeviceList = CBOR Map (keys in this order):
     "version"   : uint,           -- 1 for the first list; grows by at least 1 per list
     "created"   : uint64,         -- Unix seconds at signing (for display only)
     "prev_hash" : bstr(32) / null,-- SHA-256 of the previous list's signing input; null when version = 1
+    "supersedes": [ bstr(32) ],   -- OPTIONAL; only on a merge (section 5.6): the signing-input hashes
+                                  --   of the same-version lists it resolves, ascending, 2 to 8 of them
     "devices"   : [ DeviceEntry ],-- 1 to 8 entries, ascending by id
     "sig"       : bstr(64)        -- Ed25519 signature by AK over device_list_signing_input
   }
@@ -142,13 +145,16 @@ device_list_signing_input =
    || flags     ( 1 byte )  bit 0: link; other bits 0
    || label_len ( 1 byte )  0 when there is no label
    || label     (label_len bytes, UTF-8)
+ || sup_count  ( 1 byte )  number of superseded hashes; 0 for every list that is not a merge
+ || superseded hashes, ascending, 32 bytes each
 ```
 
 1. A device list MUST be signed by the account key over exactly `device_list_signing_input`, MUST have 1 to `MAX_DEVICES` = 8 entries with distinct ids, each with `id = SHA-256("PNP-014-device-id-v1" || dk)`, listed in ascending order of `id`, and MUST have at least one entry with `link` true. **PNP-014-MUST-005**
 2. `version` MUST be at least 1 and at most `MAX_LIST_VERSION` = 2^53 − 1; a list with `version` 1 MUST have `prev_hash` null, and a list with a higher version MUST carry in `prev_hash` the SHA-256 of the signing input of the list it replaces. **PNP-014-MUST-006**
 3. A verifier MUST rebuild the signing input from the fields as received (sorting nothing: a list whose entries are not in ascending order of `id` is rejected), verify `sig` under the AK public key it holds for `peer_id`, check rules 1 and 2, and reject a list that fails any of it. **PNP-014-MUST-007**
+4. `supersedes`, when present, MUST hold 2 to 8 distinct 32-byte hashes in ascending order, and the signing input MUST end with their count and the hashes in that order (a count of 0 and nothing after it for a list without the field); a verifier MUST reject a list whose `supersedes` is empty, unsorted, repeats a hash or has more than 8, and MUST rebuild the trailer from the field as received. **PNP-014-MUST-091** The trailer has a fixed length per count, so a list with the field and one without never share a signing input.
 
-The test vectors `vectors/PNP-014/device_list.json` give a version 1 and a version 2 list with their signing inputs, signatures and CBOR.
+The test vectors `vectors/PNP-014/device_list.json` give a version 1 and a version 2 list with their signing inputs, signatures and CBOR; `device_list_merge.json` gives a fork at version 3 and its merge.
 
 `created` and `added` are for the user ("added 4 December 2026, 'Studio desktop'"); no acceptance rule depends on them, since clocks differ. `label` is what the user named the device; a client MUST treat it as untrusted text when it shows it (it comes from the account's own devices, but a compromised one can write anything) and MUST NOT let it exceed 64 bytes. **PNP-014-MUST-008**
 
@@ -256,14 +262,14 @@ The plaintext map of PNP-001 §3.3 gains an OPTIONAL key `"dlv"` (uint, up to 2^
 
 Only a link-capable device issues lists, since only it has the key. A device MUST NOT issue a list unless it holds the account key, and when it does it MUST base the new list on the newest list it holds (the devices of that list, with the one added or removed), give it `version` = that list's version + 1 and `prev_hash` = SHA-256 of that list's signing input, and MUST NOT issue a list with more than 8 devices or with no link-capable device. **PNP-014-MUST-015** The first device of a new account issues version 1 with itself alone, `link` true, when the account is created. **PNP-014-MUST-016**
 
-Two link-capable devices that issue at the same time produce two lists with the same version. Each receiver keeps the one it saw first (section 5.2); the account's devices find out through the replies of section 5.3, and the next list, based on the newest one seen, supersedes both. An implementation SHOULD avoid the race by having a linker fetch its siblings' newest list (section 5.3) before it issues. **PNP-014-SHOULD-002**
+Two link-capable devices that issue at the same time produce two lists with the same version: a fork. Section 5.6 says how receivers behave while it lasts (they encrypt only to the devices on every branch) and how a link-capable device merges it (a device removed on any branch stays removed). An implementation SHOULD avoid the race by having a linker fetch its siblings' newest list (section 5.3) before it issues. **PNP-014-SHOULD-002**
 
 ### 5.2 Accepting
 
 For every account it knows (its own, and each contact), a device keeps the newest list it has accepted. On receiving a list for account P:
 
 1. It MUST verify the list under section 3.3 with the AK public key it already holds for P, and MUST NOT accept a list for a PeerId it has no account key for, nor take the account key from the list or from the same message. **PNP-014-MUST-017** The key a contact holds for P came from pairing (PNP-003) and is what its safety number vouches for; a list signed by any other key is an impostor's.
-2. It MUST accept the list only if its `version` is greater than the version it holds for P (or it holds none), and MUST refuse one whose version is equal or lower: a rolled-back list, however validly signed, is not accepted. **PNP-014-MUST-018** A refused list with the same version as the one held and a different signing input is a fork (section 5.1); the receiver keeps what it has.
+2. It MUST accept the list only if its `version` is greater than the version it holds for P (or it holds none), and MUST refuse one whose version is equal or lower: a rolled-back list, however validly signed, is not accepted. **PNP-014-MUST-018** A list with the same version as the one held and a different signing input is not accepted as the newest list either, but it is not discarded: it is a fork, and section 5.6 applies.
 3. On accepting, it MUST replace the held list, MUST stop sending to devices that left it and start fanning out to devices that joined it (section 9.3), and, when P is its own account and its own id is not on the list, MUST act as a removed device (section 7.2). **PNP-014-MUST-019**
 4. A client MUST tell its user when a contact's accepted list adds a device, naming the device's label (or "unnamed device") and the time it was added, in the conversation with that contact; it SHOULD do the same when a device is removed. **PNP-014-MUST-020** Section 15 says why this is a MUST.
 
@@ -290,6 +296,19 @@ A device may receive a handshake or an envelope from a contact's device it does 
 1. On a direct channel the `identity` frame carries the sender's list. The receiver MUST verify it; if it is newer than the one held and names the sender device, the receiver accepts the list and the device; if it does not name the sender device, or does not verify, the receiver MUST close the connection without opening a session. **PNP-014-MUST-025**
 2. Where no `identity` frame precedes the envelope (a relay-profile mailbox), the receiver MUST hold the envelope, request the sender's list (MUST-022) from any device of that account it has a session with, and process the envelope only once a list that names the sender device is accepted; it MUST drop held envelopes after 60 seconds and MUST hold at most 16 envelopes per contact and 64 in all. **PNP-014-MUST-026**
 3. An envelope or handshake for which no account key is held (an account that is not a contact) is handled as PNP-001 §5.3.1 handles a stranger's: with a pending bootstrap it is a bootstrap candidate, otherwise it is dropped.
+
+### 5.6 Forks
+
+Two link-capable devices of one account can issue a list at the same time, both based on version `v`, both signed by the account key, both numbered `v + 1`: a **fork**. The two branches may disagree in the one way that matters: one removes a device (a stolen one, say) while the other, issued without knowledge of it, still lists it and perhaps adds another. A rule that keeps "whichever arrived first" could keep the branch that still lists the stolen device, and a later list built on that branch would carry it forward. A removal must never be lost to that race, so forks are resolved by intersection while they last and by a merge in which removal wins.
+
+Two lists of account P are *branches of a fork at version `v`* when both verify under section 3.3, both have `version` = `v`, and their signing inputs differ. Lists with the same version and the same `devices` (differing only in `created` or `prev_hash`) are branches in this sense too, but a merge of them changes nothing (below).
+
+1. A receiver that holds a list of P at version `v` and is shown another branch of `v` (or holds several) MUST keep every branch it has verified, and, until it accepts a list of a higher version, MUST send new content only to the devices that are present on **every** branch it holds, treating a device absent from any branch as removed for sending (MUST-068, MUST-069) — and, when P is its own account and its own id is absent from any branch, as removed for itself (section 7.2). It MUST forward each branch it holds to every device of P it has a session with, as a DEVICE_LIST `list`, so that the account's devices learn of the fork, and it MUST answer a `request` for P's list (MUST-022) with every branch it holds. **PNP-014-MUST-089** The intersection is the only set that no branch removed; a device added on one branch waits for the merge.
+2. A link-capable device that learns of a fork at version `v` of its own account MUST issue `v + 1` as a **merge**: its `devices` are, relative to the common parent `c` (the list both branches' `prev_hash` names), `(c ∩ A ∩ B) ∪ (A ∖ c) ∪ (B ∖ c)` for branches `A` and `B` (and so on for more), so that a device removed on any branch stays removed and a device added on a branch is kept; each kept entry is taken as the branch that holds it has it (an entry present on several branches is taken from the branch the issuer holds). Its `prev_hash` is the hash of the branch the issuer holds, and `supersedes` lists the signing-input hashes of every branch of `v` the issuer knows, ascending. A link-capable device MUST keep, for its own account, the list that its current list replaced (so that it holds the common parent); when it does not hold `c`, it MUST use the intersection of the branches as the merged set. **PNP-014-MUST-090** A merge adds no device that no branch added and removes none that no branch removed: it is a list the user never has to review.
+3. A receiver accepts a merge by version like any list (MUST-018: `v + 1` is above every branch of `v`), whichever branch its `prev_hash` names, and on accepting it forgets the branches. A receiver that holds the common parent and every branch the merge names in `supersedes` MUST compute the merged set itself and MUST refuse the merge if the `devices` differ from it (ignoring labels, `added` and `link`); a receiver that cannot (it lacks the parent or a branch) accepts the merge as signed. **PNP-014-MUST-092** The refusal protects a removal only against an honest mistake: a link-capable device that wants a removed device back can issue `v + 2` (any higher version is accepted), as it can do anything else the account key allows (section 15).
+4. When several link-capable devices learn of a fork, the one with the lowest device id among those on every branch SHOULD issue the merge and the others SHOULD wait 10 minutes for it before issuing their own; a fork whose branches all have the same `devices` needs no merge, since the intersection is the set itself, and its branches SHOULD be left to be superseded by the next ordinary list. **PNP-014-SHOULD-010** Two merges issued at once have the same `devices` (the rule is deterministic given the branches) and so form a fork that needs no merge.
+
+The vector `vectors/PNP-014/device_list_merge.json` gives a fork at version 3 (one branch removes a device, the other adds one) and its merge.
 
 ## 6. Linking a Device
 
@@ -651,7 +670,9 @@ This specification covers one account's devices and the 1:1 sessions between dev
 
 **A link-capable device is compromised.** The attacker holds the account key: it can issue lists, add a device of its own, remove the user's devices and, as with any identity key compromise (PNP-002 §6.2), impersonate the account to new contacts. The user's devices can no more stop it than it can stop them; both hold the key. What remains is **detection**: the attacker's device is on a list every contact and every sibling accepts, and MUST-020 makes every client say so, naming the label and the time, in the conversation — the user's own devices show it in the device list, and the contacts' do in their conversations with the user. This is a MUST rather than a SHOULD because it is the only path by which a user, or a contact, learns that the account has an extra reader: nothing on the wire differs, the attacker's device reads what the honest devices read, and a client that stays quiet turns an undetectable compromise into a permanent one. Signal makes the same choice. After detection the user unlinks the device (the attacker can re-add it: the race is lost by whoever is offline) and rotates the identity (PNP-002 §8, section 13), which the attacker can also do; recovering from a compromised account key is, as in PNP-002, a matter of re-verifying with contacts out of band, and this specification does not pretend otherwise. Marking few devices link-capable (the default: only the first) bounds how many devices expose the key.
 
-**Rollback.** A receiver accepts a list only above the version it holds (MUST-018), so a relay or an attacker that replays an older list signed by the account key — one that still names a removed device — is refused, as is a list with the same version and different content. The order is per receiver: a contact that never saw version 5 accepts a replayed version 4, which is why devices answer stale lists with their newest (MUST-023, MUST-024) and why a list is pushed in every session (MUST-021) and carried in every `identity` frame (MUST-013). `prev_hash` chains lists so that a receiver can tell a missed list from a fork.
+**Rollback.** A receiver accepts a list only above the version it holds (MUST-018), so a relay or an attacker that replays an older list signed by the account key — one that still names a removed device — is refused. The order is per receiver: a contact that never saw version 5 accepts a replayed version 4, which is why devices answer stale lists with their newest (MUST-023, MUST-024) and why a list is pushed in every session (MUST-021) and carried in every `identity` frame (MUST-013). `prev_hash` chains lists so that a receiver can tell a missed list from a fork.
+
+**Forks.** Two valid lists of one version (section 5.6) are the one case where "newest wins" has no answer, and the dangerous outcome is a removal lost: a stolen device unlinked on one branch, still listed on the other, carried forward by whoever built on the wrong branch. Section 5.6 closes it from both ends. While a receiver holds two branches it encrypts only to the devices on both (MUST-089), so from the moment any receiver has seen the removing branch, the removed device gets nothing new from that receiver, whichever branch arrived first; and the merge is defined so that removal wins and a receiver that can check it refuses one that resurrects a device (MUST-090, MUST-092). A device that was *added* on one branch waits for the merge: availability yields to the removal. The remaining exposure is the window before the removing branch reaches a receiver at all, which is the same window an unforked removal has, and the account key itself, whose holder can issue any later version (the compromise above). Branches are forwarded (MUST-089), so a fork does not stay hidden on the device that saw it: every device of the account learns of it and a link-capable one merges it.
 
 **A malicious relay hiding devices.** The relay never carries a list and cannot forge one. It can withhold a device's presence, drop frames to or from it and refuse its registration: that device is cut off (a denial of service the relay can always perform), but no sender stops encrypting to it (the list, not the relay, decides) and its messages wait in the senders' queues. It cannot make a sender skip a device, add a device, or deliver an envelope meant for one device to another (MUST-014). It can delay the list push by cutting the connections it rides on, which the devices notice as connections failing.
 
@@ -686,6 +707,8 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | `MAX_DEVICES` | 8 | §3.3, §5.1, §8.1 |
 | `MAX_LIST_VERSION` | 2^53 − 1 | §3.3 |
 | label length | 1–64 bytes UTF-8 | §3.3 |
+| `supersedes` entries on a merge | 2–8 | §3.3, §5.6 |
+| wait for the lowest-id link-capable device to merge a fork | 10 min (SHOULD) | §5.6 |
 | link payload freshness | 30 min | §6.1 |
 | link exchange to SAS_PENDING | 5 min | §6.3 |
 | SAS_PENDING, AWAITING_GRANT, GRANTING | 10 min | §6.4, §6.5, §6.7 |
@@ -724,7 +747,8 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | `device_id.json` | Device ids of two device keys (§3.1), and the plain SHA-256 that is not one |
 | `device_certificate.json` | Two certificates: signing inputs and signatures (§3.2) |
 | `device_list.json` | A version 1 and a version 2 list: signing inputs, signatures, `prev_hash`, CBOR (§3.3) |
+| `device_list_merge.json` | A fork at version 3 (one branch removes a device, the other adds one), the intersection a receiver sends to meanwhile, and the merge at version 4 with its `supersedes` (§5.6) |
 | `link_exchange.json` | A LinkPayload's CBOR, LS, both proofs, the SAS (digits and emoji indices) and both confirmations (§6) |
 | `device_register.json` | A device register message with and without a pinned relay key, its certificate, and a revocation (§8.1, §8.4) |
 
-The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32 and `0x03`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value.
+The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32, `0x03`×32 and `0x04`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value.
