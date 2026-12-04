@@ -60,9 +60,14 @@ impl fmt::Debug for MessageRecord {
 }
 
 /// An envelope waiting for the contact's data channel.
+///
+/// The queue is per device (PNP-014-MUST-069): `device_id` names the device of `peer_id` the
+/// envelope is for, `None` for a contact of the single-device kind (PNP-014 §9.7).
 #[derive(Clone, PartialEq, Eq)]
 pub struct QueuedRecord {
     pub peer_id: String,
+    /// The recipient device's id (hex), `None` for the contact's one unnamed device.
+    pub device_id: Option<String>,
     /// The padded PNP-001 envelope (already ratchet-encrypted).
     pub envelope: Vec<u8>,
     pub created_ms: u64,
@@ -81,15 +86,61 @@ impl fmt::Debug for QueuedRecord {
 
 /// A contact's exported Double Ratchet session. Zeroized on drop; `Debug` prints nothing of
 /// it.
+///
+/// Sessions are between devices and keyed by `(peer_id, device_id)` (PNP-014-MUST-066);
+/// `device_id` is `None` for the session with a contact of the single-device kind (PNP-014
+/// §9.7), which is also what a store written before PNP-014 holds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub peer_id: String,
+    /// The remote device's id (hex), `None` for the contact's one unnamed device.
+    pub device_id: Option<String>,
     pub data: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for SessionRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SessionRecord(..)")
+    }
+}
+
+/// The device lists held for one account (PNP-014 §5.2, §5.6): the client's encoding of the
+/// newest accepted list or the branches of a fork, with the list they replaced. Signed public
+/// data; the account key it is verified under is the contact's (or the own account's).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceListsRecord {
+    pub peer_id: String,
+    pub state: Vec<u8>,
+}
+
+impl fmt::Debug for DeviceListsRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceListsRecord")
+            .field("len", &self.state.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// This device's own identity under PNP-014 (§3.1, §3.2, §3.4): its device key, its
+/// certificate, the account's public key and its pre-key secrets. The account key's secret,
+/// when this device is link-capable, stays where the identity always was
+/// ([`crate::Database::identity_secret`]). Secrets are zeroized on drop; `Debug` prints
+/// nothing of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnDeviceRecord {
+    /// The Ed25519 device key's secret.
+    pub device_secret: Zeroizing<[u8; 32]>,
+    /// The account's Ed25519 public key.
+    pub account_public: [u8; 32],
+    /// The device certificate (CBOR, PNP-014 §3.2).
+    pub certificate: Vec<u8>,
+    /// The pre-key secrets as the client encodes them.
+    pub prekeys: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for OwnDeviceRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnDeviceRecord(..)")
     }
 }
 
@@ -102,9 +153,15 @@ pub enum Op {
     DeleteContact {
         peer_id: String,
     },
-    /// Insert or replace a contact's exported Double Ratchet session.
+    /// Insert or replace a device's exported Double Ratchet session.
     PutSession(SessionRecord),
+    /// Delete one device's session (`device_id` `None`: the unnamed device's).
     DeleteSession {
+        peer_id: String,
+        device_id: Option<String>,
+    },
+    /// Delete every session with a contact's devices.
+    DeleteSessionsFor {
         peer_id: String,
     },
     /// Insert or replace a message.
@@ -126,6 +183,11 @@ pub enum Op {
     QueueDelete {
         seq: i64,
     },
+    /// Drop the queue of one device (PNP-014-MUST-069: a device that left the list).
+    QueueDeleteFor {
+        peer_id: String,
+        device_id: Option<String>,
+    },
     QueueClear,
     /// Insert or replace an application setting.
     PutSetting {
@@ -137,6 +199,13 @@ pub enum Op {
     },
     /// The last allocated message id.
     SetNextMessageId(u64),
+    /// Insert or replace the device lists held for an account.
+    PutDeviceLists(DeviceListsRecord),
+    DeleteDeviceLists {
+        peer_id: String,
+    },
+    /// Insert or replace this device's own PNP-014 identity.
+    PutOwnDevice(OwnDeviceRecord),
 }
 
 impl fmt::Debug for Op {
@@ -147,15 +216,20 @@ impl fmt::Debug for Op {
             Op::DeleteContact { .. } => "DeleteContact",
             Op::PutSession(_) => "PutSession",
             Op::DeleteSession { .. } => "DeleteSession",
+            Op::DeleteSessionsFor { .. } => "DeleteSessionsFor",
             Op::PutMessage(_) => "PutMessage",
             Op::DeleteMessage { .. } => "DeleteMessage",
             Op::DeleteMessagesFor { .. } => "DeleteMessagesFor",
             Op::QueueInsert { .. } => "QueueInsert",
             Op::QueueDelete { .. } => "QueueDelete",
+            Op::QueueDeleteFor { .. } => "QueueDeleteFor",
             Op::QueueClear => "QueueClear",
             Op::PutSetting { .. } => "PutSetting",
             Op::DeleteSetting { .. } => "DeleteSetting",
             Op::SetNextMessageId(_) => "SetNextMessageId",
+            Op::PutDeviceLists(_) => "PutDeviceLists",
+            Op::DeleteDeviceLists { .. } => "DeleteDeviceLists",
+            Op::PutOwnDevice(_) => "PutOwnDevice",
         })
     }
 }

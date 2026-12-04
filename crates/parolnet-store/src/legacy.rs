@@ -156,6 +156,8 @@ pub(crate) fn import(db: &mut Database) -> Result<bool, StoreError> {
                 sessions += 1;
                 ops.push(Op::PutSession(SessionRecord {
                     peer_id: peer_id.clone(),
+                    // The single-device layout: the contact's one unnamed device.
+                    device_id: None,
                     data: Zeroizing::new(data),
                 }));
             }
@@ -178,6 +180,7 @@ pub(crate) fn import(db: &mut Database) -> Result<bool, StoreError> {
                     seq: queued,
                     record: QueuedRecord {
                         peer_id: q.peer_id.clone(),
+                        device_id: None,
                         envelope,
                         created_ms: q.created_ms,
                         message_id: q.message_id,
