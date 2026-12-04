@@ -4,7 +4,12 @@
 //! per-contact envelope-build step: for each active Double Ratchet session
 //! the helper signs once with the OLD identity and encrypts the resulting
 //! payload into a PNP-001 envelope with `msg_type = 0x13` (IDENTITY_ROTATE)
-//! addressed to that contact.
+//! addressed to that contact. Sessions are per remote device (PNP-014 §9.1): a
+//! device session's envelope carries `dest_device_id`, a legacy session's does not.
+//!
+//! Under PNP-014 the rotated key is the account key and only a link-capable device rotates;
+//! [`crate::device::DeviceEngine::rotate_account`] does this and also re-certifies the
+//! account's devices and issues the version 1 list under the new key (PNP-014-MUST-088).
 //!
 //! The caller is responsible for:
 //!
@@ -15,7 +20,8 @@
 //!   [`crate::ParolNet::replace_identity_preserving_sessions`] **after** the
 //!   rotation record is persisted so restart semantics stay consistent.
 
-use crate::envelope::encrypt_into_envelope;
+use crate::envelope::encrypt_for_key;
+use crate::session::SessionKey;
 use crate::{CoreError, session::SessionManager};
 use parolnet_crypto::IdentityKeyPair;
 use parolnet_protocol::address::PeerId;
@@ -23,10 +29,13 @@ use parolnet_protocol::identity_rotation::{
     IdentityRotationPayload, rotate_identity as rotate_keypair,
 };
 
-/// Envelope produced for one contact during a rotation.
+/// Envelope produced for one contact device during a rotation.
 pub struct RotationEnvelope {
     /// Destination peer. This is the contact's CURRENT PeerId (not ours).
     pub peer_id: PeerId,
+    /// The session the envelope was encrypted in: the contact's device, or its one legacy
+    /// session (PNP-014 §9.7).
+    pub session: SessionKey,
     /// Wire-ready PNP-001 envelope hex-free bytes (bucket-padded).
     pub envelope_bytes: Vec<u8>,
 }
@@ -65,26 +74,22 @@ pub fn rotate_identity_for_peers(
     let payload_json = serde_json::to_vec(&PayloadJson::from(&payload))
         .map_err(|e| CoreError::SessionError(format!("rotation payload JSON: {e}")))?;
 
-    let peers: Vec<PeerId> = sessions
-        .export_all()
-        .into_iter()
-        .map(|(pid, _)| PeerId(pid))
-        .collect();
+    let mut keys = sessions.session_keys();
+    keys.sort();
 
-    let mut envelopes = Vec::with_capacity(peers.len());
-    for peer_id in peers {
-        let env = sessions.with_session_mut(&peer_id, |ratchet| {
-            encrypt_into_envelope(
-                ratchet,
-                &peer_id,
-                MSG_TYPE_IDENTITY_ROTATE,
-                &payload_json,
-                now_secs,
-                None,
-            )
-        })?;
+    let mut envelopes = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (env, _) = encrypt_for_key(
+            sessions,
+            &key,
+            MSG_TYPE_IDENTITY_ROTATE,
+            &payload_json,
+            now_secs,
+            None,
+        )?;
         envelopes.push(RotationEnvelope {
-            peer_id,
+            peer_id: key.peer_id,
+            session: key,
             envelope_bytes: env,
         });
     }

@@ -28,15 +28,27 @@
 //! Decode is the inverse: CBOR-decode the envelope, then pass the serialized
 //! cleartext header bytes (re-encoded from the decoded struct) to
 //! `DoubleRatchetSession::decrypt_with_aad` to verify the tag binding.
+//!
+//! ## Envelopes to a device (PNP-014 §4.6)
+//!
+//! An envelope to a device of a PNP-014 account carries the device's id in the OPTIONAL
+//! eighth header element `dest_device_id` (PNP-014-MUST-014), and its plaintext is the
+//! PNP-001 §3.3 map (`body`, `chain`, `dlv`, `flags`, `pad`, `seq`) so that `dlv`, the
+//! version of the recipient account's device list the sender used (PNP-014-SHOULD-001), has a
+//! place. An envelope without `dest_device_id` (to a peer of the single-device kind, §9.7,
+//! and every envelope made before PNP-014) carries the raw body as plaintext, as before. The
+//! header says which form the plaintext takes, and the header is under the AEAD.
 
 use parolnet_crypto::RatchetSession;
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::codec::{CborCodec, encode_header};
-use parolnet_protocol::envelope::{CleartextHeader, Envelope};
+use parolnet_protocol::envelope::{CleartextHeader, Envelope, PayloadContent};
+use parolnet_protocol::message::MessageFlags;
 use parolnet_protocol::{BUCKET_SIZES, ProtocolCodec};
 use rand::RngCore;
 
+use crate::session::{DeviceId, SessionKey};
 use crate::{CoreError, session::SessionManager};
 
 /// Default TTL for outbound envelopes per PNP-001-SHOULD-002.
@@ -51,10 +63,56 @@ pub struct DecryptedEnvelope {
     /// Application message type code (PNP-001 §3.4).
     pub msg_type: u8,
     /// Decrypted plaintext bytes (the original message bytes passed to
-    /// `encrypt_into_envelope`).
+    /// `encrypt_into_envelope`; for an envelope to a device, the `body` of its plaintext map).
     pub plaintext: Vec<u8>,
     /// Coarsened timestamp from the cleartext header.
     pub timestamp: u64,
+    /// The random `message_id` of the cleartext header.
+    pub message_id: [u8; 16],
+    /// The device the envelope was for (PNP-014 §4.6), when the sender named one.
+    pub dest_device_id: Option<DeviceId>,
+    /// The version of the receiver's device list the sender used (PNP-014 §4.6, `dlv`), when
+    /// the plaintext map carried it.
+    pub dlv: Option<u64>,
+}
+
+/// The cleartext header of an envelope, decoded without decrypting anything: what a
+/// receiver reads to tell whether the envelope is for it (PNP-014-MUST-014) and which session
+/// to try. Nothing in it is authenticated until the envelope decrypts.
+pub fn peek_header(envelope_bytes: &[u8]) -> Result<CleartextHeader, CoreError> {
+    if !BUCKET_SIZES.contains(&envelope_bytes.len()) {
+        return Err(CoreError::Protocol(
+            parolnet_protocol::ProtocolError::InvalidEnvelopeLength(envelope_bytes.len()),
+        ));
+    }
+    let envelope: Envelope = CborCodec.decode(envelope_bytes)?;
+    Ok(envelope.cleartext_header)
+}
+
+/// The PNP-001 §3.3 plaintext map of an envelope to a device: `body` and `dlv`. The counters
+/// (`chain`, `seq`) are the ratchet header's, which the AEAD authenticates (PNP-001 v0.17
+/// changelog: the map's copies described no implementation), so they are written as 0.
+fn encode_device_plaintext(body: &[u8], dlv: Option<u64>) -> Result<Vec<u8>, CoreError> {
+    let content = PayloadContent {
+        body: body.to_vec(),
+        chain: 0,
+        dlv,
+        flags: MessageFlags::default(),
+        pad: Vec::new(),
+        seq: 0,
+    };
+    let mut out = Vec::with_capacity(body.len() + 24);
+    ciborium::into_writer(&content, &mut out).map_err(|e| {
+        CoreError::Protocol(parolnet_protocol::ProtocolError::CborEncode(e.to_string()))
+    })?;
+    Ok(out)
+}
+
+fn decode_device_plaintext(plaintext: &[u8]) -> Result<(Vec<u8>, Option<u64>), CoreError> {
+    let content: PayloadContent = ciborium::from_reader(plaintext).map_err(|e| {
+        CoreError::Protocol(parolnet_protocol::ProtocolError::CborDecode(e.to_string()))
+    })?;
+    Ok((content.body, content.dlv))
 }
 
 /// Encrypt `plaintext` into a fully padded PNP-001 wire envelope for
@@ -81,10 +139,39 @@ pub fn encrypt_into_envelope(
     now_secs: u64,
     source_hint: Option<PeerId>,
 ) -> Result<Vec<u8>, CoreError> {
+    encrypt_into_device_envelope(
+        session,
+        dest_peer_id,
+        None,
+        msg_type,
+        plaintext,
+        now_secs,
+        source_hint,
+        None,
+    )
+    .map(|(bytes, _)| bytes)
+}
+
+/// [`encrypt_into_envelope`] for a device of a PNP-014 account: with `dest_device_id`
+/// set the header names the device (PNP-014-MUST-014) and the plaintext is the §3.3 map
+/// carrying `body` and `dlv` (PNP-014-SHOULD-001); with `None` it is exactly
+/// [`encrypt_into_envelope`] (the §9.7 legacy form). Returns the wire bytes and the
+/// envelope's `message_id`, which the sender's own devices learn in a DEVICE_SYNC.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_into_device_envelope(
+    session: &mut DoubleRatchetSession,
+    dest_peer_id: &PeerId,
+    dest_device_id: Option<DeviceId>,
+    msg_type: u8,
+    body: &[u8],
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+    dlv: Option<u64>,
+) -> Result<(Vec<u8>, [u8; 16]), CoreError> {
     // 1. Cleartext header.
     let mut message_id = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut message_id);
-    let cleartext_header = CleartextHeader::new(
+    let mut cleartext_header = CleartextHeader::new(
         1,
         msg_type,
         *dest_peer_id,
@@ -93,6 +180,15 @@ pub fn encrypt_into_envelope(
         DEFAULT_TTL,
         source_hint,
     );
+    let device_plaintext;
+    let plaintext: &[u8] = match dest_device_id {
+        Some(device) => {
+            cleartext_header = cleartext_header.with_dest_device(device);
+            device_plaintext = encode_device_plaintext(body, dlv)?;
+            &device_plaintext
+        }
+        None => body,
+    };
 
     // 2. Serialize cleartext header for AAD binding.
     let header_bytes = encode_header(&cleartext_header)?;
@@ -145,7 +241,10 @@ pub fn encrypt_into_envelope(
     if bytes.len() == bucket {
         // Fill padding with CSPRNG bytes so padding isn't predictable.
         rand::thread_rng().fill_bytes(&mut envelope.padding);
-        return CborCodec.encode(&envelope).map_err(CoreError::Protocol);
+        return CborCodec
+            .encode(&envelope)
+            .map(|b| (b, message_id))
+            .map_err(CoreError::Protocol);
     }
     // Adjust and retry once.
     let diff = bucket as isize - bytes.len() as isize;
@@ -161,7 +260,10 @@ pub fn encrypt_into_envelope(
         )));
     }
     rand::thread_rng().fill_bytes(&mut envelope.padding);
-    CborCodec.encode(&envelope).map_err(CoreError::Protocol)
+    CborCodec
+        .encode(&envelope)
+        .map(|b| (b, message_id))
+        .map_err(CoreError::Protocol)
 }
 
 /// Compute the `padding` length needed so that a CBOR-encoded envelope of
@@ -225,11 +327,24 @@ pub fn decrypt_from_envelope(
         )
         .map_err(CoreError::Crypto)?;
 
+    decoded(&envelope.cleartext_header, plaintext)
+}
+
+/// The decrypted envelope: an envelope to a device carries the §3.3 map, every other one
+/// the raw body (see the module documentation).
+fn decoded(header: &CleartextHeader, plaintext: Vec<u8>) -> Result<DecryptedEnvelope, CoreError> {
+    let (plaintext, dlv) = match header.dest_device_id {
+        Some(_) => decode_device_plaintext(&plaintext)?,
+        None => (plaintext, None),
+    };
     Ok(DecryptedEnvelope {
-        source_hint: envelope.cleartext_header.source_hint,
-        msg_type: envelope.cleartext_header.msg_type,
+        source_hint: header.source_hint,
+        msg_type: header.msg_type,
         plaintext,
-        timestamp: envelope.cleartext_header.timestamp,
+        timestamp: header.timestamp,
+        message_id: header.message_id,
+        dest_device_id: header.dest_device_id,
+        dlv,
     })
 }
 
@@ -263,6 +378,42 @@ pub fn decrypt_for_peer(
     envelope_bytes: &[u8],
 ) -> Result<DecryptedEnvelope, CoreError> {
     sessions.with_session_mut(source_peer_id, |ratchet| {
+        decrypt_from_envelope(ratchet, envelope_bytes)
+    })
+}
+
+/// Encrypt for the session under `key` (PNP-014-MUST-066): a device session gets the
+/// device's id in `dest_device_id` and `dlv` in its plaintext map, a legacy session the
+/// legacy form. Returns the wire bytes and the `message_id`.
+pub fn encrypt_for_key(
+    sessions: &SessionManager,
+    key: &SessionKey,
+    msg_type: u8,
+    body: &[u8],
+    now_secs: u64,
+    dlv: Option<u64>,
+) -> Result<(Vec<u8>, [u8; 16]), CoreError> {
+    sessions.with_session_keyed_mut(key, |ratchet| {
+        encrypt_into_device_envelope(
+            ratchet,
+            &key.peer_id,
+            key.device_id,
+            msg_type,
+            body,
+            now_secs,
+            None,
+            dlv,
+        )
+    })
+}
+
+/// Decrypt with the session under `key`.
+pub fn decrypt_for_key(
+    sessions: &SessionManager,
+    key: &SessionKey,
+    envelope_bytes: &[u8],
+) -> Result<DecryptedEnvelope, CoreError> {
+    sessions.with_session_keyed_mut(key, |ratchet| {
         decrypt_from_envelope(ratchet, envelope_bytes)
     })
 }
@@ -388,18 +539,14 @@ fn bootstrap_and_decrypt(
         )
         .map_err(CoreError::Crypto)?;
 
-    // AEAD verified → commit session keyed by PeerId(SHA-256(their_ik)).
+    // AEAD verified → commit session keyed by PeerId(SHA-256(their_ik)). Under PNP-014 the
+    // caller re-keys it to (PeerId, device_id) once it has read the device id from the bundle
+    // in the handshake this envelope carries (PNP-014-MUST-066, `SessionManager::rekey`).
     sessions.add_session(scanner_peer_id, candidate);
 
-    Ok((
-        their_ik,
-        DecryptedEnvelope {
-            source_hint: Some(scanner_peer_id),
-            msg_type: envelope.cleartext_header.msg_type,
-            plaintext,
-            timestamp: envelope.cleartext_header.timestamp,
-        },
-    ))
+    let mut d = decoded(&envelope.cleartext_header, plaintext)?;
+    d.source_hint = Some(scanner_peer_id);
+    Ok((their_ik, d))
 }
 
 #[cfg(test)]

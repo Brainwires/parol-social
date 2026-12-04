@@ -90,6 +90,37 @@ impl AccountLists {
         }
     }
 
+    /// Rebuild the held state from storage: the `branches` held at the current version (one,
+    /// or those of a fork) and the `parent` they replaced, each verified under `account_key`
+    /// again (PNP-014-MUST-017: nothing is trusted that the key does not sign). Refused when
+    /// the branches are not all of one version, or the parent is not below it.
+    pub fn from_parts(
+        account_key: [u8; 32],
+        branches: Vec<DeviceList>,
+        parent: Option<DeviceList>,
+    ) -> Result<Self, DeviceListError> {
+        for b in &branches {
+            b.verify(&account_key)?;
+        }
+        if let Some(first) = branches.first()
+            && branches.iter().any(|b| b.version != first.version)
+        {
+            return Err(DeviceListError::Version(first.version));
+        }
+        if let Some(p) = &parent {
+            p.verify(&account_key)?;
+            match branches.first() {
+                Some(first) if p.version < first.version => {}
+                _ => return Err(DeviceListError::Version(p.version)),
+            }
+        }
+        Ok(Self {
+            account_key,
+            branches,
+            parent,
+        })
+    }
+
     /// The account key these lists are verified under.
     pub fn account_key(&self) -> &[u8; 32] {
         &self.account_key

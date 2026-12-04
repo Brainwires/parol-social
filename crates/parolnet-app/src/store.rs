@@ -421,6 +421,7 @@ fn queue_insert(seq: i64, e: &QueuedEnvelope, ops: &mut Vec<Op>) -> Result<(), A
         seq,
         record: QueuedRecord {
             peer_id: e.peer_id.clone(),
+            device_id: None,
             envelope,
             created_ms: e.created_ms,
             message_id: e.message_id,
@@ -556,6 +557,7 @@ fn diff(shadow: &mut Shadow, state: &State, rewrite_messages: bool) -> Result<Ve
                 .map_err(|_| AppError::Store("an exported session is not hex".into()))?;
             ops.push(Op::PutSession(SessionRecord {
                 peer_id: peer_id.clone(),
+                device_id: None,
                 data: Zeroizing::new(data),
             }));
             shadow
@@ -569,6 +571,7 @@ fn diff(shadow: &mut Shadow, state: &State, rewrite_messages: bool) -> Result<Ve
             if !keep {
                 ops.push(Op::DeleteSession {
                     peer_id: peer_id.clone(),
+                    device_id: None,
                 });
             }
             keep

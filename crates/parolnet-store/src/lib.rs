@@ -1,8 +1,9 @@
 //! # parolnet-store
 //!
 //! Encrypted native persistence for ParolNet clients: one SQLite database, encrypted page by
-//! page with SQLCipher, holding the identity secret, contacts, Double Ratchet sessions, chat
-//! history, the sender-side queue and settings.
+//! page with SQLCipher, holding the identity secret (the account key under PNP-014), this
+//! device's key and certificate, contacts, the device lists held per account, Double Ratchet
+//! sessions and the sender-side queue (both per remote device), chat history and settings.
 //!
 //! - **The database key** is 256 random bits made on first run and held by a
 //!   [`KeyProvider`]: the OS keychain (`KeychainKeyProvider`, cargo feature `keychain`), an
@@ -50,7 +51,8 @@ pub use key::{FileKeyProvider, KEY_FILE, KeyError, KeyProvider, MemoryKeyProvide
 pub use key::{KEYCHAIN_SERVICE, KeychainKeyProvider};
 pub use legacy::{LEGACY_IDENTITY_FILE, LEGACY_STATE_FILE};
 pub use model::{
-    ContactRecord, DeliveryState, Direction, MessageRecord, Op, QueuedRecord, SessionRecord,
+    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord, Op, OwnDeviceRecord,
+    QueuedRecord, SessionRecord,
 };
 pub use schema::SCHEMA_VERSION;
 pub use writer::Writer;

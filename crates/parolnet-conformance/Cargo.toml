@@ -39,6 +39,8 @@ parolnet-app = { workspace = true }
 parolnet-rtc = { workspace = true }
 # PNP-010 file transfer.
 parolnet-transfer = { workspace = true }
+# PNP-014: the migration of a single-device store (tests/pnp_014_sessions.rs).
+parolnet-store = { workspace = true }
 zeroize = { workspace = true }
 proptest = { workspace = true }
 serde = { workspace = true }

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parolnet_store::{
-    ContactRecord, DB_FILE, Database, DeliveryState, Direction, FileKeyProvider, KEY_FILE,
-    KeyProvider, LEGACY_IDENTITY_FILE, LEGACY_STATE_FILE, META_FILE, MemoryKeyProvider,
-    MessageRecord, Op, QueuedRecord, SCHEMA_VERSION, SessionRecord, StoreError, StoreKey, Writer,
+    ContactRecord, DB_FILE, Database, DeliveryState, DeviceListsRecord, Direction, FileKeyProvider,
+    KEY_FILE, KeyProvider, LEGACY_IDENTITY_FILE, LEGACY_STATE_FILE, META_FILE, MemoryKeyProvider,
+    MessageRecord, Op, OwnDeviceRecord, QueuedRecord, SCHEMA_VERSION, SessionRecord, StoreError,
+    StoreKey, Writer,
 };
 use zeroize::Zeroizing;
 
@@ -74,6 +75,7 @@ fn message(peer_id: &str, id: u64, text: &str) -> MessageRecord {
 fn queued(peer_id: &str, byte: u8, message_id: Option<u64>) -> QueuedRecord {
     QueuedRecord {
         peer_id: peer_id.into(),
+        device_id: None,
         envelope: vec![byte; 256],
         created_ms: 42,
         message_id,
@@ -83,7 +85,29 @@ fn queued(peer_id: &str, byte: u8, message_id: Option<u64>) -> QueuedRecord {
 fn session(peer_id: &str, byte: u8) -> SessionRecord {
     SessionRecord {
         peer_id: peer_id.into(),
+        device_id: None,
         data: Zeroizing::new(vec![byte; 90]),
+    }
+}
+
+/// A session with one named device of a contact (PNP-014-MUST-066).
+fn device_session(peer_id: &str, device: &str, byte: u8) -> SessionRecord {
+    SessionRecord {
+        peer_id: peer_id.into(),
+        device_id: Some(device.into()),
+        data: Zeroizing::new(vec![byte; 90]),
+    }
+}
+
+const DEVICE_1: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+const DEVICE_2: &str = "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2";
+
+fn own_device(byte: u8) -> OwnDeviceRecord {
+    OwnDeviceRecord {
+        device_secret: Zeroizing::new([byte; 32]),
+        account_public: [byte.wrapping_add(1); 32],
+        certificate: vec![byte; 140],
+        prekeys: Zeroizing::new(vec![byte; 200]),
     }
 }
 
@@ -119,6 +143,8 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
         Op::PutContact(contact(BOB, "Bob", 1)),
         Op::PutSession(session(ALICE, 1)),
         Op::PutSession(session(BOB, 2)),
+        Op::PutSession(device_session(ALICE, DEVICE_1, 3)),
+        Op::PutSession(device_session(ALICE, DEVICE_2, 4)),
         Op::PutMessage(message(ALICE, 1, "one")),
         Op::PutMessage(message(ALICE, 2, "two")),
         Op::PutMessage(message(BOB, 3, "three")),
@@ -144,20 +170,50 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
             value: vec![1],
         },
         Op::SetNextMessageId(3),
+        Op::PutDeviceLists(DeviceListsRecord {
+            peer_id: ALICE.into(),
+            state: vec![0xa1; 300],
+        }),
+        Op::PutDeviceLists(DeviceListsRecord {
+            peer_id: BOB.into(),
+            state: vec![0xb1; 300],
+        }),
+        Op::PutOwnDevice(own_device(0x11)),
     ])
     .unwrap();
     drop(db);
 
     let mut db = Database::open(dir.path(), provider.clone()).unwrap();
     assert_eq!(*db.identity_secret().unwrap().unwrap(), secret);
+    assert_eq!(db.own_device().unwrap(), Some(own_device(0x11)));
+    assert_eq!(
+        db.device_lists().unwrap(),
+        vec![
+            DeviceListsRecord {
+                peer_id: ALICE.into(),
+                state: vec![0xa1; 300],
+            },
+            DeviceListsRecord {
+                peer_id: BOB.into(),
+                state: vec![0xb1; 300],
+            },
+        ]
+    );
     // Contacts come back in the order they were added.
     assert_eq!(
         db.contacts().unwrap(),
         vec![contact(BOB, "Bob", 1), contact(ALICE, "Alice", 2)]
     );
+    // Sessions are keyed by (peer, device): the unnamed device's row sits beside the named
+    // ones (PNP-014-MUST-066).
     assert_eq!(
         db.sessions().unwrap(),
-        vec![session(ALICE, 1), session(BOB, 2)]
+        vec![
+            session(ALICE, 1),
+            device_session(ALICE, DEVICE_1, 3),
+            device_session(ALICE, DEVICE_2, 4),
+            session(BOB, 2),
+        ]
     );
     assert_eq!(
         db.messages().unwrap(),
@@ -197,9 +253,39 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
             peer_id: BOB.into(),
         },
         Op::PutSession(session(ALICE, 9)),
+        Op::PutSession(device_session(ALICE, DEVICE_1, 8)),
         Op::DeleteSession {
             peer_id: BOB.into(),
+            device_id: None,
         },
+        // One device's session goes; the contact's others stay (PNP-014-MUST-019).
+        Op::DeleteSession {
+            peer_id: ALICE.into(),
+            device_id: Some(DEVICE_2.into()),
+        },
+        Op::QueueInsert {
+            seq: 5,
+            record: QueuedRecord {
+                device_id: Some(DEVICE_2.into()),
+                ..queued(ALICE, 0xd2, None)
+            },
+        },
+        Op::QueueInsert {
+            seq: 6,
+            record: QueuedRecord {
+                device_id: Some(DEVICE_1.into()),
+                ..queued(ALICE, 0xd1, None)
+            },
+        },
+        // A removed device's queue is dropped, the sibling's kept (PNP-014-MUST-069).
+        Op::QueueDeleteFor {
+            peer_id: ALICE.into(),
+            device_id: Some(DEVICE_2.into()),
+        },
+        Op::DeleteDeviceLists {
+            peer_id: BOB.into(),
+        },
+        Op::PutOwnDevice(own_device(0x22)),
         Op::PutMessage(delivered.clone()),
         Op::DeleteMessage {
             peer_id: ALICE.into(),
@@ -217,9 +303,18 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
 
     let mut db = Database::open(dir.path(), provider).unwrap();
     assert_eq!(db.contacts().unwrap(), vec![renamed]);
-    assert_eq!(db.sessions().unwrap(), vec![session(ALICE, 9)]);
+    assert_eq!(
+        db.sessions().unwrap(),
+        vec![session(ALICE, 9), device_session(ALICE, DEVICE_1, 8)]
+    );
     assert_eq!(db.messages().unwrap(), vec![delivered]);
-    assert_eq!(db.queue().unwrap().len(), 2);
+    let queue = db.queue().unwrap();
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue[2].0, 6);
+    assert_eq!(queue[2].1.device_id.as_deref(), Some(DEVICE_1));
+    assert_eq!(db.device_lists().unwrap().len(), 1);
+    assert_eq!(db.device_lists().unwrap()[0].peer_id, ALICE);
+    assert_eq!(db.own_device().unwrap(), Some(own_device(0x22)));
     assert_eq!(db.setting("gone").unwrap(), None);
     assert_eq!(db.next_message_id().unwrap(), u64::MAX);
     db.apply(&[Op::QueueClear]).unwrap();
@@ -285,6 +380,7 @@ fn the_files_hold_no_plaintext() {
         Op::PutContact(contact(ALICE, name, 1)),
         Op::PutSession(SessionRecord {
             peer_id: ALICE.into(),
+            device_id: None,
             data: Zeroizing::new(session_marker.to_vec()),
         }),
         Op::PutMessage(message(ALICE, 1, text)),
@@ -292,6 +388,7 @@ fn the_files_hold_no_plaintext() {
             seq: 0,
             record: QueuedRecord {
                 peer_id: ALICE.into(),
+                device_id: None,
                 envelope: b"QUEUED-ENVELOPE-QUEUED-ENVELOPE".to_vec(),
                 created_ms: 1,
                 message_id: Some(1),
@@ -301,6 +398,12 @@ fn the_files_hold_no_plaintext() {
             key: "turn-server".into(),
             value: b"turn:my-private-relay.example".to_vec(),
         },
+        Op::PutOwnDevice(OwnDeviceRecord {
+            device_secret: Zeroizing::new(*b"DEVICE-KEY-SECRET-DEVICE-KEY-SEC"),
+            account_public: [0x42; 32],
+            certificate: b"DEVICE-CERTIFICATE-DEVICE-CERT".to_vec(),
+            prekeys: Zeroizing::new(b"PREKEY-SECRETS-PREKEY-SECRETS".to_vec()),
+        }),
     ])
     .unwrap();
     let mut db = Some(db);
@@ -315,6 +418,9 @@ fn the_files_hold_no_plaintext() {
             &secret[..],
             &session_marker[..],
             b"QUEUED-ENVELOPE",
+            b"DEVICE-KEY-SECRET",
+            b"DEVICE-CERTIFICATE",
+            b"PREKEY-SECRETS",
             b"my-private-relay",
             b"turn-server",
             ALICE.as_bytes(),
@@ -523,6 +629,7 @@ fn assert_legacy_content(db: &Database) {
         db.sessions().unwrap(),
         vec![SessionRecord {
             peer_id: ALICE.into(),
+            device_id: None,
             data: Zeroizing::new(vec![1, 2, 3, 4, 5]),
         }]
     );
@@ -771,6 +878,7 @@ fn debug_output_shows_no_secrets() {
     let ops = [
         Op::PutSession(SessionRecord {
             peer_id: ALICE.into(),
+            device_id: None,
             data: Zeroizing::new(vec![0xee; 32]),
         }),
         Op::PutMessage(message(ALICE, 1, text)),

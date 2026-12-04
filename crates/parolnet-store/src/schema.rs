@@ -53,6 +53,30 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE contacts ADD COLUMN sas_verified INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE contacts ADD COLUMN pairing INTEGER NOT NULL DEFAULT 0;
     ",
+    // 2 → 3: multi-device accounts (PNP-014). Sessions and the sender queue are keyed by
+    // `(peer_id, device_id)` (PNP-014-MUST-066, MUST-069); a session or queue row of the
+    // single-device layout becomes the contact's one unnamed device (`device_id = ''`,
+    // PNP-014 §9.7). `device_lists` holds, per account (the own one and each contact), the
+    // device lists accepted so far (§5.2, §5.6) as one opaque blob the client encodes.
+    "
+    CREATE TABLE sessions_v3 (
+        peer_id   TEXT NOT NULL,
+        device_id TEXT NOT NULL DEFAULT '',
+        data      BLOB NOT NULL,
+        PRIMARY KEY (peer_id, device_id)
+    ) WITHOUT ROWID;
+    INSERT INTO sessions_v3 (peer_id, device_id, data) SELECT peer_id, '', data FROM sessions;
+    DROP TABLE sessions;
+    ALTER TABLE sessions_v3 RENAME TO sessions;
+
+    ALTER TABLE queue ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+    CREATE INDEX queue_by_device ON queue (peer_id, device_id, seq);
+
+    CREATE TABLE device_lists (
+        peer_id TEXT PRIMARY KEY,
+        state   BLOB NOT NULL
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// The schema version this build reads and writes.
@@ -100,4 +124,103 @@ pub(crate) fn version(conn: &Connection) -> Result<u32, StoreError> {
         })
         .optional()?;
     v.ok_or(StoreError::Corrupt("schema_version"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    /// A database at schema version `v`, as a build of that version left it.
+    fn database_at(v: usize) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
+             INSERT INTO schema_version (id, version) VALUES (1, 0);",
+        )
+        .unwrap();
+        for m in &MIGRATIONS[..v] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute("UPDATE schema_version SET version = ?1", [v as i64])
+            .unwrap();
+        conn
+    }
+
+    /// PNP-014 §9.7: a single-device store's sessions and queue rows become the contact's
+    /// one unnamed device, keyed by `(peer_id, '')`, and nothing is lost on the way.
+    #[test]
+    fn a_single_device_store_migrates_its_sessions_and_queue_to_the_unnamed_device() {
+        let mut conn = database_at(2);
+        conn.execute(
+            "INSERT INTO sessions (peer_id, data) VALUES ('aa', x'0102'), ('bb', x'0304')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO queue (seq, peer_id, envelope, created_ms, message_id)
+             VALUES (1, 'aa', x'ff', 5, 7), (2, 'bb', x'ee', 6, NULL)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let mut stmt = conn
+            .prepare("SELECT peer_id, device_id, data FROM sessions ORDER BY peer_id")
+            .unwrap();
+        let rows: Vec<(String, String, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("aa".into(), String::new(), vec![1, 2]),
+                ("bb".into(), String::new(), vec![3, 4]),
+            ]
+        );
+        // The primary key is now the pair: a device session sits beside the unnamed one.
+        conn.execute(
+            "INSERT INTO sessions (peer_id, device_id, data) VALUES ('aa', 'd1', x'09')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE peer_id = 'aa'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+
+        let mut stmt = conn
+            .prepare("SELECT seq, peer_id, device_id, envelope, message_id FROM queue ORDER BY seq")
+            .unwrap();
+        type QueueRow = (i64, String, String, Vec<u8>, Option<i64>);
+        let rows: Vec<QueueRow> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "aa".into(), String::new(), vec![0xff], Some(7)),
+                (2, "bb".into(), String::new(), vec![0xee], None),
+            ]
+        );
+        conn.execute(
+            "INSERT INTO device_lists (peer_id, state) VALUES (?1, ?2)",
+            params!["aa", vec![1u8, 2, 3]],
+        )
+        .unwrap();
+    }
 }

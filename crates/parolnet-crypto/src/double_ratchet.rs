@@ -155,6 +155,13 @@ impl DoubleRatchetSession {
         })
     }
 
+    /// Whether this session can encrypt now. A responder has no sending chain until the
+    /// initiator's first message arrives and the first DH ratchet step is done (PNP-002 §5.4:
+    /// the initiator sends first); until then [`RatchetSession::encrypt`] fails.
+    pub fn can_send(&self) -> bool {
+        self.send_chain_key.is_some()
+    }
+
     /// Get our current ratchet public key.
     pub fn our_ratchet_public_key(&self) -> Option<[u8; 32]> {
         self.dh_self

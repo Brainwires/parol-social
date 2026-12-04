@@ -14,7 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::key::{KEY_FILE, KeyProvider, StoreKey};
 use crate::model::{
-    ContactRecord, DeliveryState, Direction, MessageRecord, Op, QueuedRecord, SessionRecord,
+    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord, Op, OwnDeviceRecord,
+    QueuedRecord, SessionRecord,
 };
 use crate::{StoreError, fsutil, legacy, schema};
 
@@ -30,6 +31,12 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const KV_IDENTITY: &str = "identity";
 const KV_NEXT_MESSAGE_ID: &str = "next_message_id";
+/// PNP-014: this device's key secret, the account's public key, the certificate and the
+/// pre-key secrets (`OwnDeviceRecord`).
+const KV_DEVICE_SECRET: &str = "device_secret";
+const KV_ACCOUNT_PUBLIC: &str = "account_public";
+const KV_DEVICE_CERT: &str = "device_cert";
+const KV_DEVICE_PREKEYS: &str = "device_prekeys";
 const SETTING_PREFIX: &str = "setting:";
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +234,35 @@ impl Database {
         Ok(())
     }
 
+    /// This device's PNP-014 identity, if it was created (a store written before PNP-014, or
+    /// a brand-new one, has none yet: the client creates it on first run, PNP-014-MUST-016).
+    pub fn own_device(&self) -> Result<Option<OwnDeviceRecord>, StoreError> {
+        let Some(secret) = kv_get(&self.conn, KV_DEVICE_SECRET)?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        let mut device_secret = Zeroizing::new([0u8; 32]);
+        if secret.len() != 32 {
+            return Err(StoreError::Corrupt("kv.device_secret"));
+        }
+        device_secret.copy_from_slice(&secret);
+        let account_public: [u8; 32] = kv_get(&self.conn, KV_ACCOUNT_PUBLIC)?
+            .ok_or(StoreError::Corrupt("kv.account_public"))?
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::Corrupt("kv.account_public"))?;
+        let certificate =
+            kv_get(&self.conn, KV_DEVICE_CERT)?.ok_or(StoreError::Corrupt("kv.device_cert"))?;
+        let prekeys = kv_get(&self.conn, KV_DEVICE_PREKEYS)?
+            .map(Zeroizing::new)
+            .ok_or(StoreError::Corrupt("kv.device_prekeys"))?;
+        Ok(Some(OwnDeviceRecord {
+            device_secret,
+            account_public,
+            certificate,
+            prekeys,
+        }))
+    }
+
     // ── Reads ─────────────────────────────────────────────────────
 
     pub fn contacts(&self) -> Result<Vec<ContactRecord>, StoreError> {
@@ -247,15 +283,30 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Every stored session.
+    /// Every stored session, by peer and then by device (the unnamed device first).
     pub fn sessions(&self) -> Result<Vec<SessionRecord>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT peer_id, data FROM sessions ORDER BY peer_id")?;
+            .prepare("SELECT peer_id, device_id, data FROM sessions ORDER BY peer_id, device_id")?;
         let rows = stmt.query_map([], |r| {
             Ok(SessionRecord {
                 peer_id: r.get(0)?,
-                data: Zeroizing::new(r.get(1)?),
+                device_id: device_from_db(r.get(1)?),
+                data: Zeroizing::new(r.get(2)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The device lists held for every account.
+    pub fn device_lists(&self) -> Result<Vec<DeviceListsRecord>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id, state FROM device_lists ORDER BY peer_id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DeviceListsRecord {
+                peer_id: r.get(0)?,
+                state: r.get(1)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -305,13 +356,15 @@ impl Database {
     /// The sender queue in order: `(seq, record)`.
     pub fn queue(&self) -> Result<Vec<(i64, QueuedRecord)>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, peer_id, envelope, created_ms, message_id FROM queue ORDER BY seq",
+            "SELECT seq, peer_id, envelope, created_ms, message_id, device_id FROM queue
+             ORDER BY seq",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 QueuedRecord {
                     peer_id: r.get(1)?,
+                    device_id: device_from_db(r.get(5)?),
                     envelope: r.get(2)?,
                     created_ms: from_db(r.get(3)?),
                     message_id: r.get::<_, Option<i64>>(4)?.map(from_db),
@@ -518,6 +571,15 @@ fn from_db(v: i64) -> u64 {
     v as u64
 }
 
+/// The `device_id` column: `''` is the contact's one unnamed device (PNP-014 §9.7).
+fn device_to_db(id: &Option<String>) -> &str {
+    id.as_deref().unwrap_or("")
+}
+
+fn device_from_db(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
 fn kv_get(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn
         .prepare_cached("SELECT value FROM kv WHERE key = ?1")?
@@ -584,13 +646,26 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                 tx.prepare_cached("DELETE FROM contacts WHERE peer_id = ?1")?
                     .execute([peer_id])?;
             }
-            Op::PutSession(SessionRecord { peer_id, data }) => {
+            Op::PutSession(SessionRecord {
+                peer_id,
+                device_id,
+                data,
+            }) => {
                 tx.prepare_cached(
-                    "INSERT OR REPLACE INTO sessions (peer_id, data) VALUES (?1, ?2)",
+                    "INSERT OR REPLACE INTO sessions (peer_id, device_id, data)
+                     VALUES (?1, ?2, ?3)",
                 )?
-                .execute(params![peer_id, data.as_slice()])?;
+                .execute(params![
+                    peer_id,
+                    device_to_db(device_id),
+                    data.as_slice()
+                ])?;
             }
-            Op::DeleteSession { peer_id } => {
+            Op::DeleteSession { peer_id, device_id } => {
+                tx.prepare_cached("DELETE FROM sessions WHERE peer_id = ?1 AND device_id = ?2")?
+                    .execute(params![peer_id, device_to_db(device_id)])?;
+            }
+            Op::DeleteSessionsFor { peer_id } => {
                 tx.prepare_cached("DELETE FROM sessions WHERE peer_id = ?1")?
                     .execute([peer_id])?;
             }
@@ -619,20 +694,26 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             }
             Op::QueueInsert { seq, record } => {
                 tx.prepare_cached(
-                    "INSERT OR REPLACE INTO queue (seq, peer_id, envelope, created_ms, message_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO queue
+                         (seq, peer_id, envelope, created_ms, message_id, device_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
                 .execute(params![
                     seq,
                     record.peer_id,
                     record.envelope,
                     to_db(record.created_ms),
-                    record.message_id.map(to_db)
+                    record.message_id.map(to_db),
+                    device_to_db(&record.device_id)
                 ])?;
             }
             Op::QueueDelete { seq } => {
                 tx.prepare_cached("DELETE FROM queue WHERE seq = ?1")?
                     .execute([seq])?;
+            }
+            Op::QueueDeleteFor { peer_id, device_id } => {
+                tx.prepare_cached("DELETE FROM queue WHERE peer_id = ?1 AND device_id = ?2")?
+                    .execute(params![peer_id, device_to_db(device_id)])?;
             }
             Op::QueueClear => {
                 tx.execute("DELETE FROM queue", [])?;
@@ -646,6 +727,22 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             }
             Op::SetNextMessageId(id) => {
                 kv_put(tx, KV_NEXT_MESSAGE_ID, &id.to_be_bytes())?;
+            }
+            Op::PutDeviceLists(DeviceListsRecord { peer_id, state }) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO device_lists (peer_id, state) VALUES (?1, ?2)",
+                )?
+                .execute(params![peer_id, state])?;
+            }
+            Op::DeleteDeviceLists { peer_id } => {
+                tx.prepare_cached("DELETE FROM device_lists WHERE peer_id = ?1")?
+                    .execute([peer_id])?;
+            }
+            Op::PutOwnDevice(d) => {
+                kv_put(tx, KV_DEVICE_SECRET, d.device_secret.as_slice())?;
+                kv_put(tx, KV_ACCOUNT_PUBLIC, &d.account_public)?;
+                kv_put(tx, KV_DEVICE_CERT, &d.certificate)?;
+                kv_put(tx, KV_DEVICE_PREKEYS, d.prekeys.as_slice())?;
             }
         }
     }
