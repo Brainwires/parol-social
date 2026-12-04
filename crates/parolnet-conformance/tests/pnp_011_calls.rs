@@ -1204,22 +1204,25 @@ async fn an_ice_restart_has_new_credentials_and_candidates_and_does_not_interrup
 #[test]
 fn ice_restart_of_the_data_connection_is_announced_in_the_identity_frame() {
     assert_eq!(FEATURE_ICE_RESTART, "ice-restart");
-    let frame: Value = serde_json::from_str(&DcFrame::identity("ab", true)).unwrap();
+    let frame: Value = serde_json::from_str(&DcFrame::identity("ab", true, None)).unwrap();
     assert_eq!(
         frame,
         json!({"type": "identity", "peerId": "ab", "features": ["ice-restart"]})
     );
     // A peer that does not take restarts sends the PWA's frame.
-    let plain: Value = serde_json::from_str(&DcFrame::identity("ab", false)).unwrap();
+    let plain: Value = serde_json::from_str(&DcFrame::identity("ab", false, None)).unwrap();
     assert_eq!(plain, json!({"type": "identity", "peerId": "ab"}));
     let features = |frame: &str| match DcFrame::parse(frame.as_bytes()) {
         DcFrame::Identity { features, .. } => features,
         other => panic!("{other:?}"),
     };
-    let listed = features(&DcFrame::identity("ab", true));
+    let listed = features(&DcFrame::identity("ab", true, None));
     assert!(restarts(true, &listed));
     assert!(!restarts(false, &listed), "we did not list it");
-    assert!(!restarts(true, &features(&DcFrame::identity("ab", false))));
+    assert!(!restarts(
+        true,
+        &features(&DcFrame::identity("ab", false, None))
+    ));
     assert!(!restarts(
         true,
         &features(r#"{"type":"identity","peerId":"ab","features":"ice-restart"}"#)

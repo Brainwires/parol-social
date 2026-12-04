@@ -1,0 +1,459 @@
+//! PNP-014 conformance: the device layer in the native client (`parolnet-app`), end to end
+//! on the real relay (phase 4a).
+//!
+//! An account of two devices runs as two clients on two stores seeded for it (linking a
+//! device is phase 4b, so the second device is issued directly through the core's APIs); a
+//! contact is a third client, or a scripted device ([`RawPeer`]). What is checked is what the
+//! clients show their users: a contact's message on both devices, a message sent from one
+//! device shown as sent on the other, the relay's registration per device, and a store
+//! written before PNP-014 going on as the first device of its account with a client of an
+//! earlier revision.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{App, Identity, RawPeer, Relay, unique_dir, ws_recv_type, ws_send};
+use parolnet_app::store::KeyStorage;
+use parolnet_app::{AppEvent, DeliveryState, Direction, PathState};
+use parolnet_clause::clause;
+use parolnet_core::device::{DeviceEngine, OwnDevice};
+use parolnet_crypto::IdentityKeyPair;
+use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
+use parolnet_crypto::double_ratchet::DoubleRatchetSession;
+use parolnet_protocol::device::DeviceEntry;
+use parolnet_store::{
+    ContactRecord, Database, DeviceListsRecord, MemoryKeyProvider, Op, OwnDeviceRecord,
+    SessionRecord,
+};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const TEXT: u8 = 0x01;
+const CHANNEL_BINDING: u8 = 0x14;
+
+/// A seeded data directory and the key of its store.
+struct Seed {
+    dir: PathBuf,
+    provider: Arc<MemoryKeyProvider>,
+}
+
+impl Seed {
+    fn new(tag: &str) -> Seed {
+        Seed {
+            dir: unique_dir(tag).join("data"),
+            provider: Arc::new(MemoryKeyProvider::new()),
+        }
+    }
+
+    fn open(&self) -> Database {
+        Database::open(&self.dir, self.provider.clone()).expect("open the seeded store")
+    }
+
+    async fn start(&self, relay: &Relay) -> App {
+        let (dir, provider) = (self.dir.clone(), self.provider.clone());
+        App::start_with(relay, move |cfg| {
+            cfg.data_dir = dir;
+            cfg.key_storage = KeyStorage::Provider(provider);
+        })
+        .await
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if let Some(parent) = self.dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+/// Write `own` (a device of the account whose key is `ak`) and the account's newest list
+/// into the store at `seed`, as a client of this account would hold them.
+fn seed_device(seed: &Seed, ak: &IdentityKeyPair, engine: &DeviceEngine) {
+    let mut db = seed.open();
+    db.set_identity_secret(&ak.secret_bytes()).unwrap();
+    let stored = engine.own().to_stored().unwrap();
+    let lists = engine.lists_state(None).unwrap().expect("the own list");
+    db.apply(&[
+        Op::PutOwnDevice(OwnDeviceRecord {
+            device_secret: Zeroizing::new(stored.device_secret),
+            account_public: stored.account_public,
+            certificate: stored.certificate.clone(),
+            prekeys: Zeroizing::new(stored.prekeys.clone()),
+        }),
+        Op::PutDeviceLists(DeviceListsRecord {
+            peer_id: hex::encode(engine.peer_id().0),
+            state: lists,
+        }),
+    ])
+    .unwrap();
+}
+
+/// An account of two link-capable devices, each with a seeded store: `(peer id hex, [(seed,
+/// device id hex); 2])`.
+fn two_device_account() -> (String, Vec<(Seed, String)>) {
+    let now = common::now_secs();
+    let (first, list) = OwnDevice::create_account(now, Some("one".into())).unwrap();
+    let ak = first.account_key_copy().unwrap();
+    let dk2 = DeviceKeyPair::generate();
+    let cert2 = DeviceCertificate::sign(&ak, &dk2.public_key_bytes(), now);
+    let list = list
+        .adding(
+            &ak,
+            now,
+            DeviceEntry::new(dk2.public_key_bytes(), Some("two".into()), now, true),
+        )
+        .unwrap();
+    let secret = ak.secret_bytes();
+    let second = OwnDevice::from_grant(dk2, cert2, Some(&secret)).unwrap();
+    let peer = hex::encode(first.peer_id().0);
+    let mut out = Vec::new();
+    for (i, own) in [first, second].into_iter().enumerate() {
+        let device = hex::encode(own.device_id());
+        let engine = DeviceEngine::new(own, list.clone()).unwrap();
+        let seed = Seed::new(&format!("device{i}"));
+        seed_device(&seed, &ak, &engine);
+        out.push((seed, device));
+    }
+    (peer, out)
+}
+
+fn is_text(ev: &AppEvent, text: &str) -> bool {
+    matches!(ev, AppEvent::Message(m) if m.text == text)
+}
+
+// Two devices of one account and a contact paired with one of them after both devices
+// exist: the contact learns the account's list at pairing and fans every message out to
+// both devices; a message sent from one device shows on the other as sent, never as
+// received; the sibling learns the contact from the device that paired.
+#[clause(
+    "PNP-014-MUST-013",
+    "PNP-014-MUST-021",
+    "PNP-014-MUST-066",
+    "PNP-014-MUST-068",
+    "PNP-014-MUST-070",
+    "PNP-014-MUST-071",
+    "PNP-014-MUST-073",
+    "PNP-014-MUST-012"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contacts_message_reaches_both_devices_and_a_sent_one_shows_on_the_sibling() {
+    let relay = Relay::start(&[]).await;
+    let (account, seeds) = two_device_account();
+    let mut one = seeds[0].0.start(&relay).await;
+    let mut two = seeds[1].0.start(&relay).await;
+    assert_eq!(one.handle.peer_id(), account);
+    assert_eq!(two.handle.peer_id(), account);
+    assert_eq!(one.handle.device_id(), seeds[0].1);
+    assert_eq!(two.handle.device_id(), seeds[1].1);
+    let snap = one.handle.snapshot().await.unwrap();
+    assert_eq!(
+        snap.devices.len(),
+        2,
+        "the account's list names both devices"
+    );
+    assert!(
+        snap.devices
+            .iter()
+            .any(|d| d.this_device && d.device_id == seeds[0].1)
+    );
+    assert!(snap.devices.iter().all(|d| d.link_capable));
+
+    // The contact pairs with device one.
+    let mut contact = App::start(&relay).await;
+    let contact_id = contact.handle.peer_id().to_owned();
+    let code = one.handle.create_pairing_code().await.unwrap();
+    contact.handle.pair_with_code(&code).await.unwrap();
+    one.wait("the pairing on device one", 30, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    contact
+        .wait("the pairing on the contact", 30, |e| {
+            matches!(e, AppEvent::PairingComplete { .. })
+        })
+        .await;
+    // MUST-073: the lists were exchanged in the session; the contact holds the account's
+    // list of two devices, device one the contact's of one.
+    let contact_snap = contact.handle.snapshot().await.unwrap();
+    assert_eq!(contact_snap.contacts.len(), 1);
+    assert_eq!(
+        contact_snap.contacts[0].devices.len(),
+        2,
+        "the contact holds the account's list"
+    );
+    assert_eq!(
+        one.handle.snapshot().await.unwrap().contacts[0]
+            .devices
+            .len(),
+        1
+    );
+
+    // MUST-068: the contact's message reaches both devices.
+    let m = contact.handle.send_text(&account, "to both").await.unwrap();
+    assert_eq!(m.state, DeliveryState::Queued);
+    one.wait("the message on device one", 60, |e| is_text(e, "to both"))
+        .await;
+    two.wait("the message on device two", 120, |e| is_text(e, "to both"))
+        .await;
+    let two_snap = two.handle.snapshot().await.unwrap();
+    assert_eq!(
+        two_snap.contacts.len(),
+        1,
+        "the sibling learned the contact from the device that paired"
+    );
+    assert_eq!(two_snap.contacts[0].contact.peer_id, contact_id);
+    assert!(
+        two_snap.contacts[0].contact.identity_key.is_some(),
+        "with the contact's account key"
+    );
+    assert_eq!(two_snap.contacts[0].devices.len(), 1);
+    contact
+        .wait("the message shown as sent", 60, |e| {
+            matches!(e, AppEvent::MessageState { id, state: DeliveryState::Sent, .. } if *id == m.id)
+        })
+        .await;
+
+    // MUST-070 / MUST-071 / MUST-012: a message sent from device one is shown on device two as
+    // one this account sent, and reaches the contact.
+    one.handle.send_text(&contact_id, "from one").await.unwrap();
+    let ev = two
+        .wait("the synced message on device two", 60, |e| {
+            is_text(e, "from one")
+        })
+        .await;
+    let AppEvent::Message(synced) = ev else {
+        unreachable!()
+    };
+    assert_eq!(synced.direction, Direction::Sent);
+    assert_eq!(synced.state, DeliveryState::Sent);
+    assert_eq!(synced.peer_id, contact_id);
+    contact
+        .wait("the message on the contact", 60, |e| is_text(e, "from one"))
+        .await;
+    // And the other way round once more: device two's own message reaches the contact and
+    // shows as sent on device one.
+    two.handle.send_text(&contact_id, "from two").await.unwrap();
+    contact
+        .wait("device two's message", 60, |e| is_text(e, "from two"))
+        .await;
+    let ev = one
+        .wait("the synced message on device one", 60, |e| {
+            is_text(e, "from two")
+        })
+        .await;
+    assert!(matches!(ev, AppEvent::Message(m) if m.direction == Direction::Sent));
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
+    contact.handle.shutdown().await;
+}
+
+// The client registers at the relay as a device: with its device id and certificate, so the
+// relay lists it in the presence it pushes to a mutual watcher. The scripted device's list
+// from its identity frame is accepted and the pairing's session is the device's; the
+// account's own list goes to the contact in the new session.
+#[clause(
+    "PNP-014-MUST-053",
+    "PNP-014-MUST-061",
+    "PNP-014-MUST-013",
+    "PNP-014-MUST-025",
+    "PNP-014-MUST-073"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_registers_per_device_and_pairs_as_a_device() {
+    let relay = Relay::start(&[]).await;
+    let mut app = App::start(&relay).await;
+    let app_hex = app.handle.peer_id().to_owned();
+    let code = app.handle.create_pairing_code().await.unwrap();
+    let mut peer = RawPeer::connect(&relay, &code).await;
+    peer.send_bootstrap();
+    peer.receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    app.wait("the pairing to complete", 20, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    app.wait("a direct path", 20, |e| {
+        matches!(
+            e,
+            AppEvent::Path {
+                state: PathState::Direct,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // MUST-013 / MUST-025: the device the scripted peer's identity frame named, with the list
+    // it carried, is the contact's device now.
+    let snap = app.handle.snapshot().await.unwrap();
+    assert_eq!(snap.contacts.len(), 1);
+    assert_eq!(
+        snap.contacts[0]
+            .devices
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect::<Vec<_>>(),
+        [peer.device.as_ref().unwrap().device_id_hex().as_str()]
+    );
+    assert_eq!(snap.devices.len(), 1);
+    assert_eq!(snap.devices[0].device_id, app.handle.device_id());
+
+    // Content flows, and the app's own list came in the session (MUST-073) naming its device.
+    peer.send(TEXT, b"hello device");
+    app.wait("the text", 20, |e| is_text(e, "hello device"))
+        .await;
+    app.handle
+        .send_text(&peer.id.peer_id, "hello back")
+        .await
+        .unwrap();
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(got.last().unwrap().plaintext, b"hello back");
+    let app_device: [u8; 32] = hex::decode(app.handle.device_id())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(
+        peer.lists.iter().any(|l| l.names(&app_device)),
+        "the app pushed its list in the session"
+    );
+
+    // MUST-053 / MUST-061: the app registered as (peer_id, device_id); a mutual watcher is
+    // told which devices are online.
+    ws_send(
+        &mut peer.ws,
+        json!({"type": "watch", "peer_ids": [app_hex]}),
+    )
+    .await;
+    let presence = ws_recv_type(&mut peer.ws, "presence", Duration::from_secs(10))
+        .await
+        .expect("a presence push for the app");
+    assert_eq!(presence["peer_id"], app_hex);
+    assert_eq!(presence["online"], true);
+    let devices: Vec<String> = presence["devices"]
+        .as_array()
+        .expect("the push lists the account's devices")
+        .iter()
+        .map(|d| d.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(devices, [app.handle.device_id().to_owned()]);
+    app.handle.shutdown().await;
+}
+
+// A store written before PNP-014 holds an identity, a contact and a session keyed by the
+// contact's PeerId. The client starts as the first device of an account whose key is that
+// identity (the PeerId does not change), issues version 1 naming itself, and goes on with the
+// contact, a client of an earlier revision, under the session it had: nothing of PNP-014 is
+// sent to it.
+#[clause(
+    "PNP-014-MUST-001",
+    "PNP-014-MUST-002",
+    "PNP-014-MUST-016",
+    "PNP-014-MUST-074"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_device_store_becomes_the_first_device_and_keeps_its_legacy_contact() {
+    let relay = Relay::start(&[]).await;
+    let seed = Seed::new("upgrade");
+    let identity = IdentityKeyPair::generate();
+    let legacy = Identity::new();
+    // The session the two held before: the app initiated it.
+    let sk = {
+        let mut sk = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sk);
+        sk
+    };
+    let rk_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let rk_public = x25519_dalek::PublicKey::from(&rk_secret);
+    let app_session = DoubleRatchetSession::initialize_initiator(sk, rk_public.as_bytes()).unwrap();
+    let peer_session = DoubleRatchetSession::initialize_responder(sk, rk_secret).unwrap();
+    {
+        let mut db = seed.open();
+        db.set_identity_secret(&identity.secret_bytes()).unwrap();
+        db.apply(&[
+            Op::PutContact(ContactRecord {
+                peer_id: legacy.peer_id.clone(),
+                name: "Legacy".into(),
+                identity_key: Some(hex::encode(legacy.public)),
+                added_ms: 1,
+                sas_verified: false,
+                pairing: 0,
+            }),
+            Op::PutSession(SessionRecord {
+                peer_id: legacy.peer_id.clone(),
+                device_id: None,
+                data: Zeroizing::new(app_session.export_bytes()),
+            }),
+        ])
+        .unwrap();
+    }
+
+    let mut app = seed.start(&relay).await;
+    // MUST-001 / MUST-016: the identity is the account key, the PeerId unchanged, and this
+    // device the one entry of version 1, link-capable.
+    assert_eq!(app.handle.peer_id(), hex::encode(identity.peer_id()));
+    let snap = app.handle.snapshot().await.unwrap();
+    assert_eq!(snap.devices.len(), 1);
+    assert!(snap.devices[0].this_device);
+    assert!(snap.devices[0].link_capable);
+    assert_eq!(snap.devices[0].device_id, app.handle.device_id());
+    // MUST-002: the device id is a new key's, not the account's PeerId.
+    assert_ne!(app.handle.device_id(), app.handle.peer_id());
+    assert_eq!(snap.contacts.len(), 1);
+    assert!(
+        snap.contacts[0].devices.is_empty(),
+        "a contact of the single-device kind"
+    );
+
+    // The contact of the earlier revision connects, under the session they had.
+    let mut peer = RawPeer::legacy(&relay, legacy, identity.public_key_bytes(), peer_session).await;
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == CHANNEL_BINDING)
+        .await;
+    assert!(got.iter().any(|d| d.msg_type == CHANNEL_BINDING));
+    let ours = peer.binding().encode();
+    peer.send(CHANNEL_BINDING, &ours);
+    app.wait("a direct path", 20, |e| {
+        matches!(
+            e,
+            AppEvent::Path {
+                state: PathState::Direct,
+                ..
+            }
+        )
+    })
+    .await;
+    app.handle
+        .send_text(&peer.id.peer_id, "still here")
+        .await
+        .unwrap();
+    let got = peer
+        .receive(Duration::from_secs(20), |d| d.msg_type == TEXT)
+        .await;
+    assert_eq!(got.last().unwrap().plaintext, b"still here");
+    peer.send(TEXT, b"hello from before");
+    app.wait("the legacy contact's text", 20, |e| {
+        is_text(e, "hello from before")
+    })
+    .await;
+    // MUST-074: a peer that does not implement PNP-014 is sent no DEVICE_LIST (the harness
+    // keeps every list the app sends; none came).
+    peer.receive(Duration::from_secs(2), |_| false).await;
+    assert!(peer.lists.is_empty(), "no device list to a legacy peer");
+    app.handle.shutdown().await;
+
+    // Restarted, the client is the same device of the same account.
+    let app = seed.start(&relay).await;
+    let again = app.handle.snapshot().await.unwrap();
+    assert_eq!(again.peer_id, snap.peer_id);
+    assert_eq!(again.device_id, snap.device_id);
+    assert_eq!(again.devices, snap.devices);
+    app.handle.shutdown().await;
+}

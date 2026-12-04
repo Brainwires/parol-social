@@ -117,7 +117,13 @@ async fn the_scanning_client_sends_a_bootstrap_handshake_and_moves_to_pnp002() {
     let handshake_init = handshake_init.unwrap();
     assert_eq!(message_type(&handshake_init), Some(HANDSHAKE_INIT));
     let parsed: HandshakeInit = from_cbor(&handshake_init);
-    assert_eq!(parsed.ik_a, peer.app_ik);
+    // PNP-014 §9.2: between devices `ik_a` is the device key, the one the app's bundle
+    // (certified by its account key) named.
+    assert_eq!(parsed.ik_a, init.prekey_bundle.dk);
+    assert!(
+        init.prekey_bundle.verified_device(&peer.app_ik).is_ok(),
+        "the app's bundle is its device's, certified by its account key (PNP-014-MUST-009)"
+    );
     assert!(parsed.opk_id_b.is_some(), "our one-time pre-key was used");
     assert!(peer.pairing.as_ref().unwrap().holds_bootstrap_secret());
     peer.on_handshake(&handshake_init);
@@ -188,7 +194,8 @@ async fn the_presenting_client_answers_and_moves_to_pnp002() {
         resp.proof,
         hmac_sha256(&peer.bs, &[&resp.ik, &resp.ek, &resp.nonce])
     );
-    assert!(resp.prekey_bundle.verified(&peer.app_ik).is_ok());
+    // PNP-014 §9.6: the bundle is the app's device's, certified by its account key.
+    assert!(resp.prekey_bundle.verified_device(&peer.app_ik).is_ok());
     let bootstrap_session = snapshot(&peer.session);
     peer.on_handshake(&d.plaintext);
 
@@ -202,11 +209,18 @@ async fn the_presenting_client_answers_and_moves_to_pnp002() {
     peer.send(CHANNEL_BINDING, &ours);
     app.wait("the pairing to complete", 20, is_complete).await;
 
-    // The held text comes under the PNP-002 session, which the bootstrap session cannot read.
-    let bytes = peer.next_raw(Duration::from_secs(20)).await.unwrap();
+    // The held text comes under the PNP-002 session, which the bootstrap session cannot
+    // read; so does the app's device list, which precedes it (PNP-014-MUST-073).
     let mut old = bootstrap_session;
-    assert!(decrypt_from_envelope(&mut old, &bytes).is_err());
-    let text = decrypt_from_envelope(&mut peer.session, &bytes).unwrap();
+    let text = loop {
+        let bytes = peer.next_raw(Duration::from_secs(20)).await.unwrap();
+        assert!(decrypt_from_envelope(&mut old, &bytes).is_err());
+        let d = decrypt_from_envelope(&mut peer.session, &bytes).unwrap();
+        if d.msg_type == TEXT {
+            break d;
+        }
+        assert_eq!(d.msg_type, 0x16, "only the device list precedes the text");
+    };
     assert_eq!(
         (text.msg_type, text.plaintext.as_slice()),
         (TEXT, &b"typed early"[..])

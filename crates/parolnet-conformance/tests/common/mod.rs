@@ -12,6 +12,12 @@
 //! way a client does, before it hands envelopes to the test. A test that wants to play the
 //! pairing by hand uses [`RawPeer::next_envelope`] and [`RawPeer::apply`] instead.
 //!
+//! The scripted peer is one device of its account (PNP-014): it registers as a device
+//! ([`register_device`]), names its device and carries its bundle and list in its identity
+//! frame (§4.5), pairs with the device's bundle (§9.6) and keeps the device lists the app
+//! sends it ([`RawPeer::lists`]) out of what it hands the test. [`RawPeer::legacy`] is a
+//! client of an earlier revision (§9.7) for a session made before PNP-014.
+//!
 //! The relay binary is `PAROLNET_RELAY_BIN` when set, else `parolnet-relay` in this test's
 //! target directory, brought up to date with `cargo build -p parolnet-relay-server` once per
 //! test binary (a no-op when it is current).
@@ -29,12 +35,17 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use parolnet_app::{AppConfig, AppEvent, AppHandle, RelayState};
 use parolnet_core::bootstrap::NonceTracker;
 use parolnet_core::bootstrap::pairing::{
-    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingOutput, PairingState, Sas,
+    BootstrapKey, MSG_TYPE_HANDSHAKE, Pairing, PairingDevice, PairingOutput, PairingState, Sas,
 };
 use parolnet_core::envelope::{DecryptedEnvelope, decrypt_from_envelope, encrypt_into_envelope};
 use parolnet_crypto::IdentityKeyPair;
+use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_protocol::address::PeerId;
+use parolnet_protocol::device::{
+    DeviceEntry, DeviceList, DeviceListMessage, LinkBundle, sign_device_register,
+};
+use parolnet_protocol::message::MessageType;
 use parolnet_rtc::rtci::peer_connection::sdp::RTCSessionDescription;
 use parolnet_rtc::{RtcConfig, RtcEvent, RtcHandle};
 use serde_json::{Value, json};
@@ -301,7 +312,119 @@ impl Identity {
     }
 }
 
-/// Challenge-response registration; returns the `registered` (or `error`) frame.
+/// One device of an account (PNP-014 §3): its key, its certificate under the account key
+/// and the account's version 1 list naming it alone.
+pub struct RawDevice {
+    pub dk: DeviceKeyPair,
+    pub cert: DeviceCertificate,
+    pub list: DeviceList,
+}
+
+impl RawDevice {
+    /// The first, link-capable device of `id`'s account.
+    pub fn first_of(id: &Identity) -> RawDevice {
+        let ak = id.keypair();
+        let dk = DeviceKeyPair::generate();
+        let now = now_secs();
+        let cert = DeviceCertificate::sign(&ak, &dk.public_key_bytes(), now);
+        let entry = DeviceEntry::new(dk.public_key_bytes(), Some("scripted".into()), now, true);
+        let list = DeviceList::first(&ak, now, entry).unwrap();
+        RawDevice { dk, cert, list }
+    }
+
+    pub fn device_id(&self) -> [u8; 32] {
+        self.dk.device_id()
+    }
+
+    pub fn device_id_hex(&self) -> String {
+        hex::encode(self.device_id())
+    }
+
+    /// This device for a pairing (PNP-014 §9.6).
+    pub fn pairing_device(&self) -> PairingDevice {
+        PairingDevice::new(&self.dk, self.cert.clone())
+    }
+
+    /// The identity frame a device opens its channel with (PNP-014-MUST-013): the
+    /// bundle is a fresh one of this device's key (one signed pre-key, no one-time pre-keys).
+    pub fn identity_frame(&self, peer_id: &str) -> String {
+        use parolnet_crypto::identity::SignedPreKey;
+        let spk = SignedPreKey::generate_for_device(1, &self.dk).unwrap();
+        let bundle = LinkBundle {
+            dk: self.dk.public_key_bytes(),
+            spk: *spk.public_key.as_bytes(),
+            spk_id: spk.id,
+            spk_sig: spk.signature,
+            opks: Vec::new(),
+            cert: Some(self.cert.clone()),
+        };
+        json!({
+            "type": "identity",
+            "peerId": peer_id,
+            "deviceId": self.device_id_hex(),
+            "bundle": hex::encode(bundle.to_cbor().unwrap()),
+            "list": hex::encode(self.list.to_cbor().unwrap()),
+        })
+        .to_string()
+    }
+}
+
+/// Per-device challenge-response registration (PNP-014 §8.1): the frame names the device
+/// and carries its certificate, and the device key signs the device register message for
+/// the relay the socket was opened to. Returns the `registered` (or `error`) frame.
+pub async fn register_device(ws: &mut Ws, id: &Identity, device: &RawDevice) -> Value {
+    use parolnet_protocol::relay_auth::RelayName;
+    let relay_name = match ws.get_ref() {
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.peer_addr().unwrap().to_string(),
+        _ => panic!("a plain TCP socket"),
+    };
+    let device_id = device.device_id_hex();
+    ws_send(
+        ws,
+        json!({"type": "register", "peer_id": id.peer_id, "device_id": device_id}),
+    )
+    .await;
+    let ch = ws_recv_type(ws, "challenge", Duration::from_secs(5))
+        .await
+        .expect("challenge");
+    let nonce: [u8; 32] = hex::decode(ch["nonce"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .expect("a 32-byte nonce");
+    let relay = RelayName::parse(&relay_name).unwrap();
+    let peer_id: [u8; 32] = hex::decode(&id.peer_id).unwrap().try_into().unwrap();
+    let sig = sign_device_register(&device.dk, &peer_id, &nonce, &relay, None);
+    ws_send(
+        ws,
+        json!({
+            "type": "register",
+            "peer_id": id.peer_id,
+            "device_id": device_id,
+            "pubkey": hex::encode(device.dk.public_key_bytes()),
+            "signature": hex::encode(sig),
+            "nonce": hex::encode(nonce),
+            "relay": relay_name,
+            "cert": {
+                "ak": hex::encode(device.cert.ak),
+                "created": device.cert.created,
+                "sig": hex::encode(device.cert.sig),
+            },
+        }),
+    )
+    .await;
+    loop {
+        let v = ws_recv(ws, Duration::from_secs(5))
+            .await
+            .expect("register reply");
+        if v["type"] == "registered" || v["type"] == "error" {
+            return v;
+        }
+    }
+}
+
+/// Challenge-response registration of a client of an earlier revision, without a device
+/// (PNP-001 §10.7 as it stands; the single unnamed device of its PeerId under PNP-014
+/// §8.1); returns the `registered` (or `error`) frame.
 ///
 /// The answer is signed for the relay the socket was opened to, by the name it was dialed
 /// under (PNP-001 §10.7): `127.0.0.1:<port>`, a loopback name every relay here serves.
@@ -438,6 +561,10 @@ impl App {
 /// A peer that scanned the app's pairing code and holds the open data channel to it.
 pub struct RawPeer {
     pub id: Identity,
+    /// This peer's device (PNP-014); `None` for a client of an earlier revision.
+    pub device: Option<RawDevice>,
+    /// The device lists the app sent in the session (PNP-014 §5.3), newest last.
+    pub lists: Vec<DeviceList>,
     pub app_peer: PeerId,
     /// The Double Ratchet session with the app: the bootstrap session of PNP-001 §5.3.1
     /// first, the PNP-002 session once the pairing is through.
@@ -475,6 +602,7 @@ impl RawPeer {
     /// the app and wait for the data channel. Nothing is sent on the channel yet.
     pub async fn connect(relay: &Relay, code: &str) -> RawPeer {
         let id = Identity::new();
+        let device = RawDevice::first_of(&id);
         let qr = parolnet_core::bootstrap::parse_qr_text(code).expect("pairing code");
         let app_ik: [u8; 32] = qr.ik.as_slice().try_into().unwrap();
         let seed: [u8; 32] = qr.seed.as_slice().try_into().unwrap();
@@ -485,16 +613,55 @@ impl RawPeer {
         let session = DoubleRatchetSession::initialize_initiator(bs, &rk).unwrap();
 
         let mut ws = relay.ws().await;
-        let r = register(&mut ws, &id).await;
+        let r = register_device(&mut ws, &id, &device).await;
         assert_eq!(r["type"], "registered", "{r}");
 
-        let link = Link::offer(&mut ws, &id, &hex::encode(app_peer.0)).await;
+        let link = Link::offer(&mut ws, &id, Some(&device), &hex::encode(app_peer.0)).await;
         RawPeer {
             id,
+            device: Some(device),
+            lists: Vec::new(),
             app_peer,
             session,
             app_ik,
             bs,
+            pairing: None,
+            nonces: NonceTracker::default(),
+            sas: None,
+            sas_verified: None,
+            backlog: Default::default(),
+            ws,
+            rtc: Some(link.rtc),
+            events: link.events,
+            channel: link.channel,
+            local_sdp: link.local_sdp,
+            remote_sdp: link.remote_sdp,
+            opened_at: link.opened_at,
+        }
+    }
+
+    /// A client of an earlier revision (PNP-014 §9.7) that already holds `session` with
+    /// the app (made before PNP-014, keyed by its PeerId alone): registers without a device,
+    /// offers a connection to the app and opens it with the plain identity frame.
+    pub async fn legacy(
+        relay: &Relay,
+        id: Identity,
+        app_ik: [u8; 32],
+        session: DoubleRatchetSession,
+    ) -> RawPeer {
+        let app_peer = PeerId::from_public_key(&app_ik);
+        let mut ws = relay.ws().await;
+        let r = register(&mut ws, &id).await;
+        assert_eq!(r["type"], "registered", "{r}");
+        let link = Link::offer(&mut ws, &id, None, &hex::encode(app_peer.0)).await;
+        RawPeer {
+            id,
+            device: None,
+            lists: Vec::new(),
+            app_peer,
+            session,
+            app_ik,
+            bs: [0u8; 32],
             pairing: None,
             nonces: NonceTracker::default(),
             sas: None,
@@ -524,9 +691,9 @@ impl RawPeer {
         // Clients agree on who offers: the smaller PeerId (`should_initiate`). The app knows
         // us by now, so when that is the app we answer its offer instead of sending ours.
         let link = if parolnet_app::wire::should_initiate(&app_hex, &self.id.peer_id) {
-            Link::answer(&mut self.ws, &app_hex).await
+            Link::answer(&mut self.ws, &self.id, self.device.as_ref(), &app_hex).await
         } else {
-            Link::offer(&mut self.ws, &self.id, &app_hex).await
+            Link::offer(&mut self.ws, &self.id, self.device.as_ref(), &app_hex).await
         };
         self.rtc = Some(link.rtc);
         self.events = link.events;
@@ -575,13 +742,24 @@ impl RawPeer {
 
     pub fn send_bootstrap_requesting_sas(&mut self, request_sas: bool) {
         let mut bs = self.bs;
-        let (pairing, init) = Pairing::initiate(
-            &self.id.keypair(),
-            &mut bs,
-            self.app_ik,
-            request_sas,
-            now_secs() * 1000,
-        )
+        let (pairing, init) = match &self.device {
+            // PNP-014 §9.6: the bundle is the device's, the proof the account's.
+            Some(device) => Pairing::initiate_as_device(
+                self.id.public,
+                device.pairing_device(),
+                &mut bs,
+                self.app_ik,
+                request_sas,
+                now_secs() * 1000,
+            ),
+            None => Pairing::initiate(
+                &self.id.keypair(),
+                &mut bs,
+                self.app_ik,
+                request_sas,
+                now_secs() * 1000,
+            ),
+        }
         .unwrap();
         self.pairing = Some(pairing);
         self.send_bootstrap_payload(&init);
@@ -674,10 +852,22 @@ impl RawPeer {
                 .expect("the app carries the pairing on");
             if d.msg_type == MSG_TYPE_HANDSHAKE {
                 self.on_handshake(&d.plaintext);
-            } else {
+            } else if !self.take_list(&d) {
                 self.backlog.push_back(d);
             }
         }
+    }
+
+    /// A DEVICE_LIST the app sent (PNP-014 §4.2): kept in [`RawPeer::lists`], not handed to
+    /// the test. True when `d` was one.
+    fn take_list(&mut self, d: &DecryptedEnvelope) -> bool {
+        if d.msg_type != MessageType::DeviceList as u8 {
+            return false;
+        }
+        if let Ok(DeviceListMessage::List(list)) = DeviceListMessage::from_cbor(&d.plaintext) {
+            self.lists.push(list);
+        }
+        true
     }
 
     /// The binding a conforming peer sends for this connection (PNP-001 §10.5.1).
@@ -715,6 +905,9 @@ impl RawPeer {
                 self.on_handshake(&d.plaintext);
                 continue;
             }
+            if self.take_list(&d) {
+                continue;
+            }
             let stop = until(&d);
             out.push(d);
             if stop {
@@ -730,10 +923,11 @@ impl RawPeer {
     pub async fn presented(relay: &Relay, app: &App) -> (RawPeer, [u8; 32], DecryptedEnvelope) {
         use parolnet_protocol::ProtocolCodec as _;
         let id = Identity::new();
+        let device = RawDevice::first_of(&id);
         let qr =
             parolnet_core::bootstrap::generate_qr_payload_with_ratchet(&id.public, None).unwrap();
         let mut ws = relay.ws().await;
-        let r = register(&mut ws, &id).await;
+        let r = register_device(&mut ws, &id, &device).await;
         assert_eq!(r["type"], "registered", "{r}");
         app.handle
             .pair_with_code(&qr.text)
@@ -744,7 +938,7 @@ impl RawPeer {
             .unwrap()
             .try_into()
             .unwrap();
-        let mut link = Link::answer(&mut ws, &app_hex).await;
+        let mut link = Link::answer(&mut ws, &id, Some(&device), &app_hex).await;
         // The app's first envelope: its identity key as source hint.
         let bytes = loop {
             let ev = next_rtc(&mut link.events, 20).await;
@@ -775,6 +969,8 @@ impl RawPeer {
             .expect("the app's bootstrap envelope decrypts under the code's session");
         let peer = RawPeer {
             id,
+            device: Some(device),
+            lists: Vec::new(),
             app_peer: PeerId::from_public_key(&app_ik),
             session,
             app_ik,
@@ -797,15 +993,27 @@ impl RawPeer {
 
     /// Answer the app's BootstrapHandshake `init` as the presenter of the code with `seed`.
     pub fn respond(&mut self, seed: &[u8; 32], init: &[u8], request_sas: bool) {
-        let (pairing, outputs) = Pairing::respond(
-            &self.id.keypair(),
-            &BootstrapKey::Seed(seed),
-            init,
-            Some(&self.app_ik),
-            &mut self.nonces,
-            request_sas,
-            now_secs() * 1000,
-        )
+        let (pairing, outputs) = match &self.device {
+            Some(device) => Pairing::respond_as_device(
+                self.id.public,
+                device.pairing_device(),
+                &BootstrapKey::Seed(seed),
+                init,
+                Some(&self.app_ik),
+                &mut self.nonces,
+                request_sas,
+                now_secs() * 1000,
+            ),
+            None => Pairing::respond(
+                &self.id.keypair(),
+                &BootstrapKey::Seed(seed),
+                init,
+                Some(&self.app_ik),
+                &mut self.nonces,
+                request_sas,
+                now_secs() * 1000,
+            ),
+        }
         .expect("the app's BootstrapHandshake verifies");
         self.pairing = Some(pairing);
         self.apply(outputs);
@@ -836,10 +1044,19 @@ struct Link {
     opened_at: tokio::time::Instant,
 }
 
+/// The identity frame a scripted peer opens its channel with: a device's (PNP-014-MUST-013)
+/// or the plain one of an earlier revision.
+fn identity_frame(id: &Identity, device: Option<&RawDevice>) -> String {
+    match device {
+        Some(d) => d.identity_frame(&id.peer_id),
+        None => json!({"type": "identity", "peerId": id.peer_id}).to_string(),
+    }
+}
+
 impl Link {
     /// Offer through the relay, apply the app's answer, wait for the channel and send the
     /// identity frame clients open it with.
-    async fn offer(ws: &mut Ws, id: &Identity, app_hex: &str) -> Link {
+    async fn offer(ws: &mut Ws, id: &Identity, device: Option<&RawDevice>, app_hex: &str) -> Link {
         let (rtc, mut events) = parolnet_rtc::spawn(RtcConfig {
             data_channel: Some("parolnet".into()),
             mdns: false,
@@ -878,11 +1095,7 @@ impl Link {
             }
         };
         let opened_at = tokio::time::Instant::now();
-        rtc.send_text(
-            channel,
-            json!({"type": "identity", "peerId": id.peer_id}).to_string(),
-        )
-        .unwrap();
+        rtc.send_text(channel, identity_frame(id, device)).unwrap();
         Link {
             rtc,
             events,
@@ -895,9 +1108,10 @@ impl Link {
 }
 
 impl Link {
-    /// Answer the app's next offer. Offers it made while we were away have timed out on its
-    /// side, so an answer that opens no channel is followed by the next offer.
-    async fn answer(ws: &mut Ws, app_hex: &str) -> Link {
+    /// Answer the app's next offer and open the channel with our identity frame. Offers it
+    /// made while we were away have timed out on its side, so an answer that opens no
+    /// channel is followed by the next offer.
+    async fn answer(ws: &mut Ws, id: &Identity, device: Option<&RawDevice>, app_hex: &str) -> Link {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -947,6 +1161,7 @@ impl Link {
                 rtc.close().await;
                 continue;
             };
+            rtc.send_text(channel, identity_frame(id, device)).unwrap();
             return Link {
                 rtc,
                 events,
