@@ -159,6 +159,16 @@ pub struct LinkStats {
     /// Of the STUN messages, those carrying a SOFTWARE attribute (RFC 8489 section 14.14),
     /// an implementation fingerprint a ParolNet peer never puts on the wire.
     pub sent_stun_with_software: u64,
+    /// Of those, DTLS ServerHello messages (the first record of a server's flight; a
+    /// HelloRetryRequest is not counted here).
+    pub sent_dtls_server_hellos: u64,
+    /// Of those, HelloRetryRequests (RFC 8446 section 4.1.4): the server had none of the
+    /// client's key shares and asked for another group.
+    pub sent_dtls_hello_retry_requests: u64,
+    /// The group of the last ServerHello's `key_share` (RFC 8446 section 4.2.8), which only a
+    /// DTLS 1.3 ServerHello has: the key exchange the handshake used, e.g. 0x11EC for
+    /// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem) or 0x001D for X25519.
+    pub last_dtls_key_share_group: Option<u16>,
     /// Lost at random.
     pub lost: u64,
     /// Dropped by the capped link's full queue.
@@ -191,6 +201,69 @@ fn stun_has_software(data: &[u8]) -> Option<bool> {
         at += 4 + len.div_ceil(4) * 4;
     }
     Some(false)
+}
+
+/// What a DTLS ServerHello (or HelloRetryRequest) at the start of a datagram says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DtlsServerHello {
+    hello_retry: bool,
+    /// The group of its `key_share` extension (DTLS 1.3 only).
+    key_share_group: Option<u16>,
+}
+
+/// `None` when `data` does not start with a DTLS handshake record (epoch 0, RFC 9147 section
+/// 4 / RFC 6347 section 4.1) carrying the first fragment of a ServerHello; otherwise whether
+/// it is a HelloRetryRequest and the group of its `key_share`. Read from the wire format
+/// (RFC 8446 sections 4.1.3 and 4.2.8, RFC 9147 section 5.2), not with the engine's parser,
+/// so the check does not depend on the code it checks. A fragment that ends inside the
+/// extensions gives what it carries.
+fn dtls_server_hello(data: &[u8]) -> Option<DtlsServerHello> {
+    const HANDSHAKE: u8 = 22;
+    const SERVER_HELLO: u8 = 2;
+    const KEY_SHARE: u16 = 51;
+    /// RFC 8446 section 4.1.3: the `random` of a HelloRetryRequest, SHA-256 of
+    /// "HelloRetryRequest".
+    const HRR_RANDOM: [u8; 32] = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+    // Record header: type, version (254, x), epoch, sequence number (6), length.
+    if data.len() < 13 + 12 || data[0] != HANDSHAKE || data[1] != 254 || data[3..5] != [0, 0] {
+        return None;
+    }
+    let record_length = usize::from(u16::from_be_bytes([data[11], data[12]]));
+    let record = data.get(13..(13 + record_length).min(data.len()))?;
+    // Handshake header: type, length (3), message_seq (2), fragment_offset (3),
+    // fragment_length (3).
+    if record.len() < 12 || record[0] != SERVER_HELLO || record[6..9] != [0, 0, 0] {
+        return None;
+    }
+    let body = &record[12..];
+    // legacy_version (2), random (32), legacy_session_id_echo, cipher_suite (2),
+    // legacy_compression_method (1), extensions.
+    let random = body.get(2..34)?;
+    let hello_retry = random == HRR_RANDOM;
+    let session_id_length = usize::from(*body.get(34)?);
+    let mut at = 35 + session_id_length + 3;
+    let extensions_end =
+        at + 2 + usize::from(u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]));
+    at += 2;
+    let mut key_share_group = None;
+    while at + 4 <= extensions_end.min(body.len()) {
+        let typ = u16::from_be_bytes([body[at], body[at + 1]]);
+        let len = usize::from(u16::from_be_bytes([body[at + 2], body[at + 3]]));
+        if typ == KEY_SHARE && len >= 2 {
+            key_share_group = body
+                .get(at + 4..at + 6)
+                .map(|group| u16::from_be_bytes([group[0], group[1]]));
+        }
+        at += 4 + len;
+    }
+    Some(DtlsServerHello {
+        hello_retry,
+        key_share_group,
+    })
 }
 
 struct Host {
@@ -247,6 +320,14 @@ impl World {
                 stats.sent_stun += 1;
                 if software {
                     stats.sent_stun_with_software += 1;
+                }
+            }
+            if let Some(hello) = dtls_server_hello(datagram.data) {
+                if hello.hello_retry {
+                    stats.sent_dtls_hello_retry_requests += 1;
+                } else {
+                    stats.sent_dtls_server_hellos += 1;
+                    stats.last_dtls_key_share_group = hello.key_share_group;
                 }
             }
         }
@@ -632,6 +713,83 @@ mod tests {
             net.sleep(every).await;
         }
         (done_rx.await.unwrap(), a.stats())
+    }
+
+    /// A DTLS 1.3 ServerHello record as RFC 9147 / RFC 8446 lay it out: `random`, a session
+    /// id echo of `session_id` bytes, supported_versions (DTLS 1.3) and a key_share for
+    /// `group` with a `share`-byte key, the message cut after `cut` bytes of its body (a first
+    /// fragment).
+    fn server_hello(
+        random: [u8; 32],
+        session_id: u8,
+        group: u16,
+        share: usize,
+        cut: usize,
+    ) -> Vec<u8> {
+        let mut extensions = vec![0, 43, 0, 2, 0xfe, 0xfc];
+        extensions.extend_from_slice(&[0, 51]);
+        extensions.extend_from_slice(&((4 + share) as u16).to_be_bytes());
+        extensions.extend_from_slice(&group.to_be_bytes());
+        extensions.extend_from_slice(&(share as u16).to_be_bytes());
+        extensions.extend(std::iter::repeat_n(0x5a, share));
+        let mut body = vec![0xfe, 0xfd];
+        body.extend_from_slice(&random);
+        body.push(session_id);
+        body.extend(std::iter::repeat_n(0x11, usize::from(session_id)));
+        body.extend_from_slice(&[0x13, 0x01, 0]);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+        let length = body.len() as u32;
+        body.truncate(cut);
+        let mut handshake = vec![2];
+        handshake.extend_from_slice(&length.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&[0, 0, 0, 0, 0]);
+        handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn a_server_hello_gives_its_key_share_group() {
+        let whole = server_hello([7; 32], 0, 0x11ec, 1120, usize::MAX);
+        assert_eq!(
+            dtls_server_hello(&whole),
+            Some(DtlsServerHello {
+                hello_retry: false,
+                key_share_group: Some(0x11ec)
+            })
+        );
+        // A first fragment that ends inside the key share still names its group.
+        let first = server_hello([7; 32], 32, 0x11ec, 1120, 120);
+        assert_eq!(
+            dtls_server_hello(&first).and_then(|h| h.key_share_group),
+            Some(0x11ec)
+        );
+        let x25519 = server_hello([7; 32], 0, 0x001d, 32, usize::MAX);
+        assert_eq!(
+            dtls_server_hello(&x25519).and_then(|h| h.key_share_group),
+            Some(0x001d)
+        );
+        // RFC 8446 section 4.1.3: the HelloRetryRequest's random.
+        let hrr_random = [
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ];
+        let hrr = server_hello(hrr_random, 0, 0x11ec, 0, usize::MAX);
+        assert!(dtls_server_hello(&hrr).is_some_and(|h| h.hello_retry));
+        // Not a ServerHello: a ClientHello, an encrypted record, STUN, RTP.
+        let mut client_hello = whole.clone();
+        client_hello[13] = 1;
+        assert_eq!(dtls_server_hello(&client_hello), None);
+        let mut epoch_2 = whole.clone();
+        epoch_2[4] = 2;
+        assert_eq!(dtls_server_hello(&epoch_2), None);
+        assert_eq!(dtls_server_hello(&[0u8; 40]), None);
+        assert_eq!(dtls_server_hello(&[0x80; 40]), None);
     }
 
     #[test]

@@ -47,7 +47,7 @@ marks link-capable; every other device holds a device key the account key certif
 | Confidentiality of SFU call media | SFrame (RFC 9605) on whole encoded frames, keys from the MLS exporter per epoch and sender | M2 (PNP-013) |
 | Confidentiality and integrity of files | Per-file key in the E2EE offer; 64 KiB ChaCha20-Poly1305 STREAM records; SHA-256 check | M1 (PNP-010) |
 | Forward secrecy and post-compromise security | Ratchet (1:1, per device pair), MLS epochs (groups) | M1 / M2 |
-| Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-768 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-768 ratchet for post-compromise security within a session (PNP-015); no session in a backup. Call media is not covered: its DTLS key exchange is classical with the engine's ring provider (PNP-011 §5.2 names `X25519MLKEM768`, which needs a provider with ML-KEM). Section 8 | implemented for sessions (native and web clients); not for call media |
+| Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-768 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-768 ratchet for post-compromise security within a session (PNP-015); no session in a backup. Call media between two native clients: DTLS 1.3 with the hybrid `X25519MLKEM768`, which the engine (`rtci` 0.6.5) offers first; a call with a browser peer is as the browser's DTLS is, and is not claimed. Section 8 | implemented for sessions (native and web clients) and for call media between native clients; not claimed for call media with a browser peer |
 | Membership integrity | MLS commits ordered by a sequencing relay; clients refuse forks; signed room admission tokens | M2 |
 | Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink issues a device list without the device, after which nothing is encrypted to it (PNP-014) | M1 / M2 |
 | Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 |
@@ -172,7 +172,7 @@ adversary could make later does not change what happened; so Ed25519 identity ke
 certificates, device lists and pre-key signatures are not where this adversary bites. ML-DSA for
 them is future work, needed before that computer exists, not before it is used on recordings.
 
-**What is post-quantum, exactly.** Three things, and only these:
+**What is post-quantum, exactly.** Four things, and only these:
 
 1. **Handshake confidentiality against harvest-now-decrypt-later.** Every session a client of
    this revision makes with a post-quantum bundle is established by PQXDH (PNP-002 §11): the
@@ -193,6 +193,14 @@ them is future work, needed before that computer exists, not before it is used o
    keys, decapsulation keys, pending ciphertexts), is written to a backup (PNP-015-MUST-023,
    PNP-014-MUST-084): the native client has no backup, and the web app's backup file (format 2,
    `docs/web-port/backup.md`) holds none; a restored device pairs again with each contact.
+4. **Call media between two native clients.** The SRTP keys of a call come from the call
+   connection's DTLS handshake, not from the session. The realtime engine pinned here, `rtci`
+   0.6.5 on its default ring provider, negotiates DTLS 1.3 and offers the hybrid group
+   `X25519MLKEM768` (ML-KEM-768 with X25519, code point 0x11EC) first, with a key share; two
+   native clients therefore key their calls with it, and media recorded today stays unreadable
+   to an adversary who later breaks X25519 but not ML-KEM. ParolNet does not change the engine's
+   DTLS versions, groups or provider. TURN over TLS, where the engine offers the hybrid too, is
+   not used (a user's TURN server is `turn:` over UDP).
 
 **What is not post-quantum.**
 
@@ -201,17 +209,16 @@ them is future work, needed before that computer exists, not before it is used o
   which stays classical. That does not expose recordings (a signature checked today cannot be
   forged into the past, and `SK` does not come from the signatures), but an adversary with the
   quantum computer could impersonate from then on. ML-DSA is future work.
-- **Calls and media.** The SRTP keys of a call come from the call connection's DTLS handshake,
-  not from the session. The realtime engine pinned here is `rtci` 0.6.4 (the newest published
-  release) built with its default crypto provider, ring: its DTLS offers the hybrid group
-  `X25519MLKEM768` (DTLS 1.3, code point 0x11EC) only with the aws-lc-rs provider, so with ring
-  a call's DTLS key exchange is classical (X25519 / ECDHE) between any two peers, ParolNet
-  clients included. Call media recorded today is therefore readable by the adversary of this
-  section. The call's signals (offers, answers, ICE) travel in the session and are as protected
-  as it is. TURN over TLS is not used (a user's TURN server is `turn:` over UDP), so nothing
-  there is post-quantum either. PNP-011 §5.2 expects `rtci` 0.6.5 to offer the hybrid group on
-  both of its providers; that release is not published (crates.io's newest is 0.6.4) and is not
-  used here. Until the engine is moved to a release that does, calls are classical.
+- **Calls and media with a browser peer.** The SRTP keys of a call come from the call
+  connection's DTLS handshake, not from the session. Between two native clients that handshake
+  is post-quantum (the call media row below); with a browser peer (the web app) it is whatever
+  the browser's DTLS stack negotiates: the engine on the native side offers `X25519MLKEM768`
+  first and takes it when the browser offers it, and otherwise takes the browser's classical
+  group (ECDHE on P-256 or X25519, in DTLS 1.3 or 1.2). ParolNet makes no claim for that case,
+  and neither client shows today which group keyed a call (the engine does not report it). The
+  call's signals (offers, answers, ICE) travel in the session and are as protected as it is.
+  Authentication of the call is the certificate fingerprints in those signals, which stays
+  classical (as above).
 - **Groups, MLS and SFrame.** PNP-009 sender keys are carried in pairwise sessions, so a group
   key is as protected as the weakest session that carried it, and the sender-key chain adds no
   post-quantum freshness; MLS (PNP-012) and SFrame (PNP-013) are not built, and no key of
@@ -227,9 +234,10 @@ policy override of PNP-002-MAY-005 is not):**
 | 1:1 and device-pair sessions: messages, control, file offers (PNP-001/-002) | **Yes** when the handshake was PQXDH (the responder's bundle carried ML-KEM-768 pre-keys, which every bundle a client of this revision publishes does); the session's kind is recorded with its state and shown per device (`SessionView`, `ContactView::classical_session`) | `SK` mixes an ML-KEM-768 shared secret with the four DH values (PNP-002 §11.4); every message key is the KDF of the Double Ratchet key and an epoch key that chains ML-KEM secrets (PNP-015 §4). A compromise of a device heals, post-quantum, within one PNP-015 epoch (50 messages or 24 h). |
 | Same, when a peer published only classical bundles | **No**, and only if the user set `pq_policy` to `allowed` (a stored setting: `AppHandle::set_pq_policy`, the web engine's `setPqPolicy`); the session is shown as classical and is never upgraded in place; when that device's bundle turns post-quantum, the classical session is closed and a PQXDH one made (PNP-002-SHOULD-014) | PNP-002 §11.7. The default is `required`: no session, and the user is told (`AppEvent::NoPostQuantumKey`). A change back to `required` tears no existing classical session down (its kind is fixed for its lifetime, MUST-060) but marks it below the policy (`SessionView::below_policy`). A stripped bundle fails verification (§11.2) and a device the account's list marks `pq` is never accepted classical (PNP-002-MUST-061). A classical `HandshakeInit` against this client's post-quantum bundle is refused (MUST-058), so a peer of a revision before PNP-002 §11 can pair only as the responder and only under `allowed` (PNP-014 §9.7). |
 | File contents (PNP-010) | As the session: the file key travels in the offer | The records are ChaCha20-Poly1305 under a 256-bit key; what the adversary needs is the key, which the session carried. |
-| Call media (PNP-011), any peer | **No** (classical DTLS key exchange); the call signals are as protected as the session | `rtci` 0.6.4 with the ring provider: its DTLS offers `X25519MLKEM768` only with aws-lc-rs. SRTP keys come from DTLS, not from the session. |
+| Call media (PNP-011) between two native clients | **Yes**: DTLS 1.3 whose key exchange is `X25519MLKEM768` (ML-KEM-768 and X25519; code point 0x11EC), which both sides offer first, so the SRTP keys DTLS exports do not rest on X25519 alone; the call signals are as protected as the session | `rtci` 0.6.5 (crates.io, tag `v0.6.5`) on its default ring provider, which gained the hybrid in that release; ParolNet sets neither the DTLS versions nor the provider, so the engine's defaults hold: DTLS 1.2 to 1.3 with 1.3 preferred, the DTLS 1.3 groups `[X25519MLKEM768, P-256, X25519, P-384]` with key shares for the first two, and a server that takes the first of the client's groups it has a share for. Checked in virtual time by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange` (the engine's `tlsVersion` "FEFC"; the ServerHello's `key_share` 0x11EC read off the wire, no HelloRetryRequest). |
+| Call media (PNP-011) with a browser peer (web app) | **Not claimed**: as the browser's DTLS negotiates; the call signals are as protected as the session | The native side offers and accepts `X25519MLKEM768`; a browser that does not offer it in its DTLS gets a classical group. |
 | TURN (the user's own server) | **No**; it carries what is already encrypted end to end (DTLS-SRTP, the data channel) | `turn:` over UDP only; TURN over TLS is not used. |
-| The relay's TLS (the `/ws` connection, HTTP) | Whatever the host's TLS stack offers; irrelevant to content, which is end-to-end encrypted under it | Metadata on that link (the frames of PNP-001 §10) is protected only by TLS. |
+| The relay's TLS (the `/ws` connection, HTTP) | **Native clients: the hybrid is offered first.** The app's TLS (the relay WebSocket and its HTTPS requests) runs on the engine's ring provider (`rtci-dtls` 0.6.5 `ring_crypto_provider`), key exchange groups `[X25519MLKEM768, X25519, secp256r1, secp384r1]`, the hybrid's the only key share; a server without it costs a HelloRetryRequest and the connection is classical (X25519). The parol.social edge (Cloudflare) negotiates X25519MLKEM768 (checked 2026-12-04 with OpenSSL 4.1.1), and the tunnel from it to the relay host is post-quantum only since that date. A relay someone else runs is as its TLS is. The web app's TLS is the browser's, not claimed. Irrelevant to content, which is end-to-end encrypted under it | Metadata on that link (the frames of PNP-001 §10) is protected only by TLS. Tests: `parolnet-app`'s `relay_socket` (the configuration's group order; an in-memory TLS 1.3 handshake negotiating X25519MLKEM768; a classical server reached after a HelloRetryRequest). |
 | Groups (PNP-009 sender keys today; PNP-012 MLS, PNP-013 SFrame, not built) | **No** today; MLS's post-quantum ciphersuites are separate work | Sender keys are distributed in pairwise sessions, so a group's keys are as protected as the weakest session that carried them, and the sender-key ratchet itself adds no post-quantum freshness. |
 | Bootstrap (PNP-003) | The bootstrap secret is from a QR / passphrase, symmetric: post-quantum by nature; the bundle it carries is post-quantum under PNP-002 §11.8, made for that pairing alone and erased when it ends | — |
 | Backup (web app, format 2) | No session in it, so nothing of one to break; the identity secret in it is an Ed25519 key (above) | `docs/web-port/backup.md`; PNP-015-MUST-023, PNP-014-MUST-084. |
@@ -289,3 +297,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 1.0 (outline) | 2026-12-04 | Devices in M2 follow PNP-014 (signed device lists, per-device Double Ratchet sessions, link-capable devices hold the account key); MLS stays for groups. §1, §2, §3.4, §5 and §7 updated; every other promise unchanged |
 | 1.0 (outline) | 2026-12-04 | Post-quantum: §8 added (the harvest-now-decrypt-later adversary, what is and is not post-quantum per path once PNP-002 §11 and PNP-015 are implemented), a row in §2, an M3 line in §7. Nothing implemented yet; no other promise changes |
 | 1.0 (outline) | 2026-12-05 | §8 final for the implementation: what is post-quantum (handshake confidentiality, ratchet PCS through epochs, no session in a backup) and what is not (Ed25519 authentication; call media, whose DTLS is classical with `rtci` 0.6.4 on ring; TURN; groups). The earlier row that called call media post-quantum between ParolNet clients is corrected |
+| 1.0 (outline) | 2026-12-04 | §8 and §2: call media between two native clients is post-quantum (`rtci` 0.6.5: DTLS 1.3 with `X25519MLKEM768` offered first on the ring provider), with a test; with a browser peer it is not claimed. Replaces the statement that call media is classical with `rtci` 0.6.4. The relay-TLS row: native clients offer `X25519MLKEM768` first; the parol.social edge negotiates it |

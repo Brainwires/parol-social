@@ -45,6 +45,8 @@ zeroize.workspace = true
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+# Certificates for the in-memory TLS handshakes of the relay socket's tests.
+rcgen.workspace = true
 # The in-process TURN server that stands in for the user's own.
 parolnet-rtc = { workspace = true, features = ["test-turn"] }
 parolnet-app = { path = ".", features = ["test-hooks"] }
