@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use parolnet_crypto::IdentityKeyPair;
-use parolnet_crypto::device::DeviceCertificate;
+use parolnet_crypto::device::{DeviceCertificate, device_id as device_id_of};
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::device::{
     AccountLists, DeviceEntry, DeviceLinkMessage, DeviceList, DeviceListMessage, DeviceSyncSent,
@@ -282,7 +282,8 @@ pub struct Rotation {
     /// The version 1 list under the new account key, same entries (PNP-014-MUST-088).
     pub new_list: DeviceList,
     /// A certificate under the new account key for every device on the list, this one's
-    /// included; the caller delivers each sibling its own over the own-device session.
+    /// included. Each sibling with a session was sent its own as a DEVICE_LINK `Recert`
+    /// (PNP-014-MUST-100); a sibling in `not_ready` gets it from the caller.
     pub certificates: Vec<DeviceCertificate>,
     /// Per session: the IDENTITY_ROTATE envelope, then (to device sessions) the DEVICE_LIST.
     pub actions: Vec<Action>,
@@ -316,6 +317,9 @@ pub struct DeviceEngine {
     /// The PNP-014 contacts: the lists held for each. A contact with no entry is of the
     /// single-device kind (§9.7).
     contacts: HashMap<PeerId, AccountLists>,
+    /// Per sibling session, the new account key an IDENTITY_ROTATE verified in it announced
+    /// (PNP-014-MUST-100: a `Recert` is accepted only under that key).
+    announced_rotations: HashMap<SessionKey, [u8; 32]>,
     held: HeldEnvelopes,
     /// Devices of an account that rotated (§13) and has no list under its new key yet: they
     /// were on the list under the old key, and the first list under the new key arrives from
@@ -379,6 +383,7 @@ impl DeviceEngine {
             own,
             own_lists,
             contacts,
+            announced_rotations: HashMap::new(),
             held: HeldEnvelopes::new(),
             carried_over: HashMap::new(),
             pending_push: BTreeSet::new(),
@@ -1079,6 +1084,7 @@ impl DeviceEngine {
             return Ok(());
         };
         let had_list = lists.version().is_some();
+        let sent_to_before = lists.sending_set().unwrap_or_default();
         match lists.receive(list) {
             Outcome::Accepted(a) => {
                 self.carried_over.remove(&peer);
@@ -1094,25 +1100,30 @@ impl DeviceEngine {
                         entry: d.clone(),
                     }));
                 }
-                // PNP-014-MUST-020: the user is told of each device added. The first list a
-                // contact's device sends (at pairing) names the contact's devices as they are;
-                // it is reported as the list accepted, not as additions.
+                // PNP-014-MUST-020: the user is told of each device a replacing list names
+                // that the held one did not; the first list accepted for a contact is reported
+                // as the list accepted, not as additions. With a fork held, "held" is what was
+                // being sent to (the intersection): a device on one branch only is announced
+                // when the merge keeps it.
                 if had_list {
-                    for d in &a.added {
-                        actions.push(Action::Event(DeviceEvent::ContactDeviceAdded {
-                            peer_id: peer,
-                            entry: d.clone(),
-                        }));
+                    for d in &devices {
+                        if !sent_to_before.contains(&d.id) {
+                            actions.push(Action::Event(DeviceEvent::ContactDeviceAdded {
+                                peer_id: peer,
+                                entry: d.clone(),
+                            }));
+                        }
                     }
                 }
                 actions.push(Action::Event(DeviceEvent::ContactListAccepted {
                     peer_id: peer,
                     version,
-                    devices,
+                    devices: devices.clone(),
                     gap: a.gap,
                 }));
-                // Devices that joined: a session is needed to fan out to them (MUST-019).
-                for d in &a.added {
+                // Every device now sent to needs a session (MUST-019, MUST-068): those that
+                // joined, and those a resolved fork kept that were on one branch only.
+                for d in &devices {
                     let key = SessionKey::device(peer, d.id);
                     if !sessions.has_session_keyed(&key) {
                         actions.push(Action::OpenSession(key));
@@ -1186,9 +1197,9 @@ impl DeviceEngine {
                     sessions.remove_session_keyed(&key);
                     actions.push(Action::DropQueue(key));
                 }
-                for d in &a.added {
-                    let key = SessionKey::device(own_peer, d.id);
-                    if d.id != me && !sessions.has_session_keyed(&key) {
+                for id in self.own_lists.sending_set().unwrap_or_default() {
+                    let key = SessionKey::device(own_peer, id);
+                    if id != me && !sessions.has_session_keyed(&key) {
                         actions.push(Action::OpenSession(key));
                     }
                 }
@@ -1385,6 +1396,29 @@ impl DeviceEngine {
                     actions,
                 })
             }
+            DeviceLinkMessage::Recert { cert, list } => {
+                // PNP-014-MUST-100: only after an IDENTITY_ROTATE of the own account verified in
+                // this session, and only for the key it announced; the certificate is for this
+                // device; the list is version 1 under that key and names this device.
+                let from = SessionKey::device(self.own.peer_id(), from_device);
+                let announced = self.announced_rotations.get(&from).copied();
+                let accepted = announced == Some(cert.ak)
+                    && cert.dk == self.own.device_key().public_key_bytes()
+                    && cert.verify(&cert.peer_id()).is_ok()
+                    && list.version == 1
+                    && list.verify(&cert.ak).is_ok()
+                    && list.names(&self.own.device_id());
+                if !accepted {
+                    return Ok(Received::discarded(Discard::Malformed));
+                }
+                self.announced_rotations.remove(&from);
+                let mut actions = self.on_account_rotated(sessions, cert)?;
+                self.on_own_list(sessions, Some(from), list, now_secs, &mut actions)?;
+                Ok(Received {
+                    kind: ReceivedKind::DeviceList,
+                    actions,
+                })
+            }
             DeviceLinkMessage::Leave { device_id } => {
                 if device_id != from_device {
                     return Ok(Received::discarded(Discard::Malformed));
@@ -1528,6 +1562,7 @@ impl DeviceEngine {
         let payload_json = serde_json::to_vec(&PayloadJson::from(&payload))
             .map_err(|e| CoreError::SessionError(format!("rotation payload JSON: {e}")))?;
 
+        let old_peer = self.own.peer_id();
         let mut actions = Vec::new();
         let mut not_ready = Vec::new();
         let mut keys = sessions.session_keys();
@@ -1558,6 +1593,25 @@ impl DeviceEngine {
                 now_secs,
                 &mut actions,
             )?;
+            // PNP-014-MUST-100: each sibling gets its certificate under the new key.
+            if key.peer_id == old_peer
+                && let Some(device) = key.device_id
+                && let Some(cert) = certificates.iter().find(|c| device_id_of(&c.dk) == device)
+            {
+                let body = DeviceLinkMessage::Recert {
+                    cert: cert.clone(),
+                    list: new_list.clone(),
+                }
+                .to_cbor()
+                .map_err(CoreError::Protocol)?;
+                let (envelope, _) =
+                    encrypt_for_key(sessions, &key, MT_DEVICE_LINK, &body, now_secs, None)?;
+                actions.push(Action::Send(Outbound {
+                    to: key,
+                    envelope,
+                    kind: OutboundKind::DeviceLink,
+                }));
+            }
         }
 
         let own_cert = certificates
@@ -1565,7 +1619,6 @@ impl DeviceEngine {
             .find(|c| c.dk == self.own.device_key().public_key_bytes())
             .cloned()
             .ok_or_else(|| CoreError::SessionError("this device is not on its own list".into()))?;
-        let old_peer = self.own.peer_id();
         self.own.rotate_to(new_ak, own_cert);
         // The sessions with the siblings are keyed by the own account's PeerId: they follow it
         // (PNP-002 §8.5, per device).
@@ -1617,10 +1670,19 @@ impl DeviceEngine {
         actions
     }
 
+    /// An IDENTITY_ROTATE of this device's own account, received in the session with sibling
+    /// `from`, verified under the old account key (PNP-002-MUST-037): the `Recert` that follows
+    /// in that session is accepted for `new_account_key` and no other (PNP-014-MUST-100).
+    pub fn on_sibling_rotation_announced(&mut self, from: SessionKey, new_account_key: [u8; 32]) {
+        self.announced_rotations.insert(from, new_account_key);
+    }
+
     /// A sibling rotated the account (PNP-014 §13): this device installs the certificate it
     /// was issued under the new key, and holds lists for the new account from here on. The
     /// sessions with the siblings follow the account's PeerId (PNP-002 §8.5, per device);
-    /// those with contacts are keyed by *their* accounts and are unchanged.
+    /// those with contacts are keyed by *their* accounts and are unchanged. The `Recert` of
+    /// MUST-100 arrives through [`Self::receive`] and ends here; this is for a certificate
+    /// obtained another way the caller has verified.
     pub fn on_account_rotated(
         &mut self,
         sessions: &SessionManager,
