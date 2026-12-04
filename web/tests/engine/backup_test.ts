@@ -12,7 +12,7 @@ import {
   encodeBackup,
   restoredRows,
 } from "../../src/engine/backup.ts";
-import { utf8 } from "../../src/engine/bytes.ts";
+import { toHex, utf8 } from "../../src/engine/bytes.ts";
 import { SealedStorage } from "../../src/engine/sealed-storage.ts";
 import { MemoryStorage } from "../../src/engine/storage.ts";
 import { EngineError } from "../../src/engine/types.ts";
@@ -57,30 +57,33 @@ async function restoreOnNewDevice(w: World, device: Device, contents: BackupCont
 }
 
 /**
- * A format 1 file, as the earlier code wrote it: the version byte 1 and contents of version
- * 1 with the wasm core's sessions.
+ * A file around any `contents`, sealed exactly as the writer seals (the same header, key
+ * derivation, padding and AEAD with the whole prefix as associated data) but with the version
+ * byte and the plaintext given as they are. `encodeBackup` writes only the fields of format 2,
+ * so the reader's checks of anything else (another version, a `sessions` field, a format 1
+ * file) are reached only through this.
  */
-async function encodeFormat1(
+async function sealRaw(
   crypto: VaultCrypto,
   passphrase: string,
-  contents: BackupContents,
-  sessions: string,
+  version: number,
+  contents: unknown,
   kdf = KDF_DEFAULT,
 ): Promise<Uint8Array> {
   const salt = crypto.random(16);
   const nonce = crypto.random(12);
   const header = utf8(JSON.stringify({
     kdf: { ...kdf },
-    salt: [...salt].map((b) => b.toString(16).padStart(2, "0")).join(""),
-    nonce: [...nonce].map((b) => b.toString(16).padStart(2, "0")).join(""),
+    salt: toHex(salt),
+    nonce: toHex(nonce),
     cipher: "AES-256-GCM",
   }));
   const head = new Uint8Array(13 + header.length);
   head.set(utf8(BACKUP_MAGIC));
-  head[8] = 1;
+  head[8] = version;
   new DataView(head.buffer).setUint32(9, header.length);
   head.set(header, 13);
-  const text = utf8(JSON.stringify({ ...contents, version: 1, sessions }));
+  const text = utf8(JSON.stringify(contents));
   const plain = new Uint8Array(Math.ceil((text.length + 1) / 4096) * 4096).fill(0x20);
   plain.set(text);
   const key = await passphraseKey(crypto, passphrase, salt, kdf);
@@ -95,6 +98,20 @@ async function encodeFormat1(
   file.set(head);
   file.set(sealed, head.length);
   return file;
+}
+
+/**
+ * A format 1 file, as the earlier code wrote it: the version byte 1 and contents of version
+ * 1 with the wasm core's sessions.
+ */
+function encodeFormat1(
+  crypto: VaultCrypto,
+  passphrase: string,
+  contents: BackupContents,
+  sessions: string,
+  kdf = KDF_DEFAULT,
+): Promise<Uint8Array> {
+  return sealRaw(crypto, passphrase, 1, { ...contents, version: 1, sessions }, kdf);
 }
 
 /** The session blobs the wasm core of `device` would export (hex, one per contact). */
@@ -344,10 +361,43 @@ Deno.test("backup file: contents that are not a backup are refused after decrypt
   for (const [i, edit] of bad.entries()) {
     const contents = sample(false) as unknown as Record<string, unknown>;
     edit(contents);
-    const file = await encodeBackup(c, PASS, contents as unknown as BackupContents, FAST_KDF);
+    // Sealed as given: the writer would put the format's own fields back (it is tested to).
+    const file = await sealRaw(c, PASS, BACKUP_VERSION, contents, FAST_KDF);
     const error = await assertRejects(() => decodeBackup(c, PASS, file), BackupError);
     assertEquals(error.code, "Invalid", `case ${i}`);
   }
+  // The same contents as given, untouched, do open: the cases above fail for their edit.
+  const fine = await sealRaw(c, PASS, BACKUP_VERSION, sample(true), FAST_KDF);
+  assertEquals(await decodeBackup(c, PASS, fine), sample(true));
+  // A format 1 file whose contents say 2 (or the reverse) is refused too.
+  const mismatched = await sealRaw(c, PASS, 1, { ...sample(false), sessions: "" }, FAST_KDF);
+  assertEquals(
+    (await assertRejects(() => decodeBackup(c, PASS, mismatched), BackupError)).code,
+    "Invalid",
+  );
+  // A format 1 file of the right shape opens, without its sessions (PNP-014-MUST-084).
+  const one = await sealRaw(c, PASS, 1, {
+    ...sample(true),
+    version: 1,
+    sessions: JSON.stringify({ ["b".repeat(64)]: "00ff" }),
+  }, FAST_KDF);
+  const read = await decodeBackup(c, PASS, one);
+  assertEquals("sessions" in read, false);
+  assertEquals(read, sample(true));
+});
+
+Deno.test("backup file: the writer writes the fields of format 2 alone, whatever it is given", async () => {
+  const c = await testCrypto();
+  const extra = {
+    ...sample(false),
+    version: 1,
+    sessions: JSON.stringify({ ["b".repeat(64)]: "00ff" }),
+  } as unknown as BackupContents;
+  const file = await encodeBackup(c, PASS, extra, FAST_KDF);
+  assertEquals(file[8], BACKUP_VERSION);
+  const read = await decodeBackup(c, PASS, file);
+  assertEquals(read, sample(false));
+  assertEquals("sessions" in read, false, "no session goes into a file (PNP-015-MUST-023)");
 });
 
 Deno.test("restore: the rows a restored device starts with", () => {
