@@ -459,6 +459,10 @@ static SQLITE_INIT: Mutex<()> = Mutex::new(());
 /// thread doing the work has finished SQLCipher's part too. After that the call is SQLite's
 /// fast path. It is per call rather than once, so a `sqlite3_shutdown` (tests) is covered.
 fn initialize_sqlite() -> Result<(), StoreError> {
+    // MUTANT: no initialization under the lock (the race of 0.x before fix/store-open-race).
+    if true {
+        return Ok(());
+    }
     let _guard = SQLITE_INIT.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: `sqlite3_initialize` takes no arguments and may be called any number of
     // times; SQLite and SQLCipher are built thread-safe.
