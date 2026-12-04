@@ -1,12 +1,19 @@
 # PNP-015: Post-Quantum Ratchet
 
 ### Status: DRAFT
-### Version: 0.1
-### Date: 2026-12-04
+### Version: 0.2
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.2 (2026-12-05) — Amendments from the phase-1 implementation**
+
+- **MUST-014** (amended in place; a DRAFT correction): the encapsulator also repeats its pending ciphertext in the first message it sends after any authenticated message from the peer whose `pq_epoch` is below its own. v0.1 repeated it only at the start of a new sending chain, and that deadlocks: a sending chain starts only when the peer's ratchet key changes (PNP-002 §5.4), the holder's key changes only when it decrypts a message of ours, and once the message that carried the ciphertext is lost it can decrypt nothing of ours (everything after it is under the new epoch); the holder's nudge arrived under its unchanged key, no chain restarted, the epoch never completed. The "MUST NOT put `pq_ct` in any other message" sentence goes with it. Cost: one 1088-byte header per holder message that crossed the ciphertext, normally none (section 8).
+- **SHOULD-001** (rewritten): the holder's nudge is what tells the encapsulator, by the amended rule, that the ciphertext has not arrived; the repeat still has to be *sent*, so an encapsulator with a repeat due and nothing queued sends an empty CONTROL message to carry it. v0.1 said the nudge would make the peer "start a new sending chain", which it does not.
+- Implementation Note updated: the crypto and protocol layer is implemented (PR #88); the clients are not yet wired.
+- Section 5.5 gains the loss case; section 8 the cost row. No other clause changes.
 
 **v0.1 (2026-12-04) — Initial draft**
 
@@ -18,7 +25,7 @@
 
 ## Implementation Note
 
-Nothing in this specification is implemented yet. It is the design target for the post-quantum work after PQXDH (PNP-002 §11), and it depends on it: a session that was not established with PQXDH has no epoch 0 key and does not run this ratchet. `parolnet-crypto` is to carry the ratchet in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2). The Double Ratchet itself (PNP-002 §5.4 to §5.9) is unchanged by this specification: the construction wraps it.
+The ratchet itself is implemented: `parolnet-crypto` carries the epoch protocol, the keys of section 4 and the receiving rules of section 6 in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2), and `parolnet-protocol` the six-element ratchet header and its associated data (phase 1, PR #88; conformance tests in `crates/parolnet-conformance/tests/pnp_015_pq_ratchet.rs`, which reproduce `specs/vectors/PNP-015/`). What is not yet done is the wiring: `parolnet-core`, `parolnet-app` and the web client still establish classical sessions and run the Double Ratchet alone, so no session a client makes today runs this ratchet. It depends on PQXDH (PNP-002 §11): a session that was not established with PQXDH has no epoch 0 key and does not run it. The Double Ratchet itself (PNP-002 §5.4 to §5.9) is unchanged by this specification: the construction wraps it.
 
 ---
 
@@ -163,7 +170,9 @@ The encapsulator moves to `e+1` before the holder has the ciphertext. Its messag
 
 12. A holder that receives a message with `pq_epoch` = `e+1`, where `e` is its current epoch and it holds `e+1` with `pending_dk` set, and whose header carries `pq_ct`, MUST run the decapsulation input check of FIPS 203 §7.3 (1088 bytes) and `ML-KEM.Decaps` (Algorithm 21) with `pending_dk`, derive the candidate `K_{e+1}` (MUST-003), and attempt to authenticate the message under the message key of §4.2 with that candidate; if the message authenticates, the holder MUST commit, with the message, its current epoch `e+1`, the key `K_{e+1}`, and the erasure of `pending_dk`, `pending_ek` and the shared secret; if it does not, the holder MUST discard the candidate key and change nothing (PNP-002-MUST-041). **PNP-015-MUST-013** ML-KEM decapsulation never fails: a ciphertext that was not made for this key yields an unrelated secret by implicit rejection (FIPS 203 Algorithm 18), and the message then fails authentication, which is the check.
 
-13. The encapsulator MUST put `pending_ct` in `pq_ct` of the first message it sends after encapsulating and of the first message (`message_number` 0) of every later sending chain, and MUST clear `pending_ct` when a message from the peer with `pq_epoch` ≥ `e+1` authenticates; it MUST NOT put `pq_ct` in any other message. The holder MUST put `pending_ek` in `pq_ek` of the first message of every sending chain it starts while `pending_ek` is set, and MUST NOT put it anywhere else. **PNP-015-MUST-014** A sending chain starts only after a message from the peer was received (PNP-002 §5.4), so a repeat happens exactly when the peer has sent something without showing that it has what was sent to it, which after a loss it has not; and a peer that has it drops the repeat (MUST-010; the holder, at `e+1`, has no `pending_dk`, so MUST-013 does not fire on a repeated ciphertext, and the message is processed as usual).
+13. The encapsulator MUST put `pending_ct` in `pq_ct` of (a) the first message it sends after encapsulating and (b) the first message it sends after any message from the peer authenticates whose `pq_epoch` is below the encapsulator's current epoch, and MUST clear `pending_ct` when a message from the peer with `pq_epoch` ≥ `e+1` authenticates. The holder MUST put `pending_ek` in `pq_ek` of the first message of every sending chain it starts while `pending_ek` is set, and MUST NOT put it anywhere else. **PNP-015-MUST-014**
+
+    Why (b) and not "the first message of every later sending chain", which v0.1 said. A new sending chain starts only when the peer's ratchet key changes (PNP-002 §5.4), and the holder's ratchet key changes only when it has decrypted a message of ours. Once the message that carried the ciphertext is lost, it cannot: everything we send after it is under `e+1`, which it cannot read until it has the ciphertext, so it holds those messages (§6.3), its ratchet key never changes, no sending chain of ours ever restarts, the ciphertext is never repeated, and the epoch never completes; the holder's nudge (SHOULD-001) does not help by itself, since it arrives under the holder's unchanged key. (b) breaks the cycle: a message from the holder under an epoch below ours is the holder's authenticated word that it has not completed the epoch, and our next message repeats the ciphertext. The chain-start case is a consequence: a new chain follows an authenticated message from the peer, which either clears `pending_ct` or triggers (b). A peer that has the ciphertext drops the repeat (MUST-010; the holder, at `e+1`, has no `pending_dk`, so MUST-013 does not fire on a repeated ciphertext, and the message is processed as usual). The cost is one 1088-byte header per holder message that crossed the ciphertext: in the common case the holder's next message is under `e+1` (nothing was lost) and no repeat is sent; after a loss, one; while the holder keeps sending under `e` because the repeat is on its way, one per batch of its messages (section 8).
 
 14. A side MUST set `pq_epoch` of every message to its current epoch, and MUST set `peer_epoch` to the highest `pq_epoch` of a message from the peer that has authenticated. **PNP-015-MUST-015** `peer_epoch` is how the encapsulator learns that the holder completed the epoch (rule 13) and how the holder of the next one knows it may start (rule 7).
 
@@ -179,6 +188,8 @@ H  (at e)   Decaps -> SS; K_{e+1}; authenticates; moves to e+1  -- §5.4 rule 12
 H  (at e+1) sends  [pq_epoch = e+1]                             -- E clears pending_ct on receipt
 E           may now start e+2, which it holds                   -- §5.2
 ```
+
+If E's message with `CT` is lost, H stays at `e`, holds whatever E sends next (under `e+1`, §6.3) and, after `PQ_HOLD_NUDGE`, sends an empty CONTROL under `e` (SHOULD-001); that message authenticates at E with `pq_epoch` = `e` < `e+1`, so E's next message (an empty CONTROL if nothing is queued) carries `CT` again (rule 13 (b)); H decapsulates, moves to `e+1`, and processes what it held.
 
 ### 5.6 Limits
 
@@ -209,7 +220,7 @@ A message under epoch `e+1` can arrive before the message that lets this side de
 
 18. A receiver MUST hold at most `PQ_MAX_HELD` = 16 envelopes per session, evicting the oldest when a new one has to be held and the queue is full; MUST process the held envelopes, in the order held, as soon as a message commits the epoch they wait for, each as a newly arrived envelope (so that each is classified, authenticated and committed, or rejected, on its own); and MUST discard them all when the session closes. **PNP-015-MUST-019** A held envelope is unauthenticated data from the path: holding it costs memory, bounded here (16 envelopes of at most 16384 bytes), and nothing else, and a flood of them evicts genuine ones, which is a loss the path could inflict anyway by dropping them.
 
-19. A holder with a `pending_dk` that has held a message for `PQ_HOLD_NUDGE` = 5 seconds, and has nothing to send, SHOULD send a CONTROL message (PNP-001 §3.4, 0x03) with no content, so that the peer starts a new sending chain and repeats its ciphertext (rule 13). **PNP-015-SHOULD-001** Without it a held message waits for the next message the user sends.
+19. A holder with a `pending_dk` that has held a message for `PQ_HOLD_NUDGE` = 5 seconds, and has nothing to send, SHOULD send a CONTROL message (PNP-001 §3.4, 0x03) with no content, padded like any message, under its current epoch: by rule 13 (b) that tells the encapsulator the ciphertext has not arrived. An encapsulator whose repeat is due (rule 13 (b)) and which has nothing queued to send SHOULD send such an empty CONTROL message at once to carry it, rather than wait for the layer above. **PNP-015-SHOULD-001** The nudge carries nothing and starts no chain; it is the signal. The repeat has to be *sent*, and only the encapsulator can send it, so both halves are needed: without the first, the encapsulator learns of the loss only when the holder's user writes something; without the second, the repeat waits for the encapsulator's user. Either way the held messages are delivered when the ciphertext is, and nothing is lost but time.
 
 ### 6.4 Late messages
 
@@ -250,6 +261,7 @@ A post-quantum session adds, over a classical one:
 | ratchet header, no key or ciphertext | +3 (epoch ≤ 23), at most +7 | every message |
 | ratchet header with `pq_ek` | +1189 | one message per epoch, plus repeats after a loss |
 | ratchet header with `pq_ct` | +1093 | one message per epoch, plus repeats after a loss |
+| repeat of `pq_ct` after a holder message crossed it (rule 13 (b)) | +1093 | once per batch of holder messages sent under the old epoch while the ciphertext was in flight; normally none, one after a loss |
 | associated data (not on the wire) | +5, +1189, +1093 | as above |
 | session state | 3 epoch keys (96 bytes); while an epoch is in flight, a 64-byte seed and a 1184-byte key, or a 1088-byte ciphertext | — |
 | computation | one `KeyGen` and one `Decaps` (holder), one `Encaps` (encapsulator) per epoch; one HKDF per message | — |
