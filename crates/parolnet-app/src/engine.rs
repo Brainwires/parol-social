@@ -2052,6 +2052,7 @@ impl Engine {
             | RtcEvent::DataChannelClose { .. }
             | RtcEvent::DataChannelBufferedLow { .. }
             | RtcEvent::RemoteMedia { .. }
+            | RtcEvent::RemoteOpusParameters { .. }
             | RtcEvent::LocalMedia { .. }
             | RtcEvent::TargetBitrate { .. }
             | RtcEvent::Quality(_)
@@ -2876,6 +2877,9 @@ impl Engine {
                     }
                     RtcEvent::KeyframeRequested => {
                         let _ = media_tx.try_send(MediaEvent::KeyframeRequested);
+                    }
+                    RtcEvent::RemoteOpusParameters { fmtp } => {
+                        let _ = media_tx.try_send(MediaEvent::RemoteOpusParameters { fmtp });
                     }
                     RtcEvent::TargetBitrate { bps } => {
                         let _ = media_tx.try_send(MediaEvent::TargetBitrate { bps });

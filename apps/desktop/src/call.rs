@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use parolnet_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
 use parolnet_media::duplex::{AudioDuplex, DuplexError, PlayoutBuffer};
-use parolnet_media::opus::{OpusDecoder, OpusEncoder};
+use parolnet_media::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
 use parolnet_media::processing::{ProcessingConfig, new_processor};
 use parolnet_media::source::{NullSink, PatternPixel, PatternSource, ToneSource};
 use parolnet_media::vp8::Vp8Encoder;
@@ -123,6 +123,9 @@ struct Shared {
     target_bps: AtomicU32,
     stop: AtomicBool,
     force_keyframe: AtomicBool,
+    /// What the contact's Opus parameters allow ([`MediaEvent::RemoteOpusParameters`]),
+    /// waiting for the audio thread when `Some`.
+    opus_limits: Mutex<Option<OpusSendLimits>>,
     status: Mutex<MediaStatus>,
 }
 
@@ -177,6 +180,7 @@ impl CallSession {
             target_bps: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             force_keyframe: AtomicBool::new(true),
+            opus_limits: Mutex::default(),
             status: Mutex::default(),
         });
         let playout = PlayoutBuffer::new();
@@ -661,6 +665,17 @@ impl AudioWorker {
                 out.device = self.open_speaker(None);
             }
 
+            // The contact's Opus parameters (RFC 7587 section 7.1): from the next frame on.
+            let limits = self
+                .shared
+                .opus_limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let (Some(limits), Some(enc)) = (limits, encoder.as_mut()) {
+                tracing::debug!(?limits, "Opus limits of the contact");
+                enc.apply_limits(limits);
+            }
             let muted = self.shared.muted.load(Ordering::Relaxed);
             let result = duplex.pump(
                 // (`as_deref_mut` would pin the trait object's lifetime to the box's.)
@@ -804,6 +819,10 @@ async fn receive(
                 }
                 Some(MediaEvent::KeyframeRequested) => {
                     shared.force_keyframe.store(true, Ordering::Relaxed);
+                }
+                Some(MediaEvent::RemoteOpusParameters { fmtp }) => {
+                    *shared.opus_limits.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(OpusSendLimits::from_fmtp(&fmtp));
                 }
                 Some(MediaEvent::TargetBitrate { bps }) => {
                     shared.target_bps.store(bps, Ordering::Relaxed);

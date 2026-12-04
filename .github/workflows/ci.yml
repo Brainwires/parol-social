@@ -396,7 +396,21 @@ jobs:
           node-version: 22
       - name: Playwright and its browsers
         working-directory: web/tests/e2e
-        run: npm ci && npx playwright install --with-deps chromium firefox webkit
+        # The browsers' system packages come from the runner's apt mirror, which usually takes
+        # under 2 minutes; on 2026-12-04 the Azure mirror served a few KB/s and the job hit its
+        # time limit 44 minutes in (run 47274528701). Each attempt is capped at 10 minutes, and
+        # a second one goes to the main Ubuntu archive instead.
+        run: |
+          npm ci
+          for attempt in 1 2; do
+            if timeout 600 npx playwright install --with-deps chromium firefox webkit; then
+              exit 0
+            fi
+            echo "::warning::playwright install attempt $attempt failed or took over 10 minutes"
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          done
+          exit 1
       - name: Browser tests (the platform and the design)
         working-directory: web/tests/e2e
         run: npx playwright test --project=chromium --project=firefox --project=webkit

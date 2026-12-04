@@ -23,6 +23,8 @@ pub struct Seen {
     pub kinds: HashMap<String, RtpCodecKind>,
     pub rtp: HashMap<MediaKind, usize>,
     pub remote_media: Vec<(MediaKind, bool)>,
+    /// The peer's Opus parameters, as reported.
+    pub remote_opus: Vec<String>,
     pub local_media: Vec<(MediaKind, bool)>,
     pub targets: Vec<u32>,
     pub quality: Vec<ConnectionQuality>,
@@ -112,6 +114,7 @@ impl Peer {
                 }
             }
             RtcEvent::RemoteMedia { kind, sending } => self.seen.remote_media.push((kind, sending)),
+            RtcEvent::RemoteOpusParameters { fmtp } => self.seen.remote_opus.push(fmtp),
             RtcEvent::LocalMedia { kind, sending } => self.seen.local_media.push((kind, sending)),
             RtcEvent::TargetBitrate { bps } => self.seen.targets.push(bps),
             RtcEvent::Quality(q) => self.seen.quality.push(q),
