@@ -19,8 +19,8 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.4 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
-| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 98 | 12 | 2 | 112 | M 0/98 · S 0/12 · MAY 0/2 |
-| **Totals** | — | — | — | **788** | **136** | **37** | **961** | **M 670/788 · S 112/136 · MAY 9/37** |
+| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 98 | 12 | 2 | 112 | M 42/98 · S 2/12 · MAY 1/2 |
+| **Totals** | — | — | — | **788** | **136** | **37** | **961** | **M 712/788 · S 114/136 · MAY 10/37** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
