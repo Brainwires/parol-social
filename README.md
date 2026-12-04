@@ -36,9 +36,11 @@ relying on it.
 - **Post-quantum.** Sessions are established by PQXDH
   ([PNP-002 §11](specs/PNP-002-handshake-protocol.md): an ML-KEM-768 secret in the handshake
   next to X25519) and kept fresh by a sparse ML-KEM ratchet ([PNP-015](specs/PNP-015-post-quantum-ratchet.md)),
-  so that traffic recorded today cannot be read by a quantum computer later; call media is keyed by
-  DTLS with `X25519MLKEM768` between ParolNet clients. Signatures stay Ed25519 for now; the
-  per-path statement is [THREAT_MODEL.md §8](THREAT_MODEL.md).
+  so that messages and files recorded today cannot be read by a quantum computer later; signed
+  pre-keys rotate weekly, `pq_policy` (default `required`) is a stored setting, and no session is
+  ever in a backup. Not post-quantum: signatures (Ed25519) and call media (its DTLS key exchange is
+  classical with the engine's ring provider). The per-path statement is
+  [THREAT_MODEL.md §8](THREAT_MODEL.md).
 - **Servers anyone can run.** Relays federate; you choose your home relay or run your own.
 - **Signaling-only public relay.** By default a relay only helps contacts set up direct connections
   (registration, WebRTC offer / answer / ICE between two online contacts, presence, STUN URIs); no
