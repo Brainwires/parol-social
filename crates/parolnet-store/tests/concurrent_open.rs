@@ -160,7 +160,7 @@ fn first_opens_on_parallel_threads_all_succeed() {
 /// is SQLCipher not yet initialized while SQLite already says it is. Not part of the suite:
 /// it shows whether the race happens on a machine at all, and may fail there by design.
 #[test]
-#[ignore = "documents the raw SQLCipher initialization race; may fail by design"]
+// (mutant PR: run the raw race too) #[ignore = "documents the raw SQLCipher initialization race; may fail by design"]
 fn raw_sqlcipher_init_race() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let threads = thread_count();
