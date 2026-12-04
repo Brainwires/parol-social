@@ -1640,6 +1640,13 @@ impl Pairing {
         self.bs.is_some()
     }
 
+    /// Whether this pairing still holds the pre-keys of its bundle (PNP-003 §3.3: the SPK, the
+    /// one-time pre-keys and the PQ pre-keys made for this pairing alone). False once they were
+    /// used or the pairing ended: they never outlive it (PNP-002-MUST-031, MUST-062).
+    pub fn holds_prekeys(&self) -> bool {
+        self.spk.is_some() || self.opk.is_some() || self.pqspk.is_some() || self.pqopk.is_some()
+    }
+
     /// The `bs_hint` of this bootstrap (§3.5), while the Bootstrap Secret is held.
     pub fn bs_hint(&self) -> Option<[u8; 4]> {
         self.bs.as_ref().map(|bs| super::discovery::bs_hint(bs))

@@ -10,6 +10,13 @@
 //! pre-keys (MUST-051), all by the device key (§11.8). Their secrets are the 64-byte seeds
 //! (PNP-015-MAY-002), stored with the classical pre-key secrets and zeroized in memory
 //! (PNP-002-MUST-062). The device's list entry says `pq` (PNP-014-MUST-111).
+//!
+//! The signed pre-keys rotate (PNP-002 §6.4, §11.9): a *generation* is an SPK and the PQSPK
+//! signed with it. [`OwnDevice::rotate_signed_prekeys`] makes a new generation once the
+//! current one is a rotation period old ([`SPK_ROTATION_SECS`], SHOULD-005), keeps the one
+//! before it for one more period so that a handshake already under way against it still
+//! completes (SHOULD-002, SHOULD-006, MUST-057), and deletes (zeroizes) a generation once it
+//! is two periods old (MUST-031; its PQSPK with it, MUST-062).
 
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
 use parolnet_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
@@ -38,6 +45,38 @@ pub const PQ_ONE_TIME_PREKEYS: usize = MAX_PQOPKS_PER_BUNDLE;
 /// revision does. The constant exists so that a test build can be made to publish classical
 /// bundles and show that the post-quantum checks fail it.
 const PUBLISH_PQ: bool = true;
+/// How long a signed pre-key generation is current (PNP-002-SHOULD-005: 7 to 30 days). The
+/// generation before it is kept for one more period (SHOULD-006) and a generation is deleted
+/// once it is two periods old (MUST-031).
+pub const SPK_ROTATION_SECS: u64 = 7 * 24 * 60 * 60;
+/// The longest rotation period PNP-002-SHOULD-005 allows; a longer one asked for is clamped.
+pub const SPK_ROTATION_MAX_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// One signed pre-key generation (PNP-002 §6.4): the SPK and, in a post-quantum generation,
+/// the last-resort PQ pre-key signed together with it (PNP-002-MUST-050; §11.9: the two
+/// rotate together and are deleted together). Secrets zeroize on drop.
+struct Generation {
+    spk: SignedPreKey,
+    pqspk: Option<PqSignedPreKey>,
+    /// When the generation became current (Unix seconds); `None` until the first rotation
+    /// check stamps it (a device made without a clock, a store written before rotation).
+    created: Option<u64>,
+}
+
+impl Generation {
+    fn is_post_quantum(&self) -> bool {
+        self.pqspk.is_some()
+    }
+}
+
+/// A signed pre-key generation a `HandshakeInit` named (PNP-002 §5.3 step 1, §11.6 rule 9):
+/// copies of its secrets for one handshake, zeroized on drop.
+pub struct NamedGeneration {
+    /// The SPK's secret.
+    pub spk_secret: x25519_dalek::StaticSecret,
+    /// The generation's last-resort PQ pre-key; `None` for a classical generation.
+    pub pqspk: Option<PqSignedPreKey>,
+}
 
 /// The device's own PNP-014 identity: its account's key (the secret only when link-capable),
 /// its device key, its certificate and its pre-keys.
@@ -48,12 +87,14 @@ pub struct OwnDevice {
     peer_id: PeerId,
     device: DeviceKeyPair,
     cert: DeviceCertificate,
-    spk: SignedPreKey,
+    /// The signed pre-key generation in the bundle: the SPK and the last-resort PQ pre-key
+    /// (PQSPK) signed with it (`None` in a build that publishes classical bundles).
+    current: Generation,
+    /// The generation before it, kept for one rotation period so that a handshake against
+    /// it still completes (PNP-002-SHOULD-002, SHOULD-006, MUST-057), then deleted (MUST-031).
+    previous: Option<Generation>,
     opks: Vec<OneTimePreKeyPair>,
     next_opk_id: u32,
-    /// The last-resort PQ pre-key (PQSPK), signed with the SPK; `None` in a build that
-    /// publishes classical bundles.
-    pqspk: Option<PqSignedPreKey>,
     /// The one-time PQ pre-keys (PQOPK), each used once.
     pqopks: Vec<PqOneTimePreKeyPair>,
     next_pqopk_id: u32,
@@ -88,6 +129,22 @@ struct StoredPreKeys {
     pqopks: Vec<StoredPqKey>,
     #[serde(default)]
     next_pqopk_id: u32,
+    /// When the current generation became current; absent in a store written before
+    /// rotation, whose generation is then stamped at the first rotation check.
+    #[serde(default)]
+    spk_created: Option<u64>,
+    /// The previous generation (PNP-002-SHOULD-006), until it is deleted (MUST-031).
+    #[serde(default)]
+    previous: Option<StoredGeneration>,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct StoredGeneration {
+    spk_id: u32,
+    spk_secret: [u8; 32],
+    spk_sig: Vec<u8>,
+    pqspk: Option<StoredPqKey>,
+    created: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -108,6 +165,33 @@ fn seed_of(bytes: &[u8]) -> Result<[u8; ML_KEM_768_SEED_LEN], CoreError> {
     bytes
         .try_into()
         .map_err(|_| CoreError::SessionError("stored PQ pre-key seed".into()))
+}
+
+fn stored_spk(id: u32, secret: [u8; 32], sig: &[u8]) -> Result<SignedPreKey, CoreError> {
+    let signature: [u8; 64] = sig
+        .try_into()
+        .map_err(|_| CoreError::SessionError("stored pre-key signature".into()))?;
+    let secret = x25519_dalek::StaticSecret::from(secret);
+    Ok(SignedPreKey {
+        id,
+        public_key: x25519_dalek::PublicKey::from(&secret),
+        private_key: secret,
+        signature,
+    })
+}
+
+fn stored_pqspk(stored: &Option<StoredPqKey>) -> Result<Option<PqSignedPreKey>, CoreError> {
+    stored
+        .as_ref()
+        .map(|k| Ok(PqSignedPreKey::from_seed(k.id, &seed_of(&k.seed)?)))
+        .transpose()
+}
+
+fn store_pqspk(key: &Option<PqSignedPreKey>) -> Option<StoredPqKey> {
+    key.as_ref().map(|k| StoredPqKey {
+        id: k.id,
+        seed: k.secret.seed().to_vec(),
+    })
 }
 
 fn random_u32() -> u32 {
@@ -187,7 +271,7 @@ impl OwnDevice {
         cert: DeviceCertificate,
         device: DeviceKeyPair,
     ) -> Result<Self, CoreError> {
-        let (spk, pqspk) = Self::fresh_signed_prekeys(&device)?;
+        let current = Self::fresh_generation(&device, PUBLISH_PQ, None)?;
         let next_opk_id = random_u32();
         let next_pqopk_id = random_u32();
         let mut own = Self {
@@ -196,10 +280,10 @@ impl OwnDevice {
             account,
             device,
             cert,
-            spk,
+            current,
+            previous: None,
             opks: Vec::new(),
             next_opk_id,
-            pqspk,
             pqopks: Vec::new(),
             next_pqopk_id,
         };
@@ -207,22 +291,29 @@ impl OwnDevice {
         Ok(own)
     }
 
-    /// A new SPK and, in a post-quantum build, a new PQSPK signed with it (PNP-002-MUST-050,
-    /// MUST-062; the two rotate together, §11.9).
-    fn fresh_signed_prekeys(
+    /// A new generation: a new SPK and, when `post_quantum`, a new PQSPK signed with it
+    /// (PNP-002-MUST-050; fresh `ML-KEM.KeyGen`, MUST-062; the two rotate together, §11.9).
+    fn fresh_generation(
         device: &DeviceKeyPair,
-    ) -> Result<(SignedPreKey, Option<PqSignedPreKey>), CoreError> {
+        post_quantum: bool,
+        created: Option<u64>,
+    ) -> Result<Generation, CoreError> {
         let spk_id = random_u32();
-        if PUBLISH_PQ {
+        let (spk, pqspk) = if post_quantum {
             let pqspk = PqSignedPreKey::generate(random_u32());
             let spk = SignedPreKey::generate_with_pq_for_device(spk_id, device, &pqspk)
                 .map_err(CoreError::Crypto)?;
-            Ok((spk, Some(pqspk)))
+            (spk, Some(pqspk))
         } else {
             let spk =
                 SignedPreKey::generate_for_device(spk_id, device).map_err(CoreError::Crypto)?;
-            Ok((spk, None))
-        }
+            (spk, None)
+        };
+        Ok(Generation {
+            spk,
+            pqspk,
+            created,
+        })
     }
 
     /// Restore from the stored parts, with the account key's secret when this device holds
@@ -242,18 +333,26 @@ impl OwnDevice {
         let mut own = Self::from_grant(device, cert, account_secret)?;
         let prekeys: StoredPreKeys = ciborium::from_reader(stored.prekeys.as_slice())
             .map_err(|e| CoreError::SessionError(format!("stored pre-keys: {e}")))?;
-        let sig: [u8; 64] = prekeys
-            .spk_sig
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoreError::SessionError("stored pre-key signature".into()))?;
-        let secret = x25519_dalek::StaticSecret::from(prekeys.spk_secret);
-        own.spk = SignedPreKey {
-            id: prekeys.spk_id,
-            public_key: x25519_dalek::PublicKey::from(&secret),
-            private_key: secret,
-            signature: sig,
+        // The stored generations come back as they were, of whichever kind: a classical one
+        // (a store written by a build that published classical bundles) is replaced at the
+        // next rotation check, which [`Self::rotate_signed_prekeys`] makes due at once for a
+        // classical generation whose age is not known.
+        own.current = Generation {
+            spk: stored_spk(prekeys.spk_id, prekeys.spk_secret, &prekeys.spk_sig)?,
+            pqspk: stored_pqspk(&prekeys.pqspk)?,
+            created: prekeys.spk_created,
         };
+        own.previous = prekeys
+            .previous
+            .as_ref()
+            .map(|g| {
+                Ok::<_, CoreError>(Generation {
+                    spk: stored_spk(g.spk_id, g.spk_secret, &g.spk_sig)?,
+                    pqspk: stored_pqspk(&g.pqspk)?,
+                    created: g.created,
+                })
+            })
+            .transpose()?;
         own.opks = prekeys
             .opks
             .iter()
@@ -267,37 +366,19 @@ impl OwnDevice {
             })
             .collect();
         own.next_opk_id = prekeys.next_opk_id;
-        match (&prekeys.pqspk, PUBLISH_PQ) {
-            (Some(stored), true) => {
-                own.pqspk = Some(PqSignedPreKey::from_seed(
-                    stored.id,
-                    &seed_of(&stored.seed)?,
-                ));
-                own.pqopks = prekeys
-                    .pqopks
-                    .iter()
-                    .map(|o| {
-                        Ok(PqOneTimePreKeyPair::from_seed_for_device(
-                            o.id,
-                            &seed_of(&o.seed)?,
-                            &own.device,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, CoreError>>()?;
-                own.next_pqopk_id = prekeys.next_pqopk_id;
-                own.replenish_one_time_prekeys();
-            }
-            // A store written before post-quantum pre-keys (or a build that publishes
-            // classical bundles): the stored SPK is signed for the other kind of bundle, so
-            // new signed pre-keys are made. The classical one-time pre-keys stay.
-            (None, true) | (Some(_), false) => {
-                let (spk, pqspk) = Self::fresh_signed_prekeys(&own.device)?;
-                own.spk = spk;
-                own.pqspk = pqspk;
-                own.replenish_one_time_prekeys();
-            }
-            (None, false) => {}
-        }
+        own.pqopks = prekeys
+            .pqopks
+            .iter()
+            .map(|o| {
+                Ok(PqOneTimePreKeyPair::from_seed_for_device(
+                    o.id,
+                    &seed_of(&o.seed)?,
+                    &own.device,
+                ))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        own.next_pqopk_id = prekeys.next_pqopk_id;
+        own.replenish_one_time_prekeys();
         Ok(own)
     }
 
@@ -305,9 +386,9 @@ impl OwnDevice {
     /// [`Self::account_key`].
     pub fn to_stored(&self) -> Result<StoredDevice, CoreError> {
         let prekeys = StoredPreKeys {
-            spk_id: self.spk.id,
-            spk_secret: self.spk.private_key.to_bytes(),
-            spk_sig: self.spk.signature.to_vec(),
+            spk_id: self.current.spk.id,
+            spk_secret: self.current.spk.private_key.to_bytes(),
+            spk_sig: self.current.spk.signature.to_vec(),
             opks: self
                 .opks
                 .iter()
@@ -317,10 +398,7 @@ impl OwnDevice {
                 })
                 .collect(),
             next_opk_id: self.next_opk_id,
-            pqspk: self.pqspk.as_ref().map(|k| StoredPqKey {
-                id: k.id,
-                seed: k.secret.seed().to_vec(),
-            }),
+            pqspk: store_pqspk(&self.current.pqspk),
             pqopks: self
                 .pqopks
                 .iter()
@@ -330,6 +408,14 @@ impl OwnDevice {
                 })
                 .collect(),
             next_pqopk_id: self.next_pqopk_id,
+            spk_created: self.current.created,
+            previous: self.previous.as_ref().map(|g| StoredGeneration {
+                spk_id: g.spk.id,
+                spk_secret: g.spk.private_key.to_bytes(),
+                spk_sig: g.spk.signature.to_vec(),
+                pqspk: store_pqspk(&g.pqspk),
+                created: g.created,
+            }),
         };
         let mut bytes = Zeroizing::new(Vec::new());
         ciborium::into_writer(&prekeys, &mut *bytes)
@@ -386,7 +472,7 @@ impl OwnDevice {
 
     /// Whether this device's bundles carry post-quantum pre-keys (PNP-002 §11.1).
     pub fn publishes_post_quantum(&self) -> bool {
-        self.pqspk.is_some()
+        self.current.is_post_quantum()
     }
 
     fn one_time_prekeys(&self) -> Vec<OneTimePreKey> {
@@ -403,12 +489,13 @@ impl OwnDevice {
     /// certificate inside (PNP-014-MUST-009); post-quantum (PNP-002 §11.1, PNP-014 v0.2)
     /// unless this build publishes classical bundles.
     pub fn bundle(&self) -> DevicePreKeyBundleKind {
-        match &self.pqspk {
+        let spk = &self.current.spk;
+        match &self.current.pqspk {
             Some(pqspk) => DevicePreKeyBundleKind::PostQuantum(PqDevicePreKeyBundle {
                 device_key: self.device.public_key_bytes(),
-                signed_prekey: *self.spk.public_key.as_bytes(),
-                signed_prekey_id: self.spk.id,
-                signed_prekey_sig: self.spk.signature,
+                signed_prekey: *spk.public_key.as_bytes(),
+                signed_prekey_id: spk.id,
+                signed_prekey_sig: spk.signature,
                 one_time_prekeys: self.one_time_prekeys(),
                 pq: PqPreKeys {
                     pqspk: pqspk.public.clone(),
@@ -419,23 +506,106 @@ impl OwnDevice {
             }),
             None => DevicePreKeyBundleKind::Classical(DevicePreKeyBundle {
                 device_key: self.device.public_key_bytes(),
-                signed_prekey: *self.spk.public_key.as_bytes(),
-                signed_prekey_id: self.spk.id,
-                signed_prekey_sig: self.spk.signature,
+                signed_prekey: *spk.public_key.as_bytes(),
+                signed_prekey_id: spk.id,
+                signed_prekey_sig: spk.signature,
                 one_time_prekeys: self.one_time_prekeys(),
                 cert: self.cert.clone(),
             }),
         }
     }
 
-    /// The signed pre-key.
+    /// The signed pre-key of the current generation (the one in the bundle).
     pub fn signed_prekey(&self) -> &SignedPreKey {
-        &self.spk
+        &self.current.spk
     }
 
-    /// The last-resort PQ pre-key (PNP-002 §11.1), when this device publishes one.
+    /// The last-resort PQ pre-key (PNP-002 §11.1) of the current generation, when this
+    /// device publishes one.
     pub fn pq_signed_prekey(&self) -> Option<&PqSignedPreKey> {
-        self.pqspk.as_ref()
+        self.current.pqspk.as_ref()
+    }
+
+    /// The SPK id of the previous generation, while it is kept (PNP-002-SHOULD-006).
+    pub fn previous_signed_prekey_id(&self) -> Option<u32> {
+        self.previous.as_ref().map(|g| g.spk.id)
+    }
+
+    /// The generation whose SPK is `spk_id`: the current one or the one of the previous
+    /// rotation period (PNP-002-MUST-012, SHOULD-002; for the PQSPK MUST-057). `None` for any
+    /// other id, a deleted generation's among them (MUST-031). The secrets are copies for
+    /// one handshake.
+    pub fn signed_generation(&self, spk_id: u32) -> Option<NamedGeneration> {
+        let generation = std::iter::once(&self.current)
+            .chain(self.previous.as_ref())
+            .find(|g| g.spk.id == spk_id)?;
+        Some(NamedGeneration {
+            spk_secret: generation.spk.private_key.clone(),
+            pqspk: generation
+                .pqspk
+                .as_ref()
+                .map(|k| PqSignedPreKey::from_seed(k.id, k.secret.seed())),
+        })
+    }
+
+    /// Rotate the signed pre-keys when they are due (PNP-002 §6.4, §11.9): once the current
+    /// generation is `period_secs` old (clamped to [`SPK_ROTATION_MAX_SECS`]; the client's
+    /// period is [`SPK_ROTATION_SECS`], SHOULD-005) a new one is made, post-quantum
+    /// (MUST-050), and the current one becomes the previous; a previous generation two
+    /// periods old is deleted, its PQSPK with it (MUST-031, MUST-062), and so is one the new
+    /// rotation pushes out. A classical generation whose age is not known (a store written
+    /// before rotation) is due at once. The pools of one-time pre-keys are refilled. Returns
+    /// whether anything changed: the caller then stores the device and its bundle is new.
+    pub fn rotate_signed_prekeys(
+        &mut self,
+        now_secs: u64,
+        period_secs: u64,
+    ) -> Result<bool, CoreError> {
+        let period = period_secs.clamp(1, SPK_ROTATION_MAX_SECS);
+        let mut changed = false;
+        let due = match self.current.created {
+            Some(created) => now_secs.saturating_sub(created) >= period,
+            None if !self.current.is_post_quantum() && PUBLISH_PQ => true,
+            None => {
+                self.current.created = Some(now_secs);
+                changed = true;
+                false
+            }
+        };
+        if due {
+            let fresh = Self::fresh_generation(&self.device, PUBLISH_PQ, Some(now_secs))?;
+            // The generation before the current one goes (zeroized on drop).
+            self.previous = Some(std::mem::replace(&mut self.current, fresh));
+            changed = true;
+        }
+        // PNP-002-MUST-031: nothing two periods old is kept. A previous generation of unknown
+        // age has been previous for at least one check, so it has had its period.
+        if self.previous.as_ref().is_some_and(|g| {
+            g.created
+                .is_none_or(|c| now_secs.saturating_sub(c) >= 2 * period)
+        }) {
+            self.previous = None;
+            changed = true;
+        }
+        if self.replenish_one_time_prekeys() > 0 {
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Replace the current signed pre-keys with a classical generation made `now_secs`, as
+    /// a device of an earlier revision publishes (PNP-002 §11.7). For interoperability tests
+    /// only (the counterpart of `PairingOptions::classical_bundle`): the next rotation makes a
+    /// post-quantum generation again, which is how such a device's bundle turns post-quantum
+    /// mid-run (PNP-002-SHOULD-014).
+    #[doc(hidden)]
+    pub fn use_classical_prekeys_for_interop_tests(
+        &mut self,
+        now_secs: u64,
+    ) -> Result<(), CoreError> {
+        self.current = Self::fresh_generation(&self.device, false, Some(now_secs))?;
+        self.pqopks.clear();
+        Ok(())
     }
 
     /// Take the one-time pre-key `id` out of the pool: it is used for one handshake and
@@ -463,7 +633,7 @@ impl OwnDevice {
             self.next_opk_id = self.next_opk_id.wrapping_add(1);
             added += 1;
         }
-        if self.pqspk.is_some() {
+        if self.current.is_post_quantum() {
             while self.pqopks.len() < PQ_ONE_TIME_PREKEYS {
                 self.pqopks.push(PqOneTimePreKeyPair::generate_for_device(
                     self.next_pqopk_id,
@@ -629,5 +799,35 @@ mod tests {
 
         // Another account's secret does not match the certificate.
         assert!(OwnDevice::restore(&stored, Some(&[0x55; 32])).is_err());
+    }
+
+    #[test]
+    fn a_classical_generation_of_unknown_age_is_rotated_at_the_first_check() {
+        let (mut own, _) = OwnDevice::create_account(1, None).unwrap();
+        own.use_classical_prekeys_for_interop_tests(1).unwrap();
+        own.current.created = None; // a store written before rotation
+        let stored = own.to_stored().unwrap();
+        let secret = own.account_key().unwrap().secret_bytes();
+        let mut restored = OwnDevice::restore(&stored, Some(&secret)).unwrap();
+        assert!(
+            !restored.publishes_post_quantum(),
+            "restored as it was stored"
+        );
+        assert!(
+            restored
+                .rotate_signed_prekeys(2, SPK_ROTATION_SECS)
+                .unwrap()
+        );
+        assert!(restored.publishes_post_quantum());
+        assert_eq!(
+            restored.previous_signed_prekey_id(),
+            Some(own.signed_prekey().id)
+        );
+        // A post-quantum generation of unknown age is stamped, not rotated.
+        let (mut fresh, _) = OwnDevice::create_account(1, None).unwrap();
+        let id = fresh.signed_prekey().id;
+        assert!(fresh.rotate_signed_prekeys(5, SPK_ROTATION_SECS).unwrap());
+        assert_eq!(fresh.signed_prekey().id, id);
+        assert_eq!(fresh.current.created, Some(5));
     }
 }

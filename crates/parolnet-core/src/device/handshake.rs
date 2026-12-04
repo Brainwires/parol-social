@@ -242,12 +242,15 @@ pub fn respond(
     if msg.aead_algo > 0x01 {
         return Err(bad("unsupported AEAD"));
     }
-    if x3dh.signed_prekey_id != own.signed_prekey().id {
-        return Err(bad("unknown signed pre-key"));
-    }
-    // PNP-002-MUST-058: a classical init against a post-quantum bundle is refused.
+    // PNP-002-MUST-012, SHOULD-002: the SPK named is the current one or the previous
+    // rotation period's; a deleted generation is unknown (MUST-031).
+    let generation = own
+        .signed_generation(x3dh.signed_prekey_id)
+        .ok_or_else(|| bad("unknown signed pre-key"))?;
+    // PNP-002-MUST-058: a classical init against a post-quantum generation is refused; a
+    // post-quantum init against a classical generation names no PQ pre-key (MUST-057).
     let pq = msg.pq().map_err(CoreError::Protocol)?;
-    let kind = responder_session_kind(pq.is_some(), own.publishes_post_quantum())
+    let kind = responder_session_kind(pq.is_some(), generation.pqspk.is_some())
         .map_err(CoreError::Crypto)?;
     let opk = match x3dh.one_time_prekey_id {
         None => None,
@@ -256,7 +259,8 @@ pub fn respond(
                 .ok_or_else(|| bad("unknown one-time pre-key"))?,
         ),
     };
-    // PNP-002-MUST-057: the PQ pre-key named is ours; a one-time one is deleted with its use.
+    // PNP-002-MUST-057: the PQ pre-key named is ours; a one-time one is deleted with its use,
+    // a last-resort one is the named generation's.
     let pq_secret = match pq {
         None => None,
         Some((PqPreKeyRef::OneTime(id), _)) => {
@@ -269,8 +273,9 @@ pub fn respond(
             ))
         }
         Some((PqPreKeyRef::LastResort(id), _)) => {
-            let key = own
-                .pq_signed_prekey()
+            let key = generation
+                .pqspk
+                .as_ref()
                 .filter(|k| k.id == id)
                 .ok_or_else(|| bad("unknown last-resort PQ pre-key"))?;
             Some((
@@ -288,7 +293,7 @@ pub fn respond(
             agreement
                 .respond(
                     &x3dh,
-                    &own.signed_prekey().private_key,
+                    &generation.spk_secret,
                     opk.as_ref().map(|o| &o.private_key),
                 )
                 .map_err(CoreError::Crypto)?
@@ -304,7 +309,7 @@ pub fn respond(
                         pq_prekey,
                         pq_ciphertext,
                     },
-                    &own.signed_prekey().private_key,
+                    &generation.spk_secret,
                     opk.as_ref().map(|o| &o.private_key),
                     dk,
                 )
