@@ -44,7 +44,7 @@ pub const PQ_ONE_TIME_PREKEYS: usize = MAX_PQOPKS_PER_BUNDLE;
 /// Whether this device publishes post-quantum bundles (PNP-002 §11.8): every device of this
 /// revision does. The constant exists so that a test build can be made to publish classical
 /// bundles and show that the post-quantum checks fail it.
-const PUBLISH_PQ: bool = true;
+const PUBLISH_PQ: bool = false; // MUTANT: classical bundles
 /// How long a signed pre-key generation is current (PNP-002-SHOULD-005: 7 to 30 days). The
 /// generation before it is kept for one more period (SHOULD-006) and a generation is deleted
 /// once it is two periods old (MUST-031).

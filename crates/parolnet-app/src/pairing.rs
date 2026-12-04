@@ -111,7 +111,7 @@ impl Engine {
         PairingOptions {
             request_sas: self.cfg.request_sas,
             pq_policy: self.cfg.pq_policy,
-            classical_bundle: false,
+            classical_bundle: true, // MUTANT
         }
     }
 
