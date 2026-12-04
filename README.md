@@ -33,7 +33,7 @@ relying on it.
 - **Identity.** An identity is an Ed25519 key; its `PeerId` is the SHA-256 of the public key. You
   add contacts by QR code or a pairing code, compare a short verification code with them while you
   do, and can compare safety numbers later. There is nothing to register.
-- **Post-quantum (specified; the crypto and protocol layer is built, the client wiring is not yet).** Sessions are to be established by PQXDH
+- **Post-quantum.** Sessions are established by PQXDH
   ([PNP-002 §11](specs/PNP-002-handshake-protocol.md): an ML-KEM-768 secret in the handshake
   next to X25519) and kept fresh by a sparse ML-KEM ratchet ([PNP-015](specs/PNP-015-post-quantum-ratchet.md)),
   so that traffic recorded today cannot be read by a quantum computer later; call media is keyed by
@@ -74,7 +74,7 @@ apps/desktop (GPUI)      web/ (TS + wasm)        later: iOS / Android shells (Un
 
 | Crate | Role | State |
 | --- | --- | --- |
-| `parolnet-crypto` | Ed25519 identity, X3DH, Double Ratchet, AEAD, KDF (pure Rust, wasm) | exists |
+| `parolnet-crypto` | Ed25519 identity, X3DH and PQXDH (ML-KEM-768), Double Ratchet and the PNP-015 post-quantum ratchet, AEAD, KDF (pure Rust, wasm) | exists |
 | `parolnet-protocol` | Envelopes, CBOR, message padding, the PNP-006 send scheduler (bandwidth modes, send slots, jitter) (wasm) | exists |
 | `parolnet-transport`, `-relay`, `-mesh` | Relay connections, federation, directory, tokens; onion circuits (PNP-004: relay node and service, circuit builder and pool, descriptor publishing) with PNP-006 cover traffic, an HTTP/2-framed TLS transport and the gossip mesh (PNP-005: validation and forwarding, store-and-forward, sync, scoring, mDNS and UDP discovery). Library code and the opt-in relay profile; the default clients do not use them | exists |
 | `parolnet-core` | Client library: bootstrap, sessions, groups, files | exists |
@@ -100,7 +100,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | Spec | Name | Notes |
 |------|------|-------|
 | [PNP-001](specs/PNP-001-wire-protocol.md) | Wire Protocol | Envelopes, padding of messages |
-| [PNP-002](specs/PNP-002-handshake-protocol.md) | Handshake Protocol | X3DH + Double Ratchet (1:1 until MLS replaces it in M4); §11 PQXDH: ML-KEM-768 pre-keys in every bundle (spec only) |
+| [PNP-002](specs/PNP-002-handshake-protocol.md) | Handshake Protocol | X3DH + Double Ratchet (1:1 until MLS replaces it in M4); §11 PQXDH: ML-KEM-768 pre-keys in every bundle, every session post-quantum unless the local policy allows a classical one |
 | [PNP-003](specs/PNP-003-bootstrap-protocol.md) | Bootstrap Protocol | QR / passphrase pairing |
 | [PNP-004](specs/PNP-004-relay-circuit.md) | Relay Circuit Protocol | Onion circuits: experimental, `hardened` only |
 | [PNP-005](specs/PNP-005-gossip-mesh.md) | Gossip/Mesh Protocol | Store-and-forward, LAN discovery: optional (`mesh`) |
@@ -111,7 +111,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | [PNP-010](specs/PNP-010-file-transfer.md) | File Transfer | Sealed records on a data channel of their own, resume |
 | [PNP-011](specs/PNP-011-calls.md) | 1:1 Calls | Signals inside the session, DTLS-SRTP, Opus and VP8 |
 | [PNP-014](specs/PNP-014-multi-device.md) | Multi-Device Accounts | Draft (M2): the identity key is the account key, each device has its own key, a signed device list, a session per pair of devices |
-| [PNP-015](specs/PNP-015-post-quantum-ratchet.md) | Post-Quantum Ratchet | Draft (spec only): a sparse ML-KEM-768 ratchet beside the Double Ratchet; hybrid message keys, an epoch per round trip |
+| [PNP-015](specs/PNP-015-post-quantum-ratchet.md) | Post-Quantum Ratchet | Draft: a sparse ML-KEM-768 ratchet beside the Double Ratchet in every post-quantum session; hybrid message keys, an epoch per round trip |
 
 ## Building
 

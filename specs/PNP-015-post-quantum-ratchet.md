@@ -18,7 +18,7 @@
 
 ## Implementation Note
 
-Nothing in this specification is implemented yet. It is the design target for the post-quantum work after PQXDH (PNP-002 §11), and it depends on it: a session that was not established with PQXDH has no epoch 0 key and does not run this ratchet. `parolnet-crypto` is to carry the ratchet in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2). The Double Ratchet itself (PNP-002 §5.4 to §5.9) is unchanged by this specification: the construction wraps it.
+Implemented: `parolnet-crypto::pq_ratchet::PqRatchetSession` carries the ratchet in pure Rust (RustCrypto `ml-kem`, CLAUDE.md invariant 6), WASM-compatible, with every secret zeroized on drop (invariant 2), around an unchanged Double Ratchet (PNP-002 §5.4 to §5.9); `parolnet-core::session::Ratchet` is a session of either kind, and every session PQXDH (PNP-002 §11) established in the native and web clients runs this ratchet, one per `(PeerId, device_id)` session (section 7.3), with its epoch state persisted in the same record as the Double Ratchet state (section 7.5). A session that was not established with PQXDH has no epoch 0 key and does not run it. The empty CONTROL messages of section 6.3 are sent by the client layer (`DeviceEngine::pq_maintenance`, the web engine's `pqMaintenance`).
 
 ---
 

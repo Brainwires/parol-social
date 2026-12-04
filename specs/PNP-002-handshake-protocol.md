@@ -528,7 +528,7 @@ Under PNP-014 the PeerIds are those of the two account keys, so one safety numbe
 
 ### 11.0 Implementation Note
 
-Nothing in this section is implemented yet. `parolnet-crypto` implements X3DH (§5.1) and the Double Ratchet; the PQXDH computation, the bundle fields and the policy of this section are the design target, together with the ratchet of PNP-015. ML-KEM-768 is to come from RustCrypto `ml-kem` (pure Rust, WASM-compatible; CLAUDE.md invariant 6), its secrets zeroized (invariant 2). Until it is implemented every session is classical, and every bundle a classical bundle.
+Implemented. `parolnet-crypto` holds the PQXDH computation, the bundle fields and the signatures of this section (`pqxdh`, with ML-KEM-768 from RustCrypto `ml-kem`: pure Rust, WASM-compatible, CLAUDE.md invariant 6; secrets zeroized, invariant 2), and the policy decisions of §11.7 as pure functions; `parolnet-protocol::prekey` the wire forms; `parolnet-core` runs PQXDH in every handshake it initiates against a post-quantum bundle (the PNP-003 pairing, the device handshake of PNP-014 §9.2) and publishes post-quantum bundles everywhere (the bootstrap, the `identity` frame, the link exchange), with `pq_policy` from the client's configuration (`required` by default). Every session a client of this revision establishes is post-quantum unless the peer's bundle is classical and the policy allows it; such a session is recorded and shown as classical (PNP-002-MUST-060) and runs no PNP-015 ratchet.
 
 ### 11.1 Motivation and the bundle
 
