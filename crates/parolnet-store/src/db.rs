@@ -3,7 +3,7 @@
 
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngCore as _;
@@ -101,6 +101,7 @@ impl Database {
         provider: Arc<dyn KeyProvider>,
         busy_timeout: Duration,
     ) -> Result<Database, StoreError> {
+        initialize_sqlite()?;
         fsutil::create_private_dir(dir)?;
         let db_path = dir.join(DB_FILE);
         let db_exists = db_path.exists();
@@ -443,6 +444,34 @@ fn wal_path(db: &Path) -> PathBuf {
 /// Give SQLCipher the raw key. The `x'<64 hex digits>'` form is used as the key itself (no
 /// passphrase derivation); it goes through `sqlite3_key` rather than `PRAGMA key` so the
 /// only copy outside SQLCipher is a buffer wiped here.
+/// Held while this process initializes SQLite, see [`initialize_sqlite`].
+static SQLITE_INIT: Mutex<()> = Mutex::new(());
+
+/// Bring SQLite and SQLCipher up before any connection is opened, one thread at a time.
+///
+/// SQLite marks itself initialized and lets go of its own init mutex *before* it runs
+/// SQLCipher's part (`SQLITE_EXTRA_INIT`, `sqlcipher_extra_init`), and every later
+/// `sqlite3_initialize` returns at once on that mark. So when two threads open their first
+/// store at the same moment, the second can open its connection and call `sqlite3_key`
+/// while the first is still setting SQLCipher up: SQLCipher refuses the key with a bare
+/// `SQLITE_ERROR` ("not initialized"), and the open fails with "SQL logic error". Holding a
+/// lock of our own across `sqlite3_initialize` makes every other opener wait until the
+/// thread doing the work has finished SQLCipher's part too. After that the call is SQLite's
+/// fast path. It is per call rather than once, so a `sqlite3_shutdown` (tests) is covered.
+fn initialize_sqlite() -> Result<(), StoreError> {
+    let _guard = SQLITE_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `sqlite3_initialize` takes no arguments and may be called any number of
+    // times; SQLite and SQLCipher are built thread-safe.
+    let rc = unsafe { rusqlite::ffi::sqlite3_initialize() };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            Some("sqlite3_initialize failed".to_owned()),
+        )));
+    }
+    Ok(())
+}
+
 fn apply_key(conn: &Connection, key: &StoreKey) -> Result<(), StoreError> {
     let mut spec = Zeroizing::new([0u8; 67]);
     spec[0] = b'x';
@@ -458,7 +487,7 @@ fn apply_key(conn: &Connection, key: &StoreKey) -> Result<(), StoreError> {
     if rc != rusqlite::ffi::SQLITE_OK {
         return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rc),
-            None,
+            Some(format!("sqlite3_key failed ({rc})")),
         )));
     }
     Ok(())
