@@ -129,18 +129,22 @@ fn d3(added: u64) -> DeviceEntry {
     DeviceEntry::new(dk.public_key_bytes(), Some("Laptop".into()), added, true)
 }
 
-/// Check a list against a vector object with `input`, `sig`, optionally `cbor` and `hash`.
+/// Check a list against a vector object with `input` and, where the vector gives them,
+/// `sig`, `cbor`, `hash` and `devices` (`device_list_merge_limit.json`'s `parent` has no
+/// `sig`: it is version 2 of `device_list.json`, whose signature that file gives).
 fn assert_list_matches(list: &DeviceList, expected: &Value, what: &str) {
     assert_eq!(
         hex::encode(list.signing_input().unwrap()),
         str_at(expected, &["input"]),
         "{what}: signing input"
     );
-    assert_eq!(
-        hex::encode(list.sig),
-        str_at(expected, &["sig"]),
-        "{what}: signature"
-    );
+    if let Some(sig) = expected.get("sig") {
+        assert_eq!(
+            hex::encode(list.sig),
+            sig.as_str().unwrap(),
+            "{what}: signature"
+        );
+    }
     if let Some(cbor) = expected.get("cbor") {
         assert_eq!(
             hex::encode(list.to_cbor().unwrap()),
@@ -944,14 +948,30 @@ fn a_merge_over_the_limit_keeps_the_common_devices_and_asks_the_user() {
     };
     assert_eq!(kept.len(), 6, "every device of c ∩ A ∩ B is kept");
     assert_eq!(additions.len(), 2);
+    // "In that branch's order" (MUST-095) is the order the branch lists its entries in,
+    // which §3.3 fixes as ascending by device id; the seeds' order means nothing.
+    let in_branch_order = |ids: [[u8; 32]; 2]| {
+        let mut v = ids.to_vec();
+        v.sort_unstable();
+        v
+    };
     assert_eq!(
         additions[0].iter().map(|d| d.id).collect::<Vec<_>>(),
-        [entry(20, false).id, entry(21, false).id],
-        "the held branch's additions first, in that branch's order"
+        in_branch_order([entry(20, false).id, entry(21, false).id]),
+        "the held branch's additions first, in that branch's (ascending id) order"
     );
     assert_eq!(
         additions[1].iter().map(|d| d.id).collect::<Vec<_>>(),
-        [entry(30, false).id, entry(31, false).id]
+        in_branch_order([entry(30, false).id, entry(31, false).id])
+    );
+    assert_eq!(
+        additions[0].iter().map(|d| d.id).collect::<Vec<_>>(),
+        a.devices
+            .iter()
+            .filter(|d| !parent.names(&d.id))
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        "exactly the branch's own order"
     );
     // Unattended: the held branch's additions up to the limit, the others' dropped.
     assert_eq!(unattended.devices.len(), MAX_DEVICES);
