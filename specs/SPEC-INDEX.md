@@ -8,9 +8,9 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 
 | Spec | Title | Version | Status | MUST | SHOULD | MAY | Total | Coverage |
 |------|-------|---------|--------|------|--------|-----|-------|----------|
-| PNP-001 | Wire Protocol & Message Format | 0.20 | CANDIDATE | 89 | 19 | 6 | 114 | M 86/89 · S 18/19 · MAY 2/6 |
-| PNP-002 | Handshake Protocol | 0.8 | CANDIDATE | 48 | 12 | 4 | 64 | M 48/48 · S 12/12 · MAY 1/4 |
-| PNP-003 | Bootstrap Protocol | 0.3 | CANDIDATE | 52 | 8 | 3 | 63 | M 41/52 · S 5/8 · MAY 3/3 |
+| PNP-001 | Wire Protocol & Message Format | 0.21 | CANDIDATE | 89 | 19 | 6 | 114 | M 86/89 · S 18/19 · MAY 2/6 |
+| PNP-002 | Handshake Protocol | 0.9 | CANDIDATE | 62 | 15 | 5 | 82 | M 48/62 · S 12/15 · MAY 1/5 |
+| PNP-003 | Bootstrap Protocol | 0.4 | CANDIDATE | 52 | 8 | 3 | 63 | M 41/52 · S 5/8 · MAY 3/3 |
 | PNP-004 | Relay Circuit Construction | 0.3 | CANDIDATE | 59 | 7 | 1 | 67 | M 59/59 · S 7/7 · MAY 0/1 |
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
 | PNP-006 | Traffic Shaping & Camouflage | 0.3 | CANDIDATE | 45 | 15 | 5 | 65 | M 39/45 · S 12/15 · MAY 0/5 |
@@ -18,9 +18,10 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-008 | Relay Federation & Network Resilience | 0.8 | CANDIDATE | 102 | 11 | 3 | 116 | M 102/102 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
-| PNP-011 | 1:1 Calls | 0.4 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
-| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 102 | 12 | 2 | 116 | M 69/102 · S 3/12 · MAY 2/2 |
-| **Totals** | — | — | — | **792** | **136** | **37** | **965** | **M 739/792 · S 115/136 · MAY 11/37** |
+| PNP-011 | 1:1 Calls | 0.5 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
+| PNP-014 | Multi-Device Accounts | 0.2 | DRAFT | 103 | 13 | 2 | 118 | M 69/103 · S 3/13 · MAY 2/2 |
+| PNP-015 | Post-Quantum Ratchet | 0.1 | DRAFT | 24 | 1 | 2 | 27 | M 0/24 · S 0/1 · MAY 0/2 |
+| **Totals** | — | — | — | **831** | **141** | **40** | **1012** | **M 739/831 · S 115/141 · MAY 11/40** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -62,4 +63,5 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-11-23** — PNP-011 v0.2: SRTP re-keying in a call (section 7.6), no new clauses.
 - **2026-11-21** — Counter limits: PNP-002 v0.7 (MUST-045 to MUST-048), PNP-009 v0.3 (MUST-078 to MUST-083), PNP-004 v0.3 (MUST-059), PNP-001 v0.16 (nonce catalog corrected). The Version and clause-count columns of every row were brought up to the specifications as they stand; several had not been updated since v0.2.
 - **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 99 MUST, 12 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
+- **2026-12-04** — Post-quantum, spec only: PNP-002 v0.9 adds §11 PQXDH (MUST-049 to MUST-062, SHOULD-013 to SHOULD-015, MAY-005; §3 to §10 unchanged); PNP-015 (Post-Quantum Ratchet) v0.1 DRAFT added: 24 MUST, 1 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-015/` and `specs/vectors/PNP-002/`; nothing implements either, so their new clauses have no coverage. PNP-014 v0.2 adds the `pq` device-list flag (MUST-103, SHOULD-013). Forward references without clause changes in PNP-001 v0.21, PNP-003 v0.4, PNP-010 v0.3, PNP-011 v0.5.
 - **2026-12-04** — PNP-014 clarifications from the core implementation: MUST-100 (`Recert` after an identity rotation), MUST-101 (receiving during a fork), MUST-102 (a rotated contact's old-key devices stay known); MUST-020, MUST-089, MUST-094 and §4.4 amended. 102 MUST.

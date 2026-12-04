@@ -1,12 +1,16 @@
 # PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
-### Version: 0.1
+### Version: 0.2
 ### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.2 (2026-12-04) — Post-quantum pre-keys per device (PNP-002 §11, PNP-015)**
+
+- The `DevicePreKeyBundle` (§3.4) carries the post-quantum pre-keys of PNP-002 §11.1 (`pqspk`, `pqspk_id`, `pqopks`, before `cert`), signed by the device key as PNP-002 §11.2 says; a session between devices (§9.2) is established by PQXDH. The `DeviceEntry` of a device list gains an OPTIONAL `pq` flag (§3.3; bit 1 of the entry's `flags` byte in the signing input, which was reserved as 0) that says the device publishes post-quantum bundles; a contact that holds the list refuses a classical bundle from such a device (PNP-002-MUST-061), so a relay cannot make a post-quantum device look classical. New clauses **PNP-014-MUST-103** (the issuer sets `pq` from what the device publishes) and **PNP-014-SHOULD-013** (a device that starts publishing PQ pre-keys asks for a new list). Existing lists and vectors are unchanged: an entry without `pq` has bit 1 clear. Each device-pair session runs its own PNP-015 ratchet (§9.1); no session, so no epoch state, is in a backup (§12). MUST count: 103.
 
 **v0.1 (2026-12-04) — Initial draft**
 
@@ -130,7 +134,9 @@ DeviceEntry = CBOR Map (keys in this order):
     "dk"    : bstr(32),           -- DK public key
     "label" : tstr,               -- OPTIONAL; 1 to 64 bytes of UTF-8
     "added" : uint64,             -- Unix seconds the device was added
-    "link"  : bool                -- true: link-capable (holds the account key)
+    "link"  : bool,               -- true: link-capable (holds the account key)
+    "pq"    : bool                -- OPTIONAL; true: the device publishes post-quantum bundles (PNP-002 §11);
+                                  --   absent means false
   }
 ```
 
@@ -148,7 +154,7 @@ device_list_signing_input =
       id        (32 bytes)
    || dk        (32 bytes)
    || added     ( 8 bytes, big-endian)
-   || flags     ( 1 byte )  bit 0: link; other bits 0
+   || flags     ( 1 byte )  bit 0: link; bit 1: pq; other bits 0
    || label_len ( 1 byte )  0 when there is no label
    || label     (label_len bytes, UTF-8)
  || sup_count  ( 1 byte )  number of superseded hashes; 0 for every list that is not a merge
@@ -161,6 +167,8 @@ device_list_signing_input =
 4. `supersedes`, when present, MUST hold 2 to 8 distinct 32-byte hashes in ascending order, and the signing input MUST end with their count and the hashes in that order (a count of 0 and nothing after it for a list without the field); a verifier MUST reject a list whose `supersedes` is empty, unsorted, repeats a hash or has more than 8, and MUST rebuild the trailer from the field as received. **PNP-014-MUST-091** The trailer has a fixed length per count, so a list with the field and one without never share a signing input.
 
 The test vectors `vectors/PNP-014/device_list.json` give a version 1 and a version 2 list with their signing inputs, signatures and CBOR; `device_list_merge.json` gives a fork at version 3 and its merge.
+
+5. An issuer MUST set an entry's `pq` (and bit 1 of its `flags`) to true exactly when the newest bundle it holds for that device carries post-quantum pre-keys (PNP-002 §11.1): its own, and a sibling's from the link exchange (section 6.3) or from the sibling's `identity` frame. **PNP-014-MUST-103** A contact that holds the list rejects a classical bundle from a device whose entry says `pq` (PNP-002-MUST-061): the flag is the account's signed word that the device has post-quantum keys, which a relay that strips them cannot change. A link-capable device SHOULD issue a new list when the `identity` frame of a sibling's own-device channel (MUST-013) shows a post-quantum bundle and the newest list says the sibling is not `pq`, or the reverse. **PNP-014-SHOULD-013** Until then the device's bundles are verified as post-quantum bundles (PNP-002 §11.2) without the list's second check, and a device that was listed `pq` and publishes a classical bundle is refused, which is the safe side.
 
 `created` and `added` are for the user ("added 4 December 2026, 'Studio desktop'"); no acceptance rule depends on them, since clocks differ. `label` is what the user named the device; a client MUST treat it as untrusted text when it shows it (it comes from the account's own devices, but a compromised one can write anything) and MUST NOT let it exceed 64 bytes. **PNP-014-MUST-008**
 
@@ -176,11 +184,16 @@ DevicePreKeyBundle = CBOR Map (keys in this order):
     "spk_id"  : uint32,
     "spk_sig" : bstr(64),    -- Ed25519 signature BY DK over (spk || spk_id), as PNP-002 §3.1 under IK
     "opks"    : [ { "id": uint32, "key": bstr(32) } ],
+    "pqspk"   : bstr(1184),  -- PNP-002 §11.1: ML-KEM-768 last-resort pre-key
+    "pqspk_id": uint32,
+    "pqopks"  : [ { "id": uint32, "key": bstr(1184), "sig": bstr(64) } ],   -- one-time PQ pre-keys, signed by DK
     "cert"    : DeviceCertificate     -- section 3.2; its "dk" MUST equal this "dk"
   }
 ```
 
 A device MUST sign its pre-keys with its device key, MUST put its certificate in every bundle it publishes, and a verifier MUST verify the certificate (MUST-004) against the AK it holds for the contact and then `spk_sig` under `dk`, rejecting the bundle when either fails. **PNP-014-MUST-009** The account key never signs a pre-key: it is not on the device that rotates them.
+
+The three post-quantum fields are those of PNP-002 §11.1, in a post-quantum bundle, with `spk_sig` over `prekeys_v2_input` and each `pqopks[i].sig` over `pqopk_signature_input`, both by the device key (PNP-002 §11.2); a device bundle without them is a classical bundle, accepted only as PNP-002 §11.7 allows and never from a device whose list entry says `pq` (PNP-002-MUST-061). The `LinkBundle` of the link exchange (section 6.3) carries the same fields.
 
 ## 4. Message Types, Frames and Header Fields
 
@@ -613,6 +626,8 @@ A device A of account P opens a session with a device B of account Q (Q may equa
 
 What authenticates the session is the chain *account key the user verified → certificate → device key → pre-keys*, in the place of the bare identity key. The handshake stays deniable (PNP-002-MUST-035): the certificate is the account's statement about its own device, made once, not a statement about any session.
 
+With a post-quantum bundle the handshake is PQXDH (PNP-002 §11.8): the device encapsulates to B's one-time or last-resort PQ pre-key, `SK` is derived as PNP-002 §11.4 says with the device keys where it says IK, and the associated data of PNP-002 §11.5 is `DK_A || DK_B || kem_id || PQPK_B`. The session then runs the PNP-015 ratchet, one per device-pair session (PNP-015 §7.3).
+
 A device obtains a bundle from the `identity` frame of the direct channel (MUST-013), from a bootstrap handshake (PNP-003 §3.3, whose `prekey_bundle` is a DevicePreKeyBundle under this specification), or by any path PNP-002 §5.1 allows. The HandshakeInit (PNP-002 §3.2) carries the device key in `ik_a` and the session is keyed as section 9.1 says.
 
 ### 9.3 Fan-out to a contact
@@ -678,7 +693,7 @@ The reason code is added to PNP-010 §4.4:
 3. A restore with the account key makes the device link-capable. Before it issues a list it MUST, for up to 30 seconds, obtain the newest list of its account that it can — from any sibling that answers, and from contacts by the `request` of MUST-022 over channels it opens with the backup's contact keys — and MUST then issue, as the next version after the newest list obtained (or after the backup's list when nothing newer was obtained), a list with that list's devices plus itself; a client MUST show the user the devices that list names before it is issued. **PNP-014-MUST-086** A backup made before a stolen device was unlinked would otherwise bring that device back.
 4. A restore without the account key (the backup was made on a device that was not link-capable) cannot make the device a member of the account. The client MUST say so, MUST offer to link the device (section 6) instead, and MAY import the backup's history and contact names once the device is linked. **PNP-014-MUST-087**
 
-The contact's view: a restored device is a device added to the list (MUST-020 tells them), with new sessions; nothing about a contact "coming back from a backup" needs to be shown, and the stale-session failure that `backup.md` describes ("Sessions in a backup go stale") does not arise, because no session is restored.
+The contact's view: a restored device is a device added to the list (MUST-020 tells them), with new sessions; nothing about a contact "coming back from a backup" needs to be shown, and the stale-session failure that `backup.md` describes ("Sessions in a backup go stale") does not arise, because no session is restored. Since no session is in a backup, no PNP-015 epoch state (epoch keys, a pending ML-KEM decapsulation key) is either (PNP-015 §7.4), and no PQ pre-key secret: the restored device generates new ones with its new device key.
 
 ## 13. Identity Rotation
 
@@ -764,7 +779,8 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | Spec | Relation |
 |---|---|
 | PNP-001 (Wire Protocol) | Allocates 0x16–0x18 in §3.4; adds the optional `dest_device_id` header field (§3.2) and `dlv` plaintext key (§3.3); restates the keying of §5.3.1 (MUST-064) per device; per-device registration, routing, presence and caps in §10.1, §10.5, §10.6, §10.7 (MUST-068, -073, -075, -076, -077). |
-| PNP-002 (Handshake) | The identity key is the account key; the device key takes its place in X3DH (§5.1) and in the bundle (§3.1), which carries the certificate; sessions are per device (§8.5); identity rotation re-certifies devices (section 13). Safety numbers (§10) are unchanged. |
+| PNP-002 (Handshake) | The identity key is the account key; the device key takes its place in X3DH (§5.1) and in the bundle (§3.1), which carries the certificate; sessions are per device (§8.5); identity rotation re-certifies devices (section 13). Safety numbers (§10) are unchanged. Under §11 (PQXDH) the device bundle carries PQ pre-keys signed by the device key (section 3.4), the device session is PQXDH (section 9.2) and the list's `pq` flag is the second check against stripping (section 3.3, PNP-002-MUST-061). |
+| PNP-015 (Post-Quantum Ratchet, DRAFT) | One ratchet per device-pair session; no epoch state in a backup (section 12). |
 | PNP-003 (Bootstrap) | The link exchange reuses the QR, handshake and SAS machinery with labels of its own; a LinkPayload is not a QRPayload (§3.1); handshake types 0x20–0x22 (§3.3); pairing's bundle is a DevicePreKeyBundle and its session is per device (section 9.6). |
 | PNP-005 (Gossip Mesh) | Store-and-forward bounds of §5.4 are per account (section 8.5). |
 | PNP-009 (Group Communication) | Unchanged by this version; groups move to MLS (section 14). |
@@ -790,4 +806,4 @@ This specification covers one account's devices and the 1:1 sessions between dev
 | `link_code_text.json` | The link code of that payload: `pnlink:` + base45, and its copy form with `_` for blanks (§6.1) |
 | `device_register.json` | A device register message with and without a pinned relay key, its certificate, and a revocation (§8.1, §8.4) |
 
-The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32, `0x03`×32 and `0x04`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value.
+The secrets are fixed seeds (`0x01`×32 for the account key, `0x02`×32, `0x03`×32 and `0x04`×32 for the device keys, and so on); Ed25519 signatures are deterministic, so an implementation reproduces every value. No entry in these vectors has `pq` set, so every `flags` byte has bit 1 clear and the vectors of v0.1 hold unchanged under v0.2. The post-quantum bundle and handshake vectors are PNP-002's (`vectors/PNP-002/pqxdh.json`, `pq_prekey_signatures.json`, `pq_bundle.json`), made with an identity key where a device key would stand: the computations are the same.

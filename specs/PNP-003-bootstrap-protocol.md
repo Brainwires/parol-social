@@ -1,12 +1,16 @@
 # PNP-003: ParolNet Bootstrap Protocol
 
 ### Status: CANDIDATE
-### Version: 0.3
+### Version: 0.4
 ### Date: 2026-12-04
 
 ---
 
 ## Changelog
+
+**v0.4 (2026-12-04) — Forward references to the post-quantum handshake (PNP-002 §11)**
+
+- No clause changes. The `prekey_bundle` of a `BootstrapHandshake` (§3.3) is a post-quantum bundle under PNP-002 §11.1 (an ML-KEM-768 last-resort pre-key, signed with the SPK, and one-time PQ pre-keys; a bundle handed over directly like this one SHOULD carry at least one, PNP-002-SHOULD-013), and the PNP-002 handshake that follows the proof (§5.4 step 4) is PQXDH (PNP-002 §11.8). The bundle travels under the bootstrap secret, so nothing on the path can strip it; a pairing with a device that publishes only classical bundles follows PNP-002 §11.7's policy. The handshake envelope grows from the 1024 bucket to the 4096 one (PNP-001 §3.6). Nothing implements it yet.
 
 **v0.3 (2026-12-04) — Forward references to multi-device accounts (PNP-014)**
 
@@ -121,6 +125,8 @@ BootstrapHandshake = CBOR Map:
 ```
 
 `type` codes `0x20 LINK_INIT`, `0x21 LINK_RESP` and `0x22 LINK_SAS_CONFIRM` are allocated to PNP-014 (§6.3, §6.4) for the link exchange between two devices of one account; under PNP-014 `prekey_bundle` is a `DevicePreKeyBundle` and `ik` stays the account key (PNP-014 §9.6).
+
+Under PNP-002 §11 `prekey_bundle` carries the post-quantum pre-keys (`pqspk`, `pqspk_id`, `pqopks`) and the handshake that follows is PQXDH (PNP-002 §11.8); the presenter SHOULD include a one-time PQ pre-key, since this bundle serves exactly one handshake (PNP-002-SHOULD-013).
 
 ### 3.4 SAS Verification Message
 
@@ -354,6 +360,7 @@ State transition table:
 | PNP-004 (Relay Circuit) | Relay hints in QR payloads may reference PNP-004 relays. |
 | PNP-005 (Gossip Mesh) | Pre-key bundles exchanged during bootstrap may subsequently be republished via gossip. |
 | PNP-014 (Multi-Device Accounts, DRAFT) | Reuses the QR, handshake and SAS machinery, with its own labels, to link a device (`LinkPayload`, types 0x20–0x22); pairing runs between one device of each account with a `DevicePreKeyBundle` (PNP-014 §6, §9.6). |
+| PNP-002 §11 (PQXDH) | The bundle in the `BootstrapHandshake` is a post-quantum bundle and the handshake after the proof is PQXDH (PNP-002 §11.8); the bootstrap secret protects the bundle on the way, so the PQ pre-keys cannot be stripped there. |
 
 ## 9. Cross-Protocol Dependencies
 

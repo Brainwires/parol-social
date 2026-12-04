@@ -47,6 +47,7 @@ marks link-capable; every other device holds a device key the account key certif
 | Confidentiality of SFU call media | SFrame (RFC 9605) on whole encoded frames, keys from the MLS exporter per epoch and sender | M2 (PNP-013) |
 | Confidentiality and integrity of files | Per-file key in the E2EE offer; 64 KiB ChaCha20-Poly1305 STREAM records; SHA-256 check | M1 (PNP-010) |
 | Forward secrecy and post-compromise security | Ratchet (1:1, per device pair), MLS epochs (groups) | M1 / M2 |
+| Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-768 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-768 ratchet for post-compromise security within a session (PNP-015); DTLS `X25519MLKEM768` for call media (PNP-011 §5.2). Section 8 | spec only (M3) |
 | Membership integrity | MLS commits ordered by a sequencing relay; clients refuse forks; signed room admission tokens | M2 |
 | Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink issues a device list without the device, after which nothing is encrypted to it (PNP-014) | M1 / M2 |
 | Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 |
@@ -159,6 +160,45 @@ Stated exactly, for the default mode:
 | Relay | Its own logs and metadata | Content (ciphertext only) | M2 |
 | Update channel | Signing key (offline) | Release hosting, CDN | M1 |
 
+## 8. Post-quantum
+
+**The adversary.** One who records traffic today and, later, has a cryptographically relevant
+quantum computer: it then solves the discrete logarithm on Curve25519 (X25519, Ed25519) and
+factoring, but not module-lattice problems (ML-KEM-768, FIPS 203, security category 3), and it
+gains nothing against 256-bit symmetric keys that matters here. "Harvest now, decrypt later" is
+the attack: everything it recorded that was protected by X25519 alone becomes readable then.
+Authentication is different: a signature made today was checked today, and a forgery the
+adversary could make later does not change what happened; so Ed25519 identity keys, device
+certificates, device lists and pre-key signatures are not where this adversary bites. ML-DSA for
+them is future work, needed before that computer exists, not before it is used on recordings.
+
+**Per path, once PNP-002 §11 and PNP-015 are implemented (nothing is yet):**
+
+| Path | Post-quantum? | Why |
+| --- | --- | --- |
+| 1:1 and device-pair sessions: messages, control, file offers (PNP-001/-002) | **Yes** when the handshake was PQXDH (both bundles carried ML-KEM-768 pre-keys); the session is then marked and shown as post-quantum | `SK` mixes an ML-KEM-768 shared secret with the four DH values (PNP-002 §11.4); every message key is the KDF of the Double Ratchet key and an epoch key that chains ML-KEM secrets (PNP-015 §4). A compromise of a device heals, post-quantum, within one PNP-015 epoch (50 messages or 24 h). |
+| Same, when a peer published only classical bundles | **No**, and only if the local policy `allowed` was set; the session is shown as classical | PNP-002 §11.7. The default is `required`: no session. A stripped bundle fails verification (§11.2) and a device the account's list marks `pq` is never accepted classical (PNP-002-MUST-061). |
+| File contents (PNP-010) | As the session: the file key travels in the offer | The records are ChaCha20-Poly1305 under a 256-bit key; what the adversary needs is the key, which the session carried. |
+| Call media (PNP-011) between two ParolNet clients | **Yes**: DTLS negotiates `X25519MLKEM768` (RFC 10024) because `rtci` offers it first on both crypto backends from 0.6.5 | The SRTP keys come from DTLS, not from the session; the hybrid shared secret is `ss_mlkem \|\| ss_x25519`. |
+| Call media with a browser peer whose DTLS does not offer the hybrid | **No** (classical X25519); the call signals are as protected as the session | The browser's WebRTC stack decides; the client shows it. |
+| The relay's TLS (the `/ws` connection, HTTP) | Whatever the host's TLS stack offers; irrelevant to content, which is end-to-end encrypted under it | Metadata on that link (the frames of PNP-001 §10) is protected only by TLS. |
+| Groups (PNP-009 sender keys today; PNP-012 MLS, PNP-013 SFrame, not built) | **No** today; MLS's post-quantum ciphersuites are separate work | Sender keys are distributed in pairwise sessions, so a group's keys are as protected as the weakest session that carried them, and the sender-key ratchet itself adds no post-quantum freshness. |
+| Bootstrap (PNP-003) | The bootstrap secret is from a QR / passphrase, symmetric: post-quantum by nature; the bundle it carries is post-quantum under PNP-002 §11.8 | — |
+| Identity, device certificates, device lists, pre-key signatures, safety numbers | **Classical signatures (Ed25519)**; not retroactively breakable; ML-DSA is future work | — |
+| At-rest storage (SQLCipher, WebCrypto AES-GCM) | Symmetric, 256-bit: unaffected | — |
+
+**Cost and what the path sees.** A post-quantum bundle is about 2.5 KB larger, a handshake init
+1.1 KB larger, and twice per PNP-015 epoch an envelope carries a 1.2 KB key or a 1.1 KB
+ciphertext: those envelopes are in the 4096-byte bucket instead of the 256 one (PNP-001 §3.6,
+PNP-015 §8). A relay can count such envelopes and guess that a session is post-quantum; it already
+sees sizes to the bucket (§5). Nothing else about the metadata statement changes.
+
+**Trust in the primitives.** ML-KEM-768 is NIST's FIPS 203 (2024). The implementation is pure
+Rust (RustCrypto `ml-kem`), within the E2EE layer's no-C rule (CLAUDE.md invariant 6), and
+unaudited, like the rest of the layer; the planned audit covers it. The hybrid constructions
+(the KDF of both secrets) mean a flaw in ML-KEM or its implementation leaves the classical
+security exactly where it is.
+
 ## 7. Analysis to come (per milestone)
 
 - **M1:** STRIDE per component for `parolnet-rtc`, PNP-010 and PNP-011; signaling authentication
@@ -168,6 +208,8 @@ Stated exactly, for the default mode:
   clear ranges; SFU admission tokens; a test relay that logs everything it can see, with the check
   that it yields no plaintext media or message bytes.
 - **M3:** screen capture permission flows and what a shared screen exposes.
+- **M3:** post-quantum sessions (PNP-002 §11 PQXDH, PNP-015 ratchet): the downgrade paths of
+  section 8, the held-message bound, the decapsulation-key window; ML-KEM in the audit's scope.
 - **M4:** 1:1 on MLS; fuzzing of every parser added in M1..M3; the audit's findings and fixes.
 
 ---
@@ -196,3 +238,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 0.1 / 0.2 | 2026-04 | STRIDE model of the censorship-circumvention design (archived) |
 | 1.0 (outline) | 2026-11-20 | Repositioning: new scope, adversaries, non-goals, metadata statement; `hardened` moved to Appendix A |
 | 1.0 (outline) | 2026-12-04 | Devices in M2 follow PNP-014 (signed device lists, per-device Double Ratchet sessions, link-capable devices hold the account key); MLS stays for groups. §1, §2, §3.4, §5 and §7 updated; every other promise unchanged |
+| 1.0 (outline) | 2026-12-04 | Post-quantum: §8 added (the harvest-now-decrypt-later adversary, what is and is not post-quantum per path once PNP-002 §11 and PNP-015 are implemented), a row in §2, an M3 line in §7. Nothing implemented yet; no other promise changes |
