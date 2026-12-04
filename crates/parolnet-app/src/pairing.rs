@@ -8,19 +8,26 @@
 //! While a pairing is under way its peer has a session that is about to be replaced, so
 //! nothing but handshake messages and the channel binding is sent under it: texts are held
 //! as plaintext in the [`PairingSlot`] and encrypted once the PNP-002 session exists.
+//!
+//! Under PNP-014 (§9.6) this client pairs as a *device* of its account: the code and the
+//! proofs are the account's, the pre-key bundle is this device's (certificate inside), the
+//! PNP-002 session that results is keyed by the contact's device, and the contact's device
+//! list, carried in its identity frame, is accepted with it; the first message of the new
+//! session is this account's own list (PNP-014-MUST-073).
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use parolnet_core::bootstrap::pairing::{BootstrapKey, Pairing, PairingOutput, PairingState, Role};
+use parolnet_core::bootstrap::pairing::{
+    BootstrapKey, Pairing, PairingDevice, PairingOutput, PairingState, Role,
+};
 use parolnet_core::bootstrap::{self, QrPayload};
 use parolnet_core::envelope::{DecryptedEnvelope, encrypt_for_peer};
-use parolnet_crypto::IdentityKeyPair;
+use parolnet_core::session::SessionKey;
 use parolnet_protocol::PeerId;
 use zeroize::Zeroize;
 
-use super::{Conn, Engine, PendingBootstrap, now_secs, peer_id_of};
-use crate::store::QueuedEnvelope;
+use super::{Conn, Engine, PendingBootstrap, Route, now_secs, peer_id_of};
 use crate::wire::msg_type;
 use crate::{
     AppError, AppEvent, ChatMessage, Contact, DeliveryState, Direction, PairingMark, PathState,
@@ -52,11 +59,24 @@ impl Drop for PairingSlot {
 }
 
 impl Engine {
-    fn identity(&self) -> IdentityKeyPair {
-        let mut secret = self.client.export_identity_secret();
-        let identity = IdentityKeyPair::from_secret_bytes(&secret);
-        secret.zeroize();
-        identity
+    /// This device for a pairing (PNP-014 §9.6): its device key and certificate.
+    fn pairing_device(&self) -> PairingDevice {
+        let own = self.devices.own();
+        PairingDevice::new(own.device_key(), own.certificate().clone())
+    }
+
+    /// The connection a pairing with `peer` runs over: the one to its device (known once it
+    /// answered or offered), else the one offered to the account.
+    fn pairing_route(&self, peer: &str) -> Option<Route> {
+        let mut routes: Vec<&Route> = self
+            .peers
+            .iter()
+            .filter(|(r, p)| r.peer == peer && p.conn.is_some())
+            .map(|(r, _)| r)
+            .collect();
+        // A device route before the legacy one.
+        routes.sort_by_key(|r| r.device.is_none());
+        routes.first().cloned().cloned()
     }
 
     /// The pairing code on display: present from `create_pairing_code` until a contact
@@ -135,8 +155,9 @@ impl Engine {
         let started = established
             .map_err(|e| AppError::Crypto(e.to_string()))
             .and_then(|()| {
-                Pairing::initiate(
-                    &self.identity(),
+                Pairing::initiate_as_device(
+                    self.my_pk,
+                    self.pairing_device(),
                     &mut bs,
                     their_ik,
                     self.cfg.request_sas,
@@ -153,6 +174,17 @@ impl Engine {
             if let Some(id) = e.message_id {
                 self.mark_message(&peer, id, DeliveryState::Dropped);
             }
+        }
+        let waiting: Vec<u64> = self
+            .state
+            .pending
+            .iter()
+            .filter(|p| p.peer_id == peer)
+            .filter_map(|p| p.message_id)
+            .collect();
+        self.state.pending.retain(|p| p.peer_id != peer);
+        for id in waiting {
+            self.mark_message(&peer, id, DeliveryState::Dropped);
         }
         if let Some(mut old) = self.pairings.remove(&peer) {
             old.pairing.abort();
@@ -178,16 +210,19 @@ impl Engine {
         });
         self.persist_sessions();
         self.send_watch();
-        // The presenter does not know us yet, so it neither watches us nor offers: offer now.
-        let st = self.peer_mut(&peer);
+        // The presenter does not know us yet, so it neither watches us nor offers: offer now,
+        // to the account (which of its devices shows the code is unknown; the one that
+        // answers is the connection's device from then on).
+        self.drop_conns_of(&peer);
+        let route = Route::legacy(&peer);
+        let st = self.peer_mut(&route);
         st.online = None;
         st.offline_by_error = false;
         st.quiet_probe = false;
         st.attempt = 0;
         st.failures = 0;
-        self.probes.clear(&peer);
-        self.drop_conn(&peer);
-        self.connect(&peer, true);
+        self.probes.clear(&route.key());
+        self.connect(&route, true);
         Ok(contact)
     }
 
@@ -261,10 +296,12 @@ impl Engine {
         }
     }
 
-    /// Send the waiting handshake messages on the open data channel, as HANDSHAKE envelopes
-    /// of the session we hold with the peer. The first one of a scanner is the
-    /// bootstrap-completing envelope and carries our identity key (PNP-001 §5.3.1).
-    pub(super) fn flush_pairing(&mut self, peer: &str) {
+    /// Send the waiting handshake messages on the open data channel to `route`, as HANDSHAKE
+    /// envelopes of the bootstrap session we hold with the peer (keyed by its PeerId,
+    /// PNP-001 §5.3.1). The first one of a scanner is the bootstrap-completing envelope and
+    /// carries our account key (PNP-001-MUST-063).
+    pub(super) fn flush_pairing(&mut self, route: &Route) {
+        let peer = route.peer.as_str();
         let Some(pid) = peer_id_of(peer) else {
             return;
         };
@@ -272,7 +309,7 @@ impl Engine {
         loop {
             let open = self
                 .peers
-                .get(peer)
+                .get(route)
                 .and_then(|p| p.conn.as_ref())
                 .is_some_and(Conn::is_open);
             let Some(slot) = self.pairings.get(peer) else {
@@ -281,7 +318,7 @@ impl Engine {
             let Some(payload) = slot.outbox.front() else {
                 break;
             };
-            if !open || !self.client.has_session(&pid) {
+            if !open || !self.client.sessions().has_session(&pid) {
                 break;
             }
             let hint = slot.hint.then_some(PeerId(self.my_pk));
@@ -295,11 +332,11 @@ impl Engine {
             ) {
                 Ok(e) => hex::encode(e),
                 Err(e) => {
-                    tracing::warn!(peer = %crate::short_id(peer), %e, "handshake encrypt failed");
+                    tracing::warn!(peer = %route, %e, "handshake encrypt failed");
                     break;
                 }
             };
-            if !self.send_raw(peer, &envelope) {
+            if !self.send_raw(route, &envelope) {
                 break;
             }
             sent = true;
@@ -320,10 +357,11 @@ impl Engine {
     /// valid proof (PNP-003-MUST-022), or the bootstrap is aborted and nothing is kept.
     pub(super) fn on_bootstrap_envelope(
         &mut self,
-        peer: &str,
+        route: &Route,
         ik: [u8; 32],
         d: &DecryptedEnvelope,
     ) {
+        let peer = route.peer.as_str();
         let Some(pid) = peer_id_of(peer) else {
             return;
         };
@@ -334,8 +372,9 @@ impl Engine {
         self.pairing_until = None;
         self.emit(AppEvent::PairingCodeClosed);
         let responded = if d.msg_type == msg_type::HANDSHAKE {
-            Pairing::respond(
-                &self.identity(),
+            Pairing::respond_as_device(
+                self.my_pk,
+                self.pairing_device(),
                 &BootstrapKey::Seed(&pending.seed),
                 &d.plaintext,
                 Some(&ik),
@@ -356,7 +395,7 @@ impl Engine {
                 }
                 let (_, new) = self.upsert_contact(peer, Some(hex::encode(ik)));
                 let contact = self.mark_pairing(peer, new);
-                tracing::info!(peer = %crate::short_id(peer), "bootstrap authenticated (presenter side)");
+                tracing::info!(peer = %route, "bootstrap authenticated (presenter side)");
                 self.pairings.insert(
                     peer.to_owned(),
                     PairingSlot {
@@ -374,16 +413,19 @@ impl Engine {
                     AppEvent::ContactUpdated(contact)
                 });
                 self.send_watch();
+                // The account is known now: the list its device's identity frame carried is
+                // accepted (PNP-014-MUST-073, MUST-025).
+                self.on_contact_known(route);
                 self.apply_pairing_outputs(peer, outputs);
                 // A binding sent before (to a contact that is being added again) was made
                 // under the session this one replaced, and the peer could not read it.
-                if let Some(c) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) {
+                if let Some(c) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
                     c.binding_sent = false;
                 }
-                self.send_binding(peer);
+                self.send_binding(route);
             }
             Err(reason) => {
-                tracing::info!(peer = %crate::short_id(peer), %reason, "bootstrap aborted");
+                tracing::info!(peer = %route, %reason, "bootstrap aborted");
                 self.client.sessions().remove_session(&pid);
                 self.emit(AppEvent::PairingFailed {
                     peer_id: peer.to_owned(),
@@ -391,7 +433,7 @@ impl Engine {
                 });
                 self.emit(AppEvent::Notice(format!("Pairing failed: {reason}")));
                 if !self.is_contact(peer) {
-                    self.drop_conn(peer);
+                    self.drop_conn(route);
                 }
             }
         }
@@ -429,7 +471,9 @@ impl Engine {
                     if let Some(slot) = self.pairings.get_mut(peer) {
                         slot.outbox.push_back(payload);
                     }
-                    self.flush_pairing(peer);
+                    if let Some(route) = self.pairing_route(peer) {
+                        self.flush_pairing(&route);
+                    }
                 }
                 PairingOutput::ShowSas(sas) => self.emit(AppEvent::SasVerification {
                     peer_id: peer.to_owned(),
@@ -446,7 +490,58 @@ impl Engine {
                         self.abort_pairing(peer, "the connection was lost during pairing");
                         return;
                     }
-                    self.client.sessions().add_session(pid, *session);
+                    let Some(slot) = self.pairings.get(peer) else {
+                        return;
+                    };
+                    let initiator = slot.pairing.role() == Role::Initiator;
+                    let Some(device) = slot.pairing.peer_device_id() else {
+                        // A single-device peer (not paired with here, PNP-014 §9.7).
+                        self.client.sessions().add_session(pid, *session);
+                        self.persist_sessions();
+                        continue;
+                    };
+                    // PNP-014-MUST-066: the session is the device's, the one the connection
+                    // is to; the bootstrap session keyed by the PeerId is done with.
+                    let device_hex = hex::encode(device);
+                    let route = self.pairing_route(peer);
+                    if route
+                        .as_ref()
+                        .is_some_and(|r| r.device.as_deref() != Some(device_hex.as_str()))
+                    {
+                        self.abort_pairing(
+                            peer,
+                            "the device in the handshake is not the one connected",
+                        );
+                        return;
+                    }
+                    let key = SessionKey::device(pid, device);
+                    self.client.sessions().remove_session(&pid);
+                    if let Some(ak) = self
+                        .state
+                        .contact(peer)
+                        .and_then(|c| c.identity_key.as_deref())
+                        .and_then(super::decode_32)
+                    {
+                        self.devices.add_contact(pid, ak);
+                    }
+                    // The contact's list from its identity frame (PNP-014-MUST-073).
+                    if let Some(route) = &route {
+                        self.on_contact_known(route);
+                    }
+                    // The initiator's first message is this account's list (MUST-073;
+                    // PNP-002-MUST-021); the responder sends its lists when it arrives.
+                    match self.devices.session_opened(
+                        self.client.sessions(),
+                        key,
+                        *session,
+                        initiator,
+                        now_secs(),
+                    ) {
+                        Ok(actions) => self.apply_actions(actions),
+                        Err(e) => {
+                            tracing::warn!(peer = %crate::short_id(peer), %e, "session_opened failed")
+                        }
+                    }
                     self.persist_sessions();
                 }
                 PairingOutput::Established { sas_verified } => {
@@ -466,8 +561,10 @@ impl Engine {
             return;
         };
         debug_assert!(!slot.pairing.holds_bootstrap_secret());
-        if slot.pairing.role() == Role::Initiator {
-            // PNP-002-MUST-021: the first Double Ratchet message confirms the session.
+        // PNP-002-MUST-021: the initiator's first Double Ratchet message confirms the
+        // session. Under PNP-014 it is this account's device list, sent when the session was
+        // added (`session_opened`); only a single-device peer gets the empty message.
+        if slot.pairing.role() == Role::Initiator && slot.pairing.peer_device_id().is_none() {
             match encrypt_for_peer(
                 self.client.sessions(),
                 &pid,
@@ -478,9 +575,13 @@ impl Engine {
             ) {
                 Ok(e) => {
                     let envelope = hex::encode(e);
-                    if !self.send_raw(peer, &envelope) {
-                        self.state.enqueue_front(QueuedEnvelope {
+                    let sent = self
+                        .pairing_route(peer)
+                        .is_some_and(|route| self.send_raw(&route, &envelope));
+                    if !sent {
+                        self.state.enqueue_front(crate::store::QueuedEnvelope {
                             peer_id: peer.to_owned(),
+                            device_id: None,
                             envelope,
                             created_ms: now_ms(),
                             message_id: None,
@@ -491,53 +592,39 @@ impl Engine {
             }
         }
         tracing::info!(peer = %crate::short_id(peer), sas_verified, "paired");
-        for (id, mut text) in std::mem::take(&mut slot.deferred) {
-            let sealed = encrypt_for_peer(
-                self.client.sessions(),
-                &pid,
-                msg_type::CHAT,
-                text.as_bytes(),
-                now_secs(),
-                None,
-            );
-            text.zeroize();
-            match sealed {
-                Ok(e) => {
-                    let dropped = self.state.enqueue(
-                        QueuedEnvelope {
-                            peer_id: peer.to_owned(),
-                            envelope: hex::encode(e),
-                            created_ms: now_ms(),
-                            message_id: Some(id),
-                        },
-                        now_ms(),
-                    );
-                    for (p, d) in super::dropped_owners(&self.state, dropped) {
-                        self.mark_message(&p, d, DeliveryState::Dropped);
-                    }
-                }
-                Err(_) => self.mark_message(peer, id, DeliveryState::Dropped),
-            }
-        }
         if let Some(contact) = self.unmark_pairing(peer, sas_verified) {
             self.emit(AppEvent::ContactUpdated(contact));
+        }
+        for (id, mut text) in std::mem::take(&mut slot.deferred) {
+            let queued = self.queue_content(peer, msg_type::CHAT, text.as_bytes(), Some(id));
+            text.zeroize();
+            if let Err(e) = queued {
+                tracing::debug!(peer = %crate::short_id(peer), %e, "a deferred text could not be sent");
+                self.mark_message(peer, id, DeliveryState::Dropped);
+            }
         }
         self.persist_sessions();
         self.emit(AppEvent::PairingComplete {
             peer_id: peer.to_owned(),
             sas_verified,
         });
-        if self
+        // This account's other devices learn the contact (PNP-014 §6.5's `contacts` state,
+        // sent outside a linking as well; see the CHANGELOG's spec notes).
+        self.share_contact_with_siblings(peer);
+        let verified: Vec<Route> = self
             .peers
-            .get(peer)
-            .and_then(|p| p.conn.as_ref())
-            .is_some_and(Conn::is_verified)
-        {
-            self.set_path(peer, PathState::Direct);
+            .iter()
+            .filter(|(r, p)| r.peer == peer && p.conn.as_ref().is_some_and(Conn::is_verified))
+            .map(|(r, _)| r.clone())
+            .collect();
+        for route in &verified {
+            self.set_path(route, PathState::Direct);
+            self.flush_queue(route);
+        }
+        if !verified.is_empty() {
             // What a transfer owed the contact while the pairing was under way.
             self.transfers_on_verified(peer);
         }
-        self.flush_queue(peer);
         self.flush_call_signals(peer);
     }
 
@@ -550,12 +637,18 @@ impl Engine {
         slot.pairing.abort();
         tracing::info!(peer = %crate::short_id(peer), %reason, "pairing aborted");
         if let Some(pid) = peer_id_of(peer) {
-            self.client.sessions().remove_session(&pid);
+            // The bootstrap session and any device session the pairing made.
+            self.client.sessions().remove_sessions_with(&pid);
+            if slot.created_contact {
+                let actions = self.devices.remove_contact(self.client.sessions(), &pid);
+                self.apply_actions(actions);
+            }
         }
         self.drop_deferred(peer, &mut slot);
         if slot.created_contact {
             self.state.contacts.retain(|c| c.peer_id != peer);
             let _ = self.state.take_queue_for(peer);
+            self.state.pending.retain(|p| p.peer_id != peer);
             self.emit(AppEvent::ContactRemoved {
                 peer_id: peer.to_owned(),
             });
@@ -569,9 +662,11 @@ impl Engine {
             reason: reason.to_owned(),
         });
         self.emit(AppEvent::Notice(format!("Pairing failed: {reason}")));
-        self.drop_conn(peer);
+        self.drop_conns_of(peer);
         if !slot.created_contact {
-            self.set_path(peer, PathState::Unknown);
+            for route in self.routes_for(peer) {
+                self.set_path(&route, PathState::Unknown);
+            }
         }
     }
 

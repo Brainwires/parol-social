@@ -1,7 +1,13 @@
-//! The core actor: one task owns the identity, sessions, contacts, store and every contact
-//! connection. Commands from the client, relay frames from the signaling task, connection
-//! events from `parolnet-rtc` tasks and timers all arrive as [`Input`]s.
+//! The core actor: one task owns the identity, the device layer, sessions, contacts, store
+//! and every connection. Commands from the client, relay frames from the signaling task,
+//! connection events from `parolnet-rtc` tasks and timers all arrive as [`Input`]s.
+//!
+//! Under PNP-014 a connection is to a *device* ([`Route`]): one data channel per remote
+//! device, the session with it keyed by `(PeerId, device_id)`, and the content the user
+//! sends fanned out by the [`DeviceEngine`] to every device of the contact and to this
+//! account's own other devices (`devices.rs` carries out what the engine decides).
 
+mod devices;
 mod transfers;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use parolnet_core::bootstrap::NonceTracker;
 use parolnet_core::bootstrap::pairing::PairingState;
-use parolnet_core::envelope::{decrypt_for_peer, encrypt_for_peer, try_bootstrap_and_decrypt};
+use parolnet_core::device::DeviceEngine;
+use parolnet_core::envelope::{decrypt_for_key, encrypt_for_key, try_bootstrap_and_decrypt};
+use parolnet_core::session::SessionKey;
 use parolnet_core::{ParolNet, ParolNetConfig};
 use parolnet_protocol::PeerId;
 use parolnet_protocol::ProtocolCodec as _;
@@ -36,16 +44,88 @@ use crate::call::{
     OfferDecision, OutFrame, PathWatch, ReofferDecision, VideoChange, local_features, new_call_id,
 };
 use crate::reconnect::ProbeSchedule;
-use crate::signaling::{self, SigEvent, SigHandle, Signer};
+use crate::signaling::{self, SigEvent, SigHandle};
 use crate::store::{QueuedEnvelope, State, Store};
 use crate::wire::{
     ClientFrame, DATA_CHANNEL_LABEL, DcFrame, RestartExpiry, RestartOffer, SdpJson, ServerFrame,
-    SignalKind, is_peer_id, msg_type, same_dtls_session, should_initiate,
+    SignalKind, device_should_initiate, is_peer_id, msg_type, same_dtls_session,
 };
 use crate::{
     AppConfig, AppError, AppEvent, AppHandle, ChatMessage, Command, Contact, ContactView,
     DeliveryState, Direction, PathState, RelayState, Snapshot, TurnSettings, now_ms,
 };
+
+/// What a data connection goes to (PNP-014 §9.1): a device of an account, or the one unnamed
+/// device of a peer that does not implement PNP-014 (§9.7). Both ids are hex.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Route {
+    pub(crate) peer: String,
+    pub(crate) device: Option<String>,
+}
+
+impl Route {
+    pub(crate) fn legacy(peer: &str) -> Route {
+        Route {
+            peer: peer.to_owned(),
+            device: None,
+        }
+    }
+
+    pub(crate) fn device(peer: &str, device: &str) -> Route {
+        Route {
+            peer: peer.to_owned(),
+            device: Some(device.to_owned()),
+        }
+    }
+
+    pub(crate) fn from_key(key: &SessionKey) -> Route {
+        Route {
+            peer: hex::encode(key.peer_id.0),
+            device: key.device_id.map(hex::encode),
+        }
+    }
+
+    /// The session key this route's session is held under, when its ids parse.
+    pub(crate) fn session_key(&self) -> Option<SessionKey> {
+        let peer = peer_id_of(&self.peer)?;
+        Some(match &self.device {
+            Some(d) => SessionKey::device(peer, decode_32(d)?),
+            None => SessionKey::legacy(peer),
+        })
+    }
+
+    /// One string for maps keyed by text (`reconnect`): `peer` or `peer/device`.
+    pub(crate) fn key(&self) -> String {
+        match &self.device {
+            Some(d) => format!("{}/{d}", self.peer),
+            None => self.peer.clone(),
+        }
+    }
+
+    pub(crate) fn parse(key: &str) -> Route {
+        match key.split_once('/') {
+            Some((p, d)) => Route::device(p, d),
+            None => Route::legacy(key),
+        }
+    }
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Short forms only: no full identifiers in logs.
+        write!(f, "{}", crate::short_id(&self.peer))?;
+        if let Some(d) = &self.device {
+            write!(f, "/{}", crate::short_id(d))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Route({self})")
+    }
+}
 
 /// The initiator's wait for an answer (as the PWA).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -85,19 +165,19 @@ pub(crate) enum Input {
     Sig(SigEvent),
     Stun(Vec<String>),
     RtcReady {
-        peer: String,
+        route: Route,
         epoch: u64,
         result: Result<RtcHandle, StartFailure>,
     },
     Rtc {
-        peer: String,
+        route: Route,
         epoch: u64,
         event: RtcEvent,
     },
     Timer(Timer),
-    /// The contact's end acknowledged a content envelope sent on its data channel.
+    /// The device's end acknowledged a content envelope sent on its data channel.
     ContentAcked {
-        peer: String,
+        route: Route,
         envelope: String,
     },
     Tick,
@@ -113,7 +193,7 @@ pub(crate) enum Input {
     },
     /// A data channel under `pn-` opened on a contact's connection (PNP-010).
     FileChannel {
-        peer: String,
+        route: Route,
         epoch: u64,
         dc: usize,
         label: String,
@@ -151,23 +231,23 @@ impl From<RtcError> for StartFailure {
 #[derive(Debug)]
 pub(crate) enum Timer {
     AnswerTimeout {
-        peer: String,
+        route: Route,
         epoch: u64,
     },
     ConnectTimeout {
-        peer: String,
+        route: Route,
         epoch: u64,
     },
     DisconnectGrace {
-        peer: String,
+        route: Route,
         epoch: u64,
     },
     BindingTimeout {
-        peer: String,
+        route: Route,
         epoch: u64,
     },
     RestartTimeout {
-        peer: String,
+        route: Route,
         epoch: u64,
         generation: u64,
     },
@@ -188,17 +268,17 @@ pub(crate) enum Timer {
         timer: u64,
     },
     OfferFallback {
-        peer: String,
+        route: Route,
     },
     OfferSlot {
-        peer: String,
+        route: Route,
     },
     Retry {
-        peer: String,
+        route: Route,
     },
-    /// The next send slot of a contact's data channel is due (PNP-006 §4.1).
+    /// The next send slot of a device's data channel is due (PNP-006 §4.1).
     Pace {
-        peer: String,
+        route: Route,
         epoch: u64,
     },
     // A soft-offline contact is due for a probe (see `reconnect`).
@@ -297,6 +377,18 @@ struct Conn {
     /// contact's end has not acknowledged yet. They are still in the stored queue: if the
     /// connection ends first, the next one sends them again.
     in_flight: HashSet<String>,
+    /// What the peer's identity frame said of it (PNP-014 §4.5): `None` until it arrived,
+    /// `Some(None)` for a client that does not implement PNP-014 (§9.7), `Some(Some(d))`
+    /// for a device, with its bundle.
+    peer_device: Option<Option<devices::PeerDevice>>,
+    /// The device's list from its identity frame, kept until the account is known (a
+    /// pairing under way) and then accepted.
+    stashed_list: Option<parolnet_protocol::device::DeviceList>,
+    /// The device handshake this side initiated and awaits the response to (PNP-014 §9.2).
+    handshake: Option<parolnet_core::device::PendingDeviceHandshake>,
+    /// A HandshakeInit that arrived before the sender's account or device was known: taken
+    /// up once it is.
+    pending_init: Option<Vec<u8>>,
 }
 
 /// An ICE restart of a data connection that we started.
@@ -326,6 +418,11 @@ impl Conn {
 
     fn is_verified(&self) -> bool {
         self.dc.is_some() && self.verified
+    }
+
+    /// The peer's identity frame said it is a client of an earlier revision (§9.7).
+    fn legacy_peer(&self) -> bool {
+        matches!(self.peer_device, Some(None))
     }
 }
 
@@ -409,16 +506,26 @@ impl Default for PeerState {
 struct Engine {
     cfg: AppConfig,
     client: ParolNet,
+    /// The device layer (PNP-014): this device, the lists held, fan-out and receipt.
+    devices: DeviceEngine,
     store: Store,
     state: State,
+    /// The account's PeerId and public key (they change with a rotation, §13).
     me: String,
     my_pk: [u8; 32],
+    /// This device's id (hex).
+    my_device: String,
     input: mpsc::UnboundedSender<Input>,
     events: mpsc::UnboundedSender<AppEvent>,
     sig: SigHandle,
+    /// Where the signaling task reports (kept to start a new task after a rotation).
+    sig_events: mpsc::UnboundedSender<SigEvent>,
     relay: RelayState,
     registered: bool,
-    peers: HashMap<String, PeerState>,
+    /// One connection state per remote device.
+    peers: HashMap<Route, PeerState>,
+    /// The path last reported for each contact: the best of its devices'.
+    contact_path: HashMap<String, PathState>,
     pending_bootstrap: Option<PendingBootstrap>,
     pairing_until: Option<Instant>,
     /// Bootstraps under way, by peer (PNP-003 §4 from SECRET_SHARED on).
@@ -458,17 +565,6 @@ pub(crate) async fn start(
     }
     let store = Store::open(&cfg.data_dir, &cfg.key_storage)?;
     let identity = store.load_or_create_identity()?;
-    let my_pk = identity.public_key_bytes();
-    let me = hex::encode(identity.peer_id());
-
-    let mut secret = identity.secret_bytes();
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);
-    secret.zeroize();
-    let signer: Signer = Arc::new(move |message: &[u8]| {
-        use ed25519_dalek::Signer as _;
-        signing_key.sign(message).to_bytes()
-    });
-
     let client = ParolNet::from_identity(ParolNetConfig::default(), identity);
     let mut state = store.load_state()?;
     // A pairing that a restart interrupted is over: its half-made contact and its session
@@ -477,16 +573,30 @@ pub(crate) async fn start(
         tracing::info!("removed what an unfinished pairing left behind");
         store.save_state(&state)?;
     }
+    // This device under PNP-014: restored, or made now from the identity (a new install, or
+    // a store written before PNP-014: its identity becomes the account key, MUST-001, and
+    // this device the account's first, MUST-016).
+    let devices = devices::boot(&store, &mut state, &client)?;
+    let me = hex::encode(devices.peer_id().0);
+    let my_pk = devices.own().account_public();
+    let my_device = hex::encode(devices.device_id());
+
     let mut sessions = Vec::with_capacity(state.sessions.len());
-    for (pid, data) in &state.sessions {
-        match (decode_32(pid), hex::decode(data)) {
-            (Some(p), Ok(d)) => sessions.push((p, d)),
+    for ((pid, device), data) in &state.sessions {
+        let key = match (decode_32(pid), device.as_deref().map(decode_32)) {
+            (Some(p), None) => Some(SessionKey::legacy(PeerId(p))),
+            (Some(p), Some(Some(d))) => Some(SessionKey::device(PeerId(p), d)),
+            _ => None,
+        };
+        match (key, hex::decode(data)) {
+            (Some(k), Ok(d)) => sessions.push((k, d)),
             _ => tracing::warn!(peer = %crate::short_id(pid), "skipping an unreadable session"),
         }
     }
     if !sessions.is_empty() {
         client
-            .import_sessions(sessions)
+            .sessions()
+            .import_all_keyed(sessions)
             .map_err(|e| AppError::Store(format!("sessions: {e}")))?;
     }
 
@@ -500,13 +610,12 @@ pub(crate) async fn start(
     let (events_tx, events_rx) = mpsc::unbounded_channel();
 
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
+    // PNP-014 §8.1: this device registers as (PeerId, device_id) with its certificate.
     let sig = signaling::spawn(
         cfg.relay_url.clone(),
         cfg.relay_trust_anchors.clone(),
-        me.clone(),
-        hex::encode(my_pk),
-        signer,
-        sig_tx,
+        devices::registration(devices.own()),
+        sig_tx.clone(),
     );
     {
         let input = input_tx.clone();
@@ -567,20 +676,25 @@ pub(crate) async fn start(
         tx: input_tx.clone(),
         peer_id: me.clone(),
         public_key: hex::encode(my_pk),
+        device_id: my_device.clone(),
     };
     let mut engine = Engine {
         cfg,
         client,
+        devices,
         store,
         state,
         me,
         my_pk,
+        my_device,
         input: input_tx,
         events: events_tx,
         sig,
+        sig_events: sig_tx,
         relay: RelayState::Connecting,
         registered: false,
         peers: HashMap::new(),
+        contact_path: HashMap::new(),
         pending_bootstrap: None,
         pairing_until: None,
         pairings: HashMap::new(),
@@ -605,6 +719,13 @@ pub(crate) async fn start(
         .queue
         .iter()
         .filter_map(|e| e.message_id.map(|id| (e.peer_id.clone(), id)))
+        .chain(
+            engine
+                .state
+                .pending
+                .iter()
+                .filter_map(|p| p.message_id.map(|id| (p.peer_id.clone(), id))),
+        )
         .collect();
     for (peer, id) in queued {
         if let Some(m) = engine.state.message_mut(&peer, id) {
@@ -641,24 +762,28 @@ impl Engine {
                 Input::Sig(ev) => self.on_signaling(ev),
                 Input::Stun(stun) => self.stun = stun,
                 Input::RtcReady {
-                    peer,
+                    route,
                     epoch,
                     result,
-                } => self.on_rtc_ready(&peer, epoch, result),
-                Input::Rtc { peer, epoch, event } => self.on_rtc_event(&peer, epoch, event),
+                } => self.on_rtc_ready(&route, epoch, result),
+                Input::Rtc {
+                    route,
+                    epoch,
+                    event,
+                } => self.on_rtc_event(&route, epoch, event),
                 Input::Timer(t) => self.on_timer(t),
-                Input::ContentAcked { peer, envelope } => self.on_content_acked(&peer, &envelope),
+                Input::ContentAcked { route, envelope } => self.on_content_acked(&route, &envelope),
                 Input::Tick => self.on_tick(),
                 Input::NetworkChanged => self.on_network_changed(),
                 Input::CallRtcReady { call_id, result } => self.on_call_ready(&call_id, result),
                 Input::CallRtc { call_id, event } => self.on_call_rtc(&call_id, event),
                 Input::FileChannel {
-                    peer,
+                    route,
                     epoch,
                     dc,
                     label,
                     rx,
-                } => self.on_file_channel(&peer, epoch, dc, &label, rx),
+                } => self.on_file_channel(&route, epoch, dc, &label, rx),
                 Input::Transfer { id, event } => self.on_worker_event(&id, event),
                 Input::OfferHashed {
                     peer,
@@ -676,9 +801,9 @@ impl Engine {
             self.hangup_call(&id);
         }
         self.stop_transfers();
-        let peers: Vec<String> = self.peers.keys().cloned().collect();
-        for p in peers {
-            self.drop_conn(&p);
+        let routes: Vec<Route> = self.peers.keys().cloned().collect();
+        for r in routes {
+            self.drop_conn(&r);
         }
         self.persist_sessions();
         // Saves are committed on the store's own thread: wait for the last one.
@@ -715,30 +840,99 @@ impl Engine {
     fn persist_sessions(&mut self) {
         self.state.sessions = self
             .client
-            .export_sessions()
+            .sessions()
+            .export_all_keyed()
             .into_iter()
-            .map(|(pid, data)| (hex::encode(pid), hex::encode(data)))
+            .map(|(key, data)| {
+                (
+                    (hex::encode(key.peer_id.0), key.device_id.map(hex::encode)),
+                    hex::encode(data),
+                )
+            })
             .collect();
         self.save();
     }
 
-    fn peer_mut(&mut self, peer: &str) -> &mut PeerState {
-        self.peers.entry(peer.to_owned()).or_default()
+    fn peer_mut(&mut self, route: &Route) -> &mut PeerState {
+        self.peers.entry(route.clone()).or_default()
     }
 
-    fn set_path(&mut self, peer: &str, path: PathState) {
-        let st = self.peer_mut(peer);
+    /// The routes to an account's devices: the devices of the newest list held (own
+    /// siblings for this account), the one legacy route of a contact of the single-device
+    /// kind, and every route a connection exists or existed on.
+    fn routes_for(&self, peer: &str) -> Vec<Route> {
+        let mut routes: Vec<Route> = self
+            .peers
+            .keys()
+            .filter(|r| r.peer == peer)
+            .cloned()
+            .collect();
+        if let Some(pid) = peer_id_of(peer) {
+            let set = if peer == self.me {
+                Some(self.devices.sibling_ids().into_iter().collect())
+            } else {
+                self.devices.sending_set(&pid)
+            };
+            match set {
+                Some(ids) => {
+                    for d in ids {
+                        routes.push(Route::device(peer, &hex::encode(d)));
+                    }
+                }
+                None if peer != self.me => routes.push(Route::legacy(peer)),
+                None => {}
+            }
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    /// The path to a contact is the best of its devices' (PNP-014: several connections).
+    fn aggregate_path(&self, peer: &str) -> PathState {
+        let mut best = PathState::Unknown;
+        let rank = |p: PathState| match p {
+            PathState::Direct => 6,
+            PathState::Connecting => 5,
+            PathState::BindingFailed => 4,
+            PathState::NoDirectPath => 3,
+            PathState::Offline => 2,
+            PathState::Unknown => 1,
+        };
+        for (route, st) in &self.peers {
+            if route.peer == peer && rank(st.path) > rank(best) {
+                best = st.path;
+            }
+        }
+        best
+    }
+
+    fn set_path(&mut self, route: &Route, path: PathState) {
+        let st = self.peer_mut(route);
         if st.path != path {
             st.path = path;
-            self.emit(AppEvent::Path {
-                peer_id: peer.to_owned(),
-                state: path,
-            });
+        }
+        let peer = route.peer.clone();
+        let agg = self.aggregate_path(&peer);
+        if self.contact_path.get(&peer) != Some(&agg) {
+            self.contact_path.insert(peer.clone(), agg);
+            // The account's own devices have no conversation to show a path in.
+            if peer != self.me {
+                self.emit(AppEvent::Path {
+                    peer_id: peer,
+                    state: agg,
+                });
+            }
         }
     }
 
     fn is_contact(&self, peer: &str) -> bool {
         self.state.contact(peer).is_some()
+    }
+
+    /// A contact, or this account itself (its other devices are connected to like contacts).
+    fn is_known(&self, peer: &str) -> bool {
+        peer == self.me || self.is_contact(peer)
     }
 
     fn pairing_open(&self) -> bool {
@@ -825,18 +1019,24 @@ impl Engine {
                 let _ = reply.send(result);
             }
             Command::Connect(peer) => {
-                // The user asked: offer now (the offer limiter still applies), and start the
-                // soft-offline backoff over.
+                // The user asked: offer now (the offer limiter still applies) to every device
+                // of the contact, and start the soft-offline backoff over.
                 let contact = self.is_contact(&peer);
-                let st = self.peer_mut(&peer);
-                st.attempt = 0;
-                st.quiet_probe = false;
-                st.wanted = contact && !st.conn.as_ref().is_some_and(Conn::is_verified);
-                self.probes.restart(&peer, Instant::now());
-                self.connect(&peer, true);
+                for route in self.routes_for(&peer) {
+                    let st = self.peer_mut(&route);
+                    st.attempt = 0;
+                    st.quiet_probe = false;
+                    st.wanted = contact && !st.conn.as_ref().is_some_and(Conn::is_verified);
+                    self.probes.restart(&route.key(), Instant::now());
+                    self.connect(&route, true);
+                }
                 self.arm_probe_wake();
             }
-            Command::Disconnect(peer) => self.conn_failed(&peer, FailReason::Closed),
+            Command::Disconnect(peer) => {
+                for route in self.routes_for(&peer) {
+                    self.conn_failed(&route, FailReason::Closed);
+                }
+            }
             Command::StartCall(peer, video, reply) => {
                 let _ = reply.send(self.start_call(&peer, video));
             }
@@ -878,6 +1078,9 @@ impl Engine {
             Command::Transfers(peer, reply) => {
                 let _ = reply.send(self.list_transfers(peer.as_deref()));
             }
+            Command::RotateAccount(reply) => {
+                let _ = reply.send(self.rotate_account());
+            }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -885,6 +1088,8 @@ impl Engine {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             peer_id: self.me.clone(),
+            device_id: self.my_device.clone(),
+            devices: self.own_devices(),
             relay: self.relay.clone(),
             contacts: self
                 .state
@@ -892,17 +1097,16 @@ impl Engine {
                 .iter()
                 .map(|c| ContactView {
                     contact: c.clone(),
-                    path: self
-                        .peers
-                        .get(&c.peer_id)
-                        .map(|p| p.path)
-                        .unwrap_or(PathState::Unknown),
+                    path: self.aggregate_path(&c.peer_id),
                     queued: self.state.queued_for(&c.peer_id),
                     ice_restarts: self
                         .peers
-                        .get(&c.peer_id)
-                        .and_then(|p| p.conn.as_ref())
-                        .map_or(0, |conn| conn.restarts_done),
+                        .iter()
+                        .filter(|(r, _)| r.peer == c.peer_id)
+                        .filter_map(|(_, p)| p.conn.as_ref())
+                        .map(|conn| conn.restarts_done)
+                        .sum(),
+                    devices: self.contact_devices(&c.peer_id),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -982,65 +1186,52 @@ impl Engine {
             .filter(|c| !c.info.is_over())
             .map(|c| c.info.peer_id.clone())
             .collect();
-        let connected: Vec<String> = self
+        let connected: Vec<Route> = self
             .peers
             .iter()
-            .filter(|(p, st)| st.conn.is_some() && !in_call.contains(p))
-            .map(|(p, _)| p.clone())
+            .filter(|(r, st)| st.conn.is_some() && !in_call.contains(&r.peer))
+            .map(|(r, _)| r.clone())
             .collect();
-        for peer in connected {
-            self.drop_conn(&peer);
-            let st = self.peer_mut(&peer);
+        for route in connected {
+            self.drop_conn(&route);
+            let st = self.peer_mut(&route);
             if st.online == Some(false) {
                 continue; // a probe was under way; the next one uses the new settings
             }
             st.attempt = 0;
             st.failures = 0;
-            self.set_path(&peer, PathState::Connecting);
-            self.connect(&peer, true);
+            self.set_path(&route, PathState::Connecting);
+            self.connect(&route, true);
         }
-        // Contacts that had no path (and may have run out of retries) get a fresh try.
-        let stuck: Vec<String> = self
-            .state
-            .contacts
+        // Devices that had no path (and may have run out of retries) get a fresh try.
+        let stuck: Vec<Route> = self
+            .peers
             .iter()
-            .map(|c| c.peer_id.clone())
-            .filter(|p| {
-                self.peers.get(p).is_some_and(|st| {
-                    st.conn.is_none()
-                        && st.online != Some(false)
-                        && st.path == PathState::NoDirectPath
-                })
+            .filter(|(r, st)| {
+                self.is_known(&r.peer)
+                    && st.conn.is_none()
+                    && st.online != Some(false)
+                    && st.path == PathState::NoDirectPath
             })
+            .map(|(r, _)| r.clone())
             .collect();
-        for peer in stuck {
-            let st = self.peer_mut(&peer);
+        for route in stuck {
+            let st = self.peer_mut(&route);
             st.attempt = 0;
             st.failures = 0;
-            self.set_path(&peer, PathState::Connecting);
-            self.connect(&peer, true);
+            self.set_path(&route, PathState::Connecting);
+            self.connect(&route, true);
         }
         Ok(())
     }
 
     fn send_text(&mut self, peer: &str, text: &str) -> Result<ChatMessage, AppError> {
-        let pid = peer_id_of(peer).ok_or_else(|| AppError::UnknownContact(peer.to_owned()))?;
-        if !self.client.has_session(&pid) {
+        if !self.can_send_to(peer) {
             return Err(AppError::NoSession(peer.to_owned()));
         }
         if self.pairings.contains_key(peer) {
             return Ok(self.defer_text(peer, text));
         }
-        let envelope = encrypt_for_peer(
-            self.client.sessions(),
-            &pid,
-            msg_type::CHAT,
-            text.as_bytes(),
-            now_secs(),
-            None,
-        )
-        .map_err(|e| AppError::Crypto(e.to_string()))?;
-        let envelope = hex::encode(envelope);
         let id = self.state.alloc_message_id();
         let msg = ChatMessage {
             id,
@@ -1050,31 +1241,30 @@ impl Engine {
             timestamp_ms: now_ms(),
             state: DeliveryState::Queued,
         };
-        // Every message waits in the stored queue for its send slot (PNP-006-MUST-007 /
-        // MUST-008): on a verified channel that is the next slot, otherwise the first slot
-        // of the next channel.
-        let dropped = self.state.enqueue(
-            QueuedEnvelope {
-                peer_id: peer.to_owned(),
-                envelope,
-                created_ms: msg.timestamp_ms,
-                message_id: Some(id),
-            },
-            now_ms(),
-        );
-        for (p, d) in dropped_owners(&self.state, dropped) {
-            self.mark_message(&p, d, DeliveryState::Dropped);
-        }
-        if !self.has_verified_channel(peer) {
-            self.connect(peer, false);
-            // A soft-offline contact is now waited for: its next probe may be due sooner.
-            self.arm_probe_wake();
-        }
+        // PNP-014 §9.3, §9.4: one copy per device of the contact and per own sibling. Every
+        // copy waits in the stored queue for its send slot (PNP-006-MUST-007 / MUST-008): on
+        // a verified channel that is the next slot, otherwise the first slot of the next
+        // channel; a copy for a device without a session waits as plaintext until there is
+        // one.
+        self.queue_content(peer, msg_type::CHAT, text.as_bytes(), Some(id))?;
         self.state.push_message(msg.clone());
         self.persist_sessions();
         self.emit(AppEvent::Message(msg.clone()));
-        self.pump(peer);
         Ok(msg)
+    }
+
+    /// Whether content can be sent to `peer`: a contact with a session (a single-device
+    /// contact) or with a device list (PNP-014; its devices' sessions are opened as needed).
+    fn can_send_to(&self, peer: &str) -> bool {
+        let Some(pid) = peer_id_of(peer) else {
+            return false;
+        };
+        self.is_contact(peer)
+            && (self.client.sessions().has_session(&pid)
+                || self
+                    .devices
+                    .contact_lists(&pid)
+                    .is_some_and(|l| l.held().is_some()))
     }
 
     fn mark_message(&mut self, peer: &str, id: u64, state: DeliveryState) {
@@ -1088,46 +1278,65 @@ impl Engine {
         }
     }
 
-    /// The contact's data channel is open and its binding has verified.
+    /// Some device of the contact has an open data channel whose binding has verified.
     fn has_verified_channel(&self, peer: &str) -> bool {
         self.peers
-            .get(peer)
-            .and_then(|p| p.conn.as_ref())
-            .is_some_and(Conn::is_verified)
+            .iter()
+            .any(|(r, p)| r.peer == peer && p.conn.as_ref().is_some_and(Conn::is_verified))
     }
 
-    /// Give a call signal or a file-transfer message to the contact's data channel once its
+    /// The connection a per-contact exchange (a call's signals, a file transfer's messages
+    /// and channels; PNP-014 §10, §11 are phase 4c) goes over: the contact's one connection
+    /// when it is of the single-device kind, else the verified device connection with the
+    /// lowest device id.
+    fn primary_route(&self, peer: &str) -> Option<Route> {
+        let mut verified: Vec<&Route> = self
+            .peers
+            .iter()
+            .filter(|(r, p)| r.peer == peer && p.conn.as_ref().is_some_and(Conn::is_verified))
+            .map(|(r, _)| r)
+            .collect();
+        verified.sort();
+        verified.first().cloned().cloned()
+    }
+
+    /// Give a call signal or a file-transfer message to the device's data channel once its
     /// binding has verified (PNP-001-SHOULD-018). False when there is no verified channel.
     /// It goes out in the channel's next send slot, ahead of queued content
     /// (PNP-006-MAY-002).
-    fn send_on_channel(&mut self, peer: &str, envelope_hex: &str) -> bool {
+    fn send_on_channel(&mut self, route: &Route, envelope_hex: &str) -> bool {
         // Content waits for the pairing to complete: its session is about to be replaced.
-        if self.pairings.contains_key(peer) {
+        if self.pairings.contains_key(&route.peer) {
             return false;
         }
-        if !self.has_verified_channel(peer) {
+        if !self
+            .peers
+            .get(route)
+            .and_then(|p| p.conn.as_ref())
+            .is_some_and(Conn::is_verified)
+        {
             return false;
         }
-        self.send_raw(peer, envelope_hex)
+        self.send_raw(route, envelope_hex)
     }
 
     /// Give an envelope to the open data channel, verified or not (a pairing's handshake
     /// messages and our own binding). It goes out in the channel's next send slot.
-    fn send_raw(&mut self, peer: &str, envelope_hex: &str) -> bool {
-        self.send_frame(peer, Outgoing::Frame(DcFrame::chat(envelope_hex)))
+    fn send_raw(&mut self, route: &Route, envelope_hex: &str) -> bool {
+        self.send_frame(route, Outgoing::Frame(DcFrame::chat(envelope_hex)))
     }
 
     /// Queue `out` for the open data channel's next free send slot. False when there is no
     /// open channel.
-    fn send_frame(&mut self, peer: &str, out: Outgoing) -> bool {
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) else {
+    fn send_frame(&mut self, route: &Route, out: Outgoing) -> bool {
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) else {
             return false;
         };
         if conn.dc.is_none() || conn.handle.is_none() {
             return false;
         }
         conn.pace.push(out);
-        self.pump(peer);
+        self.pump(route);
         true
     }
 
@@ -1135,8 +1344,8 @@ impl Engine {
     /// (PNP-010). The message is built and sealed in the slot, from what the transfer owes
     /// then, and stays owed in the store until it has left. False when there is no open
     /// channel.
-    fn queue_transfer_control(&mut self, peer: &str, id: &str) -> bool {
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) else {
+    fn queue_transfer_control(&mut self, route: &Route, id: &str) -> bool {
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) else {
             return false;
         };
         if conn.dc.is_none() || conn.handle.is_none() {
@@ -1145,26 +1354,27 @@ impl Engine {
         if conn.controls.insert(id.to_owned()) {
             conn.pace.push(Outgoing::TransferControl(id.to_owned()));
         }
-        self.pump(peer);
+        self.pump(route);
         true
     }
 
-    /// A send slot for transfer `id`'s control message has been asked for on the contact's
-    /// current connection and has not come up yet.
+    /// A send slot for transfer `id`'s control message has been asked for on one of the
+    /// contact's current connections and has not come up yet.
     fn transfer_control_queued(&self, peer: &str, id: &str) -> bool {
         self.peers
-            .get(peer)
-            .and_then(|p| p.conn.as_ref())
-            .is_some_and(|c| c.controls.contains(id))
+            .iter()
+            .filter(|(r, _)| r.peer == peer)
+            .filter_map(|(_, p)| p.conn.as_ref())
+            .any(|c| c.controls.contains(id))
     }
 
-    /// Write an envelope on the contact's verified data channel now. Only for the owner of
+    /// Write an envelope on the device's verified data channel now. Only for the owner of
     /// the current send slot (`on_pace`).
-    fn write_in_slot(&mut self, peer: &str, envelope_hex: &str) -> bool {
-        if self.pairings.contains_key(peer) {
+    fn write_in_slot(&mut self, route: &Route, envelope_hex: &str) -> bool {
+        if self.pairings.contains_key(&route.peer) {
             return false;
         }
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) else {
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) else {
             return false;
         };
         if !conn.is_verified() {
@@ -1180,14 +1390,20 @@ impl Engine {
         true
     }
 
-    /// How many of the contact's queued envelopes still wait for a send slot on this
+    /// Whether a queued envelope is for the device at the end of `route`: the one it was
+    /// encrypted to, or the one unnamed device of a legacy peer.
+    fn queued_for_route(entry: &QueuedEnvelope, route: &Route) -> bool {
+        entry.peer_id == route.peer && entry.device_id == route.device
+    }
+
+    /// How many of the device's queued envelopes still wait for a send slot on this
     /// connection: content waits for the peer's binding (PNP-001-SHOULD-018) and for a
     /// pairing under way, and what is in flight has had its slot.
-    fn content_waiting(&self, peer: &str) -> usize {
-        if self.pairings.contains_key(peer) {
+    fn content_waiting(&self, route: &Route) -> usize {
+        if self.pairings.contains_key(&route.peer) {
             return 0;
         }
-        let Some(conn) = self.peers.get(peer).and_then(|p| p.conn.as_ref()) else {
+        let Some(conn) = self.peers.get(route).and_then(|p| p.conn.as_ref()) else {
             return 0;
         };
         if !conn.is_verified() {
@@ -1196,16 +1412,16 @@ impl Engine {
         self.state
             .queue
             .iter()
-            .filter(|e| e.peer_id == peer && !conn.in_flight.contains(&e.envelope))
+            .filter(|e| Self::queued_for_route(e, route) && !conn.in_flight.contains(&e.envelope))
             .count()
     }
 
     /// Arm the data channel's next send slot when something waits for one (PNP-006 §4.1,
     /// §4.2, §4.4). The wait is what is left of the padding interval since the channel's
     /// last send, plus a fresh jitter: no frame leaves without one.
-    fn pump(&mut self, peer: &str) {
-        let content = self.content_waiting(peer);
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) else {
+    fn pump(&mut self, route: &Route) {
+        let content = self.content_waiting(route);
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) else {
             return;
         };
         if !conn.is_open() || conn.pace_armed {
@@ -1221,7 +1437,7 @@ impl Engine {
         self.after(
             delay,
             Timer::Pace {
-                peer: peer.to_owned(),
+                route: route.clone(),
                 epoch,
             },
         );
@@ -1230,8 +1446,11 @@ impl Engine {
     /// A send slot: exactly one frame leaves (PNP-006-MUST-005). Channel set-up frames,
     /// call signals and file-transfer messages first, in the order they were given; then
     /// the oldest queued content (PNP-006-MUST-009).
-    fn on_pace(&mut self, peer: &str, epoch: u64) {
-        let Some(conn) = self.conn_mut(peer, epoch) else {
+    fn on_pace(&mut self, route: &Route, epoch: u64) {
+        let Some(route) = self.route_of_epoch(route, epoch) else {
+            return;
+        };
+        let Some(conn) = self.conn_mut(&route, epoch) else {
             return;
         };
         conn.pace_armed = false;
@@ -1251,27 +1470,27 @@ impl Engine {
             }
             Some(SendChoice::Real(Outgoing::TransferControl(id))) => {
                 conn.controls.remove(&id);
-                self.send_owed_transfer_control(peer, &id)
+                self.send_owed_transfer_control(&route, &id)
             }
             _ => false,
         };
         if !used {
-            self.send_next_content(peer, epoch);
+            self.send_next_content(&route, epoch);
         }
-        self.pump(peer);
+        self.pump(&route);
     }
 
-    /// Hand the contact's oldest queued envelope that has not had a slot on this connection
+    /// Hand the device's oldest queued envelope that has not had a slot on this connection
     /// to its data channel. The envelope stays in the stored queue, and its message
-    /// `Queued`, until the contact's end has acknowledged it (`on_content_acked`): what a
+    /// `Queued`, until the device's end has acknowledged it (`on_content_acked`): what a
     /// connection takes with it when it ends is sent again on the next one.
-    fn send_next_content(&mut self, peer: &str, epoch: u64) {
-        if self.content_waiting(peer) == 0 {
+    fn send_next_content(&mut self, route: &Route, epoch: u64) {
+        if self.content_waiting(route) == 0 {
             return;
         }
         let Some(conn) = self
             .peers
-            .get_mut(peer)
+            .get_mut(route)
             .and_then(|p| p.conn.as_mut())
             .filter(|c| c.epoch == epoch)
         else {
@@ -1280,11 +1499,10 @@ impl Engine {
         let (Some(dc), Some(handle)) = (conn.dc, conn.handle.as_ref()) else {
             return;
         };
-        let Some(entry) = self
-            .state
-            .queue
-            .iter()
-            .find(|e| e.peer_id == peer && !conn.in_flight.contains(&e.envelope))
+        let Some(entry) =
+            self.state.queue.iter().find(|e| {
+                Self::queued_for_route(e, route) && !conn.in_flight.contains(&e.envelope)
+            })
         else {
             return;
         };
@@ -1294,19 +1512,21 @@ impl Engine {
         };
         conn.last_send = Some(Instant::now());
         conn.in_flight.insert(entry.envelope.clone());
-        let (input, peer, envelope) = (self.input.clone(), peer.to_owned(), entry.envelope.clone());
+        let (input, route, envelope) = (self.input.clone(), route.clone(), entry.envelope.clone());
         tokio::spawn(async move {
             // An error is a connection that ended first: nothing was acknowledged.
             if acked.await.is_ok() {
-                let _ = input.send(Input::ContentAcked { peer, envelope });
+                let _ = input.send(Input::ContentAcked { route, envelope });
             }
         });
     }
 
-    /// The contact's end acknowledged a content envelope (its SCTP did; the channel is
-    /// reliable): only now does it leave the stored queue and its message become `Sent`.
-    fn on_content_acked(&mut self, peer: &str, envelope: &str) {
-        if let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) {
+    /// The device's end acknowledged a content envelope (its SCTP did; the channel is
+    /// reliable): only now does it leave the stored queue. The message becomes `Sent` with
+    /// the first copy a device of the contact acknowledged; the copies to the contact's
+    /// other devices and to this account's siblings follow without changing it.
+    fn on_content_acked(&mut self, route: &Route, envelope: &str) {
+        if let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
             conn.in_flight.remove(envelope);
         }
         // Not there any more: evicted by the queue's limits, or the contact was paired
@@ -1315,25 +1535,57 @@ impl Engine {
             .state
             .queue
             .iter()
-            .position(|e| e.peer_id == peer && e.envelope == envelope)
+            .position(|e| Self::queued_for_route(e, route) && e.envelope == envelope)
         else {
             return;
         };
-        if let Some(id) = self.state.queue.remove(at).and_then(|e| e.message_id) {
-            self.mark_message(peer, id, DeliveryState::Sent);
+        if let Some(id) = self.state.queue.remove(at).and_then(|e| e.message_id)
+            && route.peer != self.me
+        {
+            self.mark_message(&route.peer, id, DeliveryState::Sent);
         }
         self.save();
     }
 
+    /// The session the connection to `route` is under: the device's (PNP-014-MUST-066), or
+    /// the one legacy session of a peer whose identity frame named no device (§9.7) and of a
+    /// bootstrap under way (PNP-001 §5.3.1: keyed by the scanner's PeerId until the bundle
+    /// gives the device).
+    fn session_key_of(&self, route: &Route) -> Option<SessionKey> {
+        let pid = peer_id_of(&route.peer)?;
+        let legacy = SessionKey::legacy(pid);
+        let conn_legacy = self
+            .peers
+            .get(route)
+            .and_then(|p| p.conn.as_ref())
+            .is_some_and(Conn::legacy_peer);
+        let device = match (&route.device, conn_legacy) {
+            (Some(d), false) => Some(SessionKey::device(pid, decode_32(d)?)),
+            _ => None,
+        };
+        let sessions = self.client.sessions();
+        // A pairing under way talks under its bootstrap session, which is the legacy one,
+        // until the PNP-002 session (keyed by the device) replaces it.
+        let bootstrapping = self
+            .pairings
+            .get(&route.peer)
+            .is_some_and(|s| s.pairing.state() != PairingState::Accepted);
+        match device {
+            Some(k) if sessions.has_session_keyed(&k) && !bootstrapping => Some(k),
+            Some(k) if !sessions.has_session(&pid) => Some(k),
+            _ => Some(legacy),
+        }
+    }
+
     /// PNP-001-MUST-079: our CHANNEL_BINDING, once the channel is open and we hold a session.
-    fn send_binding(&mut self, peer: &str) {
-        let Some(pid) = peer_id_of(peer) else {
+    fn send_binding(&mut self, route: &Route) {
+        let Some(key) = self.session_key_of(route) else {
             return;
         };
-        if !self.client.has_session(&pid) {
+        if !self.client.sessions().has_session_keyed(&key) {
             return; // the presenter, before the scanner's bootstrap envelope
         }
-        let Some(conn) = self.peers.get(peer).and_then(|p| p.conn.as_ref()) else {
+        let Some(conn) = self.peers.get(route).and_then(|p| p.conn.as_ref()) else {
             return;
         };
         if !conn.is_open() || conn.binding_sent {
@@ -1341,32 +1593,32 @@ impl Engine {
         }
         let (Some(local), Some(remote)) = (conn.local_sdp.as_deref(), conn.remote_sdp.as_deref())
         else {
-            tracing::warn!(peer = %crate::short_id(peer), "no descriptions to bind");
+            tracing::warn!(peer = %route, "no descriptions to bind");
             return;
         };
         let body = match ChannelBinding::from_sdps(local, remote) {
             Ok(b) => b.encode(),
             Err(e) => {
-                tracing::warn!(peer = %crate::short_id(peer), %e, "cannot bind the channel");
+                tracing::warn!(peer = %route, %e, "cannot bind the channel");
                 return;
             }
         };
-        let envelope = match encrypt_for_peer(
+        let envelope = match encrypt_for_key(
             self.client.sessions(),
-            &pid,
+            &key,
             msg_type::CHANNEL_BINDING,
             &body,
             now_secs(),
             None,
         ) {
-            Ok(e) => hex::encode(e),
+            Ok((e, _)) => hex::encode(e),
             Err(e) => {
-                tracing::warn!(peer = %crate::short_id(peer), %e, "binding encrypt failed");
+                tracing::warn!(peer = %route, %e, "binding encrypt failed");
                 return;
             }
         };
-        if self.send_raw(peer, &envelope) {
-            if let Some(c) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) {
+        if self.send_raw(route, &envelope) {
+            if let Some(c) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
                 c.binding_sent = true;
             }
             self.persist_sessions();
@@ -1374,8 +1626,8 @@ impl Engine {
     }
 
     /// PNP-001-MUST-080: check the peer's binding against our view of the connection.
-    fn on_binding(&mut self, peer: &str, body: &[u8]) {
-        let Some(conn) = self.peers.get(peer).and_then(|p| p.conn.as_ref()) else {
+    fn on_binding(&mut self, route: &Route, body: &[u8]) {
+        let Some(conn) = self.peers.get(route).and_then(|p| p.conn.as_ref()) else {
             return;
         };
         if !conn.is_open() || conn.verified {
@@ -1387,46 +1639,47 @@ impl Engine {
             }
             _ => Err(BindingError::NoFingerprint),
         };
+        let peer = route.peer.clone();
         match result {
             Ok(()) => {
-                if let Some(c) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) {
+                if let Some(c) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
                     c.verified = true;
                 }
-                let st = self.peer_mut(peer);
+                let st = self.peer_mut(route);
                 st.attempt = 0;
                 st.failures = 0;
                 st.wanted = false;
-                tracing::info!(peer = %crate::short_id(peer), "direct channel verified");
+                tracing::info!(peer = %route, "direct channel verified");
                 // A presenter whose session appeared with this very envelope binds now.
-                self.send_binding(peer);
+                self.send_binding(route);
                 // While the contact's pairing is still under way the path is not usable
                 // yet: it is shown as direct when the pairing completes.
-                if !self.pairings.contains_key(peer) {
-                    self.set_path(peer, PathState::Direct);
-                    self.flush_queue(peer);
-                    self.transfers_on_verified(peer);
-                    self.flush_call_signals(peer);
+                if !self.pairings.contains_key(&peer) {
+                    self.set_path(route, PathState::Direct);
+                    self.flush_queue(route);
+                    self.transfers_on_verified(&peer);
+                    self.flush_call_signals(&peer);
                 }
             }
             Err(e) => {
-                tracing::warn!(peer = %crate::short_id(peer), %e, "channel binding refused");
+                tracing::warn!(peer = %route, %e, "channel binding refused");
                 let name = self
                     .state
-                    .contact(peer)
+                    .contact(&peer)
                     .map(|c| c.name.clone())
-                    .unwrap_or_else(|| crate::short_id(peer));
+                    .unwrap_or_else(|| crate::short_id(&peer));
                 self.emit(AppEvent::Notice(format!(
                     "The direct connection to {name} failed its end-to-end check ({e}). \
                      Someone between you, such as the relay, may be interfering; it was closed."
                 )));
-                self.conn_failed(peer, FailReason::Binding);
+                self.conn_failed(route, FailReason::Binding);
             }
         }
     }
 
     /// The channel verified: queued content starts to drain, one envelope per send slot.
-    fn flush_queue(&mut self, peer: &str) {
-        self.pump(peer);
+    fn flush_queue(&mut self, route: &Route) {
+        self.pump(route);
     }
 
     // ── Signaling ─────────────────────────────────────────────────
@@ -1445,22 +1698,16 @@ impl Engine {
                 self.relay = RelayState::Registered { profile };
                 self.emit(AppEvent::Relay(self.relay.clone()));
                 self.send_watch();
-                // Probe contacts we hold messages for (presence only comes from mutual
-                // watchers, so a fresh pairing gets no push).
-                let waiting: Vec<String> = self
-                    .state
-                    .contacts
-                    .iter()
-                    .filter(|c| self.state.waits_for(&c.peer_id))
-                    .map(|c| c.peer_id.clone())
-                    .collect();
-                for p in waiting {
-                    self.connect(&p, false);
+                // Probe the devices we hold messages for (presence only comes from mutual
+                // watchers, so a fresh pairing gets no push, and the relay pushes none for
+                // this account's own devices).
+                for route in self.waiting_routes() {
+                    self.connect(&route, false);
                 }
                 // A code entered while the socket was not registered: its offer could not go
                 // out then, and the presenter, who does not know us yet, never offers.
                 for p in self.scanner_pairings_waiting() {
-                    self.connect(&p, true);
+                    self.connect(&Route::legacy(&p), true);
                 }
                 self.flush_unsent_descriptions();
                 self.run_probes();
@@ -1476,34 +1723,46 @@ impl Engine {
 
     fn on_frame(&mut self, frame: ServerFrame) {
         match frame {
-            ServerFrame::Presence { peer_id, online } => self.on_presence(&peer_id, online),
+            ServerFrame::Presence {
+                peer_id,
+                online,
+                devices,
+            } => self.on_presence(&peer_id, online, &devices),
             ServerFrame::Signal {
                 kind,
                 from,
+                from_device,
                 payload,
-            } => self.on_signal(kind, &from, &payload),
+            } => self.on_signal(kind, &from, from_device.as_deref(), &payload),
             ServerFrame::Error {
                 code,
                 message,
                 peer_id,
+                device_id,
             } => match code.as_str() {
                 "peer_offline" => {
                     if let Some(peer) = peer_id {
-                        let st = self.peer_mut(&peer);
+                        // PNP-014-MUST-057: the answer names the device the frame was for.
+                        let route = match device_id {
+                            Some(d) => Route::device(&peer, &d),
+                            None => Route::legacy(&peer),
+                        };
+                        let st = self.peer_mut(&route);
                         // After a presence push said offline the relay tells us when that
                         // changes. Otherwise nobody will: the verdict is soft and the
-                        // contact is probed again with backoff.
+                        // device is probed again with backoff.
                         let pushed = st.online == Some(false) && !st.offline_by_error;
                         st.online = Some(false);
                         st.offline_by_error = !pushed;
                         let open = st.conn.as_ref().is_some_and(Conn::is_open);
                         if !open {
-                            self.drop_conn(&peer);
-                            self.set_path(&peer, PathState::Offline);
+                            self.drop_conn(&route);
+                            self.set_path(&route, PathState::Offline);
                         }
-                        if !pushed && self.is_contact(&peer) {
+                        if !pushed && self.is_known(&peer) {
                             let jitter = rand::thread_rng().r#gen::<f64>();
-                            self.probes.note_offline(&peer, Instant::now(), jitter);
+                            self.probes
+                                .note_offline(&route.key(), Instant::now(), jitter);
                             self.arm_probe_wake();
                         }
                     }
@@ -1525,62 +1784,124 @@ impl Engine {
         }
     }
 
-    fn on_presence(&mut self, peer: &str, online: bool) {
-        // A push is authoritative either way: the relay reports the next change too.
-        self.probes.clear(peer);
-        let st = self.peer_mut(peer);
-        let was = st.online;
-        st.online = Some(online);
-        st.offline_by_error = false;
-        st.quiet_probe = false;
-        if online {
+    /// A `presence` push for a contact (PNP-001 §10.5, PNP-014-MUST-061): the account's
+    /// registered devices, or none with `online:true` for a client of the single-device
+    /// kind (§9.7). Every device named is a route to connect to; every route of the account
+    /// that is not named is offline.
+    fn on_presence(&mut self, peer: &str, online: bool, devices: &[String]) {
+        let mut online_routes: Vec<Route> = if online && devices.is_empty() {
+            vec![Route::legacy(peer)]
+        } else {
+            devices.iter().map(|d| Route::device(peer, d)).collect()
+        };
+        if !online {
+            online_routes.clear();
+        }
+        // Routes the push did not name are offline (the account's devices, as the relay has
+        // them now; a device route that the relay no longer lists went offline).
+        let known: Vec<Route> = self
+            .peers
+            .keys()
+            .filter(|r| r.peer == peer)
+            .cloned()
+            .collect();
+        for route in known {
+            if online_routes.contains(&route) {
+                continue;
+            }
+            // A push is authoritative either way: the relay reports the next change too.
+            self.probes.clear(&route.key());
+            let st = self.peer_mut(&route);
+            st.online = Some(false);
+            st.offline_by_error = false;
+            st.quiet_probe = false;
+            let open = st.conn.as_ref().is_some_and(Conn::is_open);
+            if !open {
+                self.drop_conn(&route);
+                self.set_path(&route, PathState::Offline);
+            }
+        }
+        for route in online_routes {
+            self.probes.clear(&route.key());
+            let st = self.peer_mut(&route);
+            let was = st.online;
+            st.online = Some(true);
+            st.offline_by_error = false;
+            st.quiet_probe = false;
             if was != Some(true) {
                 st.attempt = 0;
                 st.failures = 0;
             }
-            let has_conn = st.conn.is_some();
-            if !has_conn {
+            if st.conn.is_none() {
                 if self.is_contact(peer) {
-                    self.connect(peer, false);
+                    self.connect(&route, false);
                 }
-                let path = self.peers[peer].path;
+                let path = self.peers[&route].path;
                 if matches!(path, PathState::Offline | PathState::Unknown) {
-                    self.set_path(peer, PathState::Connecting);
+                    self.set_path(&route, PathState::Connecting);
                 }
-            }
-        } else {
-            let open = st.conn.as_ref().is_some_and(Conn::is_open);
-            if !open {
-                self.drop_conn(peer);
-                self.set_path(peer, PathState::Offline);
             }
         }
     }
 
-    fn signal(&self, kind: SignalKind, to: &str, payload: String) -> bool {
+    /// Send a signaling frame to the device at the end of `route` (PNP-014-MUST-060: a frame
+    /// to a device names it).
+    fn signal(&self, kind: SignalKind, to: &Route, payload: String) -> bool {
         if !self.registered {
             return false;
         }
-        self.sig.send(kind.frame(to.to_owned(), payload));
+        self.sig
+            .send(kind.frame(to.peer.clone(), to.device.clone(), payload));
         true
     }
 
-    /// Accepting an offer shows our IP address to its sender: only contacts, a peer we
-    /// already connect to, or anyone while our pairing code is valid.
-    fn offer_allowed(&self, from: &str) -> bool {
-        self.is_contact(from)
+    /// Accepting an offer shows our IP address to its sender: only contacts, this account's
+    /// own devices, a peer we already connect to, or anyone while our pairing code is valid.
+    fn offer_allowed(&self, from: &Route) -> bool {
+        self.is_known(&from.peer)
             || self.peers.get(from).is_some_and(|p| p.conn.is_some())
             || self.pairing_open()
     }
 
-    fn on_signal(&mut self, kind: SignalKind, from: &str, payload: &str) {
-        if !is_peer_id(from) || from == self.me {
+    /// A signaling frame from `from` (its device `from_device`, as the relay registered it;
+    /// PNP-014-MUST-059). A device of this account is a sibling; this very device never
+    /// hears from itself.
+    fn on_signal(
+        &mut self,
+        kind: SignalKind,
+        from: &str,
+        from_device: Option<&str>,
+        payload: &str,
+    ) {
+        if !is_peer_id(from) {
             return;
         }
+        if from == self.me && from_device.is_none_or(|d| d == self.my_device) {
+            return;
+        }
+        let from = match from_device {
+            Some(d) => Route::device(from, d),
+            None => Route::legacy(from),
+        };
+        // An answer or a candidate for a connection we offered to the account without
+        // knowing which device would answer (a pairing: the presenter's device is unknown
+        // until it answers) comes from the device: the connection becomes the device's.
+        if kind != SignalKind::Offer && from.device.is_some() && !self.peers.contains_key(&from) {
+            let legacy = Route::legacy(&from.peer);
+            let adoptable = self
+                .peers
+                .get(&legacy)
+                .and_then(|p| p.conn.as_ref())
+                .is_some_and(|c| c.initiator && !c.remote_set);
+            if adoptable {
+                self.adopt_route(&legacy, &from);
+            }
+        }
+        let from = &from;
         match kind {
             SignalKind::Offer => {
                 if !self.offer_allowed(from) {
-                    tracing::info!(peer = %crate::short_id(from), "ignoring an offer from a non-contact");
+                    tracing::info!(peer = %from, "ignoring an offer from a non-contact");
                     return;
                 }
                 let Some(offer) = serde_json::from_str::<SdpJson>(payload)
@@ -1596,7 +1917,7 @@ impl Engine {
                 // applied in place. When it crosses a restart of ours the designated
                 // initiator's stands: that side drops the other's offer, the other side
                 // drops its own and answers. Anything else is an offer for a new connection.
-                let designated = should_initiate(&self.me, from);
+                let designated = self.designated_initiator(from);
                 let renegotiation = self.cfg.renegotiation;
                 if let Some(conn) = self.peers.get_mut(from).and_then(|p| p.conn.as_mut()) {
                     let decision = crate::wire::on_restart_offer(
@@ -1609,7 +1930,7 @@ impl Engine {
                     match decision {
                         RestartOffer::NewConnection => {}
                         RestartOffer::KeepOurs => {
-                            tracing::debug!(peer = %crate::short_id(from), "crossing ICE restarts; keeping ours");
+                            tracing::debug!(peer = %from, "crossing ICE restarts; keeping ours");
                             return;
                         }
                         RestartOffer::Apply | RestartOffer::Yield => {
@@ -1617,7 +1938,7 @@ impl Engine {
                                 conn.restart = None;
                                 conn.unsent = None;
                             }
-                            tracing::info!(peer = %crate::short_id(from), "ICE restart offered by the contact");
+                            tracing::info!(peer = %from, "ICE restart offered by the contact");
                             if let Some(h) = conn.handle.as_ref()
                                 && h.set_remote_description(offer).is_ok()
                             {
@@ -1629,9 +1950,9 @@ impl Engine {
                     }
                 }
                 if let Some(conn) = self.peers.get(from).and_then(|p| p.conn.as_ref()) {
-                    if conn.initiator && !conn.remote_set && should_initiate(&self.me, from) {
+                    if conn.initiator && !conn.remote_set && designated {
                         // Glare: the designated initiator keeps its own offer.
-                        tracing::debug!(peer = %crate::short_id(from), "glare; keeping our offer");
+                        tracing::debug!(peer = %from, "glare; keeping our offer");
                         return;
                     }
                     // Glare where we yield, or the peer restarted: take the new offer.
@@ -1661,7 +1982,7 @@ impl Engine {
                     // answer with another certificate comes from a connection the contact
                     // made anew, and ours is rebuilt to meet it.
                     if !same_dtls_session(conn.remote_sdp.as_deref(), &answer.sdp) {
-                        tracing::info!(peer = %crate::short_id(from), "the restart was answered by another session; rebuilding");
+                        tracing::info!(peer = %from, "the restart was answered by another session; rebuilding");
                         self.conn_failed(from, FailReason::Error);
                         return;
                     }
@@ -1713,37 +2034,52 @@ impl Engine {
 
     // ── Connections ───────────────────────────────────────────────
 
-    /// Ask for a data channel to `peer`. No-op while one is open or being set up. The
-    /// designated initiator offers; the other side waits [`OFFER_FALLBACK`] for that offer
-    /// and then offers itself. `force` offers now (pairing, retries, user intent).
-    fn connect(&mut self, peer: &str, force: bool) {
-        if peer == self.me || !is_peer_id(peer) || !self.registered {
+    /// Whether this device offers the data connection to `route` (PNP-011 §2, PNP-014
+    /// §9.5): the device of the account with the lower PeerId, and between two devices of
+    /// this account the one with the lower device id.
+    fn designated_initiator(&self, route: &Route) -> bool {
+        device_should_initiate(
+            &self.me,
+            &self.my_device,
+            &route.peer,
+            route.device.as_deref(),
+        )
+    }
+
+    /// Ask for a data channel to the device at `route`. No-op while one is open or being set
+    /// up. The designated initiator offers; the other side waits [`OFFER_FALLBACK`] for that
+    /// offer and then offers itself. `force` offers now (pairing, retries, user intent).
+    fn connect(&mut self, route: &Route, force: bool) {
+        if !is_peer_id(&route.peer) || !self.registered {
             return;
         }
-        let me = self.me.clone();
-        let st = self.peer_mut(peer);
+        if route.peer == self.me && route.device.as_deref().is_none_or(|d| d == self.my_device) {
+            return;
+        }
+        let designated = self.designated_initiator(route);
+        let st = self.peer_mut(route);
         if st.conn.is_some() {
             return;
         }
         if st.online == Some(false) && !force {
             return;
         }
-        if force || should_initiate(&me, peer) {
-            self.schedule_offer(peer);
+        if force || designated {
+            self.schedule_offer(route);
         } else if !st.fallback_armed {
             st.fallback_armed = true;
             let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..2000));
             self.after(
                 OFFER_FALLBACK + jitter,
                 Timer::OfferFallback {
-                    peer: peer.to_owned(),
+                    route: route.clone(),
                 },
             );
         }
     }
 
-    fn schedule_offer(&mut self, peer: &str) {
-        if self.peers.get(peer).is_some_and(|p| p.offer_waiting) {
+    fn schedule_offer(&mut self, route: &Route) {
+        if self.peers.get(route).is_some_and(|p| p.offer_waiting) {
             return;
         }
         let now = Instant::now();
@@ -1768,13 +2104,13 @@ impl Engine {
             }
         }
         if wait.is_zero() {
-            self.start_conn(peer, true, None);
+            self.start_conn(route, true, None);
         } else {
-            self.peer_mut(peer).offer_waiting = true;
+            self.peer_mut(route).offer_waiting = true;
             self.after(
                 wait,
                 Timer::OfferSlot {
-                    peer: peer.to_owned(),
+                    route: route.clone(),
                 },
             );
         }
@@ -1782,7 +2118,7 @@ impl Engine {
 
     fn start_conn(
         &mut self,
-        peer: &str,
+        route: &Route,
         initiator: bool,
         remote_offer: Option<RTCSessionDescription>,
     ) {
@@ -1790,7 +2126,8 @@ impl Engine {
         let epoch = self.next_epoch;
         let mut pace = SendScheduler::new(self.state.bandwidth_mode);
         pace.set_cover(false);
-        let st = self.peer_mut(peer);
+        let polite = !self.designated_initiator(route);
+        let st = self.peer_mut(route);
         st.conn = Some(Conn {
             epoch,
             handle: None,
@@ -1816,29 +2153,33 @@ impl Engine {
             pace_armed: false,
             controls: HashSet::new(),
             in_flight: HashSet::new(),
+            peer_device: None,
+            stashed_list: None,
+            handshake: None,
+            pending_init: None,
         });
         st.fallback_armed = false;
         // A background probe of a contact believed offline shows nothing until it is answered.
         let quiet = std::mem::take(&mut st.quiet_probe) && st.online == Some(false);
         if !quiet && !matches!(st.path, PathState::NoDirectPath | PathState::BindingFailed) {
-            self.set_path(peer, PathState::Connecting);
+            self.set_path(route, PathState::Connecting);
         }
         let config = RtcConfig {
             data_channel: initiator.then(|| DATA_CHANNEL_LABEL.to_owned()),
             // When ICE restarts cross, the designated initiator's stands.
-            polite: !should_initiate(&self.me, peer),
+            polite,
             // No RTP here, and transfer records are 64 KiB each: a short queue, so that a
             // reader that falls behind holds the connection back instead of filling memory.
             event_capacity: 64,
             ..self.rtc_base()
         };
         let input = self.input.clone();
-        let peer_owned = peer.to_owned();
+        let route_owned = route.clone();
         tokio::spawn(async move {
             match parolnet_rtc::spawn(config).await {
                 Ok((handle, events)) => {
                     let ready = Input::RtcReady {
-                        peer: peer_owned.clone(),
+                        route: route_owned.clone(),
                         epoch,
                         result: Ok(handle),
                     };
@@ -1847,11 +2188,11 @@ impl Engine {
                     }
                     // Everything goes to the core, except the messages of transfer
                     // channels, which go to their workers.
-                    crate::transfer::forward_events(events, input, peer_owned, epoch).await;
+                    crate::transfer::forward_events(events, input, route_owned, epoch).await;
                 }
                 Err(e) => {
                     let _ = input.send(Input::RtcReady {
-                        peer: peer_owned,
+                        route: route_owned,
                         epoch,
                         result: Err(e.into()),
                     });
@@ -1861,37 +2202,90 @@ impl Engine {
         self.after(
             CONNECT_TIMEOUT,
             Timer::ConnectTimeout {
-                peer: peer.to_owned(),
+                route: route.clone(),
                 epoch,
             },
         );
     }
 
-    fn conn_mut(&mut self, peer: &str, epoch: u64) -> Option<&mut Conn> {
+    /// The route a connection of `epoch` is under now: `route` itself, or the one it was
+    /// moved to when the answering device became known (`adopt_route`) or the account
+    /// rotated. Epochs are unique, so a connection is found wherever it went.
+    fn route_of_epoch(&self, route: &Route, epoch: u64) -> Option<Route> {
+        if self
+            .peers
+            .get(route)
+            .and_then(|p| p.conn.as_ref())
+            .is_some_and(|c| c.epoch == epoch)
+        {
+            return Some(route.clone());
+        }
         self.peers
-            .get_mut(peer)?
+            .iter()
+            .find(|(_, p)| p.conn.as_ref().is_some_and(|c| c.epoch == epoch))
+            .map(|(r, _)| r.clone())
+    }
+
+    fn conn_mut(&mut self, route: &Route, epoch: u64) -> Option<&mut Conn> {
+        let route = self.route_of_epoch(route, epoch)?;
+        self.peers
+            .get_mut(&route)?
             .conn
             .as_mut()
             .filter(|c| c.epoch == epoch)
     }
 
-    fn on_rtc_ready(&mut self, peer: &str, epoch: u64, result: Result<RtcHandle, StartFailure>) {
+    /// The connection of `epoch`, whatever device it is to.
+    fn conn_by_epoch(&mut self, epoch: u64) -> Option<&mut Conn> {
+        self.peers
+            .values_mut()
+            .filter_map(|p| p.conn.as_mut())
+            .find(|c| c.epoch == epoch)
+    }
+
+    /// Ask for a data channel to every device of an account that something waits for.
+    fn connect_peer(&mut self, peer: &str) {
+        for route in self.routes_for(peer) {
+            self.connect(&route, false);
+        }
+    }
+
+    /// Move the connection state under `from` to `to`: the device that answered an offer
+    /// made to the account is known now (PNP-014-MUST-059 names it).
+    fn adopt_route(&mut self, from: &Route, to: &Route) {
+        if let Some(st) = self.peers.remove(from) {
+            tracing::debug!(from = %from, to = %to, "the connection is the device's");
+            self.peers.insert(to.clone(), st);
+            self.probes.clear(&from.key());
+            let agg = self.aggregate_path(&to.peer);
+            self.contact_path.insert(to.peer.clone(), agg);
+        }
+    }
+
+    fn on_rtc_ready(&mut self, route: &Route, epoch: u64, result: Result<RtcHandle, StartFailure>) {
+        let Some(route) = self.route_of_epoch(route, epoch) else {
+            if let Ok(h) = result {
+                tokio::spawn(h.close());
+            }
+            return;
+        };
+        let route = &route;
         let handle = match result {
             Ok(h) => h,
             Err(e) => {
-                tracing::warn!(peer = %crate::short_id(peer), e = %e.message, "could not start a connection");
-                if self.conn_mut(peer, epoch).is_some() {
+                tracing::warn!(peer = %route, e = %e.message, "could not start a connection");
+                if self.conn_mut(route, epoch).is_some() {
                     if e.no_relay {
                         self.notice_no_relay(&e.message);
-                        self.conn_failed(peer, FailReason::NoRelay);
+                        self.conn_failed(route, FailReason::NoRelay);
                     } else {
-                        self.conn_failed(peer, FailReason::Error);
+                        self.conn_failed(route, FailReason::Error);
                     }
                 }
                 return;
             }
         };
-        let Some(conn) = self.conn_mut(peer, epoch) else {
+        let Some(conn) = self.conn_mut(route, epoch) else {
             tokio::spawn(handle.close());
             return;
         };
@@ -1913,11 +2307,15 @@ impl Engine {
         };
         conn.handle = Some(handle);
         if !ok {
-            self.conn_failed(peer, FailReason::Error);
+            self.conn_failed(route, FailReason::Error);
         }
     }
 
-    fn on_rtc_event(&mut self, peer: &str, epoch: u64, event: RtcEvent) {
+    fn on_rtc_event(&mut self, route: &Route, epoch: u64, event: RtcEvent) {
+        let Some(route) = self.route_of_epoch(route, epoch) else {
+            return;
+        };
+        let peer = &route;
         let me = self.me.clone();
         let renegotiation = self.cfg.renegotiation;
         let Some(conn) = self.conn_mut(peer, epoch) else {
@@ -1945,7 +2343,7 @@ impl Engine {
                 };
                 if !self.signal(kind, peer, payload.clone()) {
                     if first {
-                        tracing::debug!(peer = %crate::short_id(peer), "relay down; description not sent");
+                        tracing::debug!(peer = %peer, "relay down; description not sent");
                         self.conn_failed(peer, FailReason::Error);
                     } else if let Some(conn) = self.conn_mut(peer, epoch) {
                         // The network change that asked for the restart usually took the
@@ -1958,7 +2356,7 @@ impl Engine {
                     self.after(
                         ANSWER_TIMEOUT,
                         Timer::AnswerTimeout {
-                            peer: peer.to_owned(),
+                            route: peer.clone(),
                             epoch,
                         },
                     );
@@ -1982,19 +2380,19 @@ impl Engine {
                             self.after(
                                 DISCONNECT_GRACE,
                                 Timer::DisconnectGrace {
-                                    peer: peer.to_owned(),
+                                    route: peer.clone(),
                                     epoch,
                                 },
                             );
                         }
                     }
                     RTCPeerConnectionState::Connected => {
-                        conn.complete_restart(peer);
+                        conn.complete_restart(&peer.key());
                         if verified {
                             self.set_path(peer, PathState::Direct);
-                            self.flush_call_signals(peer);
+                            self.flush_call_signals(&peer.peer);
                             // What a transfer owed the contact while there was no path.
-                            self.transfers_on_verified(peer);
+                            self.transfers_on_verified(&peer.peer);
                         }
                     }
                     RTCPeerConnectionState::Failed => self.conn_failed(peer, FailReason::IceFailed),
@@ -2008,9 +2406,15 @@ impl Engine {
                     return;
                 }
                 conn.dc = Some(id);
-                self.send_frame(peer, Outgoing::Frame(DcFrame::identity(&me, renegotiation)));
+                // PNP-014-MUST-013: the identity frame names this device and carries its
+                // bundle and its account's newest list.
+                let identity = devices::identity_frame(&self.devices);
+                self.send_frame(
+                    peer,
+                    Outgoing::Frame(DcFrame::identity(&me, renegotiation, identity.as_ref())),
+                );
                 self.mark_online(peer);
-                tracing::info!(peer = %crate::short_id(peer), "data channel open; binding");
+                tracing::info!(peer = %peer, "data channel open; binding");
                 // PNP-001 §10.5.1: the bootstrap-completing envelope first (we scanned the
                 // peer's code), then our binding. Everything else waits for the peer's binding.
                 self.flush_pairing(peer);
@@ -2018,7 +2422,7 @@ impl Engine {
                 self.after(
                     BINDING_TIMEOUT,
                     Timer::BindingTimeout {
-                        peer: peer.to_owned(),
+                        route: peer.clone(),
                         epoch,
                     },
                 );
@@ -2029,7 +2433,7 @@ impl Engine {
                 }
             }
             RtcEvent::Closed { error } => {
-                tracing::debug!(peer = %crate::short_id(peer), ?error, "connection task ended");
+                tracing::debug!(peer = %peer, ?error, "connection task ended");
                 let reason = match error.as_deref() {
                     // Relay-only without an allocation: the engine allocates when the first
                     // description gathers, so this comes as the task's end, not from spawn.
@@ -2044,7 +2448,7 @@ impl Engine {
             }
             // A restart begun while connected stays connected (W3C webrtc-pc 5.6.4, engine
             // v0.22.0+brainwires.6): it completes when the new generation selects a pair.
-            RtcEvent::SelectedCandidatePairChanged => conn.complete_restart(peer),
+            RtcEvent::SelectedCandidatePairChanged => conn.complete_restart(&peer.key()),
             RtcEvent::IceConnectionState(_)
             | RtcEvent::Track { .. }
             | RtcEvent::Rtp { .. }
@@ -2069,7 +2473,7 @@ impl Engine {
     fn on_network_changed(&mut self) {
         tracing::info!("the network changed");
         self.sig.nudge();
-        let restartable: Vec<String> = self
+        let restartable: Vec<Route> = self
             .peers
             .iter()
             .filter(|(_, st)| {
@@ -2077,10 +2481,10 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|c| c.is_verified() && c.peer_restarts)
             })
-            .map(|(peer, _)| peer.clone())
+            .map(|(route, _)| route.clone())
             .collect();
-        for peer in restartable {
-            self.restart_conn(&peer);
+        for route in restartable {
+            self.restart_conn(&route);
         }
         let calls: Vec<String> = self.calls.keys().cloned().collect();
         for call_id in calls {
@@ -2091,10 +2495,10 @@ impl Engine {
     /// Restart ICE on the contact's data connection (no-op while one is under way). The
     /// session and the path it has are kept until the restart finds a new one; without an
     /// answer and a connection in [`RESTART_TIMEOUT`] the connection is rebuilt.
-    fn restart_conn(&mut self, peer: &str) {
+    fn restart_conn(&mut self, route: &Route) {
         self.next_epoch += 1;
         let generation = self.next_epoch;
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) else {
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) else {
             return;
         };
         if conn.restart.is_some() || !conn.is_verified() || !conn.peer_restarts {
@@ -2106,7 +2510,7 @@ impl Engine {
         if h.restart_ice().is_err() {
             return;
         }
-        tracing::info!(peer = %crate::short_id(peer), "restarting ICE");
+        tracing::info!(peer = %route, "restarting ICE");
         conn.restart = Some(Restart {
             generation,
             answered: false,
@@ -2115,7 +2519,7 @@ impl Engine {
         self.after(
             RESTART_TIMEOUT,
             Timer::RestartTimeout {
-                peer: peer.to_owned(),
+                route: route.clone(),
                 epoch,
                 generation,
             },
@@ -2124,21 +2528,28 @@ impl Engine {
 
     /// The relay is back: send the restart descriptions made while it was away.
     fn flush_unsent_descriptions(&mut self) {
-        let unsent: Vec<(String, SignalKind, String)> = self
+        let unsent: Vec<(Route, SignalKind, String)> = self
             .peers
             .iter_mut()
-            .filter_map(|(peer, st)| {
+            .filter_map(|(route, st)| {
                 let (kind, payload) = st.conn.as_mut()?.unsent.take()?;
-                Some((peer.clone(), kind, payload))
+                Some((route.clone(), kind, payload))
             })
             .collect();
-        for (peer, kind, payload) in unsent {
-            self.signal(kind, &peer, payload);
+        for (route, kind, payload) in unsent {
+            self.signal(kind, &route, payload);
         }
     }
 
-    fn drop_conn(&mut self, peer: &str) {
-        let Some(mut conn) = self.peers.get_mut(peer).and_then(|p| p.conn.take()) else {
+    /// Close the connections to every device of an account.
+    fn drop_conns_of(&mut self, peer: &str) {
+        for route in self.routes_for(peer) {
+            self.drop_conn(&route);
+        }
+    }
+
+    fn drop_conn(&mut self, route: &Route) {
+        let Some(mut conn) = self.peers.get_mut(route).and_then(|p| p.conn.take()) else {
             return;
         };
         let Some(h) = conn.handle.take() else {
@@ -2158,8 +2569,8 @@ impl Engine {
         tokio::spawn(h.close());
     }
 
-    fn conn_failed(&mut self, peer: &str, reason: FailReason) {
-        let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.take()) else {
+    fn conn_failed(&mut self, route: &Route, reason: FailReason) {
+        let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.take()) else {
             return;
         };
         let was_open = conn.is_open();
@@ -2167,15 +2578,16 @@ impl Engine {
         if let Some(h) = conn.handle {
             tokio::spawn(h.close());
         }
+        let peer = route.peer.clone();
         // A bootstrap whose handshake was under way on this connection is over: its
         // messages are not repeated on another one.
-        if self.pairings.get(peer).is_some_and(|slot| slot.started) {
-            self.abort_pairing(peer, "the connection was lost during pairing");
+        if self.pairings.get(&peer).is_some_and(|slot| slot.started) {
+            self.abort_pairing(&peer, "the connection was lost during pairing");
         }
-        tracing::info!(peer = %crate::short_id(peer), ?reason, was_open, "connection ended");
-        let st = self.peer_mut(peer);
+        tracing::info!(peer = %route, ?reason, was_open, "connection ended");
+        let st = self.peer_mut(route);
         if st.online == Some(false) {
-            self.set_path(peer, PathState::Offline);
+            self.set_path(route, PathState::Offline);
             return;
         }
         if !was_open {
@@ -2196,11 +2608,11 @@ impl Engine {
         } else {
             PathState::Connecting
         };
-        self.set_path(peer, path);
+        self.set_path(route, path);
         if was_open {
-            self.peer_mut(peer).attempt = 0;
+            self.peer_mut(route).attempt = 0;
         }
-        self.schedule_retry(peer, was_initiator);
+        self.schedule_retry(route, was_initiator);
     }
 
     /// Tell the user (at most once a minute) that relay-only has no relay to use.
@@ -2219,17 +2631,17 @@ impl Engine {
         )));
     }
 
-    fn schedule_retry(&mut self, peer: &str, was_initiator: bool) {
-        if !self.is_contact(peer) {
+    fn schedule_retry(&mut self, route: &Route, was_initiator: bool) {
+        if !self.is_known(&route.peer) {
             return;
         }
-        let we_offer = was_initiator || should_initiate(&self.me, peer);
-        let st = self.peer_mut(peer);
+        let we_offer = was_initiator || self.designated_initiator(route);
+        let st = self.peer_mut(route);
         if st.online == Some(false) || st.retry_armed {
             return;
         }
         if st.attempt >= RETRY_MAX_ATTEMPTS && st.online != Some(true) {
-            tracing::info!(peer = %crate::short_id(peer), "giving up until presence says online");
+            tracing::info!(peer = %route, "giving up until presence says online");
             return;
         }
         let n = st.attempt.min(RETRY_MAX_ATTEMPTS);
@@ -2246,27 +2658,34 @@ impl Engine {
         self.after(
             base + jitter + extra,
             Timer::Retry {
-                peer: peer.to_owned(),
+                route: route.clone(),
             },
         );
     }
 
     fn on_timer(&mut self, t: Timer) {
         match t {
-            Timer::Pace { peer, epoch } => self.on_pace(&peer, epoch),
-            Timer::AnswerTimeout { peer, epoch } => {
-                if self.conn_mut(&peer, epoch).is_some_and(|c| !c.remote_set) {
-                    tracing::info!(peer = %crate::short_id(&peer), "no answer");
-                    self.conn_failed(&peer, FailReason::Timeout);
+            Timer::Pace { route, epoch } => self.on_pace(&route, epoch),
+            Timer::AnswerTimeout { route, epoch } => {
+                if let Some(route) = self.route_of_epoch(&route, epoch)
+                    && self.conn_mut(&route, epoch).is_some_and(|c| !c.remote_set)
+                {
+                    tracing::info!(peer = %route, "no answer");
+                    self.conn_failed(&route, FailReason::Timeout);
                 }
             }
-            Timer::ConnectTimeout { peer, epoch } => {
-                if self.conn_mut(&peer, epoch).is_some_and(|c| !c.is_open()) {
-                    self.conn_failed(&peer, FailReason::Timeout);
+            Timer::ConnectTimeout { route, epoch } => {
+                if let Some(route) = self.route_of_epoch(&route, epoch)
+                    && self.conn_mut(&route, epoch).is_some_and(|c| !c.is_open())
+                {
+                    self.conn_failed(&route, FailReason::Timeout);
                 }
             }
-            Timer::DisconnectGrace { peer, epoch } => {
-                let Some(conn) = self.conn_mut(&peer, epoch) else {
+            Timer::DisconnectGrace { route, epoch } => {
+                let Some(route) = self.route_of_epoch(&route, epoch) else {
+                    return;
+                };
+                let Some(conn) = self.conn_mut(&route, epoch) else {
                     return;
                 };
                 if matches!(
@@ -2274,7 +2693,7 @@ impl Engine {
                     Some(RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed)
                 ) {
                     let reason = disconnect_grace_reason(conn.ever_connected);
-                    self.conn_failed(&peer, reason);
+                    self.conn_failed(&route, reason);
                 }
             }
             Timer::CallRing { call_id } => {
@@ -2318,11 +2737,14 @@ impl Engine {
                 }
             }
             Timer::RestartTimeout {
-                peer,
+                route,
                 epoch,
                 generation,
             } => {
-                let Some(conn) = self.conn_mut(&peer, epoch) else {
+                let Some(route) = self.route_of_epoch(&route, epoch) else {
+                    return;
+                };
+                let Some(conn) = self.conn_mut(&route, epoch) else {
                     return;
                 };
                 let Some(restart) = conn.restart.as_ref().filter(|r| r.generation == generation)
@@ -2342,8 +2764,8 @@ impl Engine {
                         conn.unsent = None;
                     }
                     RestartExpiry::Rebuild => {
-                        tracing::info!(peer = %crate::short_id(&peer), "the ICE restart found no path; rebuilding");
-                        self.conn_failed(&peer, FailReason::Timeout);
+                        tracing::info!(peer = %route, "the ICE restart found no path; rebuilding");
+                        self.conn_failed(&route, FailReason::Timeout);
                     }
                 }
             }
@@ -2364,32 +2786,34 @@ impl Engine {
                     let _ = h.rollback();
                 }
             }
-            Timer::BindingTimeout { peer, epoch } => {
-                if self.conn_mut(&peer, epoch).is_some_and(|c| !c.verified) {
-                    tracing::info!(peer = %crate::short_id(&peer), "no channel binding; closing");
-                    self.conn_failed(&peer, FailReason::Timeout);
+            Timer::BindingTimeout { route, epoch } => {
+                if let Some(route) = self.route_of_epoch(&route, epoch)
+                    && self.conn_mut(&route, epoch).is_some_and(|c| !c.verified)
+                {
+                    tracing::info!(peer = %route, "no channel binding; closing");
+                    self.conn_failed(&route, FailReason::Timeout);
                 }
             }
-            Timer::OfferFallback { peer } => {
-                let st = self.peer_mut(&peer);
+            Timer::OfferFallback { route } => {
+                let st = self.peer_mut(&route);
                 st.fallback_armed = false;
                 if st.conn.is_none() && st.online != Some(false) {
-                    tracing::debug!(peer = %crate::short_id(&peer), "no offer came; offering ourselves");
-                    self.schedule_offer(&peer);
+                    tracing::debug!(peer = %route, "no offer came; offering ourselves");
+                    self.schedule_offer(&route);
                 }
             }
-            Timer::OfferSlot { peer } => {
-                let st = self.peer_mut(&peer);
+            Timer::OfferSlot { route } => {
+                let st = self.peer_mut(&route);
                 st.offer_waiting = false;
                 if st.conn.is_none() {
-                    self.schedule_offer(&peer);
+                    self.schedule_offer(&route);
                 }
             }
-            Timer::Retry { peer } => {
-                let st = self.peer_mut(&peer);
+            Timer::Retry { route } => {
+                let st = self.peer_mut(&route);
                 st.retry_armed = false;
                 if st.conn.is_none() && st.online != Some(false) {
-                    self.connect(&peer, true);
+                    self.connect(&route, true);
                 }
             }
             Timer::Probe => {
@@ -2401,11 +2825,11 @@ impl Engine {
         }
     }
 
-    fn mark_online(&mut self, peer: &str) {
-        let st = self.peer_mut(peer);
+    fn mark_online(&mut self, route: &Route) {
+        let st = self.peer_mut(route);
         st.online = Some(true);
         st.offline_by_error = false;
-        self.probes.clear(peer);
+        self.probes.clear(&route.key());
     }
 
     /// Offer again to the soft-offline contacts that are due (`reconnect`). Nothing goes out
@@ -2415,25 +2839,26 @@ impl Engine {
         if !self.registered || self.signaling_backoff_until.is_some_and(|t| now < t) {
             return;
         }
-        let (state, peers) = (&self.state, &self.peers);
+        let (state, peers, me) = (&self.state, &self.peers, self.me.as_str());
         let due = self.probes.take_due(
             now,
-            |p| probe_active(state, peers, p),
+            |p| probe_active(state, peers, me, p),
             |p| probe_ready(peers, p),
             || rand::thread_rng().r#gen::<f64>(),
         );
-        for peer in due {
+        for key in due {
+            let route = Route::parse(&key);
             let soft = self
                 .peers
-                .get(&peer)
+                .get(&route)
                 .is_some_and(|st| st.online == Some(false) && st.offline_by_error);
-            if !soft || !self.is_contact(&peer) {
-                self.probes.clear(&peer);
+            if !soft || !self.is_known(&route.peer) {
+                self.probes.clear(&key);
                 continue;
             }
-            tracing::debug!(peer = %crate::short_id(&peer), "probing a contact the relay called offline");
-            self.peer_mut(&peer).quiet_probe = true;
-            self.connect(&peer, true);
+            tracing::debug!(peer = %route, "probing a device the relay called offline");
+            self.peer_mut(&route).quiet_probe = true;
+            self.connect(&route, true);
         }
         self.arm_probe_wake();
     }
@@ -2441,10 +2866,10 @@ impl Engine {
     /// Make sure a `Timer::Probe` fires when the next probe is due.
     fn arm_probe_wake(&mut self) {
         let now = Instant::now();
-        let (state, peers) = (&self.state, &self.peers);
+        let (state, peers, me) = (&self.state, &self.peers, self.me.as_str());
         let Some(at) = self.probes.next_wake(
             now,
-            |p| probe_active(state, peers, p),
+            |p| probe_active(state, peers, me, p),
             |p| probe_ready(peers, p),
         ) else {
             return;
@@ -2472,68 +2897,105 @@ impl Engine {
         if !self.registered {
             return;
         }
-        let candidates: Vec<String> = self
-            .state
-            .contacts
-            .iter()
-            .filter(|c| self.state.waits_for(&c.peer_id))
-            .map(|c| c.peer_id.clone())
-            .collect();
-        for peer in candidates {
-            let st = self.peer_mut(&peer);
+        for route in self.waiting_routes() {
+            let st = self.peer_mut(&route);
             if st.conn.is_some() || st.retry_armed || st.offer_waiting || st.fallback_armed {
                 continue;
             }
             if st.online.is_none() {
-                self.connect(&peer, false);
+                self.connect(&route, false);
             }
         }
         // Also the fallback for probes held back while the relay was away or rate-limiting.
         self.run_probes();
     }
 
+    /// The devices something waits for: a queued envelope, a pending copy, a transfer. For
+    /// a contact of the single-device kind that is its one route; for a PNP-014 account the
+    /// devices owed something.
+    fn waiting_routes(&self) -> Vec<Route> {
+        let mut routes = Vec::new();
+        let accounts: Vec<String> = self
+            .state
+            .contacts
+            .iter()
+            .map(|c| c.peer_id.clone())
+            .chain(std::iter::once(self.me.clone()))
+            .collect();
+        for peer in accounts {
+            if !self.state.waits_for(&peer) {
+                continue;
+            }
+            let devices = self.state.waiting_devices(&peer);
+            if devices.is_empty() {
+                // A transfer waits for the contact: any of its devices will do.
+                routes.extend(self.routes_for(&peer));
+            } else {
+                for d in devices {
+                    routes.push(Route {
+                        peer: peer.clone(),
+                        device: d,
+                    });
+                }
+            }
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
     // ── Incoming content ──────────────────────────────────────────
 
-    fn on_data(&mut self, peer: &str, payload: &[u8]) {
+    fn on_data(&mut self, route: &Route, payload: &[u8]) {
         match DcFrame::parse(payload) {
-            DcFrame::Identity { peer_id, features } => {
+            DcFrame::Identity {
+                peer_id,
+                device,
+                features,
+            } => {
                 let ours = self.cfg.renegotiation;
-                if let Some(conn) = self.peers.get_mut(peer).and_then(|p| p.conn.as_mut()) {
+                if let Some(conn) = self.peers.get_mut(route).and_then(|p| p.conn.as_mut()) {
                     conn.peer_restarts = crate::wire::restarts(ours, &features);
                 }
-                if !peer_id.eq_ignore_ascii_case(peer) {
+                if !peer_id.eq_ignore_ascii_case(&route.peer) {
                     tracing::warn!(
-                        peer = %crate::short_id(peer),
+                        peer = %route,
                         claimed = %crate::short_id(&peer_id),
                         "identity frame does not match the signaling peer"
                     );
                 }
+                self.on_identity(route, device);
             }
+            DcFrame::DeviceList { list } => self.on_device_list_frame(route, &list),
+            DcFrame::Handshake { payload } => self.on_handshake_frame(route, &payload),
             DcFrame::Envelope { hex: h } => match hex::decode(&h) {
-                Ok(bytes) => self.on_envelope(peer, &bytes),
+                Ok(bytes) => self.on_envelope(route, &bytes),
                 Err(_) => tracing::debug!("non-hex envelope"),
             },
             DcFrame::Other => {}
         }
     }
 
-    fn on_envelope(&mut self, peer: &str, bytes: &[u8]) {
+    fn on_envelope(&mut self, route: &Route, bytes: &[u8]) {
+        let peer = route.peer.as_str();
         let Some(pid) = peer_id_of(peer) else {
             return;
         };
-        let mut decoded = None;
-        if self.client.has_session(&pid) {
-            match decrypt_for_peer(self.client.sessions(), &pid, bytes) {
-                Ok(d) => decoded = Some(d),
-                Err(e) => tracing::debug!(peer = %crate::short_id(peer), %e, "decrypt failed"),
-            }
-        }
-        if decoded.is_none()
-            && self.pairing_open()
+        let Some(key) = self.session_key_of(route) else {
+            return;
+        };
+        let sessions = self.client.sessions();
+        // PNP-001 §5.3.1: with our pairing code open, an envelope that names the sender's
+        // account key in `source_hint` (PNP-001-MUST-063) may be a scanner's
+        // bootstrap-completing one, whether or not a session with the account exists (a
+        // contact pairing again). Nothing changes when it is not: the sessions are untouched
+        // and the envelope goes on to them.
+        if self.pairing_open()
             && let Some(pb) = self.pending_bootstrap.as_ref()
             && let Some(ik) = bootstrap_ik(bytes)
             && PeerId::from_public_key(&ik) == pid
         {
+            let no_session = !sessions.has_session_keyed(&key) && !sessions.has_session(&pid);
             match try_bootstrap_and_decrypt(
                 self.client.sessions(),
                 bytes,
@@ -2541,43 +3003,98 @@ impl Engine {
                 &pb.seed,
                 &pb.ratchet_secret,
             ) {
-                // PNP-001 §5.3.1: the session is materialized; its first message is the
+                // The session is materialized (keyed by the scanner's PeerId until its
+                // bundle names the device, PNP-014-MUST-066); its first message is the
                 // scanner's BootstrapHandshake (PNP-003 §5.4).
-                Ok(d) => self.on_bootstrap_envelope(peer, ik, &d),
-                Err(e) => tracing::info!(peer = %crate::short_id(peer), %e, "bootstrap failed"),
+                Ok(d) => {
+                    self.on_bootstrap_envelope(route, ik, &d);
+                    self.persist_sessions();
+                    return;
+                }
+                Err(e) if no_session => {
+                    tracing::info!(peer = %route, %e, "bootstrap failed");
+                    return;
+                }
+                Err(e) => tracing::debug!(peer = %route, %e, "not a bootstrap envelope"),
             }
+        }
+        // A pairing under way talks under its bootstrap session: only its handshake
+        // messages, bindings and the empty first message are taken, straight from it.
+        let bootstrapping = self
+            .pairings
+            .get(peer)
+            .is_some_and(|s| s.pairing.state() != PairingState::Accepted);
+        if bootstrapping {
+            let d = match decrypt_for_key(sessions, &key, bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!(peer = %route, %e, "decrypt failed during pairing");
+                    return;
+                }
+            };
+            match d.msg_type {
+                msg_type::HANDSHAKE => self.on_handshake(peer, &d.plaintext),
+                msg_type::CHANNEL_BINDING => self.on_binding(route, &d.plaintext),
+                msg_type::SYSTEM => {}
+                _ => tracing::debug!(peer = %route, "content before the pairing completed"),
+            }
+            self.send_binding(route);
             self.persist_sessions();
             return;
         }
-        let Some(d) = decoded else {
-            return;
+        // The device layer: decrypts under the device's session, holds what comes from a
+        // device not on its list, deals with lists, syncs and link messages, and hands
+        // content back (PNP-014 §5, §9).
+        let received = match self.devices.receive(sessions, key, bytes, now_secs()) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(peer = %route, %e, "receive failed");
+                return;
+            }
         };
-        // The responder of a PNP-002 handshake: this is the session's first message.
-        if self
-            .pairings
-            .get(peer)
-            .is_some_and(|slot| slot.pairing.state() == PairingState::Accepted)
-        {
-            self.on_first_session_message(peer);
+        let decrypted = !matches!(
+            received.kind,
+            parolnet_core::device::ReceivedKind::Held
+                | parolnet_core::device::ReceivedKind::Discarded(_)
+        );
+        if decrypted {
+            // The responder of a PNP-002 handshake: this is the session's first message.
+            if self
+                .pairings
+                .get(peer)
+                .is_some_and(|slot| slot.pairing.state() == PairingState::Accepted)
+            {
+                self.on_first_session_message(peer);
+            }
+            // We may hold a session only now: our binding can go out.
+            self.send_binding(route);
         }
-        // We may hold a session only now (the presenter, on the scanner's bootstrap
-        // envelope): our binding can go out.
-        if d.msg_type != msg_type::CHANNEL_BINDING {
-            self.send_binding(peer);
+        self.apply_actions(received.actions);
+        self.on_received(route, key, received.kind);
+        if decrypted {
+            // The device's first message gives a responder's session its sending chain:
+            // what waited for it goes out.
+            self.flush_pending_for(&key);
         }
+        self.persist_sessions();
+    }
+
+    /// Content from a device (or a legacy peer), decrypted under `key` and admitted by the
+    /// device layer.
+    fn on_content(&mut self, route: &Route, key: SessionKey, msg_type: u8, plaintext: &[u8]) {
+        let peer = route.peer.as_str();
         if self.pairings.contains_key(peer)
             && !matches!(
-                d.msg_type,
+                msg_type,
                 msg_type::HANDSHAKE | msg_type::CHANNEL_BINDING | msg_type::SYSTEM
             )
         {
-            tracing::debug!(peer = %crate::short_id(peer), "content before the pairing completed");
-            self.persist_sessions();
+            tracing::debug!(peer = %route, "content before the pairing completed");
             return;
         }
-        match d.msg_type {
+        match msg_type {
             msg_type::CHAT => {
-                let text = String::from_utf8_lossy(&d.plaintext).into_owned();
+                let text = String::from_utf8_lossy(plaintext).into_owned();
                 if !self.is_contact(peer) {
                     let (contact, _) = self.upsert_contact(peer, None);
                     self.emit(AppEvent::ContactAdded(contact));
@@ -2596,20 +3113,18 @@ impl Engine {
                 self.emit(AppEvent::Message(msg));
             }
             msg_type::SYSTEM => {}
-            msg_type::HANDSHAKE => self.on_handshake(peer, &d.plaintext),
-            msg_type::CHANNEL_BINDING => self.on_binding(peer, &d.plaintext),
-            parolnet_transfer::MSG_TYPE_FILE_TRANSFER => {
-                self.on_transfer_control(peer, &d.plaintext)
-            }
-            msg_type::CALL_SIGNAL => match CallSignal::parse(&d.plaintext) {
+            msg_type::HANDSHAKE => self.on_handshake(peer, plaintext),
+            msg_type::CHANNEL_BINDING => self.on_binding(route, plaintext),
+            parolnet_transfer::MSG_TYPE_FILE_TRANSFER => self.on_transfer_control(peer, plaintext),
+            msg_type::CALL_SIGNAL => match CallSignal::parse(plaintext) {
                 Some(sig) => self.on_call_signal(peer, sig),
-                None => tracing::debug!(peer = %crate::short_id(peer), "malformed call signal"),
+                None => tracing::debug!(peer = %route, "malformed call signal"),
             },
+            msg_type::IDENTITY_ROTATE => self.on_identity_rotate(route, key, plaintext),
             other => {
                 tracing::debug!(msg_type = other, "message type not handled in this slice");
             }
         }
-        self.persist_sessions();
     }
 }
 
@@ -2678,34 +3193,30 @@ impl Engine {
     }
 
     /// Send a call signal on the contact's verified data channel (never queued: a ring
-    /// delivered hours later is wrong).
+    /// delivered hours later is wrong). With a PNP-014 contact that is the connection to
+    /// one of its devices (phase 4c rings every device, PNP-014 §10).
     fn send_call_signal(&mut self, peer: &str, sig: &CallSignal) -> bool {
-        let Some(pid) = peer_id_of(peer) else {
+        let Some(route) = self.primary_route(peer) else {
             return false;
         };
-        if !self
-            .peers
-            .get(peer)
-            .and_then(|p| p.conn.as_ref())
-            .is_some_and(Conn::is_verified)
-        {
+        let Some(key) = self.session_key_of(&route) else {
             return false;
-        }
-        let envelope = match encrypt_for_peer(
+        };
+        let envelope = match encrypt_for_key(
             self.client.sessions(),
-            &pid,
+            &key,
             msg_type::CALL_SIGNAL,
             sig.to_json().as_bytes(),
             now_secs(),
             None,
         ) {
-            Ok(e) => hex::encode(e),
+            Ok((e, _)) => hex::encode(e),
             Err(e) => {
                 tracing::warn!(%e, "call signal encrypt failed");
                 return false;
             }
         };
-        let ok = self.send_on_channel(peer, &envelope);
+        let ok = self.send_on_channel(&route, &envelope);
         self.persist_sessions();
         ok
     }
@@ -2719,13 +3230,10 @@ impl Engine {
         if self.pairings.contains_key(peer) {
             return Err(AppError::NotConnected(peer.to_owned()));
         }
-        if !self
-            .peers
-            .get(peer)
-            .and_then(|p| p.conn.as_ref())
-            .is_some_and(Conn::is_verified)
-        {
-            self.connect(peer, true);
+        if !self.has_verified_channel(peer) {
+            for route in self.routes_for(peer) {
+                self.connect(&route, true);
+            }
             return Err(AppError::NotConnected(peer.to_owned()));
         }
         if self.busy() {
@@ -3288,14 +3796,21 @@ fn disconnect_grace_reason(ever_connected: bool) -> FailReason {
     }
 }
 
-/// The user waits for this contact: messages are queued for it, or they asked to connect.
-fn probe_active(state: &State, peers: &HashMap<String, PeerState>, peer: &str) -> bool {
-    state.waits_for(peer) || peers.get(peer).is_some_and(|st| st.wanted)
+/// The user waits for this device: messages are queued for it, or they asked to connect to
+/// its account.
+fn probe_active(state: &State, peers: &HashMap<Route, PeerState>, me: &str, key: &str) -> bool {
+    let route = Route::parse(key);
+    let waits = if route.peer == me {
+        state.waiting_devices(me).contains(&route.device)
+    } else {
+        state.waits_for(&route.peer)
+    };
+    waits || peers.get(&route).is_some_and(|st| st.wanted)
 }
 
-/// No connection attempt to this contact is under way or scheduled.
-fn probe_ready(peers: &HashMap<String, PeerState>, peer: &str) -> bool {
-    peers.get(peer).is_none_or(|st| {
+/// No connection attempt to this device is under way or scheduled.
+fn probe_ready(peers: &HashMap<Route, PeerState>, key: &str) -> bool {
+    peers.get(&Route::parse(key)).is_none_or(|st| {
         st.conn.is_none() && !st.retry_armed && !st.offer_waiting && !st.fallback_armed
     })
 }
