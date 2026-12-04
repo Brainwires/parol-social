@@ -4,11 +4,27 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use crate::StoreError;
 
+/// One migration step: SQL, or Rust where SQL cannot say it exactly (see step 4).
+enum Step {
+    Sql(&'static str),
+    Rust(fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>),
+}
+
+impl Step {
+    fn apply(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        match self {
+            Step::Sql(sql) => Ok(tx.execute_batch(sql)?),
+            Step::Rust(f) => f(tx),
+        }
+    }
+}
+
 /// Each entry takes the schema from version `index` to `index + 1`. Append only: a shipped
 /// migration is never edited.
-const MIGRATIONS: &[&str] = &[
+const MIGRATIONS: &[Step] = &[
     // 0 → 1
-    "
+    Step::Sql(
+        "
     CREATE TABLE kv (
         key   TEXT PRIMARY KEY,
         value BLOB NOT NULL
@@ -45,20 +61,24 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX queue_by_peer ON queue (peer_id, seq);
     ",
+    ),
     // 1 → 2: what a pairing (PNP-003) leaves on a contact. `sas_verified`: both users
     // confirmed the verification code. `pairing`: a pairing is under way (1: it added the
     // contact, 2: the contact was there before); such a contact is cleaned up at the next
     // start, see `ContactRecord::pairing`.
-    "
+    Step::Sql(
+        "
     ALTER TABLE contacts ADD COLUMN sas_verified INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE contacts ADD COLUMN pairing INTEGER NOT NULL DEFAULT 0;
     ",
+    ),
     // 2 → 3: multi-device accounts (PNP-014). Sessions and the sender queue are keyed by
     // `(peer_id, device_id)` (PNP-014-MUST-066, MUST-069); a session or queue row of the
     // single-device layout becomes the contact's one unnamed device (`device_id = ''`,
     // PNP-014 §9.7). `device_lists` holds, per account (the own one and each contact), the
     // device lists accepted so far (§5.2, §5.6) as one opaque blob the client encodes.
-    "
+    Step::Sql(
+        "
     CREATE TABLE sessions_v3 (
         peer_id   TEXT NOT NULL,
         device_id TEXT NOT NULL DEFAULT '',
@@ -77,16 +97,38 @@ const MIGRATIONS: &[&str] = &[
         state   BLOB NOT NULL
     ) WITHOUT ROWID;
     ",
+    ),
     // 3 → 4: post-quantum sessions (PNP-002 §11, PNP-015). A session's `data` is the client's
     // tagged export (`parolnet_core::session::Ratchet::export_bytes`): one byte for the kind of
     // session (0xA0 classical, 0xA1 post-quantum; PNP-002-MUST-060), then the kind's own state.
     // A post-quantum session's PNP-015 epoch state is inside the same blob as its Double
     // Ratchet state, so the two are always written together (PNP-015-MUST-024). Every row so far
     // is a classical session's untagged Double Ratchet export: the tag is put in front of it.
-    "
-    UPDATE sessions SET data = X'A0' || data;
-    ",
+    Step::Rust(tag_sessions_classical),
 ];
+
+/// Step 4: `data = 0xA0 || data` for every session row, byte for byte, as a BLOB. Not done
+/// in SQL: `X'A0' || data` is a string concatenation whose result is TEXT (SQLite converts
+/// both operands to text), and a TEXT value is not what the column's readers accept
+/// (`InvalidColumnType`); each row is read as bytes and written back as a blob parameter.
+fn tag_sessions_classical(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let rows: Vec<(String, String, Vec<u8>)> = {
+        let mut stmt = tx.prepare("SELECT peer_id, device_id, data FROM sessions")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut update =
+        tx.prepare("UPDATE sessions SET data = ?3 WHERE peer_id = ?1 AND device_id = ?2")?;
+    for (peer_id, device_id, data) in rows {
+        let mut tagged = zeroize::Zeroizing::new(Vec::with_capacity(data.len() + 1));
+        tagged.push(0xA0);
+        tagged.extend_from_slice(&data);
+        let mut data = data;
+        zeroize::Zeroize::zeroize(&mut data);
+        update.execute(rusqlite::params![peer_id, device_id, tagged.as_slice()])?;
+    }
+    Ok(())
+}
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -116,7 +158,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             return Ok(());
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(MIGRATIONS[found as usize])?;
+        MIGRATIONS[found as usize].apply(&tx)?;
         tx.execute(
             "UPDATE schema_version SET version = ?1 WHERE id = 1",
             [found + 1],
@@ -150,7 +192,7 @@ mod tests {
         .unwrap();
         for m in &MIGRATIONS[..v] {
             let tx = conn.transaction().unwrap();
-            tx.execute_batch(m).unwrap();
+            m.apply(&tx).unwrap();
             tx.commit().unwrap();
         }
         conn.execute("UPDATE schema_version SET version = ?1", [v as i64])
@@ -189,8 +231,9 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("aa".into(), String::new(), vec![1, 2]),
-                ("bb".into(), String::new(), vec![3, 4]),
+                // Step 4 tags each as classical (0xA0) in front of the bytes it held.
+                ("aa".into(), String::new(), vec![0xA0, 1, 2]),
+                ("bb".into(), String::new(), vec![0xA0, 3, 4]),
             ]
         );
         // The primary key is now the pair: a device session sits beside the unnamed one.
@@ -261,5 +304,43 @@ mod tests {
                 ("aa".into(), "d1".into(), vec![0xA0, 0x01, 0xcc]),
             ]
         );
+        // Stored as BLOBs, not TEXT: what `X'A0' || data` would have made.
+        let types: Vec<String> = conn
+            .prepare("SELECT typeof(data) FROM sessions")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(types, ["blob", "blob"]);
+    }
+
+    /// Step 4 is byte-exact for any session bytes: NUL, bytes that are not UTF-8, empty.
+    #[test]
+    fn the_classical_tag_keeps_every_byte() {
+        let mut conn = database_at(3);
+        let all: Vec<u8> = (0..=255u8).collect();
+        let cases: Vec<Vec<u8>> = vec![vec![], vec![0], vec![0xff, 0xfe, 0x00, 0xc3], all];
+        for (i, data) in cases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO sessions (peer_id, device_id, data) VALUES (?1, '', ?2)",
+                params![format!("p{i}"), data],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        for (i, data) in cases.iter().enumerate() {
+            let (kind, got): (String, Vec<u8>) = conn
+                .query_row(
+                    "SELECT typeof(data), data FROM sessions WHERE peer_id = ?1",
+                    [format!("p{i}")],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(kind, "blob");
+            let mut want = vec![0xA0];
+            want.extend_from_slice(data);
+            assert_eq!(got, want, "case {i}");
+        }
     }
 }

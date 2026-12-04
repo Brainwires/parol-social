@@ -575,11 +575,17 @@ impl OwnDevice {
         if due {
             let fresh = Self::fresh_generation(&self.device, PUBLISH_PQ, Some(now_secs))?;
             // The generation before the current one goes (zeroized on drop).
-            self.previous = Some(std::mem::replace(&mut self.current, fresh));
+            let mut outgoing = std::mem::replace(&mut self.current, fresh);
+            // One of unknown age is taken as a period old now that it was due: it is kept
+            // for one more period like any other (SHOULD-006), not dropped at once.
+            outgoing
+                .created
+                .get_or_insert(now_secs.saturating_sub(period));
+            self.previous = Some(outgoing);
             changed = true;
         }
         // PNP-002-MUST-031: nothing two periods old is kept. A previous generation of unknown
-        // age has been previous for at least one check, so it has had its period.
+        // age (only one stored by a build that did not record it) has had its period.
         if self.previous.as_ref().is_some_and(|g| {
             g.created
                 .is_none_or(|c| now_secs.saturating_sub(c) >= 2 * period)
@@ -771,8 +777,15 @@ mod tests {
         assert_eq!(a.signed_prekey, b.signed_prekey);
         assert_eq!(a.signed_prekey_id, b.signed_prekey_id);
         assert_eq!(a.signed_prekey_sig, b.signed_prekey_sig);
-        assert_eq!(a.one_time_prekeys, b.one_time_prekeys);
+        // The classical pool comes back less the key used, and is refilled at restore like
+        // the PQ pool below (PNP-002-SHOULD-004: the pool is kept full).
         assert_eq!(a.one_time_prekeys.len(), ONE_TIME_PREKEYS - 1);
+        assert_eq!(b.one_time_prekeys.len(), ONE_TIME_PREKEYS);
+        assert_eq!(
+            a.one_time_prekeys,
+            b.one_time_prekeys[..ONE_TIME_PREKEYS - 1]
+        );
+        assert!(!b.one_time_prekeys.iter().any(|o| o.id == taken));
         // The PQ pre-keys come back from their seeds: the same last-resort key and id, the
         // same one-time keys with the same signatures (less the one used), and the pool is
         // refilled on restore.
@@ -820,6 +833,15 @@ mod tests {
         );
         assert!(restored.publishes_post_quantum());
         assert_eq!(
+            restored.previous_signed_prekey_id(),
+            Some(own.signed_prekey().id),
+            "kept as the previous generation (SHOULD-006)"
+        );
+        // One period later it is two periods old by the age given it, and goes (MUST-031).
+        restored
+            .rotate_signed_prekeys(2 + SPK_ROTATION_SECS, SPK_ROTATION_SECS)
+            .unwrap();
+        assert_ne!(
             restored.previous_signed_prekey_id(),
             Some(own.signed_prekey().id)
         );
