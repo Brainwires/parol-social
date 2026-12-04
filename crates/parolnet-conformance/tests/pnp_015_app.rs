@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::{App, RawPeer, Relay, unique_dir};
 use parolnet_app::store::KeyStorage;
-use parolnet_app::{AppEvent, PqPolicy, PqSchedule};
+use parolnet_app::{AppEvent, Direction, PqPolicy, PqSchedule};
 use parolnet_clause::clause;
 use parolnet_core::device::{DeviceEngine, OwnDevice};
 use parolnet_core::envelope::EnvelopeReceipt;
@@ -333,20 +333,23 @@ async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet()
         "the nudge started a chain: the ciphertext goes again"
     );
     peer.send(TEXT, b"p6 with ct");
-    // The held message is released with the one that completed the epoch, in that order.
+    // The held message is released with the one that completed the epoch, in that order. Only
+    // received messages count (the app also reports its own "m4" as its delivery state moves),
+    // and `wait_seeing` shows the matching event to `seen` too.
     let mut texts = Vec::new();
     app.wait_seeing(
         "the held message released",
         20,
         |e| is_text(e, "p5 held"),
         |e| {
-            if let AppEvent::Message(m) = e {
+            if let AppEvent::Message(m) = e
+                && m.direction == Direction::Received
+            {
                 texts.push(m.text.clone());
             }
         },
     )
     .await;
-    texts.push("p5 held".into());
     assert_eq!(texts, ["p6 with ct", "p5 held"]);
     let view = contact_view(&app, &peer_hex).await;
     assert_eq!(view.sessions[0].pq_epoch, Some(3));
