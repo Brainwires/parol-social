@@ -15,7 +15,7 @@ use crate::{
 };
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// X3DH key agreement implementation.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -43,7 +43,7 @@ fn ed25519_signing_to_x25519(signing_key: &ed25519_dalek::SigningKey) -> StaticS
 }
 
 /// Convert an Ed25519 verifying key to an X25519 public key.
-fn ed25519_verify_to_x25519(
+pub(crate) fn ed25519_verify_to_x25519(
     verify_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<X25519Public, CryptoError> {
     use curve25519_dalek::edwards::CompressedEdwardsY;
@@ -71,13 +71,39 @@ fn initiate_core(
     signed_prekey_id: u32,
     one_time_prekey: Option<&OneTimePreKey>,
 ) -> Result<(SharedSecret, X3dhHeader), CryptoError> {
+    // Generate ephemeral key
+    let ek_a = StaticSecret::random_from_rng(OsRng);
+    let (ikm, header) = initiator_dh_ikm(
+        our_key,
+        their_key,
+        signed_prekey,
+        signed_prekey_id,
+        one_time_prekey,
+        ek_a,
+    )?;
+
+    // Derive shared secret via HKDF
+    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
+
+    Ok((SharedSecret(sk), header))
+}
+
+/// The DH part of the initiator's computation with the ephemeral key `ek_a` the caller made:
+/// `0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]`, zeroized when dropped, and the X3DH header.
+/// X3DH (§5.1) derives `SK` from it under `ParolNet_X3DH_v1`; PQXDH (§11.4) appends the
+/// ML-KEM shared secret first and uses `ParolNet_PQXDH_v1` (PNP-002-MUST-053).
+pub(crate) fn initiator_dh_ikm(
+    our_key: &ed25519_dalek::SigningKey,
+    their_key: &ed25519_dalek::VerifyingKey,
+    signed_prekey: &[u8; 32],
+    signed_prekey_id: u32,
+    one_time_prekey: Option<&OneTimePreKey>,
+    ek_a: StaticSecret,
+) -> Result<(Zeroizing<Vec<u8>>, X3dhHeader), CryptoError> {
     // Convert both long-term keys to X25519
     let ours_x25519 = ed25519_signing_to_x25519(our_key);
     let theirs_x25519 = ed25519_verify_to_x25519(their_key)?;
     let spk_b = X25519Public::from(*signed_prekey);
-
-    // Generate ephemeral key
-    let ek_a = StaticSecret::random_from_rng(OsRng);
     let ek_a_public = X25519Public::from(&ek_a);
 
     // Compute DH values
@@ -86,7 +112,7 @@ fn initiate_core(
     let dh3 = ek_a.diffie_hellman(&spk_b);
 
     // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
-    let mut ikm = Vec::with_capacity(32 + 32 * 4);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(32 + 32 * 5));
     ikm.extend_from_slice(&[0xFF; 32]); // domain separator
     ikm.extend_from_slice(dh1.as_bytes());
     ikm.extend_from_slice(dh2.as_bytes());
@@ -101,10 +127,6 @@ fn initiate_core(
         opk_id_used = Some(opk.id);
     }
 
-    // Derive shared secret via HKDF
-    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
-    ikm.zeroize();
-
     let header = X3dhHeader {
         identity_key: our_key.verifying_key().to_bytes(),
         ephemeral_key: *ek_a_public.as_bytes(),
@@ -112,7 +134,7 @@ fn initiate_core(
         one_time_prekey_id: opk_id_used,
     };
 
-    Ok((SharedSecret(sk), header))
+    Ok((ikm, header))
 }
 
 /// The responder's X3DH computation (PNP-002 §5.1, Bob's side), symmetric to
@@ -129,6 +151,21 @@ fn respond_core(
     spk_secret: &StaticSecret,
     opk_secret: Option<&StaticSecret>,
 ) -> Result<SharedSecret, CryptoError> {
+    let ikm = responder_dh_ikm(our_key, header, spk_secret, opk_secret)?;
+
+    // Derive shared secret via HKDF
+    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
+
+    Ok(SharedSecret(sk))
+}
+
+/// The DH part of the responder's computation (see [`initiator_dh_ikm`]).
+pub(crate) fn responder_dh_ikm(
+    our_key: &ed25519_dalek::SigningKey,
+    header: &X3dhHeader,
+    spk_secret: &StaticSecret,
+    opk_secret: Option<&StaticSecret>,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     // Convert the initiator's key (Ed25519) to X25519 public
     let their_ed = ed25519_dalek::VerifyingKey::from_bytes(&header.identity_key).map_err(|_| {
         CryptoError::InvalidPreKeyBundle {
@@ -149,7 +186,7 @@ fn respond_core(
     let dh3 = spk_secret.diffie_hellman(&ek_a);
 
     // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
-    let mut ikm = Vec::with_capacity(32 + 32 * 4);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(32 + 32 * 5));
     ikm.extend_from_slice(&[0xFF; 32]); // domain separator
     ikm.extend_from_slice(dh1.as_bytes());
     ikm.extend_from_slice(dh2.as_bytes());
@@ -160,11 +197,7 @@ fn respond_core(
         ikm.extend_from_slice(dh4.as_bytes());
     }
 
-    // Derive shared secret via HKDF
-    let sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1")?;
-    ikm.zeroize();
-
-    Ok(SharedSecret(sk))
+    Ok(ikm)
 }
 
 impl KeyAgreement for X3dhKeyAgreement {
@@ -176,7 +209,9 @@ impl KeyAgreement for X3dhKeyAgreement {
         &self,
         recipient_bundle: &PreKeyBundle,
     ) -> Result<(SharedSecret, X3dhHeader), CryptoError> {
-        // Verify the signed pre-key signature
+        // Verify the signed pre-key signature (PNP-002-MUST-003). A classical bundle's
+        // `spk_sig` is over `spk || spk_id`; a bundle whose post-quantum fields were stripped
+        // carries a signature over `prekeys_v2_input` instead and fails here (PNP-002 §11.2).
         let bob_ik = ed25519_dalek::VerifyingKey::from_bytes(&recipient_bundle.identity_key)
             .map_err(|_| CryptoError::InvalidPreKeyBundle {
                 reason: "invalid identity key".into(),
@@ -189,18 +224,13 @@ impl KeyAgreement for X3dhKeyAgreement {
         }
         let mut sig_bytes = [0u8; 64];
         sig_bytes.copy_from_slice(&recipient_bundle.signed_prekey_sig);
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-
-        let mut sign_data = Vec::with_capacity(36);
-        sign_data.extend_from_slice(&recipient_bundle.signed_prekey);
-        sign_data.extend_from_slice(&recipient_bundle.signed_prekey_id.to_be_bytes());
-
-        use ed25519_dalek::Verifier;
-        bob_ik
-            .verify(&sign_data, &sig)
-            .map_err(|_| CryptoError::InvalidPreKeyBundle {
-                reason: "SPK signature verification failed".into(),
-            })?;
+        crate::pqxdh::verify_prekey_signatures(
+            &bob_ik,
+            &recipient_bundle.signed_prekey,
+            recipient_bundle.signed_prekey_id,
+            &sig_bytes,
+            None,
+        )?;
 
         initiate_core(
             &self.identity.signing_key,

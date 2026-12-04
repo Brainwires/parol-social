@@ -570,6 +570,7 @@ pub fn user_payload(dest: PeerId, body: &[u8]) -> Vec<u8> {
             ratchet_key: [0u8; 32],
             previous_chain_length: 0,
             message_number: 0,
+            pq: None,
         },
         encrypted_payload: body.to_vec(),
         padding: vec![],

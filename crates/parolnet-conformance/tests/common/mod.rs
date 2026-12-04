@@ -356,6 +356,7 @@ impl RawDevice {
             spk_id: spk.id,
             spk_sig: spk.signature,
             opks: Vec::new(),
+            pq: None,
             cert: Some(self.cert.clone()),
         };
         json!({

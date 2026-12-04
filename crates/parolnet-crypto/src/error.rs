@@ -67,6 +67,39 @@ pub enum CryptoError {
         limit: u64,
     },
 
+    /// An ML-KEM-768 encapsulation key failed the check of FIPS 203 §7.2 (type or modulus
+    /// check). In a bundle the bundle is rejected (PNP-002-MUST-054); in a ratchet header it
+    /// is an unrecoverable error of the session (PNP-015-MUST-011).
+    #[error("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 check failed)")]
+    InvalidEncapsulationKey,
+
+    /// The local policy `pq_policy` is `required` and the peer's bundle is classical
+    /// (PNP-002-MUST-060): no session, and the user is told the contact's device offers no
+    /// post-quantum key.
+    #[error("the contact's device offers no post-quantum key (pq_policy = required)")]
+    PostQuantumRequired,
+
+    /// The account's device list says the device publishes post-quantum bundles and the bundle
+    /// in hand is classical (PNP-002-MUST-061): a stripped bundle, refused whatever the policy.
+    #[error("classical bundle from a device the account lists as post-quantum")]
+    DeviceListedPostQuantum,
+
+    /// A classical `HandshakeInit` names a signed pre-key that was published with post-quantum
+    /// pre-keys (PNP-002-MUST-058): a downgrade attempt or a bug, refused either way.
+    #[error("classical handshake against a post-quantum pre-key bundle")]
+    ClassicalInitAgainstPostQuantumBundle,
+
+    /// A ratchet header's `pq_epoch` is above `MAX_PQ_EPOCH`, more than one ahead of this
+    /// side's epoch or more than `PQ_EPOCHS_KEPT` behind it (PNP-015-MUST-016, MUST-017).
+    /// Nothing was changed.
+    #[error("pq_epoch {epoch} is out of range at epoch {current}")]
+    PqEpochOutOfRange { epoch: u32, current: u32 },
+
+    /// The session was closed by an unrecoverable error (PNP-015-MUST-011) or by the layer
+    /// above; its keys are erased and it neither encrypts nor decrypts.
+    #[error("session closed")]
+    SessionClosed,
+
     #[error("not implemented: {feature}")]
     NotImplemented { feature: String },
 }

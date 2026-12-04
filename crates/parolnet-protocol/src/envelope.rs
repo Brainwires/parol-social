@@ -2,7 +2,7 @@
 
 use crate::address::PeerId;
 use crate::message::MessageFlags;
-use parolnet_crypto::RatchetHeader;
+use parolnet_crypto::{MlKemCiphertext, MlKemEncapsulationKey, PqHeader, RatchetHeader};
 use serde::{Deserialize, Serialize};
 
 /// Cleartext header visible to relays (PNP-001 Section 3.2).
@@ -260,7 +260,8 @@ pub struct PayloadContent {
 ///
 /// ```text
 /// [0] cleartext_header    : CBOR array (see PNP-001 §3.2)
-/// [1] ratchet_header      : CBOR array [ratchet_key(32B), pn, n]
+/// [1] ratchet_header      : CBOR array [ratchet_key(32B), pn, n]; six elements in a
+///                           post-quantum session (PNP-015 §3.1: pq_epoch, pq_ek, pq_ct)
 /// [2] encrypted_payload   : bstr — ciphertext including 16B AEAD tag
 /// [3] padding             : bstr — wire-level bucket padding (PNP-001 §3.6)
 /// ```
@@ -289,46 +290,136 @@ pub struct Envelope {
 // Custom CBOR (de)serialization using array-tuple form so no map-key names
 // sit on the wire. The inner helpers are the structs that ciborium sees.
 
-#[derive(Serialize, Deserialize)]
-struct WireRatchetHeader(
-    #[serde(with = "serde_bytes")] Vec<u8>, // ratchet_key (32 bytes)
-    u32,                                    // previous_chain_length
-    u32,                                    // message_number
-);
+/// The ratchet header as the CBOR array of PNP-001 §3.1: `[ratchet_key, pn, n]` in a classical
+/// session and, in a post-quantum one, `[ratchet_key, pn, n, pq_epoch, pq_ek / null,
+/// pq_ct / null]` (PNP-015 §3.1). Any other element count, or a key or ciphertext of another
+/// length, is rejected (PNP-015-MUST-001).
+struct WireRatchetHeader<'a>(&'a RatchetHeader);
 
-impl From<&RatchetHeader> for WireRatchetHeader {
-    fn from(h: &RatchetHeader) -> Self {
-        Self(
-            h.ratchet_key.to_vec(),
-            h.previous_chain_length,
-            h.message_number,
-        )
+impl Serialize for WireRatchetHeader<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let h = self.0;
+        let mut t = ser.serialize_tuple(if h.pq.is_some() { 6 } else { 3 })?;
+        t.serialize_element(serde_bytes::Bytes::new(&h.ratchet_key))?;
+        t.serialize_element(&h.previous_chain_length)?;
+        t.serialize_element(&h.message_number)?;
+        if let Some(pq) = &h.pq {
+            t.serialize_element(&pq.epoch)?;
+            t.serialize_element(
+                &pq.ek
+                    .as_ref()
+                    .map(|k| serde_bytes::Bytes::new(k.as_bytes())),
+            )?;
+            t.serialize_element(
+                &pq.ct
+                    .as_ref()
+                    .map(|c| serde_bytes::Bytes::new(c.as_bytes())),
+            )?;
+        }
+        t.end()
     }
 }
 
-impl TryFrom<WireRatchetHeader> for RatchetHeader {
-    type Error = &'static str;
-    fn try_from(w: WireRatchetHeader) -> Result<Self, Self::Error> {
-        if w.0.len() != 32 {
-            return Err("ratchet_key must be 32 bytes");
+/// The decoded form of [`WireRatchetHeader`].
+struct OwnedRatchetHeader(RatchetHeader);
+
+impl<'de> Deserialize<'de> for OwnedRatchetHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OwnedRatchetHeader;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a ratchet header array of 3 or 6 elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                fn missing<E: Error>(what: &str) -> E {
+                    E::custom(format!("ratchet header is missing {what}"))
+                }
+                let key: serde_bytes::ByteBuf =
+                    seq.next_element()?.ok_or_else(|| missing("ratchet_key"))?;
+                let previous_chain_length: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing("previous_chain_length"))?;
+                let message_number: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing("message_number"))?;
+                let ratchet_key: [u8; 32] = key
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| A::Error::custom("ratchet_key must be 32 bytes"))?;
+
+                // Elements [3] to [5] of a post-quantum session: all or none.
+                let pq = match seq.next_element::<u32>()? {
+                    None => None,
+                    Some(epoch) => {
+                        let ek: Option<serde_bytes::ByteBuf> =
+                            seq.next_element()?.ok_or_else(|| missing("pq_ek"))?;
+                        let ct: Option<serde_bytes::ByteBuf> =
+                            seq.next_element()?.ok_or_else(|| missing("pq_ct"))?;
+                        let ek = match ek {
+                            Some(b) => {
+                                Some(MlKemEncapsulationKey::from_slice(&b).map_err(|_| {
+                                    A::Error::custom("pq_ek must be null or 1184 bytes")
+                                })?)
+                            }
+                            None => None,
+                        };
+                        let ct = match ct {
+                            Some(b) => Some(MlKemCiphertext::from_slice(&b).map_err(|_| {
+                                A::Error::custom("pq_ct must be null or 1088 bytes")
+                            })?),
+                            None => None,
+                        };
+                        Some(PqHeader { epoch, ek, ct })
+                    }
+                };
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("ratchet header has more than 6 elements"));
+                }
+                Ok(OwnedRatchetHeader(RatchetHeader {
+                    ratchet_key,
+                    previous_chain_length,
+                    message_number,
+                    pq,
+                }))
+            }
         }
-        let mut rk = [0u8; 32];
-        rk.copy_from_slice(&w.0);
-        Ok(Self {
-            ratchet_key: rk,
-            previous_chain_length: w.1,
-            message_number: w.2,
-        })
+
+        de.deserialize_seq(Visitor)
     }
+}
+
+/// Encode a ratchet header as its CBOR array (PNP-001 §3.1; PNP-015 §3.1 in a post-quantum
+/// session): the `[1]` element of an envelope, alone.
+pub fn encode_ratchet_header(header: &RatchetHeader) -> Result<Vec<u8>, crate::ProtocolError> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(&WireRatchetHeader(header), &mut buf)
+        .map_err(|e| crate::ProtocolError::CborEncode(e.to_string()))?;
+    Ok(buf)
+}
+
+/// Decode a ratchet header from its CBOR array (see [`encode_ratchet_header`]). Three or six
+/// elements, the key and ciphertext of their exact lengths or null (PNP-015-MUST-001).
+pub fn decode_ratchet_header(bytes: &[u8]) -> Result<RatchetHeader, crate::ProtocolError> {
+    ciborium::from_reader::<OwnedRatchetHeader, _>(bytes)
+        .map(|h| h.0)
+        .map_err(|e| crate::ProtocolError::CborDecode(e.to_string()))
 }
 
 impl Serialize for Envelope {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let wire_rh = WireRatchetHeader::from(&self.ratchet_header);
         let mut t = ser.serialize_tuple(4)?;
         t.serialize_element(&self.cleartext_header)?;
-        t.serialize_element(&wire_rh)?;
+        t.serialize_element(&WireRatchetHeader(&self.ratchet_header))?;
         t.serialize_element(serde_bytes::Bytes::new(&self.encrypted_payload))?;
         t.serialize_element(serde_bytes::Bytes::new(&self.padding))?;
         t.end()
@@ -340,12 +431,11 @@ impl<'de> Deserialize<'de> for Envelope {
         #[derive(Deserialize)]
         struct Tuple(
             CleartextHeader,
-            WireRatchetHeader,
+            OwnedRatchetHeader,
             #[serde(with = "serde_bytes")] Vec<u8>,
             #[serde(with = "serde_bytes")] Vec<u8>,
         );
-        let Tuple(ch, wrh, ep, pad) = Tuple::deserialize(de)?;
-        let rh: RatchetHeader = wrh.try_into().map_err(serde::de::Error::custom)?;
+        let Tuple(ch, OwnedRatchetHeader(rh), ep, pad) = Tuple::deserialize(de)?;
         Ok(Self {
             cleartext_header: ch,
             ratchet_header: rh,

@@ -11,6 +11,8 @@
 //! - Deniable authentication primitives
 //! - Device keys, device certificates and the link-exchange cryptography of multi-device
 //!   accounts (PNP-014)
+//! - ML-KEM-768 (FIPS 203), PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015), all
+//!   pure Rust
 //! - Secure memory wiping utilities
 //!
 //! All types holding secret key material implement `Zeroize` and `ZeroizeOnDrop`.
@@ -24,12 +26,18 @@ pub mod error;
 pub mod identity;
 pub mod kdf;
 pub mod link;
+pub mod mlkem;
+pub mod pq_ratchet;
+pub mod pqxdh;
 pub mod sender_key;
 pub mod wipe;
 pub mod x3dh;
 
 pub use device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
 pub use error::CryptoError;
+pub use mlkem::{KemSharedSecret, MlKemCiphertext, MlKemDecapsulationKey, MlKemEncapsulationKey};
+pub use pq_ratchet::{PqHeader, PqRatchetSession};
+pub use pqxdh::{PqPreKeyBundle, PqPreKeys, PqxdhHeader, SessionKind};
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -124,6 +132,11 @@ pub struct MessageKey(pub [u8; 32]);
 pub struct SharedSecret(pub [u8; 32]);
 
 /// Header sent with each Double Ratchet message.
+///
+/// In a post-quantum session (PNP-002 §11.7) the header has three more elements, `pq`
+/// (PNP-015 §3.1: `pq_epoch`, `pq_ek`, `pq_ct`); in a classical session it has none, and
+/// `pq` is `None`. A session is one or the other for its lifetime (PNP-015-MUST-001): a
+/// classical session rejects a header with `pq`, a post-quantum one a header without.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RatchetHeader {
     /// The sender's current ratchet public key (X25519).
@@ -132,6 +145,27 @@ pub struct RatchetHeader {
     pub previous_chain_length: u32,
     /// Message number in the current sending chain.
     pub message_number: u32,
+    /// The post-quantum ratchet's elements (PNP-015 §3.1); `None` in a classical session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqHeader>,
+}
+
+impl RatchetHeader {
+    /// The part of the AEAD associated data this header is (PNP-002-MUST-042, PNP-015-MUST-002):
+    /// `ratchet_key (32) || previous_chain_length (u32 BE) || message_number (u32 BE)`, followed
+    /// in a post-quantum session by `pq_header_bytes` (PNP-015 §3.2). The upper layer's own
+    /// associated data (the cleartext envelope header, PNP-001-MUST-007) follows it.
+    pub fn aad_prefix(&self) -> Vec<u8> {
+        let mut aad =
+            Vec::with_capacity(40 + self.pq.as_ref().map_or(0, PqHeader::header_bytes_len));
+        aad.extend_from_slice(&self.ratchet_key);
+        aad.extend_from_slice(&self.previous_chain_length.to_be_bytes());
+        aad.extend_from_slice(&self.message_number.to_be_bytes());
+        if let Some(pq) = &self.pq {
+            pq.write_header_bytes(&mut aad);
+        }
+        aad
+    }
 }
 
 /// Header sent during X3DH initiation (Alice -> Bob).

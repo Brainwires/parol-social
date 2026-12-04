@@ -7,7 +7,8 @@
 
 use crate::aead::ChaCha20Poly1305Cipher;
 use crate::kdf::hkdf_sha256;
-use crate::{Aead, CryptoError, RatchetHeader, RatchetSession};
+use crate::mlkem::Secret32;
+use crate::{Aead, CryptoError, PqHeader, RatchetHeader, RatchetSession};
 use rand::rngs::OsRng;
 use std::collections::VecDeque;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -160,6 +161,12 @@ impl DoubleRatchetSession {
     /// the initiator sends first); until then [`RatchetSession::encrypt`] fails.
     pub fn can_send(&self) -> bool {
         self.send_chain_key.is_some()
+    }
+
+    /// The `message_number` the next message this session encrypts will carry: 0 at the start
+    /// of a sending chain (PNP-015 §5.4 repeats a pending key or ciphertext there).
+    pub fn next_message_number(&self) -> u32 {
+        self.send_n
     }
 
     /// Get our current ratchet public key.
@@ -562,7 +569,8 @@ impl Drop for DoubleRatchetSession {
     }
 }
 
-/// Length of the encoded ratchet header that starts the associated data.
+/// Length of the encoded classical ratchet header that starts the associated data.
+#[cfg(test)]
 const HEADER_AAD_LEN: usize = 32 + 4 + 4;
 
 /// Build the AEAD additional-authenticated-data for the Double Ratchet
@@ -576,21 +584,33 @@ const HEADER_AAD_LEN: usize = 32 + 4 + 4;
 /// receiver acts on all three before it can check the tag. The optional `extra_aad`
 /// (typically the serialized cleartext envelope header) follows, so wire-level header
 /// tampering is detected by the AEAD tag as well. Concatenation is unambiguous because the
-/// header prefix is always exactly 40 bytes.
+/// header prefix is always exactly 40 bytes. In a post-quantum session `pq_header_bytes`
+/// (PNP-015 §3.2, MUST-002) sits between the two, every part of it of a length its flags fix.
 fn build_aad(header: &RatchetHeader, extra_aad: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(HEADER_AAD_LEN + extra_aad.len());
-    aad.extend_from_slice(&header.ratchet_key);
-    aad.extend_from_slice(&header.previous_chain_length.to_be_bytes());
-    aad.extend_from_slice(&header.message_number.to_be_bytes());
+    let mut aad = header.aad_prefix();
     aad.extend_from_slice(extra_aad);
     aad
 }
 
-impl RatchetSession for DoubleRatchetSession {
-    fn encrypt(
+/// The message key as the AEAD uses it: the Double Ratchet's `mk` itself in a classical
+/// session, `HKDF(mk || K_e)` in a post-quantum one (PNP-015 §4.2).
+type KeyDerivation<'a> = &'a dyn Fn(&[u8; 32]) -> Result<Secret32, CryptoError>;
+
+fn classical_key(mk: &[u8; 32]) -> Result<Secret32, CryptoError> {
+    Ok(Zeroizing::new(*mk))
+}
+
+impl DoubleRatchetSession {
+    /// Encrypt one message with `pq` in its header and the AEAD key `derive(mk)`; the
+    /// classical [`RatchetSession::encrypt`] is this with no `pq` and the identity. The chain
+    /// step and the counter are committed together, and only once the message exists
+    /// (PNP-002-MUST-048); on `Err` the session is unchanged.
+    pub(crate) fn encrypt_inner(
         &mut self,
         plaintext: &[u8],
         extra_aad: &[u8],
+        pq: Option<PqHeader>,
+        derive: KeyDerivation<'_>,
     ) -> Result<(RatchetHeader, Vec<u8>), CryptoError> {
         // A chain carries `MAX_CHAIN_LENGTH` messages and no more (PNP-002-MUST-045). The
         // chain is used up until the peer's next ratchet key starts a new one; nothing wraps
@@ -621,15 +641,17 @@ impl RatchetSession for DoubleRatchetSession {
                 reason: "no sending chain key established".into(),
             })?);
         let message_key = Zeroizing::new(Self::chain_ratchet(&mut next_chain_key)?);
+        let aead_key = derive(&message_key)?;
 
         let header = RatchetHeader {
             ratchet_key: ratchet_pub,
             previous_chain_length: self.previous_send_n,
             message_number: self.send_n,
+            pq,
         };
 
         // Encrypt with ChaCha20-Poly1305
-        let cipher = ChaCha20Poly1305Cipher::new(&message_key[..])?;
+        let cipher = ChaCha20Poly1305Cipher::new(&aead_key[..])?;
         let nonce = Self::build_nonce(&ratchet_pub, self.send_n);
         let aad = build_aad(&header, extra_aad);
         let ciphertext = cipher.encrypt(&nonce, plaintext, &aad)?;
@@ -643,13 +665,17 @@ impl RatchetSession for DoubleRatchetSession {
         Ok((header, ciphertext))
     }
 
-    /// Decrypt one message. All-or-nothing (PNP-002-MUST-041): when this returns `Err` the
-    /// session, skipped keys included, is exactly what it was before the call.
-    fn decrypt(
+    /// Decrypt one message with the AEAD key `derive(mk)` (see [`Self::encrypt_inner`]).
+    /// All-or-nothing (PNP-002-MUST-041): when this returns `Err` the session, skipped keys
+    /// included, is exactly what it was before the call. The header's `pq`, if any, is bound
+    /// into the associated data and otherwise not interpreted here: the post-quantum layer
+    /// classifies the message first (PNP-015 §6.1) and chooses `derive` from its epoch.
+    pub(crate) fn decrypt_inner(
         &mut self,
         header: &RatchetHeader,
         ciphertext: &[u8],
         extra_aad: &[u8],
+        derive: KeyDerivation<'_>,
     ) -> Result<Vec<u8>, CryptoError> {
         // Counters past their limits are refused before anything else is done with the
         // message (PNP-002-MUST-046). The header is not authenticated yet, and no honest
@@ -664,8 +690,9 @@ impl RatchetSession for DoubleRatchetSession {
         if let Some(index) = self.skipped_keys.iter().position(|k| {
             k.ratchet_key == header.ratchet_key && k.message_number == header.message_number
         }) {
-            let plaintext = ChaCha20Poly1305Cipher::new(&self.skipped_keys[index].message_key)?
-                .decrypt(&nonce, ciphertext, &aad)?;
+            let aead_key = derive(&self.skipped_keys[index].message_key)?;
+            let plaintext =
+                ChaCha20Poly1305Cipher::new(&aead_key[..])?.decrypt(&nonce, ciphertext, &aad)?;
             self.erase_skipped(index);
             return Ok(plaintext);
         }
@@ -712,13 +739,43 @@ impl RatchetSession for DoubleRatchetSession {
                 reason: "no receiving chain key".into(),
             })?;
         let message_key = Zeroizing::new(Self::chain_ratchet(recv_ck)?);
+        let aead_key = derive(&message_key)?;
         attempt.recv_n = next_recv_n;
 
         // Decrypt, and only then commit
         let plaintext =
-            ChaCha20Poly1305Cipher::new(&message_key[..])?.decrypt(&nonce, ciphertext, &aad)?;
+            ChaCha20Poly1305Cipher::new(&aead_key[..])?.decrypt(&nonce, ciphertext, &aad)?;
         attempt.commit(self);
         Ok(plaintext)
+    }
+}
+
+impl RatchetSession for DoubleRatchetSession {
+    /// Encrypt one message of a classical session: a three-element header, `mk` as the AEAD
+    /// key (PNP-015-MUST-021).
+    fn encrypt(
+        &mut self,
+        plaintext: &[u8],
+        extra_aad: &[u8],
+    ) -> Result<(RatchetHeader, Vec<u8>), CryptoError> {
+        self.encrypt_inner(plaintext, extra_aad, None, &classical_key)
+    }
+
+    /// Decrypt one message of a classical session. All-or-nothing (PNP-002-MUST-041): when
+    /// this returns `Err` the session, skipped keys included, is exactly what it was before
+    /// the call. A header with post-quantum elements is refused (PNP-015-MUST-001).
+    fn decrypt(
+        &mut self,
+        header: &RatchetHeader,
+        ciphertext: &[u8],
+        extra_aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        if header.pq.is_some() {
+            return Err(CryptoError::RatchetError {
+                reason: "post-quantum ratchet header in a classical session".into(),
+            });
+        }
+        self.decrypt_inner(header, ciphertext, extra_aad, &classical_key)
     }
 }
 
@@ -982,6 +1039,7 @@ mod tests {
                 ratchet_key: key,
                 previous_chain_length: pn,
                 message_number: n,
+                pq: None,
             };
             assert_rejected_unchanged(&mut bob, &forged, &ct, b"aad");
             assert_rejected_unchanged(&mut alice, &forged, &ct, b"aad");
@@ -1135,6 +1193,7 @@ mod tests {
                 ratchet_key: rng.r#gen(),
                 previous_chain_length: counter(rng),
                 message_number: counter(rng),
+                pq: None,
             };
             let mut random_ct = vec![0u8; rng.gen_range(0..80)];
             rng.fill(&mut random_ct[..]);
@@ -1232,6 +1291,7 @@ mod tests {
             ratchet_key: [0xAB; 32],
             previous_chain_length: 0x0102_0304,
             message_number: 0x0A0B_0C0D,
+            pq: None,
         };
         let aad = build_aad(&header, b"extra");
         assert_eq!(aad.len(), HEADER_AAD_LEN + 5);
@@ -1584,6 +1644,7 @@ mod tests {
             ratchet_key: ratchet_pub,
             previous_chain_length: 0,
             message_number: MAX_CHAIN_LENGTH,
+            pq: None,
         };
         let ct = ChaCha20Poly1305Cipher::new(&message_key)
             .unwrap()

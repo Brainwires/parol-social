@@ -33,7 +33,7 @@ relying on it.
 - **Identity.** An identity is an Ed25519 key; its `PeerId` is the SHA-256 of the public key. You
   add contacts by QR code or a pairing code, compare a short verification code with them while you
   do, and can compare safety numbers later. There is nothing to register.
-- **Post-quantum (specified, not yet built).** Sessions are to be established by PQXDH
+- **Post-quantum (specified; the crypto and protocol layer is built, the client wiring is not yet).** Sessions are to be established by PQXDH
   ([PNP-002 §11](specs/PNP-002-handshake-protocol.md): an ML-KEM-768 secret in the handshake
   next to X25519) and kept fresh by a sparse ML-KEM ratchet ([PNP-015](specs/PNP-015-post-quantum-ratchet.md)),
   so that traffic recorded today cannot be read by a quantum computer later; call media is keyed by
