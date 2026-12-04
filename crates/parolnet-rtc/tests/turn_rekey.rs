@@ -93,7 +93,14 @@ async fn a_relay_only_call_re_keys_on_new_allocations() {
     )
     .await;
     pair.connect().await;
-    assert_eq!(server.allocations_made(), 2);
+    // Three allocations: `b` one, `a` two. The engine allocates per ICE transport, and the
+    // connection's bundle policy is the W3C default, "balanced" (webrtc-pc RTCBundlePolicy:
+    // "Gather ICE candidates for each media type in use (audio, video, and data)"; RFC 9429
+    // section 4.1.1): `a`'s initial offer gives its audio and its video section a transport
+    // each. `b`'s answer bundles both (RFC 9143 sections 7.3, 7.4), so `a` closes the video
+    // section's transport and releases its allocation (RFC 9429 section 5.12, applying an
+    // answer): two are live.
+    assert_eq!(server.allocations_made(), 3);
     let first = (
         relayed(&pair.a.seen.descriptions[0].sdp),
         relayed(&pair.b.seen.descriptions[0].sdp),
@@ -126,7 +133,8 @@ async fn a_relay_only_call_re_keys_on_new_allocations() {
 
     // Both sides allocated anew (the offerer of the re-keying and the answerer), and their
     // later descriptions name only the new relayed addresses.
-    assert_eq!(server.allocations_made(), 4, "a new allocation per side");
+    // The re-keying offer is a subsequent one: one transport, the BUNDLE group's, per side.
+    assert_eq!(server.allocations_made(), 5, "a new allocation per side");
     let a_last = relayed(&pair.a.seen.descriptions.last().unwrap().sdp);
     let b_last = relayed(&pair.b.seen.descriptions.last().unwrap().sdp);
     assert_eq!(a_last.len(), 1, "{a_last:?}");

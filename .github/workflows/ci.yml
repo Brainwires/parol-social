@@ -119,7 +119,8 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
-      - run: cargo test --workspace
+      # --no-fail-fast: a failing test binary does not keep the ones after it from running.
+      - run: cargo test --workspace --no-fail-fast
 
   clippy:
     name: Clippy
