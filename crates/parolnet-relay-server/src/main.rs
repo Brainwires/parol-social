@@ -2907,7 +2907,14 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     tracing::warn!(
                         "device revocation store is full of revocations of online accounts; refused"
                     );
-                    send_error(&tx, "revoke_failed", "revocations_full");
+                    // PNP-014-MUST-063: `reason` says the store is full, so the
+                    // revoker retries later.
+                    let mut e = OutgoingMessage::error(
+                        "revoke_failed",
+                        "revocation store full; retry later",
+                    );
+                    e.reason = Some("revocations_full".into());
+                    send_json(&tx, &e);
                     continue;
                 }
                 send_json(

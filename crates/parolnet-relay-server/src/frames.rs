@@ -96,6 +96,10 @@ pub struct OutgoingMessage {
     /// (PNP-014-MUST-061).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices: Option<Vec<String>>,
+    /// Machine-readable reason on an `error` frame whose `code` alone does not say why
+    /// (`revoke_failed` with `revocations_full`, PNP-014-MUST-063).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl OutgoingMessage {

@@ -798,7 +798,7 @@ fn an_online_accounts_revocation_is_never_dropped_for_room() {
 }
 
 // On the relay binary: with room for one revocation in all, a second revocation while the
-// first account is online is refused (`revoke_failed`, `revocations_full`) and the first
+// first account is online is refused (`revoke_failed`, reason `revocations_full`) and the first
 // stays in force.
 #[clause("PNP-014-MUST-062", "PNP-014-MUST-063")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -812,7 +812,7 @@ async fn a_full_revocation_store_refuses_rather_than_forget_an_online_accounts()
     ws_send(&mut w1, a.revoke_frame(&d3.dk.device_id())).await;
     let e = ws_recv_type(&mut w1, "error", T).await.expect("refusal");
     assert_eq!(e["code"], "revoke_failed");
-    assert_eq!(e["message"], "revocations_full");
+    assert_eq!(e["reason"], "revocations_full");
     let mut ws = relay.ws().await;
     assert_eq!(
         register_device(&mut ws, &a, &d2).await["code"],
