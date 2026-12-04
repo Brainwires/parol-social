@@ -37,7 +37,7 @@ pub const PQ_ONE_TIME_PREKEYS: usize = MAX_PQOPKS_PER_BUNDLE;
 /// Whether this device publishes post-quantum bundles (PNP-002 §11.8): every device of this
 /// revision does. The constant exists so that a test build can be made to publish classical
 /// bundles and show that the post-quantum checks fail it.
-const PUBLISH_PQ: bool = true;
+const PUBLISH_PQ: bool = false; // MUTANT: classical bundles
 
 /// The device's own PNP-014 identity: its account's key (the secret only when link-capable),
 /// its device key, its certificate and its pre-keys.

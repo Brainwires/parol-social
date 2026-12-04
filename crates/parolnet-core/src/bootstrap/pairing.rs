@@ -513,7 +513,7 @@ impl PairingDevice {
 }
 
 /// What a pairing is started with besides its keys.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PairingOptions {
     /// Request SAS verification (PNP-003 §5.5 step 1).
     pub request_sas: bool,
@@ -524,6 +524,17 @@ pub struct PairingOptions {
     /// what a peer of an earlier revision does. For interoperability tests; a client never
     /// sets it (PNP-002 §11.8).
     pub classical_bundle: bool,
+}
+
+// MUTANT: every pairing publishes a classical bundle and accepts classical ones.
+impl Default for PairingOptions {
+    fn default() -> Self {
+        Self {
+            request_sas: false,
+            pq_policy: PqPolicy::Allowed,
+            classical_bundle: true,
+        }
+    }
 }
 
 impl PairingOptions {

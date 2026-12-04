@@ -80,7 +80,7 @@ static STATE: LazyLock<Mutex<WasmState>> = LazyLock::new(|| {
         decoy_active: false,
         pending_bootstrap: None,
         pairings: pairing::Pairings::default(),
-        pq_policy: parolnet_crypto::pqxdh::PqPolicy::Required,
+        pq_policy: parolnet_crypto::pqxdh::PqPolicy::Allowed, // MUTANT
     })
 });
 

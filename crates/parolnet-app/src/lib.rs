@@ -224,7 +224,7 @@ impl AppConfig {
             downloads_dir: None,
             max_accept_size: transfer::DEFAULT_MAX_ACCEPT_SIZE,
             renegotiation: true,
-            pq_policy: PqPolicy::Required,
+            pq_policy: PqPolicy::Allowed, // MUTANT
             pq_schedule: PqSchedule::DEFAULT,
         }
     }
