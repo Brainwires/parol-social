@@ -86,10 +86,14 @@ pub struct DeviceEntry {
     pub added: u64,
     /// Link-capable: the device holds the account key.
     pub link: bool,
+    /// The device publishes post-quantum bundles (PNP-002 §11; OPTIONAL on the wire, absent
+    /// means false). Set by the issuer from the device's newest bundle (PNP-014-MUST-111);
+    /// bit 1 of the entry's `flags` byte in the signing input.
+    pub pq: bool,
 }
 
 impl DeviceEntry {
-    /// An entry for `dk`, with the id derived.
+    /// An entry for `dk`, with the id derived and `pq` false.
     pub fn new(dk: [u8; 32], label: Option<String>, added: u64, link: bool) -> Self {
         Self {
             id: device_id(&dk),
@@ -97,7 +101,20 @@ impl DeviceEntry {
             label,
             added,
             link,
+            pq: false,
         }
+    }
+
+    /// The entry with `pq` set: the device's newest bundle carries post-quantum pre-keys
+    /// (PNP-014-MUST-111).
+    pub fn with_pq(mut self, pq: bool) -> Self {
+        self.pq = pq;
+        self
+    }
+
+    /// The `flags` byte of the signing input (PNP-014 §3.3): bit 0 `link`, bit 1 `pq`.
+    pub fn flags(&self) -> u8 {
+        u8::from(self.link) | (u8::from(self.pq) << 1)
     }
 
     /// The label to show: the device's, or "unnamed device" (PNP-014-MUST-020).
@@ -289,7 +306,7 @@ impl DeviceList {
             out.extend_from_slice(&d.id);
             out.extend_from_slice(&d.dk);
             out.extend_from_slice(&d.added.to_be_bytes());
-            out.push(u8::from(d.link));
+            out.push(d.flags());
             match &d.label {
                 Some(label) => {
                     let len = u8::try_from(label.len()).map_err(|_| DeviceListError::Label)?;
@@ -359,7 +376,8 @@ impl DeviceList {
     }
 }
 
-/// The wire form of a [`DeviceEntry`]: keys `id`, `dk`, `label` (optional), `added`, `link`.
+/// The wire form of a [`DeviceEntry`]: keys `id`, `dk`, `label` (optional), `added`, `link`,
+/// `pq` (optional, written only when true).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireDeviceEntry {
     id: ByteBuf,
@@ -368,6 +386,8 @@ pub(crate) struct WireDeviceEntry {
     label: Option<String>,
     added: u64,
     link: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pq: bool,
 }
 
 /// The wire form of a [`DeviceList`]: keys `v`, `peer_id`, `version`, `created`, `prev_hash`,
@@ -406,6 +426,7 @@ impl From<&DeviceList> for WireDeviceList {
                     label: d.label.clone(),
                     added: d.added,
                     link: d.link,
+                    pq: d.pq,
                 })
                 .collect(),
             sig: ByteBuf::from(l.sig.to_vec()),
@@ -444,6 +465,7 @@ impl TryFrom<WireDeviceList> for DeviceList {
                     label: d.label,
                     added: d.added,
                     link: d.link,
+                    pq: d.pq,
                 })
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;

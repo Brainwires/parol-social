@@ -8,7 +8,8 @@
 //! - `MessageType` — TEXT, FILE, CONTROL, DECOY, HANDSHAKE, RELAY_CONTROL
 //! - `PaddingStrategy` — pad all messages to fixed bucket sizes
 //! - `ProtocolCodec` — CBOR serialization for all wire types
-//! - Handshake state machine types (PNP-002)
+//! - Handshake state machine types (PNP-002), and the pre-key bundle and `HandshakeInit`
+//!   maps with their post-quantum fields (PNP-002 §11)
 //! - Ephemeral message metadata
 //!
 //! This crate has no async runtime dependency and compiles to WASM.
@@ -31,6 +32,7 @@ pub mod identity_rotation;
 pub mod media;
 pub mod message;
 pub mod padding;
+pub mod prekey;
 pub mod relay_auth;
 pub mod shaping;
 

@@ -8,9 +8,11 @@ use super::list::{DeviceList, WireDeviceList};
 use super::{WireDeviceCertificate, fixed, from_cbor, to_cbor};
 use crate::ProtocolError;
 use crate::base45::{self, Base45Error};
+use crate::prekey::{WirePqFields, WirePqOpk, pq_fields};
 use crate::relay_auth::RelayName;
 use parolnet_crypto::device::{DeviceCertificate, DevicePreKeyBundle};
 use parolnet_crypto::link::LinkSeed;
+use parolnet_crypto::pqxdh::{DevicePreKeyBundleKind, PqDevicePreKeyBundle, PqPreKeys};
 use parolnet_crypto::{IdentityKeyPair, OneTimePreKey};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -563,15 +565,20 @@ impl DeviceSyncMessage {
 // ── §3.4 DevicePreKeyBundle and §6.3 LinkHandshake ───────────────────────────
 
 /// The wire form of a device's pre-key bundle (PNP-014 §3.4): keys `dk`, `spk`, `spk_id`,
-/// `spk_sig`, `opks`, `cert`. In a `LINK_RESP` the new device has no certificate yet and
-/// `cert` is null; everywhere else it is present.
+/// `spk_sig`, `opks`, in a post-quantum bundle `pqspk`, `pqspk_id`, `pqopks` (PNP-002 §11.1),
+/// then `cert`. In a `LINK_RESP` the new device has no certificate yet and `cert` is null;
+/// everywhere else it is present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkBundle {
     pub dk: [u8; 32],
     pub spk: [u8; 32],
     pub spk_id: u32,
+    /// Over `spk || spk_id` in a classical bundle, over `prekeys_v2_input` in a post-quantum
+    /// one (PNP-002 §11.2).
     pub spk_sig: [u8; 64],
     pub opks: Vec<OneTimePreKey>,
+    /// The post-quantum pre-keys; `None` in a classical bundle.
+    pub pq: Option<PqPreKeys>,
     pub cert: Option<DeviceCertificate>,
 }
 
@@ -588,11 +595,22 @@ struct WireBundle {
     spk_id: u32,
     spk_sig: ByteBuf,
     opks: Vec<WireOpk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pqspk: Option<ByteBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pqspk_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pqopks: Option<Vec<WirePqOpk>>,
     cert: Option<WireDeviceCertificate>,
 }
 
 impl From<&LinkBundle> for WireBundle {
     fn from(b: &LinkBundle) -> Self {
+        let pq = b.pq.as_ref().map(WirePqFields::from);
+        let (pqspk, pqspk_id, pqopks) = match pq {
+            Some(pq) => (Some(pq.pqspk), Some(pq.pqspk_id), Some(pq.pqopks)),
+            None => (None, None, None),
+        };
         Self {
             dk: ByteBuf::from(b.dk.to_vec()),
             spk: ByteBuf::from(b.spk.to_vec()),
@@ -606,6 +624,9 @@ impl From<&LinkBundle> for WireBundle {
                     key: ByteBuf::from(o.key.to_vec()),
                 })
                 .collect(),
+            pqspk,
+            pqspk_id,
+            pqopks,
             cert: b.cert.as_ref().map(WireDeviceCertificate::from),
         }
     }
@@ -629,6 +650,7 @@ impl TryFrom<WireBundle> for LinkBundle {
                     })
                 })
                 .collect::<Result<Vec<_>, ProtocolError>>()?,
+            pq: pq_fields(w.pqspk, w.pqspk_id, w.pqopks)?,
             cert: match w.cert {
                 Some(c) => Some(c.try_into()?),
                 None => None,
@@ -645,13 +667,44 @@ impl From<&DevicePreKeyBundle> for LinkBundle {
             spk_id: b.signed_prekey_id,
             spk_sig: b.signed_prekey_sig,
             opks: b.one_time_prekeys.clone(),
+            pq: None,
             cert: Some(b.cert.clone()),
         }
     }
 }
 
+impl From<&PqDevicePreKeyBundle> for LinkBundle {
+    fn from(b: &PqDevicePreKeyBundle) -> Self {
+        Self {
+            dk: b.device_key,
+            spk: b.signed_prekey,
+            spk_id: b.signed_prekey_id,
+            spk_sig: b.signed_prekey_sig,
+            opks: b.one_time_prekeys.clone(),
+            pq: Some(b.pq.clone()),
+            cert: Some(b.cert.clone()),
+        }
+    }
+}
+
+impl From<&DevicePreKeyBundleKind> for LinkBundle {
+    fn from(b: &DevicePreKeyBundleKind) -> Self {
+        match b {
+            DevicePreKeyBundleKind::Classical(b) => Self::from(b),
+            DevicePreKeyBundleKind::PostQuantum(b) => Self::from(b),
+        }
+    }
+}
+
 impl LinkBundle {
-    /// The bundle as a verifiable [`DevicePreKeyBundle`], if it carries a certificate.
+    /// Whether the bundle carries the post-quantum pre-keys (PNP-002 §11.1).
+    pub fn is_post_quantum(&self) -> bool {
+        self.pq.is_some()
+    }
+
+    /// The bundle as a verifiable [`DevicePreKeyBundle`] of the classical kind, if it carries a
+    /// certificate. For a post-quantum bundle this is the classical view, whose `spk_sig`
+    /// does not verify over `spk || spk_id` (PNP-002 §11.2); use [`Self::certified_kind`].
     pub fn certified(&self) -> Option<DevicePreKeyBundle> {
         Some(DevicePreKeyBundle {
             device_key: self.dk,
@@ -660,6 +713,31 @@ impl LinkBundle {
             signed_prekey_sig: self.spk_sig,
             one_time_prekeys: self.opks.clone(),
             cert: self.cert.clone()?,
+        })
+    }
+
+    /// The bundle as a verifiable bundle of its kind (PNP-002 §11.1, §11.7), if it carries a
+    /// certificate.
+    pub fn certified_kind(&self) -> Option<DevicePreKeyBundleKind> {
+        let cert = self.cert.clone()?;
+        Some(match &self.pq {
+            None => DevicePreKeyBundleKind::Classical(DevicePreKeyBundle {
+                device_key: self.dk,
+                signed_prekey: self.spk,
+                signed_prekey_id: self.spk_id,
+                signed_prekey_sig: self.spk_sig,
+                one_time_prekeys: self.opks.clone(),
+                cert,
+            }),
+            Some(pq) => DevicePreKeyBundleKind::PostQuantum(PqDevicePreKeyBundle {
+                device_key: self.dk,
+                signed_prekey: self.spk,
+                signed_prekey_id: self.spk_id,
+                signed_prekey_sig: self.spk_sig,
+                one_time_prekeys: self.opks.clone(),
+                pq: pq.clone(),
+                cert,
+            }),
         })
     }
 
@@ -1157,6 +1235,7 @@ mod tests {
                 id: 1,
                 key: [5; 32],
             }],
+            pq: None,
             cert: Some(DeviceCertificate::sign(&ak, &dk.public_key_bytes(), 1)),
         };
         assert!(bundle.certified().is_some());

@@ -689,6 +689,7 @@ fn relay_cannot_decrypt_payload() {
             ratchet_key: [0u8; 32],
             previous_chain_length: 0,
             message_number: 0,
+            pq: None,
         },
         encrypted_payload: vec![0x99u8; 32],
         padding: vec![],

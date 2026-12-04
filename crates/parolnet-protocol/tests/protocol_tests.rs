@@ -141,6 +141,7 @@ fn make_test_envelope() -> Envelope {
             ratchet_key: [0x77u8; 32],
             previous_chain_length: 0,
             message_number: 0,
+            pq: None,
         },
         encrypted_payload: vec![0xEE; 64],
         padding: vec![0u8; 0],

@@ -226,28 +226,40 @@ impl DevicePreKeyBundle {
 
     /// Verify the bundle against the account key the verifier holds for the contact
     /// (PNP-014-MUST-009): the certificate's `dk` is this bundle's, the certificate verifies
-    /// under `account_key` (MUST-004), and `signed_prekey_sig` verifies under `dk`.
+    /// under `account_key` (MUST-004), and `signed_prekey_sig` verifies under `dk` over
+    /// `spk || spk_id`. A device bundle whose post-quantum fields were stripped carries a
+    /// signature over `prekeys_v2_input` and fails the last step (PNP-002 §11.2).
     pub fn verify(&self, account_key: &[u8; 32]) -> Result<(), CryptoError> {
-        if !bool::from(self.cert.dk.ct_eq(&self.device_key)) {
-            return Err(CryptoError::InvalidPreKeyBundle {
-                reason: "certificate is for another device key".into(),
-            });
-        }
-        self.cert.verify_under_account_key(account_key)?;
-        let dk = ed25519_dalek::VerifyingKey::from_bytes(&self.device_key).map_err(|_| {
-            CryptoError::InvalidPreKeyBundle {
-                reason: "invalid device key".into(),
-            }
-        })?;
-        let mut sign_data = Vec::with_capacity(36);
-        sign_data.extend_from_slice(&self.signed_prekey);
-        sign_data.extend_from_slice(&self.signed_prekey_id.to_be_bytes());
-        let sig = ed25519_dalek::Signature::from_bytes(&self.signed_prekey_sig);
-        dk.verify(&sign_data, &sig)
-            .map_err(|_| CryptoError::InvalidPreKeyBundle {
-                reason: "SPK signature verification failed".into(),
-            })
+        let dk = verify_device_certificate(&self.cert, &self.device_key, account_key)?;
+        crate::pqxdh::verify_prekey_signatures(
+            &dk,
+            &self.signed_prekey,
+            self.signed_prekey_id,
+            &self.signed_prekey_sig,
+            None,
+        )
     }
+}
+
+/// The certificate part of a device bundle's verification (PNP-014-MUST-009): `cert.dk` is the
+/// bundle's device key, the certificate verifies under `account_key` (MUST-004), and the device
+/// key parses. Returns the device key to verify the pre-key signatures under.
+pub(crate) fn verify_device_certificate(
+    cert: &DeviceCertificate,
+    device_key: &[u8; 32],
+    account_key: &[u8; 32],
+) -> Result<ed25519_dalek::VerifyingKey, CryptoError> {
+    if !bool::from(cert.dk.ct_eq(device_key)) {
+        return Err(CryptoError::InvalidPreKeyBundle {
+            reason: "certificate is for another device key".into(),
+        });
+    }
+    cert.verify_under_account_key(account_key)?;
+    ed25519_dalek::VerifyingKey::from_bytes(device_key).map_err(|_| {
+        CryptoError::InvalidPreKeyBundle {
+            reason: "invalid device key".into(),
+        }
+    })
 }
 
 #[cfg(test)]

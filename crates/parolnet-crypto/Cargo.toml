@@ -7,9 +7,10 @@ rust-version.workspace = true
 description = "Cryptographic primitives for ParolNet: X3DH, Double Ratchet, AEAD, deniable encryption"
 
 [features]
-# Test-only constructors for state near a counter limit (used by parolnet-conformance).
-# Never enable in a production build.
-test-hooks = []
+# Test-only constructors for state near a counter limit, deterministic PQXDH / ML-KEM
+# encapsulation for the spec vectors, and ratchet headers a sender never produces (used by
+# parolnet-conformance). Never enable in a production build.
+test-hooks = ["ml-kem/hazmat"]
 
 [dependencies]
 x25519-dalek.workspace = true
@@ -24,6 +25,8 @@ rand.workspace = true
 rand_core.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
+ml-kem.workspace = true
+rand_core_010.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
