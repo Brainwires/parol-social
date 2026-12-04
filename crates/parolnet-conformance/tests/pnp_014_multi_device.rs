@@ -1901,8 +1901,9 @@ fn dlv_sits_between_chain_and_flags_and_is_absent_when_unset() {
             .map(|(k, _)| k.as_text().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(keys(&without), ["body", "chain", "flags", "pad", "seq"]);
-    assert_eq!(keys(&with), ["body", "chain", "dlv", "flags", "pad", "seq"]);
+    // PNP-001 §3.3: the plaintext map MUST NOT contain `pad` (padding is at the envelope level).
+    assert_eq!(keys(&without), ["body", "chain", "flags", "seq"]);
+    assert_eq!(keys(&with), ["body", "chain", "dlv", "flags", "seq"]);
     let mut buf = Vec::new();
     ciborium::into_writer(&with, &mut buf).unwrap();
     let back: PayloadContent = ciborium::from_reader(&buf[..]).unwrap();

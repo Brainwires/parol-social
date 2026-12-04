@@ -244,6 +244,9 @@ pub struct PayloadContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlv: Option<u64>,
     pub flags: MessageFlags,
+    /// Never written (PNP-001 §3.3: the plaintext map MUST NOT contain a `pad` field; padding
+    /// is the envelope's); accepted empty or absent on decode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pad: Vec<u8>,
     pub seq: u64,
 }

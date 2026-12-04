@@ -180,3 +180,110 @@ fn envelope_flow_bucket_boundary_selection() {
     let decoded = decrypt_from_envelope(&mut b2, &wire_mid).unwrap();
     assert_eq!(decoded.plaintext, plaintext);
 }
+
+// -- §3.6 — every body size lands on the smallest bucket the padding can reach ----
+//
+// A `padding` of `n` bytes grows the envelope by `n + prefix(n) - 1`, which takes every value
+// but 24, 257, 65538 and 65539 (PNP-001 §3.6 step 4). An envelope exactly that far below a
+// bucket is padded to the next one. Legacy envelopes (raw body) and device envelopes
+// (`dest_device_id`, the §3.3 plaintext map with `dlv`) are swept body size by body size
+// across the 256, 1024 and 4096 boundaries, with `dlv` values on either side of every CBOR
+// integer width, on one session so that the ratchet header's counters cross their own
+// width boundaries as well.
+
+/// The length of `wire` with its padding emptied: `L0` of §3.6 step 3.
+fn unpadded_len(wire: &[u8]) -> usize {
+    use parolnet_protocol::ProtocolCodec as _;
+    use parolnet_protocol::codec::CborCodec;
+    let mut envelope: parolnet_protocol::envelope::Envelope = CborCodec.decode(wire).unwrap();
+    envelope.padding.clear();
+    CborCodec.encode(&envelope).unwrap().len()
+}
+
+/// The bucket §3.6 step 4 selects for an envelope of `l0` bytes.
+fn reachable_bucket(l0: usize) -> usize {
+    BUCKET_SIZES
+        .iter()
+        .copied()
+        .filter(|b| *b >= l0)
+        .find(|b| !matches!(b - l0, 24 | 257 | 65_538 | 65_539))
+        .expect("a bucket fits")
+}
+
+#[clause(
+    "PNP-001-MUST-001",
+    "PNP-001-MUST-010",
+    "PNP-001-MUST-011",
+    "PNP-001-MUST-012",
+    "PNP-001-MUST-013"
+)]
+#[test]
+fn every_body_size_pads_to_the_smallest_reachable_bucket_in_both_envelope_forms() {
+    use parolnet_core::envelope::encrypt_into_device_envelope;
+    let (mut alice, mut bob) = session_pair();
+    let dest = PeerId([0x11; 32]);
+    let device = [0x22; 32];
+    let dlvs: [Option<u64>; 9] = [
+        None,
+        Some(0),
+        Some(23),
+        Some(24),
+        Some(255),
+        Some(256),
+        Some(65_535),
+        Some(65_536),
+        Some((1 << 53) - 1),
+    ];
+    let mut buckets_hit = std::collections::BTreeSet::new();
+    let mut gaps_crossed = 0usize;
+    let sizes = (0..=1_100usize).chain(3_900..=4_200);
+    for len in sizes {
+        let body = vec![0xAB; len];
+        for device_form in [false, true] {
+            let dlv = if device_form {
+                dlvs[len % dlvs.len()]
+            } else {
+                None
+            };
+            let (wire, _) = encrypt_into_device_envelope(
+                &mut alice,
+                &dest,
+                device_form.then_some(device),
+                0x01,
+                &body,
+                1_700_000_000,
+                None,
+                dlv,
+            )
+            .unwrap_or_else(|e| panic!("body {len}, device {device_form}: {e}"));
+            assert!(
+                BUCKET_SIZES.contains(&wire.len()),
+                "body {len}, device {device_form}: {} bytes is no bucket",
+                wire.len()
+            );
+            let l0 = unpadded_len(&wire);
+            let smallest_fitting = *BUCKET_SIZES.iter().find(|b| **b >= l0).unwrap();
+            if matches!(smallest_fitting - l0, 24 | 257) {
+                gaps_crossed += 1;
+            }
+            assert_eq!(
+                wire.len(),
+                reachable_bucket(l0),
+                "body {len}, device {device_form}: L0 = {l0}"
+            );
+            buckets_hit.insert(wire.len());
+            let decoded = decrypt_from_envelope(&mut bob, &wire).unwrap();
+            assert_eq!(decoded.plaintext, body);
+            assert_eq!(decoded.dlv, dlv);
+            assert_eq!(decoded.dest_device_id, device_form.then_some(device));
+        }
+    }
+    assert_eq!(
+        buckets_hit,
+        std::collections::BTreeSet::from([256, 1024, 4096, 16384])
+    );
+    assert!(
+        gaps_crossed >= 2,
+        "the sweep passed through the unreachable distances ({gaps_crossed} times)"
+    );
+}
