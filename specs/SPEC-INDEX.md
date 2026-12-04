@@ -19,8 +19,8 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.4 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
-| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 92 | 10 | 2 | 104 | M 0/92 · S 0/10 · MAY 0/2 |
-| **Totals** | — | — | — | **782** | **134** | **37** | **953** | **M 670/782 · S 112/134 · MAY 9/37** |
+| PNP-014 | Multi-Device Accounts | 0.1 | DRAFT | 95 | 10 | 2 | 107 | M 0/95 · S 0/10 · MAY 0/2 |
+| **Totals** | — | — | — | **785** | **134** | **37** | **956** | **M 670/785 · S 112/134 · MAY 9/37** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -61,4 +61,4 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-11-28** — The end of candidates: PNP-001 v0.18 (MUST-088, MUST-089: the data connection signals and applies it) and PNP-011 v0.3 (MUST-035, MUST-036 for the call connection; MUST-037: a call that stays disconnected for 30 s ends).
 - **2026-11-23** — PNP-011 v0.2: SRTP re-keying in a call (section 7.6), no new clauses.
 - **2026-11-21** — Counter limits: PNP-002 v0.7 (MUST-045 to MUST-048), PNP-009 v0.3 (MUST-078 to MUST-083), PNP-004 v0.3 (MUST-059), PNP-001 v0.16 (nonce catalog corrected). The Version and clause-count columns of every row were brought up to the specifications as they stand; several had not been updated since v0.2.
-- **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 92 MUST, 10 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
+- **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 95 MUST, 10 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
