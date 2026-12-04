@@ -1,12 +1,16 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.9
-### Date: 2026-12-04
+### Version: 0.10
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.10 (2026-12-05) — §11 notes from the phase-1 implementation**
+
+- No clause changes. §11.0 says what is implemented (the crypto and protocol layer, PR #88) and what is not (the clients). §11.6 rule 9 (MUST-057) states the reading the implementation takes: a post-quantum `HandshakeInit` whose `spk_id_b` names an SPK of a classical bundle generation names no PQ pre-key and is rejected under MUST-057.
 
 **v0.9 (2026-12-04) — PQXDH: post-quantum key agreement (§11)**
 
@@ -626,7 +630,7 @@ AD_response = AD_init || ratchet_key (32)
 
 Bob processes a post-quantum `HandshakeInit` as §5.3 says, with these additions at step 2:
 
-9. If `pqopk_id_b` is set, Bob MUST verify it names an unused one-time PQ pre-key of his, and MUST delete that pre-key's decapsulation key after the handshake, used once like a classical OPK (§5.3 step 2); if `pqspk_id_b` is set, Bob MUST verify it names his current last-resort PQ pre-key or the one of the previous rotation period (§5.3 step 1, SHOULD-002); an init naming no such key MUST be rejected. **PNP-002-MUST-057**
+9. If `pqopk_id_b` is set, Bob MUST verify it names an unused one-time PQ pre-key of his, and MUST delete that pre-key's decapsulation key after the handshake, used once like a classical OPK (§5.3 step 2); if `pqspk_id_b` is set, Bob MUST verify it names his current last-resort PQ pre-key or the one of the previous rotation period (§5.3 step 1, SHOULD-002); an init naming no such key MUST be rejected. **PNP-002-MUST-057** This includes a post-quantum init whose `spk_id_b` names an SPK of a classical bundle generation (one signed over `spk || spk_id`, with no PQSPK): that generation has no PQ pre-key for `pqspk_id_b` or `pqopk_id_b` to name, so the init names no such key and is rejected, whatever ids it carries. A classical generation is answered only by a classical init, and a post-quantum generation only by a post-quantum one (rule 10).
 10. Bob MUST NOT accept a classical `HandshakeInit` (one without the three fields of §11.3) for a bundle generation he published with PQ pre-keys: a `HandshakeInit` whose `spk_id_b` names an SPK that was signed under `prekeys_v2_input` and which carries no `pq_ct` MUST be rejected. **PNP-002-MUST-058** An honest initiator that saw the PQ fields used them (rule 11); one that did not see them saw a bundle that does not verify (§11.2). So a classical init against a post-quantum bundle is either a downgrade attempt or a bug, and it is refused either way.
 
 ### 11.7 Policy: when a session is classical
