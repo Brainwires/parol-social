@@ -98,7 +98,7 @@ fn encode_device_plaintext(body: &[u8], dlv: Option<u64>) -> Result<Vec<u8>, Cor
         chain: 0,
         dlv,
         flags: MessageFlags::default(),
-        pad: Vec::new(),
+        pad: Vec::new(), // never written: PNP-001 §3.3
         seq: 0,
     };
     let mut out = Vec::with_capacity(body.len() + 24);
@@ -209,48 +209,23 @@ pub fn encrypt_into_device_envelope(
     let zero_pad_bytes = CborCodec.encode(&envelope)?;
     let base_len = zero_pad_bytes.len();
 
-    // 5. Pick bucket.
-    let bucket = *BUCKET_SIZES.iter().find(|&&b| b >= base_len).ok_or(
-        parolnet_protocol::ProtocolError::MessageTooLarge {
+    // 5. Pick the smallest bucket the padding can reach (PNP-001-MUST-010, MUST-011): the
+    //    `padding` bstr's length prefix grows by a byte at 24, 256 and 65536 bytes, so four
+    //    gaps above `base_len` cannot be hit exactly by any pad length (`pad_len_for`); such a
+    //    bucket does not accommodate the envelope and the next one is taken.
+    let (bucket, pad_len) = BUCKET_SIZES
+        .iter()
+        .filter(|&&b| b >= base_len)
+        .find_map(|&b| pad_len_for(b - base_len).map(|n| (b, n)))
+        .ok_or(parolnet_protocol::ProtocolError::MessageTooLarge {
             size: base_len,
             max: *BUCKET_SIZES.last().unwrap(),
-        },
-    )?;
+        })?;
 
-    // Need to solve: encoded_size(envelope_with_padding(n)) == bucket
-    //
-    // Let f(n) = encoded_size when padding has length n. Empirically f(n) =
-    // base_len + n + delta(n), where delta(n) is the CBOR overhead change for
-    // the `padding` bstr's length prefix (0 bytes for n=0 case already in
-    // base_len). For n in [1, 23] the bstr header is 1 byte (already
-    // accounted for when n=0? no — n=0 encodes as 0x40, a 1-byte empty bstr,
-    // which IS part of base_len). For n in [24, 255] the bstr header grows
-    // by 1 byte; for [256, 65535] by 2 bytes; for [65536, 2^32-1] by 4.
-    //
-    // The base_len measurement already includes the 1-byte empty-bstr header
-    // (0x40). So increasing padding by n ≥ 1 adds n + delta extra bytes where:
-    //   delta = 0  if n in 1..=23
-    //   delta = 1  if n in 24..=255
-    //   delta = 2  if n in 256..=65535
-    //   delta = 4  if n in 65536..=4_294_967_295
-    let mut pad_len = compute_pad_len(base_len, bucket);
+    // 6. Pad and serialize once: the length is exact by construction (PNP-001-MUST-013);
+    //    the check below is a guard against a codec change, not an iteration.
     envelope.padding = vec![0u8; pad_len];
-
-    // Verify — one fixpoint iteration to absorb any delta miscalculation.
-    let bytes = CborCodec.encode(&envelope)?;
-    if bytes.len() == bucket {
-        // Fill padding with CSPRNG bytes so padding isn't predictable.
-        rand::thread_rng().fill_bytes(&mut envelope.padding);
-        return CborCodec
-            .encode(&envelope)
-            .map(|b| (b, message_id))
-            .map_err(CoreError::Protocol);
-    }
-    // Adjust and retry once.
-    let diff = bucket as isize - bytes.len() as isize;
-    let new_len = (pad_len as isize + diff).max(0) as usize;
-    pad_len = new_len;
-    envelope.padding = vec![0u8; pad_len];
+    rand::thread_rng().fill_bytes(&mut envelope.padding);
     let bytes = CborCodec.encode(&envelope)?;
     if bytes.len() != bucket {
         return Err(CoreError::SessionError(format!(
@@ -259,40 +234,26 @@ pub fn encrypt_into_device_envelope(
             bytes.len()
         )));
     }
-    rand::thread_rng().fill_bytes(&mut envelope.padding);
-    CborCodec
-        .encode(&envelope)
-        .map(|b| (b, message_id))
-        .map_err(CoreError::Protocol)
+    Ok((bytes, message_id))
 }
 
-/// Compute the `padding` length needed so that a CBOR-encoded envelope of
-/// `base_len` (with an empty padding bstr) expands to exactly `bucket` bytes.
-fn compute_pad_len(base_len: usize, bucket: usize) -> usize {
-    debug_assert!(bucket >= base_len);
-    let delta_bytes_available = bucket - base_len;
-    if delta_bytes_available == 0 {
-        return 0;
-    }
-    // Try each CBOR bstr-header size tier. base_len already counts the 1-byte
-    // empty-bstr marker (0x40). Replacing it with a longer bstr adds
-    // (header_delta + n) bytes where header_delta depends on n:
-    //
-    //   n in 1..=23        → total add = n        (major-type-2 + small len
-    //                                               in one byte, already 1B)
-    //   n in 24..=255      → total add = n + 1
-    //   n in 256..=65535   → total add = n + 2
-    //   n in 65536..       → total add = n + 4
-    if delta_bytes_available <= 23 {
-        delta_bytes_available
-    } else if delta_bytes_available <= 256 {
-        // n + 1 = delta ⇒ n = delta - 1. But if delta-1 in 1..=23, the tier
-        // would collapse. Prefer the larger tier:
-        delta_bytes_available.saturating_sub(1)
-    } else if delta_bytes_available <= 65_537 {
-        delta_bytes_available.saturating_sub(2)
-    } else {
-        delta_bytes_available.saturating_sub(4)
+/// The `padding` length that makes an envelope measured at `base_len` bytes with an empty
+/// `padding` exactly `delta` bytes longer, or `None` when no length does.
+///
+/// `base_len` counts the empty bstr (one byte, `0x40`). A padding of `n` bytes replaces it
+/// with `n` plus a prefix of 1 byte (`n <= 23`), 2 (`n <= 255`), 3 (`n <= 65535`) or 5, so the
+/// envelope grows by `n + prefix(n) - 1`, which takes every value but 24, 257, 65538 and 65539:
+/// at each tier boundary the prefix gains a byte that the one-byte-longer padding would have
+/// filled. Those four deltas are unreachable (PNP-001 §3.6 step 4).
+fn pad_len_for(delta: usize) -> Option<usize> {
+    match delta {
+        0..=23 => Some(delta),
+        24 => None,
+        25..=256 => Some(delta - 1),
+        257 => None,
+        258..=65_537 => Some(delta - 2),
+        65_538 | 65_539 => None,
+        _ => Some(delta - 4),
     }
 }
 
@@ -824,6 +785,70 @@ mod tests {
         try_bootstrap_and_decrypt(&sessions, &genuine, &p.our_ik, &p.seed, &p.ratchet_secret)
             .unwrap();
         assert_round_trip(&sessions, &scanner, &mut p.scanner);
+    }
+
+    /// The length of `wire` with its padding emptied (`L0` of PNP-001 §3.6).
+    fn unpadded_len(wire: &[u8]) -> usize {
+        let mut envelope: Envelope = CborCodec.decode(wire).unwrap();
+        envelope.padding.clear();
+        CborCodec.encode(&envelope).unwrap().len()
+    }
+
+    /// PNP-001 §3.6 step 4: an envelope exactly 24 or 257 bytes below a bucket cannot be
+    /// padded to it (no pad length grows it by exactly that much) and takes the next bucket;
+    /// one byte more or less and the bucket is hit. Deterministic: fresh sessions, so the
+    /// ratchet header is the same for every try, and `L0` grows one byte per body byte here.
+    #[test]
+    fn an_envelope_a_gap_below_a_bucket_takes_the_next_bucket() {
+        assert_eq!(pad_len_for(0), Some(0));
+        assert_eq!(pad_len_for(23), Some(23));
+        assert_eq!(pad_len_for(24), None);
+        assert_eq!(pad_len_for(25), Some(24));
+        assert_eq!(pad_len_for(256), Some(255));
+        assert_eq!(pad_len_for(257), None);
+        assert_eq!(pad_len_for(258), Some(256));
+        assert_eq!(pad_len_for(65_537), Some(65_535));
+        assert_eq!(pad_len_for(65_538), None);
+        assert_eq!(pad_len_for(65_539), None);
+        assert_eq!(pad_len_for(65_540), Some(65_536));
+
+        let dest = pid(0x11);
+        let l0_of = |len: usize, device: Option<[u8; 32]>| {
+            let (mut a, _) = session_pair();
+            let (wire, _) = encrypt_into_device_envelope(
+                &mut a,
+                &dest,
+                device,
+                0x01,
+                &vec![0u8; len],
+                NOW,
+                None,
+                Some(7),
+            )
+            .unwrap();
+            (unpadded_len(&wire), wire.len())
+        };
+        for (bucket, gap, next) in [
+            (256usize, 24usize, 1024usize),
+            (1024, 24, 4096),
+            (1024, 257, 4096),
+        ] {
+            for device in [None, Some([0x22; 32])] {
+                // Find the body length whose unpadded envelope is `gap` below `bucket`.
+                let len = (0..1200)
+                    .find(|&len| l0_of(len, device).0 == bucket - gap)
+                    .unwrap_or_else(|| panic!("no body length gives L0 = {}", bucket - gap));
+                assert_eq!(
+                    l0_of(len, device).1,
+                    next,
+                    "L0 = {bucket} - {gap}: unreachable"
+                );
+                assert_eq!(l0_of(len - 1, device).1, bucket, "one byte less: reachable");
+                if gap == 24 {
+                    assert_eq!(l0_of(len + 1, device).1, bucket, "one byte more: reachable");
+                }
+            }
+        }
     }
 
     #[test]
