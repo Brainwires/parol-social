@@ -1482,12 +1482,14 @@ fn a_rotation_recertifies_every_device_and_issues_version_one_under_the_new_key(
         assert_eq!(c.ak, alice[0].account_public());
         c.verify(&new_peer.0).unwrap();
     }
-    // Per session: the rotation, then the list.
+    // Per session: the rotation, then the list; the sibling also gets its Recert (MUST-100),
+    // the contact's device does not.
     let out = sends(&rotation.actions);
     let kinds: Vec<(SessionKey, OutboundKind)> = out.iter().map(|o| (o.to, o.kind)).collect();
     let mut expected = vec![
         (a2, OutboundKind::IdentityRotate),
         (a2, OutboundKind::DeviceList),
+        (a2, OutboundKind::DeviceLink),
         (b1, OutboundKind::IdentityRotate),
         (b1, OutboundKind::DeviceList),
     ];
