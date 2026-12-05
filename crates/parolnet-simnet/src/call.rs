@@ -121,6 +121,12 @@ pub struct VideoMetrics {
     /// Frames that arrived whole but could not be used (their reference was lost).
     pub unusable: u64,
     pub keyframes_requested: u64,
+    /// When this side asked for a keyframe (PLI), since the call started.
+    pub keyframe_requests_at: Vec<Duration>,
+    /// When the peer's keyframe requests reached this side's encoder.
+    pub keyframe_requests_received_at: Vec<Duration>,
+    /// When this side sent a keyframe.
+    pub keyframes_sent_at: Vec<Duration>,
 }
 
 impl VideoMetrics {
@@ -134,6 +140,22 @@ impl VideoMetrics {
             last = *at;
         }
         longest.max(to.saturating_sub(last))
+    }
+
+    /// Where [`Self::longest_gap`] is: its start and end.
+    pub fn longest_gap_span(&self, from: Duration, to: Duration) -> (Duration, Duration) {
+        let mut last = from;
+        let mut span = (from, from);
+        for at in self.usable_at.iter().filter(|t| **t >= from && **t <= to) {
+            if *at - last > span.1 - span.0 {
+                span = (last, *at);
+            }
+            last = *at;
+        }
+        if to.saturating_sub(last) > span.1 - span.0 {
+            span = (last, to);
+        }
+        span
     }
 
     /// Usable frames between `from` and `to`.
@@ -775,7 +797,10 @@ impl PeerTask {
                     .is_none_or(|t| now - t >= Duration::from_secs(1))
         {
             video.last_keyframe_request = Some(now);
-            self.metrics().video.keyframes_requested += 1;
+            let mut m = self.metrics();
+            m.video.keyframes_requested += 1;
+            m.video.keyframe_requests_at.push(at);
+            drop(m);
             let _ = self.handle.frame_sender().request_keyframes();
         }
     }
@@ -856,6 +881,7 @@ impl PeerTask {
                             None => {}
                         },
                         RtcEvent::KeyframeRequested => {
+                            self.metrics().video.keyframe_requests_received_at.push(at);
                             self.control.force_key.store(true, Ordering::Relaxed);
                         }
                         RtcEvent::TargetBitrate { bps } => {
@@ -923,6 +949,10 @@ impl PeerTask {
                                 m.video.frames_sent += 1;
                                 m.video.bytes_sent += frame.len() as u64;
                                 m.video.keyframes_sent += u64::from(is_key);
+                                if is_key {
+                                    let at = net.now() - self.started;
+                                    m.video.keyframes_sent_at.push(at);
+                                }
                             }
                             let _ = self.handle.send_frame(
                                 MediaKind::Video,

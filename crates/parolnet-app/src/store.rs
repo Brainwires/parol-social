@@ -95,6 +95,11 @@ pub struct QueuedEnvelope {
     pub created_ms: u64,
     /// The chat message this envelope carries, if any.
     pub message_id: Option<u64>,
+    /// The envelope is the PNP-015 §5.7 carrier of the next envelope queued for the same
+    /// device (its text): the two are one unit of the queue, evicted together
+    /// ([`State::enqueue`]), so a text never stays without its carrier.
+    #[serde(default)]
+    pub carrier: bool,
 }
 
 /// A content message not yet encrypted to every device it is for: the fan-out found no
@@ -218,17 +223,20 @@ impl State {
 
     /// Append to the queue, evicting by age, then the peer's oldest entries, then the oldest
     /// overall. Returns the message ids of evicted envelopes.
+    ///
+    /// A carrier (PNP-015 §5.7) and the envelope after it for the same device are one unit:
+    /// evicting the carrier evicts its text too. The carrier is queued first, so every rule
+    /// here (oldest first) reaches it before its text, and the text is never kept without
+    /// it.
     pub fn enqueue(&mut self, entry: QueuedEnvelope, now_ms: u64) -> Vec<u64> {
         let mut dropped = Vec::new();
-        let mut keep = VecDeque::with_capacity(self.queue.len() + 1);
-        for e in self.queue.drain(..) {
-            if now_ms.saturating_sub(e.created_ms) > QUEUE_MAX_AGE_MS {
-                dropped.extend(e.message_id);
-            } else {
-                keep.push_back(e);
-            }
+        while let Some(pos) = self
+            .queue
+            .iter()
+            .position(|e| now_ms.saturating_sub(e.created_ms) > QUEUE_MAX_AGE_MS)
+        {
+            dropped.extend(self.evict(pos));
         }
-        self.queue = keep;
         while self
             .queue
             .iter()
@@ -237,13 +245,32 @@ impl State {
             >= QUEUE_MAX_PER_PEER
         {
             if let Some(pos) = self.queue.iter().position(|e| e.peer_id == entry.peer_id) {
-                dropped.extend(self.queue.remove(pos).and_then(|e| e.message_id));
+                dropped.extend(self.evict(pos));
             }
         }
         while self.queue.len() >= QUEUE_MAX_ENTRIES {
-            dropped.extend(self.queue.pop_front().and_then(|e| e.message_id));
+            dropped.extend(self.evict(0));
         }
         self.queue.push_back(entry);
+        dropped
+    }
+
+    /// Remove the entry at `pos` and, when it is a carrier, the text it carries for (the next
+    /// entry for the same device). The message ids of what was removed.
+    fn evict(&mut self, pos: usize) -> Vec<u64> {
+        let Some(e) = self.queue.remove(pos) else {
+            return Vec::new();
+        };
+        let mut dropped: Vec<u64> = e.message_id.into_iter().collect();
+        if e.carrier
+            && let Some(text) = self
+                .queue
+                .iter()
+                .skip(pos)
+                .position(|t| t.peer_id == e.peer_id && t.device_id == e.device_id)
+        {
+            dropped.extend(self.queue.remove(pos + text).and_then(|t| t.message_id));
+        }
         dropped
     }
 
@@ -558,6 +585,7 @@ fn queue_insert(seq: i64, e: &QueuedEnvelope, ops: &mut Vec<Op>) -> Result<(), A
             envelope,
             created_ms: e.created_ms,
             message_id: e.message_id,
+            carrier: e.carrier,
         },
     });
     Ok(())
@@ -842,6 +870,7 @@ fn load(db: &Database) -> Result<(State, Vec<i64>), AppError> {
             envelope: hex::encode(q.envelope),
             created_ms: q.created_ms,
             message_id: q.message_id,
+            carrier: q.carrier,
         });
     }
     for m in db.messages()? {
@@ -993,6 +1022,7 @@ mod tests {
             envelope: format!("{id:04x}"),
             created_ms: created,
             message_id: Some(id),
+            carrier: false,
         }
     }
 
@@ -1051,6 +1081,7 @@ mod tests {
                     envelope: "00".into(),
                     created_ms: 1,
                     message_id: Some(m.id),
+                    carrier: false,
                 },
                 1,
             );
@@ -1126,6 +1157,63 @@ mod tests {
         assert_eq!(s.queued_for("a"), 1);
     }
 
+    /// PNP-015 §5.7: a carrier and its text are one unit of the queue. The carrier is the
+    /// peer's oldest entry, so the per-peer cap reaches it first: it goes, its text (the next
+    /// entry for the same device) with it, and an entry for another device of the peer
+    /// between them stays. The same by age, and by the total cap.
+    #[test]
+    fn a_carrier_is_evicted_with_its_text() {
+        let carrier = |peer: &str, created: u64| QueuedEnvelope {
+            message_id: None,
+            carrier: true,
+            ..q(peer, created, 0)
+        };
+        let other_device = |peer: &str, created: u64, id: u64| QueuedEnvelope {
+            device_id: Some("dd".into()),
+            ..q(peer, created, id)
+        };
+
+        // The per-peer cap.
+        let mut s = State::default();
+        let now = 10;
+        s.enqueue(carrier("b", now), now);
+        s.enqueue(other_device("b", now, 2), now);
+        s.enqueue(q("b", now, 1), now);
+        for i in 3..QUEUE_MAX_PER_PEER as u64 {
+            s.enqueue(q("b", now, 100 + i), now);
+        }
+        assert_eq!(s.queue.len(), QUEUE_MAX_PER_PEER);
+        let dropped = s.enqueue(q("b", now, 9999), now);
+        assert_eq!(dropped, vec![1], "the carrier's text went with it");
+        assert!(s.queue.iter().all(|e| !e.carrier));
+        assert!(s.queue.iter().all(|e| e.message_id != Some(1)));
+        assert!(
+            s.queue.iter().any(|e| e.message_id == Some(2)),
+            "the other device's stays"
+        );
+        assert_eq!(s.queue.len(), QUEUE_MAX_PER_PEER - 1);
+
+        // Age.
+        let mut s = State::default();
+        s.enqueue(carrier("a", 0), 0);
+        s.enqueue(q("a", 0, 1), 0);
+        let now = QUEUE_MAX_AGE_MS + 1;
+        assert_eq!(s.enqueue(q("a", now, 2), now), vec![1]);
+        assert_eq!(s.queue.len(), 1);
+
+        // The total cap: the oldest overall is a carrier.
+        let mut s = State::default();
+        s.enqueue(carrier("a", 1), 1);
+        s.enqueue(q("a", 1, 1), 1);
+        for i in 2..QUEUE_MAX_ENTRIES as u64 {
+            let peer = format!("p{}", i % 10);
+            s.enqueue(q(&peer, 1, 100 + i), 1);
+        }
+        assert_eq!(s.queue.len(), QUEUE_MAX_ENTRIES);
+        assert_eq!(s.enqueue(q("z", 1, 9999), 1), vec![1]);
+        assert!(s.queue.iter().all(|e| e.peer_id != "a"));
+    }
+
     #[test]
     fn take_queue_keeps_order_and_front_insert() {
         let mut s = State::default();
@@ -1162,6 +1250,16 @@ mod tests {
             .insert(("p".into(), Some("dd".into())), "0c0d".into());
         st.device_lists.insert("p".into(), vec![1, 2, 3]);
         st.enqueue(q("p", 5, id), 5);
+        st.enqueue(
+            QueuedEnvelope {
+                device_id: Some("dd".into()),
+                envelope: "cc".into(),
+                message_id: None,
+                carrier: true,
+                ..q("p", 6, id)
+            },
+            6,
+        );
         st.enqueue(
             QueuedEnvelope {
                 device_id: Some("dd".into()),

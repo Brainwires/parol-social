@@ -356,7 +356,7 @@ impl Database {
     /// The sender queue in order: `(seq, record)`.
     pub fn queue(&self) -> Result<Vec<(i64, QueuedRecord)>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, peer_id, envelope, created_ms, message_id, device_id FROM queue
+            "SELECT seq, peer_id, envelope, created_ms, message_id, device_id, carrier FROM queue
              ORDER BY seq",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -368,6 +368,7 @@ impl Database {
                     envelope: r.get(2)?,
                     created_ms: from_db(r.get(3)?),
                     message_id: r.get::<_, Option<i64>>(4)?.map(from_db),
+                    carrier: r.get::<_, i64>(6)? != 0,
                 },
             ))
         })?;
@@ -695,8 +696,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             Op::QueueInsert { seq, record } => {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO queue
-                         (seq, peer_id, envelope, created_ms, message_id, device_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                         (seq, peer_id, envelope, created_ms, message_id, device_id, carrier)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?
                 .execute(params![
                     seq,
@@ -704,7 +705,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                     record.envelope,
                     to_db(record.created_ms),
                     record.message_id.map(to_db),
-                    device_to_db(&record.device_id)
+                    device_to_db(&record.device_id),
+                    i64::from(record.carrier)
                 ])?;
             }
             Op::QueueDelete { seq } => {

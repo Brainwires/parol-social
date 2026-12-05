@@ -302,33 +302,38 @@ impl Engine {
     /// contact's device carries (the copies to siblings carry none: their acknowledgement
     /// does not make the message sent).
     fn enqueue_outbound(&mut self, mut out: Outbound, message_id: Option<u64>, now: u64) {
-        // PNP-015 §5.7: the carrier goes into the queue first, so that it is sent first; it
-        // carries no message of the user's, so it has no delivery state of its own.
-        if let Some(carrier) = out.carrier.take() {
-            self.enqueue_outbound(
-                Outbound {
-                    to: out.to,
-                    envelope: carrier,
-                    kind: out.kind,
-                    carrier: None,
-                },
-                None,
-                now,
-            );
-        }
         let route = Route::from_key(&out.to);
+        // PNP-015 §5.7: the carrier goes into the queue first, so that it is sent first, marked
+        // as the carrier of the envelope after it: the two are evicted together
+        // (`State::enqueue`). It carries no message of the user's, so it has no delivery state
+        // of its own.
+        let mut dropped = Vec::new();
+        if let Some(carrier) = out.carrier.take() {
+            dropped.extend(self.state.enqueue(
+                QueuedEnvelope {
+                    peer_id: route.peer.clone(),
+                    device_id: route.device.clone(),
+                    envelope: hex::encode(&carrier),
+                    created_ms: now,
+                    message_id: None,
+                    carrier: true,
+                },
+                now,
+            ));
+        }
         let message_id =
             message_id.filter(|_| out.kind == OutboundKind::Content && route.peer != self.me);
-        let dropped = self.state.enqueue(
+        dropped.extend(self.state.enqueue(
             QueuedEnvelope {
                 peer_id: route.peer.clone(),
                 device_id: route.device.clone(),
                 envelope: hex::encode(&out.envelope),
                 created_ms: now,
                 message_id,
+                carrier: false,
             },
             now,
-        );
+        ));
         for (p, d) in dropped_owners(&self.state, dropped) {
             self.mark_message(&p, d, DeliveryState::Dropped);
         }

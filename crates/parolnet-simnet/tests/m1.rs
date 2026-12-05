@@ -2,8 +2,8 @@
 //! network, in virtual time.
 //!
 //! - call setup;
-//! - the call's DTLS: version 1.3 with the X25519MLKEM768 key exchange between two ParolNet
-//!   peers;
+//! - the call's DTLS: version 1.3 with the SecP384r1MLKEM1024 key exchange between two
+//!   ParolNet peers;
 //! - renegotiation (an audio call that gains and loses video) on a lossy link;
 //! - a stall that follows a loss: the receiver gives the gap up on its timer, asks for a key
 //!   frame and stops asking for retransmissions it can no longer use, and video resumes;
@@ -211,15 +211,19 @@ fn call_setup() {
     });
 }
 
-/// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768 and X25519 together.
-const X25519MLKEM768: u16 = 0x11ec;
+/// SecP384r1MLKEM1024 (RFC 10024): ML-KEM-1024 and P-384 ECDH together.
+const SECP384R1MLKEM1024: u16 = 0x11ed;
 
 /// Two ParolNet peers negotiate DTLS 1.3 (the engine's default range is 1.2 to 1.3, with 1.3
-/// preferred) and its key exchange is the hybrid X25519MLKEM768, which both offer first: the
-/// SRTP keys the handshake exports do not rest on X25519 alone. The version is the engine's
-/// webrtc-stats `tlsVersion` ("FEFC", RFC 9147 section 5.3); the group the engine reports
-/// nowhere, so it is read off the wire, from the `key_share` of the ServerHello the DTLS
-/// server sent (`LinkStats::last_dtls_key_share_group`), with no HelloRetryRequest before it.
+/// preferred) and its key exchange is the hybrid SecP384r1MLKEM1024 (RFC 10024), which both
+/// offer first with its key share (`with_prefer_post_quantum_1024`, PNP-011 section 5.2): the
+/// SRTP keys the handshake exports do not rest on elliptic curves alone. The version is the
+/// engine's webrtc-stats `tlsVersion` ("FEFC", RFC 9147 section 5.3) and the group its
+/// `tlsGroup` (`RTCStatsReport::tls_group`), on both peers; the group is also read off the
+/// wire, from the `key_share` of the ServerHello the DTLS server sent
+/// (`LinkStats::last_dtls_key_share_group`), with no HelloRetryRequest before it. The
+/// ClientHello, with SecP384r1MLKEM1024's 1665-byte share and X25519MLKEM768's second, takes
+/// three datagrams at the default MTU.
 #[test]
 fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
     parolnet_simnet::run(async {
@@ -227,6 +231,7 @@ fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
         figure("dtls", "-", "connected", connected);
         call.run_for(secs(1)).await;
         let mut server_hellos = 0;
+        let mut client_hellos = 0;
         for (who, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
             let (report, _) = peer.handle.stats().await.expect("stats");
             let transport = report
@@ -236,10 +241,13 @@ fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
                     _ => None,
                 })
                 .expect("a transport");
+            let group = report.tls_group(&transport.stats.id);
             figure("dtls", who, "tls_version", &transport.tls_version);
+            figure("dtls", who, "tls_group", group);
             figure("dtls", who, "dtls_cipher", &transport.dtls_cipher);
             figure("dtls", who, "srtp_cipher", &transport.srtp_cipher);
             assert_eq!(transport.tls_version, "FEFC", "{who}: DTLS 1.3");
+            assert_eq!(group, Some("SecP384r1MLKEM1024"), "{who}: tlsGroup");
             assert!(!transport.srtp_cipher.is_empty(), "{who}: DTLS-SRTP");
             let link = peer.host.stats();
             figure("dtls", who, "link", link);
@@ -248,15 +256,19 @@ fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
                 server_hellos += 1;
                 assert_eq!(
                     link.last_dtls_key_share_group,
-                    Some(X25519MLKEM768),
+                    Some(SECP384R1MLKEM1024),
                     "{who}: {link:?}"
                 );
+                assert_eq!(link.sent_dtls_client_hello_datagrams, 0, "{who}: {link:?}");
             } else {
+                client_hellos += 1;
                 assert_eq!(link.last_dtls_key_share_group, None, "{who}: {link:?}");
+                assert_eq!(link.sent_dtls_client_hello_datagrams, 3, "{who}: {link:?}");
             }
         }
-        // One DTLS server, one handshake.
+        // One DTLS server, one DTLS client, one handshake.
         assert_eq!(server_hellos, 1, "one side is the DTLS server");
+        assert_eq!(client_hellos, 1, "one side is the DTLS client");
         call.close().await;
     });
 }
@@ -1107,9 +1119,51 @@ async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u6
         call.run_for(secs(30)).await;
         let end = call.elapsed();
         let from = connected + secs(2);
-        for (side, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
+        figure(
+            "sweep",
+            &format!("{name}, seed {seed}"),
+            "connected",
+            connected,
+        );
+        for (side, peer, other) in [
+            ("caller", &call.caller, &call.callee),
+            ("callee", &call.callee, &call.caller),
+        ] {
             let who = format!("{name}, seed {seed}, {side}");
             let m = peer.snapshot();
+            // What the longest freeze consists of: this side's keyframe requests (PLI) in
+            // it, when they reached the sender's encoder, the keyframes the sender sent, and
+            // what each uplink lost over the whole call.
+            let o = other.snapshot();
+            let (gap_from, gap_to) = m.video.longest_gap_span(from, end);
+            let within = |v: &[Duration]| -> Vec<Duration> {
+                v.iter()
+                    .copied()
+                    .filter(|t| *t >= gap_from && *t <= gap_to)
+                    .collect()
+            };
+            figure(
+                "sweep",
+                &who,
+                "freeze span / PLIs sent / PLIs at the sender / keyframes sent",
+                (
+                    (gap_from, gap_to),
+                    within(&m.video.keyframe_requests_at),
+                    within(&o.video.keyframe_requests_received_at),
+                    within(&o.video.keyframes_sent_at),
+                ),
+            );
+            figure(
+                "sweep",
+                &who,
+                "keyframes requested / sent by the peer / unusable / uplink",
+                (
+                    m.video.keyframes_requested,
+                    o.video.keyframes_sent,
+                    m.video.unusable,
+                    peer.host.stats(),
+                ),
+            );
             let good = m.audio.good_ratio(from, end);
             let dropout = m.audio.longest_dropout(from, end);
             let freeze = m.video.longest_gap(from, end);
@@ -1136,6 +1190,14 @@ async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u6
         }
         call.close().await;
     }
+}
+
+#[test]
+#[ignore = "a measurement sweep for engine comparisons, not a check"]
+fn sweep_profile_two_percent_loss() {
+    parolnet_simnet::run(async {
+        sweep("2% loss", LinkProfile::lossy(), 1..=16).await;
+    });
 }
 
 #[test]

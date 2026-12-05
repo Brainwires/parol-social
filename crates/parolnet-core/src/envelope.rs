@@ -191,6 +191,26 @@ pub fn encrypt_into_device_envelope(
     // 2. Serialize cleartext header for AAD binding.
     let header_bytes = encode_header(&cleartext_header)?;
 
+    // 2a. Measure before encrypting: a message that reaches no bucket is refused here, with
+    //     the session untouched (PNP-002-MUST-048, PNP-001 §3.9). The ratchet header the
+    //     session will produce is known in advance and the AEAD adds a fixed tag, so the
+    //     measured length is the one step 4 finds. A session that cannot send has no next
+    //     header; `encrypt_at` reports why.
+    if let Some(next) = session.next_header(now_secs) {
+        let measured = measure_envelope(
+            dest_peer_id,
+            dest_device_id,
+            msg_type,
+            plaintext.len(),
+            now_secs,
+            source_hint,
+            next,
+        )?;
+        if pick_bucket(measured).is_none() {
+            return Err(too_large(measured));
+        }
+    }
+
     // 3. AEAD-encrypt with header bytes bound as extra AAD. In a post-quantum session the
     //    ratchet header also carries the PNP-015 elements this session is due to send
     //    (PNP-015-MUST-022: those of this session and no other).
@@ -212,12 +232,10 @@ pub fn encrypt_into_device_envelope(
     // 5. Pick the smallest bucket the padding can reach (PNP-001-MUST-010, MUST-011): the
     //    `padding` bstr's length prefix grows by a byte at 24, 256 and 65536 bytes, so four
     //    gaps above `base_len` cannot be hit exactly by any pad length (`pad_len_for`); such a
-    //    bucket does not accommodate the envelope and the next one is taken.
-    let (bucket, pad_len) =
-        pick_bucket(base_len).ok_or(parolnet_protocol::ProtocolError::MessageTooLarge {
-            size: base_len,
-            max: *BUCKET_SIZES.last().unwrap(),
-        })?;
+    //    bucket does not accommodate the envelope and the next one is taken. Step 2a already
+    //    refused a message that reaches none; this is a guard against a measurement that
+    //    differs, not a path a send takes.
+    let (bucket, pad_len) = pick_bucket(base_len).ok_or_else(|| too_large(base_len))?;
 
     // 6. Pad and serialize once: the length is exact by construction (PNP-001-MUST-013);
     //    the check below is a guard against a codec change, not an iteration.
@@ -256,6 +274,43 @@ fn cleartext_header_for(
         Some(device) => header.with_dest_device(device),
         None => header,
     }
+}
+
+/// PNP-001 §3.9: an envelope of `size` bytes reaches no bucket.
+fn too_large(size: usize) -> CoreError {
+    CoreError::Protocol(parolnet_protocol::ProtocolError::MessageTooLarge {
+        size,
+        max: *BUCKET_SIZES.last().unwrap(),
+    })
+}
+
+/// The length of the envelope, with an empty `padding`, that a plaintext of `plaintext_len`
+/// bytes makes under `ratchet_header`: what step 4 of [`encrypt_into_device_envelope`]
+/// measures, found before anything is encrypted. The `message_id` is random but of fixed
+/// length, and the AEAD adds its 16-byte tag (ChaCha20-Poly1305, PNP-001 §3.3).
+fn measure_envelope(
+    dest_peer_id: &PeerId,
+    dest_device_id: Option<DeviceId>,
+    msg_type: u8,
+    plaintext_len: usize,
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+    ratchet_header: RatchetHeader,
+) -> Result<usize, CoreError> {
+    let envelope = Envelope {
+        cleartext_header: cleartext_header_for(
+            dest_peer_id,
+            dest_device_id,
+            msg_type,
+            [0u8; 16],
+            now_secs,
+            source_hint,
+        ),
+        ratchet_header,
+        encrypted_payload: vec![0u8; plaintext_len + 16],
+        padding: Vec::new(),
+    };
+    Ok(CborCodec.encode(&envelope)?.len())
 }
 
 /// The smallest bucket an envelope measured at `base_len` bytes with an empty `padding` can
@@ -317,22 +372,25 @@ fn needs_carrier(
         Some(_) => encode_device_plaintext(body, dlv)?.len(),
         None => body.len(),
     };
-    let measure = |ratchet_header: RatchetHeader| -> Result<usize, CoreError> {
-        let envelope = Envelope {
-            cleartext_header: cleartext_header_for(
-                dest_peer_id,
-                dest_device_id,
-                msg_type,
-                [0u8; 16],
-                now_secs,
-                source_hint,
-            ),
+    let measure = |ratchet_header: RatchetHeader| {
+        measure_envelope(
+            dest_peer_id,
+            dest_device_id,
+            msg_type,
+            plaintext_len,
+            now_secs,
+            source_hint,
             ratchet_header,
-            // The AEAD adds its 16-byte tag (ChaCha20-Poly1305, PNP-001 §3.3).
-            encrypted_payload: vec![0u8; plaintext_len + 16],
-            padding: Vec::new(),
-        };
-        Ok(CborCodec.encode(&envelope)?.len())
+        )
+    };
+    // After the carrier the message goes one further along the chain: its `message_number`
+    // is one more, which CBOR may write a byte longer (at 24, 256, 65536). Measured there, so
+    // a message that would fit only before the carrier gets no carrier and is refused before
+    // anything is encrypted (PNP-002-MUST-048).
+    let mut without = without;
+    without.message_number = match without.message_number.checked_add(1) {
+        Some(n) => n,
+        None => return Ok(false),
     };
     Ok(pick_bucket(measure(with)?).is_none() && pick_bucket(measure(without)?).is_some())
 }

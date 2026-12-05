@@ -397,6 +397,60 @@ fn chain_key_and_message_number_advance_together() {
     }
 }
 
+/// The envelope layer refuses a message that reaches no bucket of PNP-001 §3.6 before it
+/// encrypts: the session is byte for byte what it was (its export holds every field), in
+/// both envelope forms, and the next message decrypts on the peer under the number the
+/// refused one would have taken.
+#[clause("PNP-002-MUST-048", "PNP-001-MUST-011")]
+#[test]
+fn an_envelope_refused_as_too_large_changes_nothing() {
+    use parolnet_core::envelope::{
+        EnvelopeReceipt, encrypt_into_device_envelope, receive_envelope,
+    };
+    const NOW: u64 = 1_700_000_000;
+    let to = PeerId([0xb0; 32]);
+    for device in [Some([0x44u8; 32]), None] {
+        let dlv = device.map(|_| 3);
+        let (mut alice, mut bob) = established_pair();
+        let next = alice.next_message_number();
+        let before = alice.export_bytes();
+        let refused = encrypt_into_device_envelope(
+            &mut alice,
+            &to,
+            device,
+            0x01,
+            &[b'z'; 16_400],
+            NOW,
+            None,
+            dlv,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(CoreError::Protocol(
+                    parolnet_protocol::ProtocolError::MessageTooLarge { .. }
+                ))
+            ),
+            "{device:?}: {refused:?}"
+        );
+        assert!(
+            alice.export_bytes() == before,
+            "{device:?}: MUST-048: a send refused as too large changed the session"
+        );
+
+        let (envelope, _) =
+            encrypt_into_device_envelope(&mut alice, &to, device, 0x01, b"after", NOW, None, dlv)
+                .unwrap();
+        match receive_envelope(&mut bob, &envelope, NOW).unwrap() {
+            EnvelopeReceipt::Decrypted { envelope, .. } => {
+                assert_eq!(envelope.plaintext, b"after", "{device:?}");
+            }
+            EnvelopeReceipt::Held => panic!("held"),
+        }
+        assert_eq!(alice.next_message_number(), next + 1, "{device:?}");
+    }
+}
+
 // -- Test vector: specs/vectors/PNP-002/counter_limits.json ---------------------
 
 fn vector_u32s(v: &serde_json::Value, key: &str) -> Vec<u32> {

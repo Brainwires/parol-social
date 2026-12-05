@@ -711,6 +711,7 @@ impl Engine {
                             envelope,
                             created_ms: now_ms(),
                             message_id: None,
+                            carrier: false,
                         });
                     }
                 }
