@@ -84,7 +84,7 @@ struct Run {
 /// A call on `link` (both directions) with `seed`, for `length` after it connected, on a
 /// fresh virtual-time runtime.
 fn run_call(link: LinkProfile, seed: u64, length: Duration) -> Run {
-    parolnet_simnet::run(async move {
+    parolnet_simnet::run_seeded(seed, async move {
         let config = CallConfig {
             seed,
             ..Default::default()

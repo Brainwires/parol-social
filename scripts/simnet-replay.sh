@@ -40,16 +40,23 @@ rows = []
 for line in open(sys.argv[1], encoding='utf-8'):
     m = re.search(r'seed (\d+), (\w+) \| audio good .*= \("([0-9.]+)", ([^,]+), ([^,]+), (\w+)\)', line)
     if m:
-        rows.append((secs(m.group(5).strip()), int(m.group(1)), m.group(2), m.group(3), m.group(4).strip()))
+        rows.append((secs(m.group(5).strip()), int(m.group(1)), m.group(2), m.group(3), m.group(4).strip(), m.group(5).strip()))
 rows.sort(reverse=True)
 for r in rows[:12]:
     print(f"freeze {r[0]:.3f} s  seed {r[1]} {r[2]}  audio {r[3]} %  dropout {r[4]}", file=sys.stderr)
-print(rows[0][1] if rows else 2)
+print(f"{rows[0][1]} {rows[0][2]} {rows[0][5]}" if rows else "2 caller none")
 EOF
 )
-echo "worst seed: $worst"
+read -r worst side freeze <<< "$worst"
+echo "worst: seed $worst, $side receives, longest freeze $freeze"
 
 echo "== 4. timeline, seed $worst"
 SIMNET_SEED="$worst" cargo test -q --release -p parolnet-simnet --test replay -- --ignored --exact \
-  freeze_timeline --nocapture 2>&1 | grep -E '^(figure timeline|timeline)'
+  freeze_timeline --nocapture 2>&1 | grep -E '^(figure timeline|timeline)' > timeline.log
+cat timeline.log
+if grep -qF "$side receives: longest freeze $freeze (" timeline.log; then
+  echo "SWEEP = TIMELINE: seed $worst $side $freeze in both"
+else
+  echo "SWEEP != TIMELINE for seed $worst $side ($freeze)"; status=1
+fi
 exit $status

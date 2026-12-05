@@ -62,7 +62,14 @@ thread_local! {
 /// this runtime. Panics when the simulation would wait forever (nothing can run and no timer
 /// is pending).
 pub fn run<F: Future>(future: F) -> F::Output {
-    let runtime = MockRuntime::new();
+    run_seeded(1, future)
+}
+
+/// [`run`] on a runtime whose jitter draws follow `seed` ([`run`]'s is 1). A call measured
+/// per seed runs on its own: `run_seeded(seed, ...)` with a [`SimNet::new`]`(seed)` inside is
+/// the same call every time, whatever ran before it in the process.
+pub fn run_seeded<F: Future>(seed: u64, future: F) -> F::Output {
+    let runtime = MockRuntime::with_seed(seed);
     let previous = CURRENT.with(|c| c.replace(Some(runtime.clone())));
     struct Restore(Option<MockRuntime>);
     impl Drop for Restore {

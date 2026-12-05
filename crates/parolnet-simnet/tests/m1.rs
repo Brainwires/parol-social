@@ -1109,87 +1109,94 @@ fn the_estimate_follows_a_cap_that_comes_and_goes() {
 /// Measure only: one M1 profile on `seeds`, every figure of the exit bar printed and nothing
 /// asserted, so that a sweep runs to its end. For engine comparisons (several seeds, several
 /// engine revisions): `cargo test -p parolnet-simnet --test m1 -- --ignored --nocapture sweep`.
-async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u64>) {
+/// Each seed on a fresh virtual-time runtime ([`parolnet_simnet::run_seeded`]), so that a seed
+/// measures the same here as in `tests/replay.rs`: on a shared runtime one call would follow
+/// the previous ones (their closing connections, the ports taken).
+fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u64>) {
     for seed in seeds {
-        let config = CallConfig {
-            seed,
-            ..Default::default()
+        parolnet_simnet::run_seeded(seed, sweep_seed(name, link, seed));
+    }
+}
+
+async fn sweep_seed(name: &str, link: LinkProfile, seed: u64) {
+    let config = CallConfig {
+        seed,
+        ..Default::default()
+    };
+    let (call, connected) = call_on(link, config).await;
+    call.run_for(secs(30)).await;
+    let end = call.elapsed();
+    let from = connected + secs(2);
+    figure(
+        "sweep",
+        &format!("{name}, seed {seed}"),
+        "connected",
+        connected,
+    );
+    for (side, peer, other) in [
+        ("caller", &call.caller, &call.callee),
+        ("callee", &call.callee, &call.caller),
+    ] {
+        let who = format!("{name}, seed {seed}, {side}");
+        let m = peer.snapshot();
+        // What the longest freeze consists of: this side's keyframe requests (PLI) in
+        // it, when they reached the sender's encoder, the keyframes the sender sent, and
+        // what each uplink lost over the whole call.
+        let o = other.snapshot();
+        let (gap_from, gap_to) = m.video.longest_gap_span(from, end);
+        let within = |v: &[Duration]| -> Vec<Duration> {
+            v.iter()
+                .copied()
+                .filter(|t| *t >= gap_from && *t <= gap_to)
+                .collect()
         };
-        let (call, connected) = call_on(link, config).await;
-        call.run_for(secs(30)).await;
-        let end = call.elapsed();
-        let from = connected + secs(2);
         figure(
             "sweep",
-            &format!("{name}, seed {seed}"),
-            "connected",
-            connected,
+            &who,
+            "freeze span / PLIs sent / PLIs at the sender / keyframes sent",
+            (
+                (gap_from, gap_to),
+                within(&m.video.keyframe_requests_at),
+                within(&o.video.keyframe_requests_received_at),
+                within(&o.video.keyframes_sent_at),
+            ),
         );
-        for (side, peer, other) in [
-            ("caller", &call.caller, &call.callee),
-            ("callee", &call.callee, &call.caller),
-        ] {
-            let who = format!("{name}, seed {seed}, {side}");
-            let m = peer.snapshot();
-            // What the longest freeze consists of: this side's keyframe requests (PLI) in
-            // it, when they reached the sender's encoder, the keyframes the sender sent, and
-            // what each uplink lost over the whole call.
-            let o = other.snapshot();
-            let (gap_from, gap_to) = m.video.longest_gap_span(from, end);
-            let within = |v: &[Duration]| -> Vec<Duration> {
-                v.iter()
-                    .copied()
-                    .filter(|t| *t >= gap_from && *t <= gap_to)
-                    .collect()
-            };
-            figure(
-                "sweep",
-                &who,
-                "freeze span / PLIs sent / PLIs at the sender / keyframes sent",
-                (
-                    (gap_from, gap_to),
-                    within(&m.video.keyframe_requests_at),
-                    within(&o.video.keyframe_requests_received_at),
-                    within(&o.video.keyframes_sent_at),
-                ),
-            );
-            figure(
-                "sweep",
-                &who,
-                "keyframes requested / sent by the peer / unusable / uplink",
-                (
-                    m.video.keyframes_requested,
-                    o.video.keyframes_sent,
-                    m.video.unusable,
-                    peer.host.stats(),
-                ),
-            );
-            let good = m.audio.good_ratio(from, end);
-            let dropout = m.audio.longest_dropout(from, end);
-            let freeze = m.video.longest_gap(from, end);
-            figure(
-                "sweep",
-                &who,
-                "audio good % / longest dropout / longest freeze / failed",
-                (
-                    format!("{:.1}", good * 100.0),
-                    dropout,
-                    freeze,
-                    m.closed.is_some()
-                        || m.states
-                            .iter()
-                            .any(|s| s.1 == RTCPeerConnectionState::Failed),
-                ),
-            );
-            figure(
-                "sweep",
-                &who,
-                "meets the bar (audio >= 92 %, dropout <= 0.4 s, freeze <= 2 s)",
-                good >= 0.92 && dropout <= ms(400) && freeze <= secs(2),
-            );
-        }
-        call.close().await;
+        figure(
+            "sweep",
+            &who,
+            "keyframes requested / sent by the peer / unusable / uplink",
+            (
+                m.video.keyframes_requested,
+                o.video.keyframes_sent,
+                m.video.unusable,
+                peer.host.stats(),
+            ),
+        );
+        let good = m.audio.good_ratio(from, end);
+        let dropout = m.audio.longest_dropout(from, end);
+        let freeze = m.video.longest_gap(from, end);
+        figure(
+            "sweep",
+            &who,
+            "audio good % / longest dropout / longest freeze / failed",
+            (
+                format!("{:.1}", good * 100.0),
+                dropout,
+                freeze,
+                m.closed.is_some()
+                    || m.states
+                        .iter()
+                        .any(|s| s.1 == RTCPeerConnectionState::Failed),
+            ),
+        );
+        figure(
+            "sweep",
+            &who,
+            "meets the bar (audio >= 92 %, dropout <= 0.4 s, freeze <= 2 s)",
+            good >= 0.92 && dropout <= ms(400) && freeze <= secs(2),
+        );
     }
+    call.close().await;
 }
 
 /// The seeds of a sweep: `SIMNET_SEEDS` (`first-last`) when set, `default` otherwise.
@@ -1206,128 +1213,120 @@ fn sweep_seeds(default: std::ops::RangeInclusive<u64>) -> std::ops::RangeInclusi
 #[test]
 #[ignore = "a measurement sweep for engine comparisons, not a check"]
 fn sweep_profile_two_percent_loss() {
-    parolnet_simnet::run(async {
-        sweep("2% loss", LinkProfile::lossy(), sweep_seeds(1..=16)).await;
-    });
+    sweep("2% loss", LinkProfile::lossy(), sweep_seeds(1..=16));
 }
 
 #[test]
 #[ignore = "a measurement sweep for engine comparisons, not a check"]
 fn sweep_profile_300_kbps_cap() {
-    parolnet_simnet::run(async {
-        sweep(
-            "300 kbit/s cap",
-            LinkProfile::capped_300k(),
-            sweep_seeds(1..=8),
-        )
-        .await;
-    });
+    sweep(
+        "300 kbit/s cap",
+        LinkProfile::capped_300k(),
+        sweep_seeds(1..=8),
+    );
 }
 
 /// One M1 profile, on three seeds: the exit bar's two assertions.
-async fn profile(name: &str, link: LinkProfile, source: VideoSourceKind) {
+/// Each seed on a fresh virtual-time runtime, as [`sweep`].
+fn profile(name: &str, link: LinkProfile, source: VideoSourceKind) {
     for seed in [1, 2, 3] {
-        let config = CallConfig {
-            seed,
-            video_source: source,
-            ..Default::default()
-        };
-        let (call, connected) = call_on(link, config).await;
-        call.run_for(secs(30)).await;
-        let end = call.elapsed();
-        let from = connected + secs(2);
-        for (side, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
-            let who = format!("{name}, seed {seed}, {side}");
-            let m = peer.snapshot();
-            {
-                let (_, highest) = m.target_range(Duration::ZERO, end).unwrap_or_default();
-                let rate = m.video.bytes_sent as f64 * 8.0 / (end - connected).as_secs_f64();
-                figure(
-                    "profile",
-                    &who,
-                    "longest freeze",
-                    m.video.longest_gap(from, end),
-                );
-                figure(
-                    "profile",
-                    &who,
-                    "video bit/s / allowed by highest estimate",
-                    (rate as u64, video_bitrate_for(highest)),
-                );
-                figure(
-                    "profile",
-                    &who,
-                    "usable frames",
-                    m.video.usable_between(from, end),
-                );
-                figure(
-                    "profile",
-                    &who,
-                    "audio good / longest dropout",
-                    (
-                        m.audio.good_ratio(from, end),
-                        m.audio.longest_dropout(from, end),
-                    ),
-                );
-            }
-            assert_eq!(m.closed, None, "{who}");
-            assert!(
-                m.states
-                    .iter()
-                    .all(|s| s.1 != RTCPeerConnectionState::Failed),
-                "{who}"
-            );
-            // Video adapts without freezing longer than 2 s.
-            assert_video_does_not_freeze(&who, &m, from, end);
-            let (_, highest) = m.target_range(Duration::ZERO, end).unwrap();
-            let video_rate = m.video.bytes_sent as f64 * 8.0 / (end - connected).as_secs_f64();
-            assert!(
-                video_rate <= f64::from(video_bitrate_for(highest)) * 1.1,
-                "{who}: video at {video_rate:.0} bit/s, estimate at most {highest}"
-            );
-            assert!(
-                video_rate >= 25_000.0,
-                "{who}: video at {video_rate:.0} bit/s"
-            );
-            // Most of what was sent became a usable frame on the other side.
-            let usable = m.video.usable_between(from, end);
-            assert!(usable >= 25 * 20, "{who}: {usable} usable frames in 30 s");
-            // Audio stays intelligible.
-            assert_audio_intelligible(&who, &m, from, end);
-        }
-        call.close().await;
+        parolnet_simnet::run_seeded(seed, profile_seed(name, link, source, seed));
     }
+}
+
+async fn profile_seed(name: &str, link: LinkProfile, source: VideoSourceKind, seed: u64) {
+    let config = CallConfig {
+        seed,
+        video_source: source,
+        ..Default::default()
+    };
+    let (call, connected) = call_on(link, config).await;
+    call.run_for(secs(30)).await;
+    let end = call.elapsed();
+    let from = connected + secs(2);
+    for (side, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
+        let who = format!("{name}, seed {seed}, {side}");
+        let m = peer.snapshot();
+        {
+            let (_, highest) = m.target_range(Duration::ZERO, end).unwrap_or_default();
+            let rate = m.video.bytes_sent as f64 * 8.0 / (end - connected).as_secs_f64();
+            figure(
+                "profile",
+                &who,
+                "longest freeze",
+                m.video.longest_gap(from, end),
+            );
+            figure(
+                "profile",
+                &who,
+                "video bit/s / allowed by highest estimate",
+                (rate as u64, video_bitrate_for(highest)),
+            );
+            figure(
+                "profile",
+                &who,
+                "usable frames",
+                m.video.usable_between(from, end),
+            );
+            figure(
+                "profile",
+                &who,
+                "audio good / longest dropout",
+                (
+                    m.audio.good_ratio(from, end),
+                    m.audio.longest_dropout(from, end),
+                ),
+            );
+        }
+        assert_eq!(m.closed, None, "{who}");
+        assert!(
+            m.states
+                .iter()
+                .all(|s| s.1 != RTCPeerConnectionState::Failed),
+            "{who}"
+        );
+        // Video adapts without freezing longer than 2 s.
+        assert_video_does_not_freeze(&who, &m, from, end);
+        let (_, highest) = m.target_range(Duration::ZERO, end).unwrap();
+        let video_rate = m.video.bytes_sent as f64 * 8.0 / (end - connected).as_secs_f64();
+        assert!(
+            video_rate <= f64::from(video_bitrate_for(highest)) * 1.1,
+            "{who}: video at {video_rate:.0} bit/s, estimate at most {highest}"
+        );
+        assert!(
+            video_rate >= 25_000.0,
+            "{who}: video at {video_rate:.0} bit/s"
+        );
+        // Most of what was sent became a usable frame on the other side.
+        let usable = m.video.usable_between(from, end);
+        assert!(usable >= 25 * 20, "{who}: {usable} usable frames in 30 s");
+        // Audio stays intelligible.
+        assert_audio_intelligible(&who, &m, from, end);
+    }
+    call.close().await;
 }
 
 #[test]
 fn profile_two_percent_loss() {
-    parolnet_simnet::run(async {
-        profile("2% loss", LinkProfile::lossy(), VideoSourceKind::Model).await;
-    });
+    profile("2% loss", LinkProfile::lossy(), VideoSourceKind::Model);
 }
 
 #[test]
 fn profile_300_kbps_cap() {
-    parolnet_simnet::run(async {
-        profile(
-            "300 kbit/s cap",
-            LinkProfile::capped_300k(),
-            VideoSourceKind::Model,
-        )
-        .await;
-    });
+    profile(
+        "300 kbit/s cap",
+        LinkProfile::capped_300k(),
+        VideoSourceKind::Model,
+    );
 }
 
 #[test]
 fn profile_100_ms_jitter() {
-    parolnet_simnet::run(async {
-        profile(
-            "100 ms jitter",
-            LinkProfile::jittery(),
-            VideoSourceKind::Model,
-        )
-        .await;
-    });
+    profile(
+        "100 ms jitter",
+        LinkProfile::jittery(),
+        VideoSourceKind::Model,
+    );
 }
 
 /// The same three with the real encoder: the test pattern through libvpx, its bitrate set
@@ -1338,37 +1337,28 @@ mod with_libvpx {
 
     #[test]
     fn profile_two_percent_loss() {
-        parolnet_simnet::run(async {
-            profile(
-                "2% loss (libvpx)",
-                LinkProfile::lossy(),
-                VideoSourceKind::Pattern,
-            )
-            .await;
-        });
+        profile(
+            "2% loss (libvpx)",
+            LinkProfile::lossy(),
+            VideoSourceKind::Pattern,
+        );
     }
 
     #[test]
     fn profile_300_kbps_cap() {
-        parolnet_simnet::run(async {
-            profile(
-                "300 kbit/s cap (libvpx)",
-                LinkProfile::capped_300k(),
-                VideoSourceKind::Pattern,
-            )
-            .await;
-        });
+        profile(
+            "300 kbit/s cap (libvpx)",
+            LinkProfile::capped_300k(),
+            VideoSourceKind::Pattern,
+        );
     }
 
     #[test]
     fn profile_100_ms_jitter() {
-        parolnet_simnet::run(async {
-            profile(
-                "100 ms jitter (libvpx)",
-                LinkProfile::jittery(),
-                VideoSourceKind::Pattern,
-            )
-            .await;
-        });
+        profile(
+            "100 ms jitter (libvpx)",
+            LinkProfile::jittery(),
+            VideoSourceKind::Pattern,
+        );
     }
 }
