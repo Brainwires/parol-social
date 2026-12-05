@@ -85,13 +85,15 @@ impl core::fmt::Debug for MlKemEncapsulationKey {
 impl MlKemEncapsulationKey {
     /// The type check alone (FIPS 203 §7.2 step 1): exactly 1568 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; ML_KEM_1024_EK_LEN] =
-            bytes
-                .try_into()
-                .map_err(|_| CryptoError::InvalidKeyLength {
-                    expected: ML_KEM_1024_EK_LEN,
-                    got: bytes.len(),
-                })?;
+        // MUTANT: the type check loosened; a shorter (ML-KEM-768-sized) key is zero-padded.
+        if bytes.len() > ML_KEM_1024_EK_LEN {
+            return Err(CryptoError::InvalidKeyLength {
+                expected: ML_KEM_1024_EK_LEN,
+                got: bytes.len(),
+            });
+        }
+        let mut arr = [0u8; ML_KEM_1024_EK_LEN];
+        arr[..bytes.len()].copy_from_slice(bytes);
         Ok(Self(arr))
     }
 
@@ -158,13 +160,16 @@ impl core::fmt::Debug for MlKemCiphertext {
 impl MlKemCiphertext {
     /// The decapsulation input check on the ciphertext (FIPS 203 §7.3): exactly 1568 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; ML_KEM_1024_CT_LEN] =
-            bytes
-                .try_into()
-                .map_err(|_| CryptoError::InvalidKeyLength {
-                    expected: ML_KEM_1024_CT_LEN,
-                    got: bytes.len(),
-                })?;
+        // MUTANT: the type check loosened; a shorter (ML-KEM-768-sized) ciphertext is
+        // zero-padded.
+        if bytes.len() > ML_KEM_1024_CT_LEN {
+            return Err(CryptoError::InvalidKeyLength {
+                expected: ML_KEM_1024_CT_LEN,
+                got: bytes.len(),
+            });
+        }
+        let mut arr = [0u8; ML_KEM_1024_CT_LEN];
+        arr[..bytes.len()].copy_from_slice(bytes);
         Ok(Self(arr))
     }
 
