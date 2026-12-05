@@ -1,12 +1,16 @@
 # PNP-011: ParolNet 1:1 Calls
 
 ### Status: CANDIDATE
-### Version: 0.5
-### Date: 2026-12-04
+### Version: 0.6
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.6 (2026-12-05) — Post-quantum note: SecP384r1MLKEM1024 between native clients (section 5.2)**
+
+- No clause changes. With `rtci` 0.6.7 the native clients turn on the engine's preference for the hybrid group `SecP384r1MLKEM1024` of RFC 10024 (ML-KEM-1024 with P-384 ECDH, code point 0x11ED): as DTLS client the engine sends its key share first and `X25519MLKEM768`'s second, so two native clients key their calls with `SecP384r1MLKEM1024`, the ML-KEM parameter set of PNP-002 v0.12 and PNP-015 v0.4, and a browser peer that has only `X25519MLKEM768` still gets it with no HelloRetryRequest. The DTLS ClientHello grows to three datagrams. The engine now reports the negotiated group (`tlsGroup`).
 
 **v0.5 (2026-12-04) — Post-quantum note on keying (section 5.2)**
 
@@ -149,7 +153,7 @@ The call connection is keyed by DTLS-SRTP (RFC 5763, RFC 5764). Every descriptio
 
 Each side verifies the certificate the other presents in the DTLS handshake against the fingerprint in the description it received. Because that description arrived inside the end-to-end session, a party between the peers that cannot forge envelopes of the session cannot substitute a certificate: there is no CHANNEL_BINDING step for a call connection.
 
-**Post-quantum keying.** The SRTP keys are derived by DTLS from its key exchange. With the hybrid group `X25519MLKEM768` (RFC 10024 §4.1 to §4.3: a 1216-byte client share of ML-KEM-768 encapsulation key and X25519 point, a 1120-byte server share of ciphertext and point, the shared secret `ss_mlkem || ss_x25519`), the exchange resists an attacker who records the call and later breaks X25519. The engine the native clients use, `rtci`, offers this group first in DTLS 1.3, with a key share, on both of its crypto backends from release 0.6.5 (crates.io, tag `v0.6.5`; ring gained it in that release, aws-lc-rs had it before), and ParolNet pins that release without changing the engine's DTLS versions, groups or provider; so between two ParolNet native clients the DTLS handshake is DTLS 1.3 with `X25519MLKEM768`, and therefore the media is post-quantum (checked by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange`); with a peer whose DTLS stack does not offer it (a browser that has not enabled it for WebRTC) the handshake falls back to X25519 and the call is classical. A client is expected to show which of the two keyed the call, as it shows whether the session is post-quantum (PNP-002-SHOULD-015), and this specification does not forbid the classical fallback: refusing it would make calls with such peers impossible, and the signals that set the call up are protected by the session either way. Media is not padded and the call's transport is not an envelope, so nothing of PNP-002 §11 or PNP-015 applies to it directly; PNP-012 / PNP-013 (MLS and SFrame, not built) will key group media from MLS, whose post-quantum variant is separate work.
+**Post-quantum keying.** The SRTP keys are derived by DTLS from its key exchange. With a hybrid group of RFC 10024 the exchange resists an attacker who records the call and later breaks the elliptic curve: `X25519MLKEM768` (§4.1 to §4.3: a 1216-byte client share of ML-KEM-768 encapsulation key and X25519 point, a 1120-byte server share of ciphertext and point, the shared secret `ss_mlkem || ss_x25519`) or `SecP384r1MLKEM1024` (code point 0x11ED: a 1665-byte client share of uncompressed P-384 point and ML-KEM-1024 encapsulation key, a 1665-byte server share of point and ciphertext, the shared secret `ss_ecdhe || ss_mlkem`, the ECDH part first, ML-KEM at the parameter set of PNP-002 v0.12 and PNP-015 v0.4). The engine the native clients use, `rtci`, offers both in DTLS 1.3 on both of its crypto backends; ParolNet pins release 0.6.7 (crates.io, tag `v0.6.7`) and turns on its `with_prefer_post_quantum_1024` setting, without changing the engine's DTLS versions or provider: as DTLS client the engine lists `SecP384r1MLKEM1024` first with a key share and `X25519MLKEM768` second with a share, and as DTLS server it takes the first of the client's groups it has a share for. So between two ParolNet native clients the DTLS handshake is DTLS 1.3 with `SecP384r1MLKEM1024`, and therefore the media is post-quantum (checked by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange`, which reads the engine's reported `tlsGroup` and the ServerHello's key share); with a browser peer that has only `X25519MLKEM768` the handshake uses that group with no HelloRetryRequest, also post-quantum; with a peer whose DTLS stack offers neither (a browser that has not enabled them for WebRTC) the handshake falls back to a classical curve and the call is classical. A client is expected to show which of the two keyed the call, as it shows whether the session is post-quantum (PNP-002-SHOULD-015); the engine reports the group (`tlsGroup`), and this specification does not forbid the classical fallback: refusing it would make calls with such peers impossible, and the signals that set the call up are protected by the session either way. Media is not padded and the call's transport is not an envelope, so nothing of PNP-002 §11 or PNP-015 applies to it directly; PNP-012 / PNP-013 (MLS and SFrame, not built) will key group media from MLS, whose post-quantum variant is separate work.
 
 Media is not padded (PNP-006 covers envelopes; the security invariant "messages are padded" excludes call media): an observer of the path sees packet sizes and timing of an SRTP stream.
 
@@ -288,7 +292,7 @@ The measurements come from the peer's RTCP receiver reports (loss of what was se
 ## 11. Security Considerations
 
 - **Authentication of the media session.** The fingerprints that DTLS verifies arrive in CALL_SIGNAL envelopes, which are authenticated and encrypted by the session of the two peers. Compromise of a relay does not let it join or observe a call. Compromise of a peer's session keys does, as it does for messages.
-- **Post-quantum.** Media confidentiality against an attacker who records now and breaks X25519 later holds when DTLS negotiated `X25519MLKEM768` (section 5.2) and not otherwise; the signals that set the call up are as protected as the session is (PNP-002 §11, PNP-015). THREAT_MODEL §8 states it per path.
+- **Post-quantum.** Media confidentiality against an attacker who records now and breaks X25519 later holds when DTLS negotiated a hybrid group of RFC 10024, `SecP384r1MLKEM1024` or `X25519MLKEM768` (section 5.2), and not otherwise; the signals that set the call up are as protected as the session is (PNP-002 §11, PNP-015). THREAT_MODEL §8 states it per path.
 - **What the path sees.** The two peers see each other's candidate addresses; a call is only possible with a paired contact whose data connection exists, so no address is shown that the data connection did not show already. With "relay only" selected, peers and the path see the user's TURN server instead (PNP-001 section 10.5). An observer of the path sees an SRTP flow: its endpoints, timing and sizes, and so that a call takes place and roughly what kind.
 - **Renegotiation.** `reoffer` and `reanswer` are authenticated like every call signal. A renegotiation cannot replace the DTLS session (section 7.3), so it cannot be used to move a call to keys the peers did not set up.
 - **Restart of the data connection.** Its signaling is not authenticated; section 8.2 states what that allows and why it is no more than connection setup allows. A peer applies it only under the fingerprints its channel binding verified.
@@ -300,7 +304,7 @@ The measurements come from the peer's RTCP receiver reports (loss of what was se
 | Specification | Relation |
 |---|---|
 | PNP-001 section 3.4 | Allocates CALL_SIGNAL (0x0B). |
-| PNP-002 section 11, PNP-015 | The session that carries the call signals is post-quantum when PQXDH established it; the media keys are DTLS's own and are post-quantum when `X25519MLKEM768` (RFC 10024) was negotiated (section 5.2). |
+| PNP-002 section 11, PNP-015 | The session that carries the call signals is post-quantum when PQXDH established it; the media keys are DTLS's own and are post-quantum when a hybrid group of RFC 10024 (`SecP384r1MLKEM1024` between native clients, `X25519MLKEM768` with a browser that has only it) was negotiated (section 5.2). |
 | PNP-001 section 10.5 | The signaling-only relay profile; the client's ICE policy (STUN from the own relay, TURN from the user). |
 | PNP-001 section 10.5.1 | The channel binding that verifies the data connection call signals travel on, and whose fingerprints gate its ICE restart (section 8.2). |
 | PNP-002 | The session that encrypts and authenticates call signals. |
