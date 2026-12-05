@@ -26,8 +26,9 @@ pub const SENDER_KEY_ROTATION_SECS: u64 = 86400;
 pub const MAX_GROUP_VERSION: u64 = (1 << 53) - 1;
 
 /// Unique identifier for a group, derived from cryptographic material.
+/// A CBOR byte string on the wire (`bstr(32)`, PNP-009), not an array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct GroupId(pub [u8; 32]);
+pub struct GroupId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 impl std::fmt::Display for GroupId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -131,6 +132,7 @@ pub struct GroupOperation {
     pub admin_peer_id: PeerId,
     /// 64-byte Ed25519 signature by the admin's identity key over
     /// [`Self::signable_bytes`]. Empty until [`Self::sign`] fills it.
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
     /// Unix timestamp in seconds. Not a field of the PNP-009 §6.2 map and
     /// not covered by the signature: informational, never to be relied on.
@@ -216,6 +218,7 @@ pub enum GroupCallSignalType {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupCallSignal {
     pub group_id: GroupId,
+    #[serde(with = "serde_bytes")]
     pub call_id: [u8; 16],
     pub signal: GroupCallSignalType,
 }

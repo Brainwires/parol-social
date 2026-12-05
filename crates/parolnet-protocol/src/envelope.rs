@@ -236,6 +236,8 @@ impl CleartextHeader {
 /// directly.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PayloadContent {
+    /// `bstr` (PNP-001 §3.3): a CBOR byte string, never an array of integers.
+    #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
     pub chain: u32,
     /// OPTIONAL (PNP-014 §4.6, SHOULD-001): the version of the *recipient account's* device
@@ -246,7 +248,7 @@ pub struct PayloadContent {
     pub flags: MessageFlags,
     /// Never written (PNP-001 §3.3: the plaintext map MUST NOT contain a `pad` field; padding
     /// is the envelope's); accepted empty or absent on decode.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
     pub pad: Vec<u8>,
     pub seq: u64,
 }

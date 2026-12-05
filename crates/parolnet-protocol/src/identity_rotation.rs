@@ -40,10 +40,13 @@ pub const IDENTITY_ROTATION_DOMAIN: &[u8] = b"ParolNet-IdentityRotation-v1";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IdentityRotationPayload {
     /// SHA-256 of the old Ed25519 public key.
+    #[serde(with = "serde_bytes")]
     pub old_peer_id: [u8; 32],
     /// SHA-256 of the new Ed25519 public key.
+    #[serde(with = "serde_bytes")]
     pub new_peer_id: [u8; 32],
     /// New Ed25519 public key (raw bytes).
+    #[serde(with = "serde_bytes")]
     pub new_ed25519_pub: [u8; 32],
     /// Unix seconds at signing time.
     pub rotated_at: u64,
