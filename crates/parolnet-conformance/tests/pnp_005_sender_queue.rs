@@ -20,6 +20,7 @@ fn entry(peer: &str, id: u64, created_ms: u64) -> QueuedEnvelope {
         envelope: format!("{id:08x}"),
         created_ms,
         message_id: Some(id),
+        carrier: false,
     }
 }
 

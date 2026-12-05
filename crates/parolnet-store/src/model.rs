@@ -73,6 +73,9 @@ pub struct QueuedRecord {
     pub created_ms: u64,
     /// The chat message this envelope carries, if any.
     pub message_id: Option<u64>,
+    /// The envelope is the PNP-015 §5.7 carrier of the next envelope queued for the same
+    /// device (the client keeps the two together).
+    pub carrier: bool,
 }
 
 impl fmt::Debug for QueuedRecord {
@@ -80,6 +83,7 @@ impl fmt::Debug for QueuedRecord {
         f.debug_struct("QueuedRecord")
             .field("len", &self.envelope.len())
             .field("message_id", &self.message_id)
+            .field("carrier", &self.carrier)
             .finish_non_exhaustive()
     }
 }

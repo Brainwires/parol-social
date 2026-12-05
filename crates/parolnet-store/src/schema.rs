@@ -105,6 +105,14 @@ const MIGRATIONS: &[Step] = &[
     // Ratchet state, so the two are always written together (PNP-015-MUST-024). Every row so far
     // is a classical session's untagged Double Ratchet export: the tag is put in front of it.
     Step::Rust(tag_sessions_classical),
+    // 4 → 5: `carrier` marks a queued envelope that is the PNP-015 §5.7 carrier of the next
+    // envelope queued for the same device; the client evicts the two together. Every row so
+    // far is not one.
+    Step::Sql(
+        "
+    ALTER TABLE queue ADD COLUMN carrier INTEGER NOT NULL DEFAULT 0;
+    ",
+    ),
 ];
 
 /// Step 4: `data = 0xA0 || data` for every session row, byte for byte, as a BLOB. Not done

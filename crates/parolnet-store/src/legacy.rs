@@ -184,6 +184,7 @@ pub(crate) fn import(db: &mut Database) -> Result<bool, StoreError> {
                         envelope,
                         created_ms: q.created_ms,
                         message_id: q.message_id,
+                        carrier: false,
                     },
                 });
                 queued += 1;

@@ -79,6 +79,7 @@ fn queued(peer_id: &str, byte: u8, message_id: Option<u64>) -> QueuedRecord {
         envelope: vec![byte; 256],
         created_ms: 42,
         message_id,
+        carrier: false,
     }
 }
 
@@ -156,10 +157,14 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
             seq: 1,
             record: queued(BOB, 0xb0, None),
         },
-        // In front of everything stored so far.
+        // In front of everything stored so far; the carrier of the entry after it (PNP-015
+        // §5.7).
         Op::QueueInsert {
             seq: -1,
-            record: queued(ALICE, 0xa1, None),
+            record: QueuedRecord {
+                carrier: true,
+                ..queued(ALICE, 0xa1, None)
+            },
         },
         Op::PutSetting {
             key: "turn".into(),
@@ -230,7 +235,13 @@ fn every_table_round_trips_and_reopens_with_the_same_key() {
     assert_eq!(
         db.queue().unwrap(),
         vec![
-            (-1, queued(ALICE, 0xa1, None)),
+            (
+                -1,
+                QueuedRecord {
+                    carrier: true,
+                    ..queued(ALICE, 0xa1, None)
+                }
+            ),
             (0, queued(ALICE, 0xa0, Some(2))),
             (1, queued(BOB, 0xb0, None)),
         ]
@@ -392,6 +403,7 @@ fn the_files_hold_no_plaintext() {
                 envelope: b"QUEUED-ENVELOPE-QUEUED-ENVELOPE".to_vec(),
                 created_ms: 1,
                 message_id: Some(1),
+                carrier: false,
             },
         },
         Op::PutSetting {
