@@ -1,0 +1,108 @@
+name: agent-test
+
+# A targeted test run on a GitHub-hosted runner, started by hand (workflow_dispatch) for one ref
+# and one command. It exists so that checking a change does not have to wait for a container slot
+# on our own machines: it never runs on the self-hosted pools, and it starts no other workflow.
+# Dispatch it through the ci tools with an owner, for example:
+#   ref: fix/some-branch   command: cargo test -p parolnet-core --no-fail-fast
+# A mutation run (the code deliberately broken, to show that a test notices) passes `expect: fail`:
+# the run is then green when a test fails and red when the mutation survives, so a red run in the
+# list always means something is wrong.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test
+        required: true
+        type: string
+      command:
+        description: Shell command to run at the repository root (a branch name, not a short SHA, as ref)
+        required: true
+        type: string
+      os:
+        description: GitHub-hosted runner
+        required: false
+        default: ubuntu-latest
+        type: choice
+        options: [ ubuntu-latest, macos-latest, windows-latest, ubuntu-22.04 ]
+      purpose:
+        description: Who asked and why (shown in the run name)
+        required: false
+        default: ''
+        type: string
+      expect:
+        description: "pass: the command must succeed. fail: a mutation run, green only when a test fails"
+        required: false
+        default: pass
+        type: choice
+        options: [ pass, fail ]
+
+run-name: "agent-test ${{ inputs.ref }} ${{ inputs.purpose }}${{ inputs.expect == 'fail' && ' [mutation: expected to fail]' || '' }}"
+
+# No concurrency group: a group built from the command made a long or multi-line command an
+# invalid workflow, and the dispatch tooling already answers an identical dispatch that is still
+# in flight with its run id.
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  run:
+    name: Run (${{ inputs.os }})
+    # GitHub-hosted only: this job must never take a slot on the self-hosted pools.
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per runner image: objects built against one image's glibc headers do not
+          # link on another's (ubuntu-latest's C23 `__isoc23_sscanf` on ubuntu-22.04, run 46325334013).
+          shared-key: agent-test-${{ inputs.os }}
+      - name: Run the command
+        shell: bash
+        env:
+          AGENT_COMMAND: ${{ inputs.command }}
+          AGENT_EXPECT: ${{ inputs.expect }}
+        run: |
+          set -o pipefail
+          echo "ref: $(git rev-parse HEAD)"
+          if [ "$AGENT_EXPECT" != fail ]; then
+            bash -c "$AGENT_COMMAND" 2>&1 | tee agent-test.log
+            exit
+          fi
+          # A mutation run: the change under test was deliberately broken, so the run is green
+          # only when a test fails. A command that passes means the mutation survived (a missing
+          # test); a failure with no failed test (it did not compile, say) proves nothing.
+          if bash -c "$AGENT_COMMAND" 2>&1 | tee agent-test.log; then
+            echo "::error::the mutation survived: the command passed"
+            exit 1
+          fi
+          # A failed test: cargo's lines, or Playwright's summary ("  1 failed") for a browser
+          # cell run through scripts/test-env/hosted-cell.sh.
+          if grep -qE '^test .* \.\.\. FAILED|^test result: FAILED|^ +[0-9]+ failed$' agent-test.log; then
+            echo "the mutation was caught: a test failed, as expected" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::the command failed without a failed test (build error?): this proves nothing"
+          exit 1
+      - name: Test totals
+        if: always()
+        shell: bash
+        run: |
+          awk '/^test result:/ { for (i = 1; i <= NF; i++) { if ($(i+1) ~ /^passed/) p += $i; if ($(i+1) ~ /^failed/) f += $i; if ($(i+1) ~ /^ignored/) g += $i } n++ }
+               END { printf "test binaries %d, passed %d, failed %d, ignored %d\n", n, p, f, g }' agent-test.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* \.\.\. FAILED|^---- .* stdout ----|panicked at|^ +[0-9]+ failed$|✘' agent-test.log | head -60 || true
+      - name: Disk left after the build
+        if: always()
+        shell: bash
+        run: df -h . | tail -1
