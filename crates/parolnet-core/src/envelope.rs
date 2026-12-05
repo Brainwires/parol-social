@@ -191,26 +191,6 @@ pub fn encrypt_into_device_envelope(
     // 2. Serialize cleartext header for AAD binding.
     let header_bytes = encode_header(&cleartext_header)?;
 
-    // 2a. Measure before encrypting: a message that reaches no bucket is refused here, with
-    //     the session untouched (PNP-002-MUST-048, PNP-001 §3.9). The ratchet header the
-    //     session will produce is known in advance and the AEAD adds a fixed tag, so the
-    //     measured length is the one step 4 finds. A session that cannot send has no next
-    //     header; `encrypt_at` reports why.
-    if let Some(next) = session.next_header(now_secs) {
-        let measured = measure_envelope(
-            dest_peer_id,
-            dest_device_id,
-            msg_type,
-            plaintext.len(),
-            now_secs,
-            source_hint,
-            next,
-        )?;
-        if pick_bucket(measured).is_none() {
-            return Err(too_large(measured));
-        }
-    }
-
     // 3. AEAD-encrypt with header bytes bound as extra AAD. In a post-quantum session the
     //    ratchet header also carries the PNP-015 elements this session is due to send
     //    (PNP-015-MUST-022: those of this session and no other).
@@ -387,11 +367,6 @@ fn needs_carrier(
     // is one more, which CBOR may write a byte longer (at 24, 256, 65536). Measured there, so
     // a message that would fit only before the carrier gets no carrier and is refused before
     // anything is encrypted (PNP-002-MUST-048).
-    let mut without = without;
-    without.message_number = match without.message_number.checked_add(1) {
-        Some(n) => n,
-        None => return Ok(false),
-    };
     Ok(pick_bucket(measure(with)?).is_none() && pick_bucket(measure(without)?).is_some())
 }
 
