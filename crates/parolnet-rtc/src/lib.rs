@@ -288,6 +288,12 @@ const ESTIMATE_INTERVAL: Duration = Duration::from_millis(100);
 /// a picture asks again. libwebrtc's interval (`video/encoder_rtcp_feedback.cc`,
 /// `min_keyframe_send_interval`, 300 ms).
 pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
+/// A receiver whose decoder has no picture to build on (a gap given up, a keyframe request
+/// or the keyframe lost) asks for a keyframe again this long after its last request, for as
+/// long as it has none. The same as [`KEYFRAME_REQUEST_INTERVAL`], so a repeated request is
+/// never one the sender drops. A second was too long: one lost PLI froze the picture for 1.5 s
+/// at 2% loss (`parolnet-simnet`, seed 27).
+pub const KEYFRAME_REQUEST_RETRY: Duration = KEYFRAME_REQUEST_INTERVAL;
 
 /// One connection's configuration.
 #[derive(Debug, Clone)]

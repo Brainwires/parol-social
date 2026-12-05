@@ -817,13 +817,13 @@ impl PeerTask {
         // The builder gave a gap up (a packet missing for its time bound): the frames after
         // it may refer to what was lost.
         let gave_up = video.builder.take_key_frame_request();
-        // A decoder without its reference asks for a keyframe, at most once a second (as
-        // the desktop's receive path does).
+        // A decoder without its reference asks for a keyframe again `KEYFRAME_REQUEST_RETRY`
+        // after its last request (as the desktop's receive path does).
         if gave_up
             || !video.decoder.has_reference()
                 && video
                     .last_keyframe_request
-                    .is_none_or(|t| now - t >= Duration::from_secs(1))
+                    .is_none_or(|t| now - t >= parolnet_rtc::KEYFRAME_REQUEST_RETRY)
         {
             video.last_keyframe_request = Some(now);
             let mut m = self.metrics();

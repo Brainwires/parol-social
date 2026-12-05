@@ -306,7 +306,12 @@ struct World {
     trace: Vec<Sent>,
     /// When the network was made: the trace's times count from here.
     start: Instant,
+    /// A test's own losses ([`SimNet::drop_when`]).
+    dropper: Option<Dropper>,
 }
+
+/// Says whether to lose a datagram the link would have carried ([`SimNet::drop_when`]).
+pub type Dropper = Box<dyn FnMut(&Sent) -> bool + Send>;
 
 /// One datagram a host sent, as the network saw it ([`SimNet::trace`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,16 +418,25 @@ impl World {
     /// longer has sends or is sent, and what the link loses.
     fn pass(&mut self, datagram: &MockDatagram<'_>) -> bool {
         let fate = self.decide(datagram);
-        self.trace.push(Sent {
+        let host = self.sender(datagram.from.ip());
+        let mut sent = Sent {
             at: datagram.at.saturating_duration_since(self.start),
-            host: self.sender(datagram.from.ip()).unwrap_or(usize::MAX),
+            host: host.unwrap_or(usize::MAX),
             from: datagram.from,
             to: datagram.to,
             len: datagram.data.len(),
             wire: Wire::of(datagram.data),
             fate,
-        });
-        matches!(fate, SentFate::Passed | SentFate::Foreign)
+        };
+        if fate == SentFate::Passed
+            && let Some(id) = host
+            && self.dropper.as_mut().is_some_and(|drop| drop(&sent))
+        {
+            sent.fate = SentFate::Lost;
+            self.hosts[id].stats.lost += 1;
+        }
+        self.trace.push(sent);
+        matches!(sent.fate, SentFate::Passed | SentFate::Foreign)
     }
 
     fn decide(&mut self, datagram: &MockDatagram<'_>) -> SentFate {
@@ -508,6 +522,7 @@ impl SimNet {
             rng: seed,
             trace: Vec::new(),
             start: runtime.now(),
+            dropper: None,
         }));
         let filtered = world.clone();
         let net = runtime.net();
@@ -546,6 +561,13 @@ impl SimNet {
     /// The virtual clock.
     pub fn now(&self) -> Instant {
         self.runtime.now()
+    }
+
+    /// Lose, besides the links' own losses, every datagram a host sends from now on for which
+    /// `dropper` says so (it sees the datagram as [`SimNet::trace`] will list it); `None` stops.
+    /// For a test that needs one particular datagram lost.
+    pub fn drop_when(&self, dropper: Option<Dropper>) {
+        lock(&self.world).dropper = dropper;
     }
 
     /// Every datagram sent on this network so far, in the order sent, with what the filter

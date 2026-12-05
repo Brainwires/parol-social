@@ -847,7 +847,7 @@ async fn receive(
                 drain(&mut builder, Instant::now(), video_ssrc, &mut horizon, &mut last_request);
             }
             Some(()) = want_rx.recv() => {
-                if last_request.elapsed() > Duration::from_secs(1) {
+                if last_request.elapsed() >= parolnet_rtc::KEYFRAME_REQUEST_RETRY {
                     last_request = Instant::now();
                     let _ = frames.request_keyframe();
                 }

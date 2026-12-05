@@ -4,12 +4,15 @@
 //!   process (each on a fresh virtual-time runtime): the same datagrams at the same instants
 //!   with the same fates, and the same figures on both sides. It also prints a digest of the
 //!   run, so that two processes can be compared (`grep digest`).
+//! - `seed_27_does_not_freeze` and `a_lost_keyframe_request_is_asked_again`: the 1.5 s
+//!   freeze seed 27 showed, and its mechanism (a gap given up, its PLI lost) on its own.
 //! - `freeze_timeline` (ignored, a diagnostic): one seed's call, and around each side's
 //!   longest freeze everything that made it: the video packets the sender sent and what the
 //!   link did with them, the retransmissions, the receiver's RTCP, the frames it assembled,
 //!   its keyframe requests (PLI), when they reached the sender's encoder and the keyframes
 //!   that answered. `SIMNET_SEED` picks the seed (default 2), `SIMNET_PROFILE` the profile
-//!   (`loss`, the default, `cap` or `jitter`).
+//!   (`loss`, the default, `cap` or `jitter`), `SIMNET_BEFORE_MS` how much before the freeze
+//!   is shown (1500), `SIMNET_QUIET` leaves out the video packets that arrived.
 
 use std::time::Duration;
 
@@ -204,6 +207,127 @@ fn a_seed_replays_exactly() {
     }
 }
 
+/// The 2% loss freeze of seed 27 (run 47496563468): on the callee, 1.53 s without a usable
+/// frame. Packet 7084 was lost and its first retransmission too; NACKs go out at the
+/// generator's 100 ms looks, so the third repair round arrived 27 ms after the sample builder
+/// had given the gap up (300 ms); the PLI it sent then was lost, and the receiver asked again
+/// only a second later. Now a receiver without a picture asks again after
+/// `KEYFRAME_REQUEST_RETRY` (300 ms); everything before that second request is as it was.
+///
+/// The bound, from that path (one-way delay 30 ms, a frame every 33 ms, NACK looks every
+/// 100 ms): the gap is given up at most 333 ms after the last usable frame (the packet behind
+/// the gap comes within a frame, the builder waits 300 ms); the lost PLI is asked again 300
+/// ms later, at the first packet after that (up to 33 ms); the PLI takes 30 ms, the encoder's
+/// next frame up to 33 ms, the keyframe 30 ms; one of its packets lost costs one repair round
+/// (up to 100 ms to the next look, 30 ms each way: 160 ms). 333 + 333 + 93 + 160 = 919 ms:
+/// at most 0.95 s, on both sides. With the old one-second retry the same path is about 1.6 s.
+#[test]
+fn seed_27_does_not_freeze() {
+    let run = run_call(LinkProfile::lossy(), 27, secs(30));
+    for (side, name) in [(0, "caller"), (1, "callee")] {
+        let m = &run.metrics[side];
+        let (from, to) = m.video.longest_gap_span(run.connected + secs(2), run.end);
+        eprintln!(
+            "figure replay | 2% loss, seed 27, {name} | longest freeze = {:?} ({from:?} to {to:?})",
+            to - from
+        );
+        assert!(
+            to - from <= Duration::from_millis(950),
+            "seed 27, {name}: frozen {:?} from {from:?}",
+            to - from
+        );
+    }
+}
+
+/// A gap given up and its PLI lost: the receiver asks again `KEYFRAME_REQUEST_RETRY` later,
+/// and the picture is back about a round trip and a frame after that. On a clean 10 ms link,
+/// the test loses one video packet and every retransmission for half a second (so the gap is
+/// given up), and the first PLI.
+#[test]
+fn a_lost_keyframe_request_is_asked_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let run = parolnet_simnet::run_seeded(1, async {
+        let config = CallConfig::default();
+        let call = SimCall::start(config).await;
+        call.until_connected(secs(10)).await;
+        call.run_for(secs(3)).await;
+        // The trace counts from the network's start, which is the call's.
+        let start = call.elapsed();
+        let until = start + Duration::from_millis(500);
+        let (video_lost, pli_lost) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (v, p) = (video_lost.clone(), pli_lost.clone());
+        call.net
+            .drop_when(Some(Box::new(move |s: &Sent| match s.wire {
+                Wire::Rtp { pt: VP8, .. } if s.host == 0 => !v.swap(true, Ordering::Relaxed),
+                Wire::Rtp {
+                    pt: RTX_PAYLOAD_TYPE,
+                    ..
+                } => s.host == 0 && s.at < until,
+                Wire::Rtcp { pt: 206, count: 1 } if s.host == 1 => !p.swap(true, Ordering::Relaxed),
+                _ => false,
+            })));
+        call.run_for(secs(3)).await;
+        let callee = call.callee.snapshot();
+        let caller = call.caller.snapshot();
+        call.close().await;
+        (
+            start,
+            callee,
+            caller,
+            video_lost.load(Ordering::Relaxed),
+            pli_lost.load(Ordering::Relaxed),
+        )
+    });
+    let (start, callee, caller, video_lost, pli_lost) = run;
+    assert!(
+        video_lost && pli_lost,
+        "the test lost what it meant to: {video_lost} {pli_lost}"
+    );
+    let requests: Vec<Duration> = callee
+        .video
+        .keyframe_requests_at
+        .iter()
+        .copied()
+        .filter(|t| *t > start)
+        .collect();
+    let keyframes: Vec<Duration> = caller
+        .video
+        .keyframes_sent_at
+        .iter()
+        .copied()
+        .filter(|t| *t > start)
+        .collect();
+    let (from, to) = callee.video.longest_gap_span(start, start + secs(3));
+    eprintln!(
+        "figure replay | lost PLI | requests / keyframes sent / freeze = {requests:?} / {keyframes:?} / {:?} ({from:?} to {to:?})",
+        to - from
+    );
+    assert!(requests.len() >= 2, "{requests:?}");
+    let retry = requests[1] - requests[0];
+    // The next look after the retry time: a packet every frame (33 ms) triggers it.
+    assert!(
+        retry >= parolnet_rtc::KEYFRAME_REQUEST_RETRY
+            && retry <= parolnet_rtc::KEYFRAME_REQUEST_RETRY + Duration::from_millis(40),
+        "asked again after {retry:?}"
+    );
+    assert!(
+        keyframes.iter().any(|k| *k > requests[1]),
+        "no keyframe after the second request: {keyframes:?}"
+    );
+    // The gap bound (300 ms after the packet behind the gap), the lost PLI's retry (300 ms),
+    // then 10 ms to the sender, up to 33 ms to its next frame and 10 ms back, a frame
+    // interval of slack: under 0.75 s (a second's retry made it about 1.4 s).
+    assert!(
+        to - from <= Duration::from_millis(750),
+        "frozen {:?} from {from:?}",
+        to - from
+    );
+}
+
 /// One line of the timeline.
 fn line(at: Duration, what: String) -> (Duration, String) {
     (at, what)
@@ -224,10 +348,16 @@ fn timeline(run: &Run, receiver: usize) -> Vec<(Duration, String)> {
     let (m, o) = (&run.metrics[receiver], &run.metrics[sender]);
     let (gap_from, gap_to) = m.video.longest_gap_span(run.connected + secs(2), run.end);
     let (from, to) = (
-        gap_from.saturating_sub(Duration::from_millis(1500)),
+        gap_from.saturating_sub(Duration::from_millis(
+            std::env::var("SIMNET_BEFORE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1500),
+        )),
         gap_to + Duration::from_millis(300),
     );
     let within = |t: &Duration| *t >= from && *t <= to;
+    let quiet = std::env::var_os("SIMNET_QUIET").is_some();
     let mut lines = vec![
         line(
             gap_from,
@@ -242,7 +372,11 @@ fn timeline(run: &Run, receiver: usize) -> Vec<(Duration, String)> {
                 ssrc,
                 marker,
                 seq,
-            } if sent.host == sender && pt != OPUS => {
+            } if sent.host == sender
+                && pt != OPUS
+                // `SIMNET_QUIET`: only the lost video packets and every retransmission.
+                && !(quiet && pt == VP8 && sent.fate == SentFate::Passed) =>
+            {
                 let kind = if pt == VP8 {
                     "video"
                 } else if pt == RTX_PAYLOAD_TYPE {
