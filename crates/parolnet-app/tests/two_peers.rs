@@ -1493,7 +1493,7 @@ async fn pairing_chat_and_a_call_on_every_interface() {
 }
 
 /// PNP-002 §11.8, PNP-015-MUST-020: two native clients pair over PQXDH (every bundle a device
-/// publishes carries ML-KEM-768 pre-keys), so the session is post-quantum on both sides, shown
+/// publishes carries ML-KEM-1024 pre-keys), so the session is post-quantum on both sides, shown
 /// so per device (PNP-002-SHOULD-015), and stays so across a restart (the epoch state is
 /// persisted with the Double Ratchet state, PNP-015-MUST-024).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

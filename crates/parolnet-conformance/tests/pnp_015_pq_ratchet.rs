@@ -7,7 +7,10 @@
 use parolnet_clause::clause;
 use parolnet_conformance::vectors;
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
-use parolnet_crypto::mlkem::{MlKemCiphertext, MlKemDecapsulationKey, MlKemEncapsulationKey};
+use parolnet_crypto::mlkem::{
+    ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, MlKemCiphertext, MlKemDecapsulationKey,
+    MlKemEncapsulationKey,
+};
 use parolnet_crypto::pq_ratchet::{
     MAX_PQ_EPOCH, PQ_EPOCH_AGE_SECS, PQ_EPOCH_MESSAGES, PQ_EPOCHS_KEPT, PQ_HOLD_NUDGE_SECS,
     PQ_MAX_HELD, PqReceive, PqSchedule, Role, epoch0_key, hybrid_message_key, next_epoch_key,
@@ -277,11 +280,12 @@ fn header_bytes_and_wire_headers_match_the_vector() {
         encode_ratchet_header(&with_ct).unwrap().len(),
         u64_at(e, &["wire_header_with_ct_len"]) as usize
     );
-    // The growth of §3.3: +3 for a plain header at a small epoch, +1189 / +1093 with material.
+    // The growth of §3.3: +3 for a plain header at a small epoch, +1573 with a key or a
+    // ciphertext (ML-KEM-1024: 1568 bytes and a 3-byte bstr head, an epoch, a null).
     let base = encode_ratchet_header(&classical).unwrap().len();
     assert_eq!(encode_ratchet_header(&plain).unwrap().len() - base, 3);
-    assert_eq!(encode_ratchet_header(&with_ek).unwrap().len() - base, 1189);
-    assert_eq!(encode_ratchet_header(&with_ct).unwrap().len() - base, 1093);
+    assert_eq!(encode_ratchet_header(&with_ek).unwrap().len() - base, 1573);
+    assert_eq!(encode_ratchet_header(&with_ct).unwrap().len() - base, 1573);
     let big_epoch = header(Some(PqHeader {
         epoch: MAX_PQ_EPOCH,
         ek: None,
@@ -319,42 +323,24 @@ fn a_ratchet_header_with_another_element_count_or_a_wrong_length_is_rejected() {
         vec![rk.clone(), u(2), u(5), u(1)],
         vec![rk.clone(), u(2), u(5), u(1), C::Null],
         vec![rk.clone(), u(2), u(5), u(1), C::Null, C::Null, C::Null],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Bytes(vec![0; 1183]),
-            C::Null,
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Bytes(vec![0; 1185]),
-            C::Null,
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Null,
-            C::Bytes(vec![0; 1087]),
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Null,
-            C::Bytes(vec![0; 1089]),
-        ],
         vec![rk.clone(), u(2), u(5), u(1u64 << 32), C::Null, C::Null],
     ] {
         let n = bad.len();
         assert!(decode_ratchet_header(&enc(bad)).is_err(), "{n} elements");
+    }
+    // `pq_ek` and `pq_ct` are null or exactly 1568 bytes (ML-KEM-1024), nothing else.
+    let with = |ek: C, ct: C| enc(vec![rk.clone(), u(2), u(5), u(1), ek, ct]);
+    assert!(decode_ratchet_header(&with(C::Bytes(vec![0; 1568]), C::Null)).is_ok());
+    assert!(decode_ratchet_header(&with(C::Null, C::Bytes(vec![0; 1568]))).is_ok());
+    for len in [0, 1088, 1184, 1567, 1569, 3136] {
+        assert!(
+            decode_ratchet_header(&with(C::Bytes(vec![0; len]), C::Null)).is_err(),
+            "pq_ek of {len} bytes"
+        );
+        assert!(
+            decode_ratchet_header(&with(C::Null, C::Bytes(vec![0; len]))).is_err(),
+            "pq_ct of {len} bytes"
+        );
     }
 
     // A session is one kind for its lifetime: a classical session refuses a six-element
@@ -416,7 +402,7 @@ fn altering_stripping_or_swapping_the_pq_elements_fails_authentication() {
     ));
     // A ciphertext glued on.
     let mut t = h.clone();
-    t.pq.as_mut().unwrap().ct = Some(MlKemCiphertext([1; 1088]));
+    t.pq.as_mut().unwrap().ct = Some(MlKemCiphertext([1; ML_KEM_1024_CT_LEN]));
     assert!(matches!(
         b.decrypt(&t, &ct, AAD, T0),
         Err(CryptoError::DecryptionFailed)
@@ -1140,12 +1126,12 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     assert_eq!(bytes[dk_flag], 1);
     let ek_flag = dk_flag + 1 + 64;
     assert_eq!(bytes[ek_flag], 1);
-    let ct_flag = ek_flag + 1 + 1184;
+    let ct_flag = ek_flag + 1 + ML_KEM_1024_EK_LEN;
     assert_eq!(bytes[ct_flag], 0);
     // dk without ek
     let mut bad = bytes.clone();
     bad[ek_flag] = 0;
-    bad.drain(ek_flag + 1..ek_flag + 1 + 1184);
+    bad.drain(ek_flag + 1..ek_flag + 1 + ML_KEM_1024_EK_LEN);
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     // ek without dk
     let mut bad = bytes.clone();
@@ -1155,7 +1141,7 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     // dk and ct
     let mut bad = bytes.clone();
     bad[ct_flag] = 1;
-    bad.splice(ct_flag + 1..ct_flag + 1, [0u8; 1088]);
+    bad.splice(ct_flag + 1..ct_flag + 1, [0u8; ML_KEM_1024_CT_LEN]);
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     // epoch above the limit
     let mut bad = bytes.clone();
@@ -1170,8 +1156,17 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     assert!(PqRatchetSession::import_bytes(&bytes[..bytes.len() - 1]).is_err());
     let mut bad = bytes.clone();
-    bad[0] = 0x02;
+    bad[0] = 0x03;
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
+    // Version 0x01 is the ML-KEM-768 ratchet of PNP-015 v0.3 and earlier: refused by name,
+    // never parsed as ML-KEM-1024 state.
+    assert_eq!(bytes[0], 0x02);
+    let mut bad = bytes.clone();
+    bad[0] = 0x01;
+    assert!(matches!(
+        PqRatchetSession::import_bytes(&bad),
+        Err(CryptoError::RetiredKemState { .. })
+    ));
     PqRatchetSession::import_bytes(&bytes).unwrap();
 }
 

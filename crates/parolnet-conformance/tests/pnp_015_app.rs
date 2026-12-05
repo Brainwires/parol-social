@@ -158,7 +158,7 @@ async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet()
     .await;
     let (mut peer, init_bytes) = paired_single_device_peer(&relay, &mut app, false).await;
     let peer_hex = peer.id.peer_id.clone();
-    // PNP-002-MUST-056: the post-quantum init is 1121 bytes above the classical one, in the
+    // PNP-002-MUST-056: the post-quantum init is 1601 bytes above the classical one, in the
     // 4096 bucket (PNP-001-MUST-010, MUST-013).
     assert_bucket(&init_bytes, 4096, "the HandshakeInit");
     app.wait("the pairing to complete", 30, is_complete).await;
@@ -208,7 +208,7 @@ async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet()
         {
             EnvelopeReceipt::Decrypted { envelope, .. } if envelope.msg_type == TEXT => {
                 if peer.pq_epoch() != before {
-                    // The message that carried the encapsulation key: a 1184-byte key fits
+                    // The message that carried the encapsulation key: a 1568-byte key fits
                     // the 4096 bucket.
                     assert_bucket(&bytes, 4096, "the envelope with pq_ek");
                     ek_seen = true;

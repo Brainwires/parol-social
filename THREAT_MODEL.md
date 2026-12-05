@@ -47,7 +47,7 @@ marks link-capable; every other device holds a device key the account key certif
 | Confidentiality of SFU call media | SFrame (RFC 9605) on whole encoded frames, keys from the MLS exporter per epoch and sender | M2 (PNP-013) |
 | Confidentiality and integrity of files | Per-file key in the E2EE offer; 64 KiB ChaCha20-Poly1305 STREAM records; SHA-256 check | M1 (PNP-010) |
 | Forward secrecy and post-compromise security | Ratchet (1:1, per device pair), MLS epochs (groups) | M1 / M2 |
-| Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-768 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-768 ratchet for post-compromise security within a session (PNP-015); no session in a backup. Call media between two native clients: DTLS 1.3 with the hybrid `X25519MLKEM768`, which the engine (`rtci` 0.6.5) offers first; a call with a browser peer is as the browser's DTLS is, and is not claimed. Section 8 | implemented for sessions (native and web clients) and for call media between native clients; not claimed for call media with a browser peer |
+| Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-1024 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-1024 ratchet for post-compromise security within a session (PNP-015); no session in a backup. Call media between two native clients: DTLS 1.3 with the hybrid `X25519MLKEM768`, which the engine (`rtci` 0.6.5) offers first; a call with a browser peer is as the browser's DTLS is, and is not claimed. Section 8 | implemented for sessions (native and web clients) and for call media between native clients; not claimed for call media with a browser peer |
 | Membership integrity | MLS commits ordered by a sequencing relay; clients refuse forks; signed room admission tokens | M2 |
 | Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink issues a device list without the device, after which nothing is encrypted to it (PNP-014) | M1 / M2 |
 | Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 |
@@ -164,7 +164,7 @@ Stated exactly, for the default mode:
 
 **The adversary.** One who records traffic today and, later, has a cryptographically relevant
 quantum computer: it then solves the discrete logarithm on Curve25519 (X25519, Ed25519) and
-factoring, but not module-lattice problems (ML-KEM-768, FIPS 203, security category 3), and it
+factoring, but not module-lattice problems (ML-KEM-1024, FIPS 203, security category 5), and it
 gains nothing against 256-bit symmetric keys that matters here. "Harvest now, decrypt later" is
 the attack: everything it recorded that was protected by X25519 alone becomes readable then.
 Authentication is different: a signature made today was checked today, and a forgery the
@@ -176,7 +176,7 @@ them is future work, needed before that computer exists, not before it is used o
 
 1. **Handshake confidentiality against harvest-now-decrypt-later.** Every session a client of
    this revision makes with a post-quantum bundle is established by PQXDH (PNP-002 §11): the
-   session secret `SK` is the KDF of the four X25519 values *and* an ML-KEM-768 shared secret,
+   session secret `SK` is the KDF of the four X25519 values *and* an ML-KEM-1024 shared secret,
    so a recording of the handshake and of everything under the session stays unreadable to an
    adversary who later breaks X25519 but not ML-KEM. Every bundle a client of this revision
    publishes is post-quantum (the native client's device bundles, the bundle of every PNP-003
@@ -185,7 +185,7 @@ them is future work, needed before that computer exists, not before it is used o
    what a later theft of a last-resort decapsulation key exposes.
 2. **Post-compromise security of the ratchet, post-quantum, through epochs.** In such a session
    the PNP-015 ratchet runs beside the Double Ratchet: every message key is the KDF of the
-   Double Ratchet's key and an epoch key that chains fresh ML-KEM-768 secrets, one epoch per
+   Double Ratchet's key and an epoch key that chains fresh ML-KEM-1024 secrets, one epoch per
    round trip, at least every 50 messages or 24 hours. An attacker who copied a device's
    session state, and later breaks X25519, loses the session again at the next epoch it did not
    watch; the Double Ratchet alone would heal only against a classical attacker.
@@ -231,7 +231,7 @@ policy override of PNP-002-MAY-005 is not):**
 
 | Path | Post-quantum? | Why |
 | --- | --- | --- |
-| 1:1 and device-pair sessions: messages, control, file offers (PNP-001/-002) | **Yes** when the handshake was PQXDH (the responder's bundle carried ML-KEM-768 pre-keys, which every bundle a client of this revision publishes does); the session's kind is recorded with its state and shown per device (`SessionView`, `ContactView::classical_session`) | `SK` mixes an ML-KEM-768 shared secret with the four DH values (PNP-002 §11.4); every message key is the KDF of the Double Ratchet key and an epoch key that chains ML-KEM secrets (PNP-015 §4). A compromise of a device heals, post-quantum, within one PNP-015 epoch (50 messages or 24 h). |
+| 1:1 and device-pair sessions: messages, control, file offers (PNP-001/-002) | **Yes** when the handshake was PQXDH (the responder's bundle carried ML-KEM-1024 pre-keys, which every bundle a client of this revision publishes does); the session's kind is recorded with its state and shown per device (`SessionView`, `ContactView::classical_session`) | `SK` mixes an ML-KEM-1024 shared secret with the four DH values (PNP-002 §11.4); every message key is the KDF of the Double Ratchet key and an epoch key that chains ML-KEM secrets (PNP-015 §4). A compromise of a device heals, post-quantum, within one PNP-015 epoch (50 messages or 24 h). |
 | Same, when a peer published only classical bundles | **No**, and only if the user set `pq_policy` to `allowed` (a stored setting: `AppHandle::set_pq_policy`, the web engine's `setPqPolicy`); the session is shown as classical and is never upgraded in place; when that device's bundle turns post-quantum, the classical session is closed and a PQXDH one made (PNP-002-SHOULD-014) | PNP-002 §11.7. The default is `required`: no session, and the user is told (`AppEvent::NoPostQuantumKey`). A change back to `required` tears no existing classical session down (its kind is fixed for its lifetime, MUST-060) but marks it below the policy (`SessionView::below_policy`). A stripped bundle fails verification (§11.2) and a device the account's list marks `pq` is never accepted classical (PNP-002-MUST-061). A classical `HandshakeInit` against this client's post-quantum bundle is refused (MUST-058), so a peer of a revision before PNP-002 §11 can pair only as the responder and only under `allowed` (PNP-014 §9.7). |
 | File contents (PNP-010) | As the session: the file key travels in the offer | The records are ChaCha20-Poly1305 under a 256-bit key; what the adversary needs is the key, which the session carried. |
 | Call media (PNP-011) between two native clients | **Yes**: DTLS 1.3 whose key exchange is `X25519MLKEM768` (ML-KEM-768 and X25519; code point 0x11EC), which both sides offer first, so the SRTP keys DTLS exports do not rest on X25519 alone; the call signals are as protected as the session | `rtci` 0.6.5 (crates.io, tag `v0.6.5`) on its default ring provider, which gained the hybrid in that release; ParolNet sets neither the DTLS versions nor the provider, so the engine's defaults hold: DTLS 1.2 to 1.3 with 1.3 preferred, the DTLS 1.3 groups `[X25519MLKEM768, P-256, X25519, P-384]` with key shares for the first two, and a server that takes the first of the client's groups it has a share for. Checked in virtual time by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange` (the engine's `tlsVersion` "FEFC"; the ServerHello's `key_share` 0x11EC read off the wire, no HelloRetryRequest). |
@@ -244,15 +244,29 @@ policy override of PNP-002-MAY-005 is not):**
 | Identity, device certificates, device lists, pre-key signatures, safety numbers | **Classical signatures (Ed25519)**; not retroactively breakable; ML-DSA is future work | — |
 | At-rest storage (SQLCipher, WebCrypto AES-GCM) | Symmetric, 256-bit: unaffected | — |
 
-**Cost and what the path sees.** A post-quantum bundle is about 2.5 KB larger, a handshake init
-1.1 KB larger, and twice per PNP-015 epoch an envelope carries a 1.2 KB key or a 1.1 KB
-ciphertext: those envelopes are in the 4096-byte bucket instead of the 256 one (PNP-001 §3.6,
-PNP-015 §8). A relay can count such envelopes and guess that a session is post-quantum; it already
+**Cost and what the path sees.** A post-quantum bundle is about 3.2 KB larger, a handshake init
+1.6 KB larger, and twice per PNP-015 epoch an envelope carries a 1.6 KB key or ciphertext: those
+envelopes are in the 4096-byte bucket instead of the 256 one (PNP-001 §3.6, PNP-015 §8). A relay can count such envelopes and guess that a session is post-quantum; it already
 sees sizes to the bucket (§5). Nothing else about the metadata statement changes.
 
-**Trust in the primitives.** ML-KEM-768 is NIST's FIPS 203 (2024). The implementation is pure
-Rust (RustCrypto `ml-kem`), within the E2EE layer's no-C rule (CLAUDE.md invariant 6), and
-unaudited, like the rest of the layer; the planned audit covers it. The hybrid constructions
+**Trust in the primitives.** ML-KEM is NIST's FIPS 203 (2024); ParolNet's own handshake and
+ratchet use its 1024 parameter set (security category 5). The implementation is pure Rust
+(RustCrypto `ml-kem`, checked against NIST's ACVP known answers for FIPS 203 final), within the
+E2EE layer's no-C rule (CLAUDE.md invariant 6), and unaudited, like the rest of the layer; the
+planned audit covers it.
+
+**Why ML-KEM-1024 and not 768 (PNP-002 v0.12, PNP-015 v0.4).** Until v0.11 the handshake and
+the ratchet used ML-KEM-768 (category 3). The module-lattice results published around 30
+November 2026 (a quantum quasi-polynomial-time algorithm from Anthropic, and subexponential
+classical algorithms derived from work by OpenAI and ETH Zürich) are far from practical against
+ML-KEM-768. The CIRG statement of 2026-11-30 (cirg.org/statements/1) nonetheless advises choosing
+the highest security level each application can support, inside hybrid constructions. ParolNet's
+handshake and ratchet are hybrids that can support it: Signal's PQXDH already uses the 1024
+parameter set, the cost is 384 bytes more per key and 480 per ciphertext, and ParolNet was
+pre-launch, so nothing deployed had to be carried along. The key exchanges ParolNet does not
+define are unchanged: the relay's TLS and a call's DTLS still offer `X25519MLKEM768` (ML-KEM-768
+with X25519), the group the TLS and DTLS stacks and their peers support; what those rows of the
+table say holds for that group. The hybrid constructions
 (the KDF of both secrets) mean a flaw in ML-KEM or its implementation leaves the classical
 security exactly where it is.
 
@@ -298,3 +312,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 1.0 (outline) | 2026-12-04 | Post-quantum: §8 added (the harvest-now-decrypt-later adversary, what is and is not post-quantum per path once PNP-002 §11 and PNP-015 are implemented), a row in §2, an M3 line in §7. Nothing implemented yet; no other promise changes |
 | 1.0 (outline) | 2026-12-05 | §8 final for the implementation: what is post-quantum (handshake confidentiality, ratchet PCS through epochs, no session in a backup) and what is not (Ed25519 authentication; call media, whose DTLS is classical with `rtci` 0.6.4 on ring; TURN; groups). The earlier row that called call media post-quantum between ParolNet clients is corrected |
 | 1.0 (outline) | 2026-12-04 | §8 and §2: call media between two native clients is post-quantum (`rtci` 0.6.5: DTLS 1.3 with `X25519MLKEM768` offered first on the ring provider), with a test; with a browser peer it is not claimed. Replaces the statement that call media is classical with `rtci` 0.6.4. The relay-TLS row: native clients offer `X25519MLKEM768` first; the parol.social edge negotiates it |
+| 1.0 (outline) | 2026-12-05 | §8 and §2: ParolNet's handshake (PQXDH) and ratchet (PNP-015) use ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4), with the reason; relay TLS and call DTLS keep `X25519MLKEM768`. Sizes in "Cost" updated |

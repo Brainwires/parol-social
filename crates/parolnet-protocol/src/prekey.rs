@@ -7,7 +7,7 @@
 //! handed to [`parolnet_crypto::x3dh`] or [`parolnet_crypto::pqxdh`], which do.
 
 use crate::ProtocolError;
-use parolnet_crypto::mlkem::{ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN};
+use parolnet_crypto::mlkem::{ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN};
 use parolnet_crypto::pqxdh::{
     MAX_PQOPKS_PER_BUNDLE, PqOneTimePreKey, PqPreKeyBundle, PqPreKeyRef, PqPreKeys, PqxdhHeader,
     PreKeyBundleKind,
@@ -96,14 +96,14 @@ pub(crate) fn pq_fields(
                 )));
             }
             let pqspk = MlKemEncapsulationKey::from_slice(&pqspk)
-                .map_err(|_| malformed(&format!("pqspk must be {ML_KEM_768_EK_LEN} bytes")))?;
+                .map_err(|_| malformed(&format!("pqspk must be {ML_KEM_1024_EK_LEN} bytes")))?;
             let pqopks = pqopks
                 .into_iter()
                 .map(|o| {
                     Ok(PqOneTimePreKey {
                         id: o.id,
                         key: MlKemEncapsulationKey::from_slice(&o.key).map_err(|_| {
-                            malformed(&format!("pqopks[].key must be {ML_KEM_768_EK_LEN} bytes"))
+                            malformed(&format!("pqopks[].key must be {ML_KEM_1024_EK_LEN} bytes"))
                         })?,
                         sig: fixed::<64>(&o.sig, "pqopks[].sig")?,
                     })
@@ -342,7 +342,7 @@ impl WireHandshakeInit {
 
     /// The post-quantum fields (PNP-002-MUST-056): `None` for a classical init (none of the
     /// three present); the pre-key named and the ciphertext for a post-quantum one (all three
-    /// present, exactly one id non-null, the ciphertext 1088 bytes); an error for anything
+    /// present, exactly one id non-null, the ciphertext 1568 bytes); an error for anything
     /// else.
     pub fn pq(&self) -> Result<Option<(PqPreKeyRef, MlKemCiphertext)>, ProtocolError> {
         match (&self.pqspk_id_b, &self.pqopk_id_b, &self.pq_ct) {
@@ -352,7 +352,7 @@ impl WireHandshakeInit {
                     .map_err(|e| malformed(&e.to_string()))?
                     .ok_or_else(|| malformed("pqspk_id_b and pqopk_id_b are both null"))?;
                 let ct = MlKemCiphertext::from_slice(ct)
-                    .map_err(|_| malformed(&format!("pq_ct must be {ML_KEM_768_CT_LEN} bytes")))?;
+                    .map_err(|_| malformed(&format!("pq_ct must be {ML_KEM_1024_CT_LEN} bytes")))?;
                 Ok(Some((which, ct)))
             }
             _ => Err(malformed(
@@ -391,7 +391,7 @@ mod tests {
             spk_id: 1,
             spk_sig: ByteBuf::from(vec![3; 64]),
             opks: vec![],
-            pqspk: Some(ByteBuf::from(vec![0; 1184])),
+            pqspk: Some(ByteBuf::from(vec![0; 1568])),
             pqspk_id: None,
             pqopks: Some(vec![]),
         };
@@ -405,7 +405,11 @@ mod tests {
         let mut w = w;
         w.pqspk_id = Some(5);
         assert!(w.clone().into_kind().unwrap().is_post_quantum());
-        w.pqspk = Some(ByteBuf::from(vec![0; 1183]));
+        let mut short = w.clone();
+        short.pqspk = Some(ByteBuf::from(vec![0; 1567]));
+        assert!(short.into_kind().is_err());
+        // The ML-KEM-768 size of PNP-002 v0.11 is refused (MUST-049: exactly 1568 bytes).
+        w.pqspk = Some(ByteBuf::from(vec![0; 1184]));
         assert!(w.into_kind().is_err());
     }
 
@@ -424,7 +428,7 @@ mod tests {
         let pq = PqxdhHeader {
             x3dh: h,
             pq_prekey: PqPreKeyRef::LastResort(3),
-            pq_ciphertext: MlKemCiphertext([9; 1088]),
+            pq_ciphertext: MlKemCiphertext([9; 1568]),
         };
         let init = WireHandshakeInit::post_quantum(&pq, &[0; 16], &[0; 16], 1);
         let decoded = WireHandshakeInit::from_cbor(&init.to_cbor().unwrap()).unwrap();
@@ -432,7 +436,7 @@ mod tests {
         assert_eq!(decoded.pqopk_id_b, Some(None));
         let (which, ct) = decoded.pq().unwrap().unwrap();
         assert_eq!(which, PqPreKeyRef::LastResort(3));
-        assert_eq!(ct.0, [9; 1088]);
+        assert_eq!(ct.0, [9; 1568]);
 
         // Both ids set, or both null: malformed.
         let mut both = init.clone();

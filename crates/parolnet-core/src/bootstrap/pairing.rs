@@ -24,7 +24,7 @@
 //! Bootstrap Secret and every key it held are erased (§4: "Abort, erase BS").
 //!
 //! **Post-quantum (PNP-002 §11, PNP-003 v0.4).** The bundle in a `BootstrapHandshake` carries
-//! the ML-KEM-768 pre-keys of PNP-002 §11.1 (the last-resort key signed with the SPK, one
+//! the ML-KEM-1024 pre-keys of PNP-002 §11.1 (the last-resort key signed with the SPK, one
 //! one-time key: this bundle serves exactly one handshake, PNP-002-SHOULD-013), and the
 //! handshake after the proof is PQXDH (§11.8): the session that results is a post-quantum
 //! one ([`Ratchet::PostQuantum`]) and runs the ratchet of PNP-015. A peer whose bundle is
@@ -170,7 +170,7 @@ impl From<parolnet_protocol::ProtocolError> for PairingError {
 /// device of an account. The kind shows in which of `ik` and `dk` is present; each is the
 /// CBOR map its specification gives.
 ///
-/// The variants differ in size (a device bundle carries four 1184-byte PQ pre-keys); a
+/// The variants differ in size (a device bundle carries five 1568-byte PQ pre-keys); a
 /// bundle is one transient value per handshake, never stored in numbers.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]

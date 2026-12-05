@@ -12,6 +12,9 @@
 //!     in CI.
 //!   * `vectors --validate` — parse every specs/vectors/PNP-XXX/*.json and
 //!     ensure its declared `clause` field references a real clause ID.
+//!   * `pq-vectors` (only with `--features pq-vectors`) — regenerate the post-quantum vectors
+//!     of PNP-002 §11 and PNP-015 from parolnet-crypto's deterministic hooks and print the
+//!     PNP-001 §3.6 bucket of each message kind the post-quantum material touches.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -19,6 +22,9 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+#[cfg(feature = "pq-vectors")]
+mod pq_vectors;
 
 #[derive(Parser)]
 #[command(about = "ParolNet workspace tooling", version)]
@@ -47,6 +53,9 @@ enum Cmd {
         #[arg(long)]
         validate: bool,
     },
+    /// Regenerate the PNP-002 §11 / PNP-015 vectors (needs `--features pq-vectors`).
+    #[cfg(feature = "pq-vectors")]
+    PqVectors,
 }
 
 fn workspace_root() -> PathBuf {
@@ -72,6 +81,8 @@ fn main() -> Result<()> {
             check_index,
         } => run_clauses(check, report, check_index),
         Cmd::Vectors { validate } => run_vectors(validate),
+        #[cfg(feature = "pq-vectors")]
+        Cmd::PqVectors => pq_vectors::run(&workspace_root()),
     }
 }
 

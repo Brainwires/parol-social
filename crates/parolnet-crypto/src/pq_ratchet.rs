@@ -1,4 +1,4 @@
-//! The post-quantum ratchet (PNP-015): a sparse ML-KEM-768 ratchet beside the Double Ratchet
+//! The post-quantum ratchet (PNP-015): a sparse ML-KEM-1024 ratchet beside the Double Ratchet
 //! of a session that PQXDH (PNP-002 §11) established.
 //!
 //! The session advances through numbered **epochs**. Each epoch `e` has a key `K_e`: `K_0` from
@@ -20,7 +20,7 @@
 use crate::double_ratchet::DoubleRatchetSession;
 use crate::kdf::hkdf_sha256_fixed;
 use crate::mlkem::{
-    KemSharedSecret, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, ML_KEM_768_SEED_LEN, MlKemCiphertext,
+    KemSharedSecret, ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, ML_KEM_1024_SEED_LEN, MlKemCiphertext,
     MlKemDecapsulationKey, MlKemEncapsulationKey, Secret32,
 };
 use crate::{CryptoError, RatchetHeader, SharedSecret};
@@ -120,8 +120,8 @@ impl PqHeader {
     /// Length of [`Self::header_bytes`].
     pub fn header_bytes_len(&self) -> usize {
         4 + 1
-            + self.ek.as_ref().map_or(0, |_| ML_KEM_768_EK_LEN)
-            + self.ct.as_ref().map_or(0, |_| ML_KEM_768_CT_LEN)
+            + self.ek.as_ref().map_or(0, |_| ML_KEM_1024_EK_LEN)
+            + self.ct.as_ref().map_or(0, |_| ML_KEM_1024_CT_LEN)
     }
 
     /// `pq_header_bytes = pq_epoch (u32 BE) || pq_flags || [pq_ek] || [pq_ct]` (PNP-015 §3.2,
@@ -307,8 +307,13 @@ impl Drop for PqRatchetSession {
 
 impl ZeroizeOnDrop for PqRatchetSession {}
 
-/// Version byte of [`PqRatchetSession::export_bytes`].
-const EXPORT_VERSION: u8 = 0x01;
+/// Version byte of [`PqRatchetSession::export_bytes`]: `0x02` since the ratchet's KEM is
+/// ML-KEM-1024 (PNP-015 v0.4). `0x01` was the ML-KEM-768 session of PNP-015 v0.1 to v0.3; such
+/// an export is refused with [`CryptoError::RetiredKemState`], never parsed: a pending key or
+/// ciphertext in it has the old size, and the peer of that session speaks the old KEM.
+const EXPORT_VERSION: u8 = 0x02;
+/// Version byte of an ML-KEM-768 export (PNP-015 v0.1 to v0.3); refused.
+const EXPORT_VERSION_ML_KEM_768: u8 = 0x01;
 
 impl PqRatchetSession {
     /// The initiator's session after PQXDH (PNP-002-MUST-020, PNP-015-MUST-020): the Double
@@ -771,11 +776,13 @@ impl PqRatchetSession {
     ///
     /// Format (big-endian): `version(1) || role(1) || epoch(4) || peer_epoch(4) || count(4)
     /// || epoch_started(8) || schedule.messages(4) || schedule.age_secs(8) || ct_due(1)
-    /// || 3 × (flag(1) [|| key(32)]) || dk_flag(1) [|| seed(64)] || ek_flag(1) [|| ek(1184)]
-    /// || ct_flag(1) [|| ct(1088)] || dr_len(4) || dr_bytes`.
+    /// || 3 × (flag(1) [|| key(32)]) || dk_flag(1) [|| seed(64)] || ek_flag(1) [|| ek(1568)]
+    /// || ct_flag(1) [|| ct(1568)] || dr_len(4) || dr_bytes`.
     pub fn export_bytes(&self) -> Vec<u8> {
         let dr = self.dr.export_bytes();
-        let mut out = Vec::with_capacity(64 + 3 * 33 + 65 + 1185 + 1089 + dr.len());
+        let mut out = Vec::with_capacity(
+            64 + 3 * 33 + 65 + (1 + ML_KEM_1024_EK_LEN) + (1 + ML_KEM_1024_CT_LEN) + dr.len(),
+        );
         out.push(EXPORT_VERSION);
         out.push(self.role.byte());
         out.extend_from_slice(&self.epoch.to_be_bytes());
@@ -835,8 +842,14 @@ impl PqRatchetSession {
             pos = end;
             Ok(s)
         };
-        if take(1)?[0] != EXPORT_VERSION {
-            return Err(err());
+        match take(1)?[0] {
+            EXPORT_VERSION => {}
+            EXPORT_VERSION_ML_KEM_768 => {
+                return Err(CryptoError::RetiredKemState {
+                    what: "post-quantum session (ML-KEM-768, PNP-015 v0.3 or earlier)",
+                });
+            }
+            _ => return Err(err()),
         }
         let role = Role::from_byte(take(1)?[0]).ok_or_else(err)?;
         let u32_at = |s: &[u8]| u32::from_be_bytes(s.try_into().expect("4 bytes"));
@@ -879,19 +892,21 @@ impl PqRatchetSession {
         let pending_dk = match take(1)?[0] {
             0 => None,
             1 => {
-                let seed: [u8; ML_KEM_768_SEED_LEN] = take(64)?.try_into().expect("64 bytes");
+                let seed: [u8; ML_KEM_1024_SEED_LEN] = take(64)?.try_into().expect("64 bytes");
                 Some(MlKemDecapsulationKey::from_seed(&seed))
             }
             _ => return Err(err()),
         };
         let pending_ek = match take(1)?[0] {
             0 => None,
-            1 => Some(MlKemEncapsulationKey::from_slice(take(ML_KEM_768_EK_LEN)?)?),
+            1 => Some(MlKemEncapsulationKey::from_slice(take(
+                ML_KEM_1024_EK_LEN,
+            )?)?),
             _ => return Err(err()),
         };
         let pending_ct = match take(1)?[0] {
             0 => None,
-            1 => Some(MlKemCiphertext::from_slice(take(ML_KEM_768_CT_LEN)?)?),
+            1 => Some(MlKemCiphertext::from_slice(take(ML_KEM_1024_CT_LEN)?)?),
             _ => return Err(err()),
         };
         if pending_dk.is_some() != pending_ek.is_some() {
@@ -1070,14 +1085,14 @@ mod tests {
         assert_eq!(bytes[ek_flag], 1);
         let mut bad = bytes.clone();
         bad[ek_flag] = 0;
-        bad.drain(ek_flag + 1..ek_flag + 1 + ML_KEM_768_EK_LEN);
+        bad.drain(ek_flag + 1..ek_flag + 1 + ML_KEM_1024_EK_LEN);
         assert!(PqRatchetSession::import_bytes(&bad).is_err());
         // dk and ct both set.
-        let ct_flag = ek_flag + 1 + ML_KEM_768_EK_LEN;
+        let ct_flag = ek_flag + 1 + ML_KEM_1024_EK_LEN;
         assert_eq!(bytes[ct_flag], 0);
         let mut bad = bytes.clone();
         bad[ct_flag] = 1;
-        bad.splice(ct_flag + 1..ct_flag + 1, [0u8; ML_KEM_768_CT_LEN]);
+        bad.splice(ct_flag + 1..ct_flag + 1, [0u8; ML_KEM_1024_CT_LEN]);
         assert!(PqRatchetSession::import_bytes(&bad).is_err());
         // Epoch above the limit.
         let mut bad = bytes.clone();
@@ -1087,6 +1102,31 @@ mod tests {
             Err(CryptoError::PqEpochOutOfRange { .. })
         ));
         PqRatchetSession::import_bytes(&bytes).unwrap();
+    }
+
+    /// An export of the ML-KEM-768 ratchet (version byte 0x01, PNP-015 v0.3 and earlier) is
+    /// refused by name, not parsed: its pending key would be 1184 bytes and its peer speaks the
+    /// retired KEM. A pending 1184-byte key under the current version byte is malformed.
+    #[test]
+    fn import_refuses_an_ml_kem_768_export() {
+        let (mut a, mut b) = pair();
+        send(&mut a, &mut b, b"x", 1_000);
+        let mut old = a.export_bytes();
+        assert_eq!(old[0], EXPORT_VERSION);
+        old[0] = EXPORT_VERSION_ML_KEM_768;
+        assert!(matches!(
+            PqRatchetSession::import_bytes(&old),
+            Err(CryptoError::RetiredKemState { .. })
+        ));
+
+        a.request_epoch();
+        send(&mut a, &mut b, b"ek", 1_001);
+        let bytes = a.export_bytes();
+        let ek_flag = 1 + 1 + 4 + 4 + 4 + 8 + 4 + 8 + 1 + 33 + 1 + 1 + 65;
+        assert_eq!(bytes[ek_flag], 1);
+        let mut short = bytes.clone();
+        short.drain(ek_flag + 1 + 1184..ek_flag + 1 + ML_KEM_1024_EK_LEN);
+        assert!(PqRatchetSession::import_bytes(&short).is_err());
     }
 
     #[test]

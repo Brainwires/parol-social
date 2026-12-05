@@ -1,6 +1,6 @@
 //! PQXDH: post-quantum key agreement (PNP-002 §11).
 //!
-//! X3DH ([`crate::x3dh`]) with one ML-KEM-768 key encapsulation added, after Signal's PQXDH:
+//! X3DH ([`crate::x3dh`]) with one ML-KEM-1024 key encapsulation added, after Signal's PQXDH:
 //! the responder's bundle carries a last-resort PQ pre-key (`pqspk`) and signed one-time PQ
 //! pre-keys (`pqopks`); the initiator encapsulates to one of them, and the KEM's shared secret
 //! goes into the KDF with the DH values (§11.4). This module holds:
@@ -21,7 +21,9 @@
 
 use crate::device::verify_device_certificate;
 use crate::kdf::hkdf_sha256_fixed;
-use crate::mlkem::{KEM_ID, KemSharedSecret, MlKemCiphertext, MlKemDecapsulationKey};
+use crate::mlkem::{
+    KEM_ID, KemSharedSecret, ML_KEM_1024_EK_LEN, MlKemCiphertext, MlKemDecapsulationKey,
+};
 use crate::x3dh::{initiator_dh_ikm, responder_dh_ikm};
 use crate::{
     CryptoError, DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle, IdentityKeyPair,
@@ -40,17 +42,17 @@ pub const PQOPK_LABEL: &[u8; 17] = b"ParolNet-PQOPK-v1";
 /// HKDF info of the PQXDH shared secret (PNP-002 §11.4).
 pub const PQXDH_INFO: &[u8] = b"ParolNet_PQXDH_v1";
 /// Length of `prekeys_v2_input`: label, spk, spk_id, kem_id, pqspk_id, pqspk.
-pub const PREKEYS_V2_INPUT_LEN: usize = 19 + 32 + 4 + 1 + 4 + 1184;
+pub const PREKEYS_V2_INPUT_LEN: usize = 19 + 32 + 4 + 1 + 4 + ML_KEM_1024_EK_LEN;
 /// Length of `pqopk_signature_input`: label, kem_id, id, key.
-pub const PQOPK_INPUT_LEN: usize = 17 + 1 + 4 + 1184;
+pub const PQOPK_INPUT_LEN: usize = 17 + 1 + 4 + ML_KEM_1024_EK_LEN;
 /// The most one-time PQ pre-keys a bundle carries (PNP-002-MUST-049).
 pub const MAX_PQOPKS_PER_BUNDLE: usize = 4;
 /// Length of `AD_init` (PNP-002 §11.5): `IK_a || IK_b || kem_id || PQPK_b`.
-pub const PQ_HANDSHAKE_AD_LEN: usize = 32 + 32 + 1 + 1184;
+pub const PQ_HANDSHAKE_AD_LEN: usize = 32 + 32 + 1 + ML_KEM_1024_EK_LEN;
 
 // ── Signature inputs (§11.2) ───────────────────────────────────────────────────
 
-/// `prekeys_v2_input = "ParolNet-PreKeys-v2" || spk || spk_id || 0x01 || pqspk_id || pqspk`
+/// `prekeys_v2_input = "ParolNet-PreKeys-v2" || spk || spk_id || kem_id || pqspk_id || pqspk`
 /// (PNP-002 §11.2): what `spk_sig` covers in a post-quantum bundle.
 pub fn prekeys_v2_input(
     spk: &[u8; 32],
@@ -76,7 +78,7 @@ pub fn prekeys_v1_input(spk: &[u8; 32], spk_id: u32) -> [u8; 36] {
     v
 }
 
-/// `pqopk_signature_input = "ParolNet-PQOPK-v1" || 0x01 || id || key` (PNP-002 §11.2).
+/// `pqopk_signature_input = "ParolNet-PQOPK-v1" || kem_id || id || key` (PNP-002 §11.2).
 pub fn pqopk_signature_input(id: u32, key: &MlKemEncapsulationKey) -> Vec<u8> {
     let mut v = Vec::with_capacity(PQOPK_INPUT_LEN);
     v.extend_from_slice(PQOPK_LABEL);
@@ -222,7 +224,7 @@ impl PqPreKeyRef {
 
 // ── The responder's secret PQ pre-keys ────────────────────────────────────────
 
-/// The last-resort PQ pre-key (PQSPK, PNP-002 §11.1): an ML-KEM-768 key pair that rotates with
+/// The last-resort PQ pre-key (PQSPK, PNP-002 §11.1): an ML-KEM-1024 key pair that rotates with
 /// the SPK (§11.9), with which it is signed ([`SignedPreKey::generate_with_pq`]).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PqSignedPreKey {
@@ -248,7 +250,7 @@ impl PqSignedPreKey {
     }
 }
 
-/// A one-time PQ pre-key (PQOPK, PNP-002 §11.1): an ML-KEM-768 key pair used exactly once
+/// A one-time PQ pre-key (PQOPK, PNP-002 §11.1): an ML-KEM-1024 key pair used exactly once
 /// (PNP-002-MUST-057, MUST-062), signed by IK (or DK) over [`pqopk_signature_input`]
 /// (MUST-051).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -445,7 +447,7 @@ impl PqDevicePreKeyBundle {
 /// A pre-key bundle of either kind, as decoded from the wire: one with the three post-quantum
 /// fields or one without (PNP-002 §11.1). Which one it is decides the handshake (§11.7).
 ///
-/// The variants differ in size (a PQ pre-key is 1184 bytes); the value is a transient decode
+/// The variants differ in size (a PQ pre-key is 1568 bytes); the value is a transient decode
 /// result, never stored in numbers, so it is not boxed.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -974,10 +976,13 @@ mod tests {
         let v2 = prekeys_v2_input(&[0xaa; 32], 7, 3, &pqspk.public);
         assert_eq!(v2.len(), PREKEYS_V2_INPUT_LEN);
         assert_eq!(&v2[..19], b"ParolNet-PreKeys-v2");
-        assert_eq!(&v2[51..60], &[0, 0, 0, 7, 1, 0, 0, 0, 3]);
+        // kem_id 0x02: ML-KEM-1024 (PNP-002 v0.12).
+        assert_eq!(&v2[51..60], &[0, 0, 0, 7, 2, 0, 0, 0, 3]);
+        assert_eq!(v2.len(), 19 + 32 + 4 + 1 + 4 + 1568);
         let o = pqopk_signature_input(11, &pqspk.public);
         assert_eq!(o.len(), PQOPK_INPUT_LEN);
-        assert_eq!(&o[..22], b"ParolNet-PQOPK-v1\x01\0\0\0\x0b");
+        assert_eq!(o.len(), 17 + 1 + 4 + 1568);
+        assert_eq!(&o[..22], b"ParolNet-PQOPK-v1\x02\0\0\0\x0b");
     }
 
     #[test]

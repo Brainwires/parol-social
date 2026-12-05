@@ -367,14 +367,14 @@ impl<'de> Deserialize<'de> for OwnedRatchetHeader {
                         let ek = match ek {
                             Some(b) => {
                                 Some(MlKemEncapsulationKey::from_slice(&b).map_err(|_| {
-                                    A::Error::custom("pq_ek must be null or 1184 bytes")
+                                    A::Error::custom("pq_ek must be null or 1568 bytes")
                                 })?)
                             }
                             None => None,
                         };
                         let ct = match ct {
                             Some(b) => Some(MlKemCiphertext::from_slice(&b).map_err(|_| {
-                                A::Error::custom("pq_ct must be null or 1088 bytes")
+                                A::Error::custom("pq_ct must be null or 1568 bytes")
                             })?),
                             None => None,
                         };

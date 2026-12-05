@@ -14,7 +14,7 @@
 //!   and a contact's device changes are reported ([`AppEvent::ContactDeviceAdded`]). Linking
 //!   a second device, calls and transfers across devices and the UI are later phases.
 //! - **Post-quantum** (PNP-002 §11, PNP-015): every bundle this device publishes carries
-//!   ML-KEM-768 pre-keys, every handshake it initiates against such a bundle is PQXDH, and the
+//!   ML-KEM-1024 pre-keys, every handshake it initiates against such a bundle is PQXDH, and the
 //!   session that results runs the PNP-015 ratchet beside the Double Ratchet. A peer whose
 //!   bundle is classical gets what [`AppConfig::pq_policy`] says: no session under
 //!   `Required` (the default; [`AppEvent::NoPostQuantumKey`]), a classical session under

@@ -18,3 +18,57 @@ walkdir = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = "1"
+
+[features]
+# `cargo run --manifest-path xtask/Cargo.toml --features pq-vectors -- pq-vectors`: regenerate
+# the post-quantum vectors of PNP-002 §11 and PNP-015 from parolnet-crypto's deterministic
+# hooks. Off by default: it enables parolnet-crypto's `test-hooks`, which must never reach a
+# production build through feature unification.
+pq-vectors = [
+    "dep:parolnet-crypto",
+    "dep:parolnet-protocol",
+    "dep:parolnet-core",
+    "dep:hex",
+    "dep:sha2",
+    "dep:x25519-dalek",
+    "dep:ed25519-dalek",
+    "dep:curve25519-dalek",
+    "dep:ciborium",
+]
+
+[dependencies.parolnet-crypto]
+workspace = true
+features = ["test-hooks"]
+optional = true
+
+[dependencies.parolnet-protocol]
+workspace = true
+optional = true
+
+[dependencies.parolnet-core]
+workspace = true
+optional = true
+
+[dependencies.hex]
+workspace = true
+optional = true
+
+[dependencies.sha2]
+workspace = true
+optional = true
+
+[dependencies.x25519-dalek]
+workspace = true
+optional = true
+
+[dependencies.ed25519-dalek]
+workspace = true
+optional = true
+
+[dependencies.curve25519-dalek]
+workspace = true
+optional = true
+
+[dependencies.ciborium]
+workspace = true
+optional = true
