@@ -55,7 +55,7 @@ rtci = "0.6.7"
 rtci-stream-driver = { version = "0.6.7", default-features = false, features = ["peer", "runtime-tokio"] }
 
 # Crypto
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
