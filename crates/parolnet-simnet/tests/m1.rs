@@ -1119,9 +1119,51 @@ async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u6
         call.run_for(secs(30)).await;
         let end = call.elapsed();
         let from = connected + secs(2);
-        for (side, peer) in [("caller", &call.caller), ("callee", &call.callee)] {
+        figure(
+            "sweep",
+            &format!("{name}, seed {seed}"),
+            "connected",
+            connected,
+        );
+        for (side, peer, other) in [
+            ("caller", &call.caller, &call.callee),
+            ("callee", &call.callee, &call.caller),
+        ] {
             let who = format!("{name}, seed {seed}, {side}");
             let m = peer.snapshot();
+            // What the longest freeze consists of: this side's keyframe requests (PLI) in
+            // it, when they reached the sender's encoder, the keyframes the sender sent, and
+            // what each uplink lost over the whole call.
+            let o = other.snapshot();
+            let (gap_from, gap_to) = m.video.longest_gap_span(from, end);
+            let within = |v: &[Duration]| -> Vec<Duration> {
+                v.iter()
+                    .copied()
+                    .filter(|t| *t >= gap_from && *t <= gap_to)
+                    .collect()
+            };
+            figure(
+                "sweep",
+                &who,
+                "freeze span / PLIs sent / PLIs at the sender / keyframes sent",
+                (
+                    (gap_from, gap_to),
+                    within(&m.video.keyframe_requests_at),
+                    within(&o.video.keyframe_requests_received_at),
+                    within(&o.video.keyframes_sent_at),
+                ),
+            );
+            figure(
+                "sweep",
+                &who,
+                "keyframes requested / sent by the peer / unusable / uplink",
+                (
+                    m.video.keyframes_requested,
+                    o.video.keyframes_sent,
+                    m.video.unusable,
+                    peer.host.stats(),
+                ),
+            );
             let good = m.audio.good_ratio(from, end);
             let dropout = m.audio.longest_dropout(from, end);
             let freeze = m.video.longest_gap(from, end);
@@ -1148,6 +1190,14 @@ async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u6
         }
         call.close().await;
     }
+}
+
+#[test]
+#[ignore = "a measurement sweep for engine comparisons, not a check"]
+fn sweep_profile_two_percent_loss() {
+    parolnet_simnet::run(async {
+        sweep("2% loss", LinkProfile::lossy(), 1..=16).await;
+    });
 }
 
 #[test]
