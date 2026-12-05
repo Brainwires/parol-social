@@ -11,6 +11,9 @@ seeds="${1:-1-48}"
 status=0
 t() { cargo test -q --release -p parolnet-rtc -p parolnet-simnet "$@" 2>&1; }
 
+# SWEEP_ONLY=1: steps 3 and 4 only (a variant's distribution). SIMNET_BEFORE_MS and SIMNET_QUIET
+# reach the timeline (tests/replay.rs).
+if [ -z "${SWEEP_ONLY:-}" ]; then
 echo "== 1. suites"
 t > suites.log || status=1
 grep -E '^test result|FAILED|panicked' suites.log
@@ -27,6 +30,7 @@ if [ "$(grep -o 'run 1 | .*' replay-1.log)" != "$(grep -o 'run 1 | .*' replay-2.
 else
   echo "REPLAY: the two processes agree"
 fi
+fi
 
 echo "== 3. sweep $seeds"
 SIMNET_SEEDS="$seeds" cargo test -q --release -p parolnet-simnet --test m1 -- --ignored --exact \
@@ -42,7 +46,7 @@ for line in open(sys.argv[1], encoding='utf-8'):
     if m:
         rows.append((secs(m.group(5).strip()), int(m.group(1)), m.group(2), m.group(3), m.group(4).strip(), m.group(5).strip()))
 rows.sort(reverse=True)
-for r in rows[:12]:
+for r in rows[:16]:
     print(f"freeze {r[0]:.3f} s  seed {r[1]} {r[2]}  audio {r[3]} %  dropout {r[4]}", file=sys.stderr)
 print(f"{rows[0][1]} {rows[0][2]} {rows[0][5]}" if rows else "2 caller none")
 EOF
