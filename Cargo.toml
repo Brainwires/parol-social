@@ -153,6 +153,6 @@ opt-level = 3
 
 # EXPERIMENT ONLY (never merged): measure rtci fix/nack-reordering in the simnet sweep.
 [patch.crates-io]
-rtci = { git = "https://github.com/Brainwires/rtci", rev = "8cd6a185341a104b0544655fc3ff3421741643bb" }
-rtci-interceptor = { git = "https://github.com/Brainwires/rtci", rev = "8cd6a185341a104b0544655fc3ff3421741643bb" }
-rtci-stream-driver = { git = "https://github.com/Brainwires/rtci", rev = "8cd6a185341a104b0544655fc3ff3421741643bb" }
+rtci = { git = "https://github.com/Brainwires/rtci", rev = "6d771ff020c5070d2aabf7cd929df2df7cd12cef" }
+rtci-interceptor = { git = "https://github.com/Brainwires/rtci", rev = "6d771ff020c5070d2aabf7cd929df2df7cd12cef" }
+rtci-stream-driver = { git = "https://github.com/Brainwires/rtci", rev = "6d771ff020c5070d2aabf7cd929df2df7cd12cef" }
