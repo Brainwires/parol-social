@@ -421,8 +421,8 @@ async fn stall_after_a_gap() -> Stall {
     run_to(&call, t0 + ms(400)).await;
     let requests_before = call.callee.metrics().video.keyframes_requested;
     let keyframes_before = call.caller.metrics().video.keyframes_sent;
-    // About 300 ms of asking for the gap (the generator looks every 20 ms and asks again
-    // every round trip), all before its bound.
+    // About 300 ms of asking for the gap (the generator runs every 100 ms), all before its
+    // bound.
     run_to(&call, t0 + ms(500)).await;
     let nacks_before = video_nacks_sent(&call.callee).await;
     // At least 250 ms after the bound.

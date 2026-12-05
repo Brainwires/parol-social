@@ -208,19 +208,19 @@ fn a_seed_replays_exactly() {
 }
 
 /// The 2% loss freeze of seed 27 (run 47496563468): on the callee, 1.53 s without a usable
-/// frame. Packet 7084 was lost and its first retransmission too; NACKs went out only at the
+/// frame. Packet 7084 was lost and its first retransmission too; NACKs go out at the
 /// generator's 100 ms looks, so the third repair round arrived 27 ms after the sample builder
 /// had given the gap up (300 ms); the PLI it sent then was lost, and the receiver asked again
-/// only a second later. Now the generator looks every 20 ms and a receiver without a picture
-/// asks again after `KEYFRAME_REQUEST_RETRY` (300 ms).
+/// only a second later. Now a receiver without a picture asks again after
+/// `KEYFRAME_REQUEST_RETRY` (300 ms); everything before that second request is as it was.
 ///
-/// The bound: a repair round is now a look (20 ms) and a round trip (60 ms), so a gap is
-/// repaired within the builder's 300 ms unless three rounds fail in a row (2% loss on the
-/// NACK and on the retransmission each time). A freeze longer than 0.6 s needs more than one
-/// of the slow paths: a gap given up (0.3 s from the packet after it) followed by the PLI's
-/// way and the keyframe's (10 to 30 ms each way, up to 33 ms to the next frame, one repair
-/// round for a lost keyframe packet: about 0.2 s), plus a further loss of the PLI (0.3 s) or a
-/// second repair round. Seed 27 must stay under it, on both sides.
+/// The bound, from that path (one-way delay 30 ms, a frame every 33 ms, NACK looks every
+/// 100 ms): the gap is given up at most 333 ms after the last usable frame (the packet behind
+/// the gap comes within a frame, the builder waits 300 ms); the lost PLI is asked again 300
+/// ms later, at the first packet after that (up to 33 ms); the PLI takes 30 ms, the encoder's
+/// next frame up to 33 ms, the keyframe 30 ms; one of its packets lost costs one repair round
+/// (up to 100 ms to the next look, 30 ms each way: 160 ms). 333 + 333 + 93 + 160 = 919 ms:
+/// at most 0.95 s, on both sides. With the old one-second retry the same path is about 1.6 s.
 #[test]
 fn seed_27_does_not_freeze() {
     let run = run_call(LinkProfile::lossy(), 27, secs(30));
@@ -232,7 +232,7 @@ fn seed_27_does_not_freeze() {
             to - from
         );
         assert!(
-            to - from <= Duration::from_millis(600),
+            to - from <= Duration::from_millis(950),
             "seed 27, {name}: frozen {:?} from {from:?}",
             to - from
         );
