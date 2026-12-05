@@ -46,6 +46,7 @@ mod sig_bytes {
 /// (PNP-008-MUST-002).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorityEndorsement {
+    #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
@@ -55,7 +56,9 @@ pub struct AuthorityEndorsement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelayDescriptor {
     pub peer_id: PeerId,
+    #[serde(with = "serde_bytes")]
     pub identity_key: [u8; 32],
+    #[serde(with = "serde_bytes")]
     pub x25519_key: [u8; 32],
     pub addr: std::net::SocketAddr,
     pub bandwidth_class: u8,
@@ -64,6 +67,7 @@ pub struct RelayDescriptor {
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
     pub bandwidth_estimate: u64,
+    #[serde(default, with = "serde_bytes")]
     pub next_pubkey: Option<[u8; 32]>,
 }
 
@@ -79,6 +83,7 @@ pub struct EndorsedDescriptor {
 pub struct SignedDirectory {
     pub descriptors: Vec<EndorsedDescriptor>,
     pub timestamp: u64,
+    #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
