@@ -1,12 +1,16 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.21
+### Version: 0.22
 ### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.22 (2026-12-05) — Post-quantum sizes for ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4)**
+
+- No clause changes. The §3.6 note on post-quantum sizes follows PNP-002 v0.12, whose KEM is now ML-KEM-1024 (keys and ciphertexts 1568 bytes): a bundle with a last-resort and one one-time PQ pre-key is 3452 bytes and a post-quantum `HandshakeInit` 1768, both still in the 4096 bucket as envelopes (a PNP-003 BootstrapHandshake with a device bundle is a 3900-byte envelope); a ratchet header carrying `pq_ek` or `pq_ct` adds 1573 bytes, so such an envelope is in the 4096 bucket when its classical size was up to about 2500 bytes (was 2900) and in the 16384 bucket otherwise. The buckets are unchanged.
 
 **v0.21 (2026-12-05) — Forward references to the post-quantum handshake (PNP-002 §11) and ratchet (PNP-015)**
 
@@ -335,7 +339,7 @@ The padding procedure is:
 
 Implementations MUST NOT leak the original message size through timing, error responses, or any other side channel. **PNP-001-MUST-014**
 
-**Post-quantum sizes.** ML-KEM-768 keys are 1184 bytes and ciphertexts 1088 (FIPS 203 Table 3), so the material of PNP-002 §11 and PNP-015 moves some envelopes up a bucket: a pre-key bundle with a last-resort PQ pre-key and one one-time PQ pre-key is 2684 bytes against 207 for the classical one, and a `HandshakeInit` 1288 against 167 (`vectors/PNP-002/pq_bundle.json`), so a bootstrap handshake or a handshake init that was in the 1024 bucket is in the 4096 one; a ratchet header carrying `pq_ek` or `pq_ct` adds 1189 or 1093 bytes, which puts that envelope in the 4096 bucket (or 16384 when the classical envelope exceeded about 2900 bytes), about twice per 50 messages; every other envelope of a post-quantum session grows by 3 bytes (PNP-015 §8). The buckets are unchanged.
+**Post-quantum sizes.** ML-KEM-1024 keys and ciphertexts are 1568 bytes each (FIPS 203 Table 3; PNP-002 v0.12), so the material of PNP-002 §11 and PNP-015 moves some envelopes up a bucket: a pre-key bundle with a last-resort PQ pre-key and one one-time PQ pre-key is 3452 bytes against 207 for the classical one, and a `HandshakeInit` 1768 against 167 (`vectors/PNP-002/pq_bundle.json`), so a bootstrap handshake or a handshake init that was in the 1024 bucket is in the 4096 one (a BootstrapHandshake with a PNP-014 device bundle is a 3900-byte envelope); a ratchet header carrying `pq_ek` or `pq_ct` adds 1573 bytes, which puts that envelope in the 4096 bucket (or 16384 when the classical envelope exceeded about 2500 bytes), about twice per 50 messages; every other envelope of a post-quantum session grows by 3 bytes (PNP-015 §8). The buckets are unchanged.
 
 ### 3.7 Decoy Messages
 

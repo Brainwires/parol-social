@@ -1,12 +1,16 @@
 # PNP-003: ParolNet Bootstrap Protocol
 
 ### Status: CANDIDATE
-### Version: 0.4
-### Date: 2026-12-04
+### Version: 0.5
+### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.5 (2026-12-05) — ML-KEM-1024 in the pairing bundle (PNP-002 v0.12)**
+
+- No clause changes. The post-quantum pre-keys in the `prekey_bundle` of a `BootstrapHandshake` (§3.3) are ML-KEM-1024 keys (PNP-002 v0.12 §11.1), and the PQXDH after the proof encapsulates with ML-KEM-1024. The handshake envelope stays in the 4096 bucket: with a PNP-014 device bundle (one classical and one one-time PQ pre-key, the certificate) the BootstrapHandshake is 3778 bytes and its envelope 3900 before padding; with a single-device bundle 3615 and 3737.
 
 **v0.4 (2026-12-04) — Forward references to the post-quantum handshake (PNP-002 §11)**
 

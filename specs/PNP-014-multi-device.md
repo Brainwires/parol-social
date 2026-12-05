@@ -1,12 +1,16 @@
 # PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
-### Version: 0.3
+### Version: 0.4
 ### Date: 2026-12-05
 
 ---
 
 ## Changelog
+
+**v0.4 (2026-12-05) — ML-KEM-1024 pre-keys (PNP-002 v0.12)**
+
+- No clause changes. The post-quantum pre-keys of the `DevicePreKeyBundle` (§3.4) are ML-KEM-1024 keys of 1568 bytes (were ML-KEM-768, 1184 bytes), as PNP-002 v0.12 §11.1 now defines them; the AD of a device-pair PQXDH (§9.2) carries `kem_id` 0x02. A device bundle with eight classical and four one-time PQ pre-keys and the certificate is under 9 KiB as CBOR, inside the 16384 bucket wherever it travels as an envelope; the reference client's `identity` frame (§4.5) takes a bundle of up to 16384 bytes. Pre-keys stored under v0.3 (ML-KEM-768 seeds) are refused when read, not reinterpreted: a 64-byte seed is also a valid ML-KEM-1024 seed and would give a key other than the one signed.
 
 **v0.3 (2026-12-05) — Post-quantum notes from the phase-3 implementation**
 
@@ -189,9 +193,9 @@ DevicePreKeyBundle = CBOR Map (keys in this order):
     "spk_id"  : uint32,
     "spk_sig" : bstr(64),    -- Ed25519 signature BY DK over (spk || spk_id), as PNP-002 §3.1 under IK
     "opks"    : [ { "id": uint32, "key": bstr(32) } ],
-    "pqspk"   : bstr(1184),  -- PNP-002 §11.1: ML-KEM-768 last-resort pre-key
+    "pqspk"   : bstr(1568),  -- PNP-002 §11.1: ML-KEM-1024 last-resort pre-key
     "pqspk_id": uint32,
-    "pqopks"  : [ { "id": uint32, "key": bstr(1184), "sig": bstr(64) } ],   -- one-time PQ pre-keys, signed by DK
+    "pqopks"  : [ { "id": uint32, "key": bstr(1568), "sig": bstr(64) } ],   -- one-time PQ pre-keys, signed by DK
     "cert"    : DeviceCertificate     -- section 3.2; its "dk" MUST equal this "dk"
   }
 ```
