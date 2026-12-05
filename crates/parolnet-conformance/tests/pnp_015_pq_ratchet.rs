@@ -1253,3 +1253,164 @@ fn a_message_under_the_wrong_epoch_key_does_not_decrypt() {
         PqReceive::Held => panic!(),
     }
 }
+
+// ── §5.7: carriers ─────────────────────────────────────────────────────────────
+
+/// The ratchet header of a wire envelope.
+fn wire_pq(envelope: &[u8]) -> PqHeader {
+    use parolnet_protocol::ProtocolCodec as _;
+    parolnet_protocol::codec::CborCodec
+        .decode(envelope)
+        .unwrap()
+        .ratchet_header
+        .pq
+        .expect("a post-quantum header")
+}
+
+/// Receive one envelope: its message type and plaintext (the body of a device envelope).
+fn deliver_envelope(to: &mut PqRatchetSession, envelope: &[u8]) -> (u8, Vec<u8>) {
+    match parolnet_core::envelope::receive_envelope(to, envelope, T0).unwrap() {
+        parolnet_core::envelope::EnvelopeReceipt::Decrypted { envelope, .. } => {
+            (envelope.msg_type, envelope.plaintext)
+        }
+        parolnet_core::envelope::EnvelopeReceipt::Held => panic!("held"),
+    }
+}
+
+/// PNP-015 §5.7, in both envelope forms (a PNP-014 device envelope, the single-device form of
+/// PNP-014 §9.7): a 15000-byte text (the clients' `MAX_TEXT_BYTES`) when a key, then a
+/// ciphertext, is due goes after an empty CONTROL carrier that takes it; every envelope is
+/// exactly a bucket; the epoch completes; a message that fits with the element carries it
+/// itself, with no carrier.
+#[clause(
+    "PNP-015-MUST-008",
+    "PNP-015-MUST-009",
+    "PNP-015-MUST-012",
+    "PNP-015-MUST-014",
+    "PNP-015-SHOULD-001",
+    "PNP-001-MUST-010"
+)]
+#[test]
+fn a_near_limit_message_with_a_due_key_or_ciphertext_goes_after_a_carrier() {
+    use parolnet_core::envelope::{CARRIER_MSG_TYPE, seal_device_envelope};
+    use parolnet_protocol::PeerId;
+    const TEXT: u8 = 0x01;
+    let (to_a, to_b) = (PeerId([0xa0; 32]), PeerId([0xb0; 32]));
+    for device in [Some([0x44u8; 32]), None] {
+        let dlv = device.map(|_| 3);
+        let body = vec![b'x'; 15_000];
+        let (mut a, mut b) = pair();
+
+        // The key (MUST-008): A starts epoch 1 with its next message, a near-limit text.
+        a.request_epoch();
+        let sealed =
+            seal_device_envelope(&mut a, &to_b, device, TEXT, &body, T0, None, dlv).unwrap();
+        let carrier = sealed.carrier.clone().expect("a carrier for the key");
+        assert_eq!(carrier.len(), 4096, "{device:?}: the carrier");
+        assert_eq!(sealed.envelope.len(), 16384, "{device:?}: the text");
+        let (c, m) = (wire_pq(&carrier), wire_pq(&sealed.envelope));
+        assert!(c.ek.is_some() && c.ct.is_none(), "the carrier has the key");
+        assert!(m.ek.is_none() && m.ct.is_none(), "the text has no element");
+        assert_eq!((c.epoch, m.epoch), (0, 0));
+        assert_eq!(
+            sealed.in_order().collect::<Vec<_>>(),
+            [&carrier, &sealed.envelope],
+            "the carrier goes first"
+        );
+        assert_eq!(
+            deliver_envelope(&mut b, &carrier),
+            (CARRIER_MSG_TYPE, Vec::new())
+        );
+        assert_eq!(b.epoch(), 1, "the encapsulator answered the carrier's key");
+        assert_eq!(
+            deliver_envelope(&mut b, &sealed.envelope),
+            (TEXT, body.clone())
+        );
+
+        // The ciphertext (MUST-012, MUST-014 (a)): B's near-limit reply.
+        assert!(b.repeat_due());
+        let sealed =
+            seal_device_envelope(&mut b, &to_a, device, TEXT, &body, T0, None, dlv).unwrap();
+        let carrier = sealed
+            .carrier
+            .clone()
+            .expect("a carrier for the ciphertext");
+        assert_eq!((carrier.len(), sealed.envelope.len()), (4096, 16384));
+        let (c, m) = (wire_pq(&carrier), wire_pq(&sealed.envelope));
+        assert!(
+            c.ct.is_some() && c.ek.is_none(),
+            "the carrier has the ciphertext"
+        );
+        assert!(m.ek.is_none() && m.ct.is_none());
+        assert_eq!((c.epoch, m.epoch), (1, 1));
+        assert!(!b.repeat_due(), "the carrier sent it");
+        assert_eq!(
+            deliver_envelope(&mut a, &carrier),
+            (CARRIER_MSG_TYPE, Vec::new())
+        );
+        assert_eq!(
+            a.epoch(),
+            1,
+            "PNP-015-MUST-013: epoch 1 completed on the carrier"
+        );
+        assert_eq!(
+            deliver_envelope(&mut a, &sealed.envelope),
+            (TEXT, body.clone())
+        );
+
+        // A message that fits with the element carries it, and nothing goes before it: A
+        // shows B epoch 1 (B's pending ciphertext clears), B starts epoch 2 with 13000 bytes.
+        let sealed =
+            seal_device_envelope(&mut a, &to_b, device, TEXT, b"at 1", T0, None, dlv).unwrap();
+        assert!(sealed.carrier.is_none());
+        deliver_envelope(&mut b, &sealed.envelope);
+        assert!(!b.has_pending_ciphertext());
+        b.request_epoch();
+        let fits = vec![b'y'; 13_000];
+        let sealed =
+            seal_device_envelope(&mut b, &to_a, device, TEXT, &fits, T0, None, dlv).unwrap();
+        assert!(sealed.carrier.is_none(), "13000 bytes fit with the key");
+        assert_eq!(sealed.envelope.len(), 16384);
+        assert!(
+            wire_pq(&sealed.envelope).ek.is_some(),
+            "the key rides in the text"
+        );
+        assert_eq!(deliver_envelope(&mut a, &sealed.envelope), (TEXT, fits));
+        assert_eq!(a.epoch(), 2, "A encapsulated epoch 2");
+
+        // Nothing due, a near-limit text: no carrier (the rule is only for due elements).
+        let sealed = seal_device_envelope(&mut b, &to_a, device, TEXT, &body, T0, None, dlv);
+        let sealed = sealed.unwrap();
+        assert!(sealed.carrier.is_none());
+        assert_eq!(sealed.envelope.len(), 16384);
+    }
+}
+
+/// The carrier rule needs a bucket without the elements: a message too large even without
+/// them is refused as too large (PNP-001 §3.9), not split into a carrier and a failure.
+#[clause("PNP-015-MUST-014", "PNP-001-MUST-011")]
+#[test]
+fn a_message_too_large_without_the_elements_gets_no_carrier() {
+    use parolnet_core::envelope::seal_device_envelope;
+    let (mut a, _b) = pair();
+    a.request_epoch();
+    let r = seal_device_envelope(
+        &mut a,
+        &parolnet_protocol::PeerId([0xb0; 32]),
+        None,
+        0x01,
+        &vec![b'z'; 16_400],
+        T0,
+        None,
+        None,
+    );
+    assert!(
+        matches!(
+            r,
+            Err(parolnet_core::CoreError::Protocol(
+                parolnet_protocol::ProtocolError::MessageTooLarge { .. }
+            ))
+        ),
+        "{r:?}"
+    );
+}

@@ -355,6 +355,105 @@ async fn a_native_client_and_a_single_device_peer_run_pqxdh_and_the_pq_ratchet()
     assert_eq!(view.sessions[0].pq_epoch, Some(3));
 }
 
+// PNP-015 §5.7 in the native client: texts of `MAX_TEXT_BYTES` (15000 bytes, the web
+// client's limit too) to a single-device peer while the client's epoch schedule falls due.
+// The key cannot ride in such a text (it would not fit the 16384 bucket), so it goes in an
+// empty CONTROL envelope of 4096 bytes immediately before the text, which carries no
+// element; every envelope is exactly a bucket; the peer encapsulates on the carrier, and its
+// reply completes the epoch. A text one byte longer is refused at once (AppError).
+#[clause(
+    "PNP-015-MUST-008",
+    "PNP-015-MUST-009",
+    "PNP-015-MUST-014",
+    "PNP-001-MUST-010"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_near_limit_text_with_the_key_due_goes_after_a_carrier() {
+    use parolnet_app::{AppError, MAX_TEXT_BYTES};
+    use parolnet_protocol::ProtocolCodec as _;
+    let relay = Relay::start(&[]).await;
+    let mut app = App::start_with(&relay, |cfg| {
+        cfg.pq_schedule = PqSchedule::shorter(2, 24 * 60 * 60);
+    })
+    .await;
+    let (mut peer, _) = paired_single_device_peer(&relay, &mut app, false).await;
+    app.wait("the pairing to complete", 30, is_complete).await;
+    let peer_hex = peer.id.peer_id.clone();
+
+    let too_long = app
+        .handle
+        .send_text(&peer_hex, &"x".repeat(MAX_TEXT_BYTES + 1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(too_long, AppError::TextTooLong { len, max } if len == MAX_TEXT_BYTES + 1 && max == MAX_TEXT_BYTES),
+        "{too_long}"
+    );
+
+    // Only near-limit texts: the app holds epoch 1 (it initiated, MUST-020) and its schedule
+    // (two messages) falls due within them.
+    let mut carrier_seen = false;
+    for n in 0..4u8 {
+        let text = char::from(b'a' + n).to_string().repeat(MAX_TEXT_BYTES);
+        app.handle
+            .send_text(&peer_hex, &text)
+            .await
+            .expect("a near-limit text is sent whatever is due");
+        loop {
+            let raw = peer
+                .next_raw(Duration::from_secs(20))
+                .await
+                .expect("the text");
+            assert_bucket(&raw, 256, "every envelope");
+            let pq = parolnet_protocol::codec::CborCodec
+                .decode(&raw)
+                .unwrap()
+                .ratchet_header
+                .pq
+                .expect("a post-quantum session");
+            let d = match parolnet_core::envelope::receive_envelope(
+                &mut peer.session,
+                &raw,
+                common::now_secs(),
+            )
+            .expect("decrypts")
+            {
+                EnvelopeReceipt::Decrypted { envelope, .. } => envelope,
+                EnvelopeReceipt::Held => panic!("nothing is ahead of the peer"),
+            };
+            if d.msg_type == TEXT {
+                assert_eq!(d.plaintext, text.as_bytes(), "the text arrived whole");
+                assert_eq!(raw.len(), 16384);
+                assert!(
+                    pq.ek.is_none() && pq.ct.is_none(),
+                    "a near-limit text carries no PNP-015 element"
+                );
+                break;
+            }
+            if pq.ek.is_some() {
+                assert_eq!(d.msg_type, CONTROL, "the key rides an empty CONTROL");
+                assert!(d.plaintext.is_empty());
+                assert_eq!(raw.len(), 4096, "the carrier");
+                carrier_seen = true;
+            }
+        }
+    }
+    assert!(
+        carrier_seen,
+        "PNP-015-MUST-008: the schedule started an epoch"
+    );
+    assert_eq!(
+        peer.pq_epoch(),
+        Some(1),
+        "the peer encapsulated on the carrier's key"
+    );
+    // The peer's reply carries the ciphertext; the app completes epoch 1 (MUST-013).
+    peer.send(TEXT, b"ct back");
+    app.wait("the reply", 20, |e| is_text(e, "ct back")).await;
+    let view = contact_view(&app, &peer_hex).await;
+    assert_eq!(view.sessions[0].pq_epoch, Some(1));
+}
+
 // `pq_policy` `required` (the default): a peer whose bundle carries no post-quantum key gets
 // no session; the pairing fails, the user is told, no contact is kept (PNP-002-MUST-060).
 #[clause("PNP-002-MUST-060")]

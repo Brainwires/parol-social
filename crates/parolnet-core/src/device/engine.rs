@@ -26,7 +26,9 @@ use serde_bytes::ByteBuf;
 use super::hold::HeldEnvelopes;
 use super::own::OwnDevice;
 use crate::CoreError;
-use crate::envelope::{EnvelopeReceipt, decrypt_for_key, encrypt_for_key, peek_header};
+use crate::envelope::{
+    EnvelopeReceipt, decrypt_for_key, encrypt_for_key, peek_header, seal_for_key,
+};
 use crate::identity_rotation::PayloadJson;
 use crate::session::{DeviceId, Ratchet, SessionKey, SessionManager};
 
@@ -85,6 +87,17 @@ pub struct Outbound {
     /// The wire-ready, padded PNP-001 envelope.
     pub envelope: Vec<u8>,
     pub kind: OutboundKind,
+    /// The carrier of PNP-015 §5.7, when the rule applied: an empty CONTROL envelope with the
+    /// due post-quantum key or ciphertext, which goes on the wire to the same device
+    /// immediately before `envelope`.
+    pub carrier: Option<Vec<u8>>,
+}
+
+impl Outbound {
+    /// The envelopes in the order they go on the wire: the carrier first, when there is one.
+    pub fn in_order(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.carrier.iter().chain(std::iter::once(&self.envelope))
+    }
 }
 
 impl std::fmt::Debug for Outbound {
@@ -93,6 +106,7 @@ impl std::fmt::Debug for Outbound {
             .field("to", &self.to)
             .field("len", &self.envelope.len())
             .field("kind", &self.kind)
+            .field("carrier", &self.carrier.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -617,8 +631,18 @@ impl DeviceEngine {
             Some(false) => return Ok(Encrypted::NotReady(to)),
             Some(true) => {}
         }
-        let (envelope, id) = encrypt_for_key(sessions, &to, msg_type, body, now_secs, dlv)?;
-        Ok(Encrypted::Sent(Outbound { to, envelope, kind }, id))
+        // PNP-015 §5.7: a near-limit message that a due key or ciphertext would push past the
+        // largest bucket gets a carrier before it.
+        let sealed = seal_for_key(sessions, &to, msg_type, body, now_secs, dlv)?;
+        Ok(Encrypted::Sent(
+            Outbound {
+                to,
+                envelope: sealed.envelope,
+                kind,
+                carrier: sealed.carrier,
+            },
+            sealed.message_id,
+        ))
     }
 
     /// A session with `key` was opened (§9.2): keep it, and when this device initiated,
@@ -1982,6 +2006,7 @@ impl DeviceEngine {
                 to: key,
                 envelope,
                 kind: OutboundKind::IdentityRotate,
+                carrier: None,
             }));
             self.lists_to(
                 sessions,
@@ -2010,6 +2035,7 @@ impl DeviceEngine {
                     to: key,
                     envelope,
                     kind: OutboundKind::DeviceLink,
+                    carrier: None,
                 }));
             }
         }

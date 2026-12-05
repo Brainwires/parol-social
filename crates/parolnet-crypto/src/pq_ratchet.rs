@@ -410,6 +410,39 @@ impl PqRatchetSession {
         self.pending_ct.is_some() && self.ct_due
     }
 
+    /// The PNP-015 elements the next [`Self::encrypt`] at `now` would put in its header:
+    /// `(pq_ek, pq_ct)` (rules 8 and 13: a key to start or repeat, the ciphertext when due).
+    /// Changes nothing.
+    pub fn elements_due(&self, now: u64) -> (bool, bool) {
+        if self.closed {
+            return (false, false);
+        }
+        let chain_start = self.dr.next_message_number() == 0;
+        let ek = match &self.pending_ek {
+            Some(_) => chain_start,
+            None => self.may_start_epoch() && self.epoch_due(now),
+        };
+        let ct = self.pending_ct.is_some() && self.ct_due;
+        (ek, ct)
+    }
+
+    /// The ratchet header the next [`Self::encrypt`] at `now` would produce, with the elements
+    /// [`Self::elements_due`] names (`with_elements`) or without them, or `None` when the
+    /// session cannot send. A key or ciphertext is stood in for by zero bytes of its fixed
+    /// length: the header is for measuring, as the carrier rule of PNP-015 §5.7 does.
+    pub fn preview_header(&self, now: u64, with_elements: bool) -> Option<RatchetHeader> {
+        if self.closed {
+            return None;
+        }
+        let (ek, ct) = self.elements_due(now);
+        let pq = PqHeader {
+            epoch: self.epoch,
+            ek: (with_elements && ek).then_some(MlKemEncapsulationKey([0u8; ML_KEM_1024_EK_LEN])),
+            ct: (with_elements && ct).then_some(MlKemCiphertext([0u8; ML_KEM_1024_CT_LEN])),
+        };
+        self.dr.next_send_header(Some(pq))
+    }
+
     /// Messages held while they wait for an epoch key.
     pub fn held_count(&self) -> usize {
         self.held.len()
@@ -1127,6 +1160,41 @@ mod tests {
         let mut short = bytes.clone();
         short.drain(ek_flag + 1 + 1184..ek_flag + 1 + ML_KEM_1024_EK_LEN);
         assert!(PqRatchetSession::import_bytes(&short).is_err());
+    }
+
+    /// The preview is the header the next encrypt makes, element for element (PNP-015 §5.7
+    /// measures with it), and asking for it changes nothing.
+    #[test]
+    fn the_preview_is_the_next_header() {
+        let (mut a, mut b) = pair();
+        send(&mut a, &mut b, b"x", 1_000);
+        assert_eq!(a.elements_due(1_000), (false, false));
+        a.request_epoch();
+        assert_eq!(a.elements_due(1_000), (true, false));
+        let before = a.export_bytes();
+        let with = a.preview_header(1_000, true).unwrap();
+        let without = a.preview_header(1_000, false).unwrap();
+        assert_eq!(a.export_bytes(), before, "a preview changes nothing");
+        assert!(without.pq.as_ref().unwrap().ek.is_none());
+        let (h, c) = a.encrypt(b"ek", b"aad", 1_000).unwrap();
+        assert_eq!(h.ratchet_key, with.ratchet_key);
+        assert_eq!(h.message_number, with.message_number);
+        assert_eq!(h.previous_chain_length, with.previous_chain_length);
+        let (hp, wp) = (h.pq.as_ref().unwrap(), with.pq.as_ref().unwrap());
+        assert_eq!(hp.epoch, wp.epoch);
+        assert_eq!(hp.ek.is_some(), wp.ek.is_some());
+        assert_eq!(hp.ct.is_some(), wp.ct.is_some());
+        // The encapsulator's ciphertext is due once the key has arrived.
+        b.decrypt(&h, &c, b"aad", 1_000).unwrap();
+        assert_eq!(b.elements_due(1_000), (false, true));
+        assert!(
+            b.preview_header(1_000, true)
+                .unwrap()
+                .pq
+                .unwrap()
+                .ct
+                .is_some()
+        );
     }
 
     #[test]

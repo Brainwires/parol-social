@@ -577,6 +577,12 @@ fn buckets(f: &Fixed) -> Result<()> {
         }
     }
 
+    println!();
+    println!(
+        "With the carrier rule (PNP-015 §5.7) a text up to the plain limit is sent whatever is \
+         due: the key or ciphertext goes first in an empty CONTROL (the CONTROL(0) rows: 4096)."
+    );
+
     // Fixed-size messages: the bundle and HandshakeInit CBOR (as PNP-002 states them).
     let b = f.bundle(true, true);
     let pq_cbor = WirePreKeyBundle::from_post_quantum(&b).to_cbor()?;

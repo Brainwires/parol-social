@@ -609,6 +609,41 @@ pub fn envelope_encode(
     Ok(hex::encode(bytes))
 }
 
+/// [`envelope_encode`] with the carrier rule of PNP-015 §5.7, for content (a text): the
+/// envelopes to send, in order, as hex. Usually one; two when the session has a post-quantum
+/// key or ciphertext due and the message would reach no bucket with it: then the first is an
+/// empty CONTROL envelope that carries it, and the second the message without it. Send both,
+/// in this order, on the same path.
+#[wasm_bindgen]
+pub fn envelope_seal(
+    dest_peer_id_hex: &str,
+    msg_type: u8,
+    plaintext: &[u8],
+    now_secs: u64,
+    source_hint_hex: Option<String>,
+) -> Result<Vec<String>, JsError> {
+    let dest_peer_id = parolnet_protocol::address::PeerId(decode_32(dest_peer_id_hex)?);
+    let source_hint = match source_hint_hex {
+        Some(h) => Some(parolnet_protocol::address::PeerId(decode_32(&h)?)),
+        None => None,
+    };
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let client = state
+        .client
+        .as_ref()
+        .ok_or_else(|| JsError::new("not initialized — call initialize() first"))?;
+    let sealed = parolnet_core::envelope::seal_for_peer(
+        client.sessions(),
+        &dest_peer_id,
+        msg_type,
+        plaintext,
+        now_secs,
+        source_hint,
+    )
+    .map_err(|e| JsError::new(&format!("{e}")))?;
+    Ok(sealed.in_order().map(hex::encode).collect())
+}
+
 /// What `envelope_decode` and `trial_decrypt` return for one envelope.
 #[derive(serde::Serialize)]
 struct DecodedJs {
