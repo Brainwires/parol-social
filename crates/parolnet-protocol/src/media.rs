@@ -34,22 +34,44 @@ pub enum MediaSource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CallSignalMessage {
     /// Initiate a call with SDP offer.
-    Offer { call_id: [u8; 16], sdp: String },
+    Offer {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+        sdp: String,
+    },
     /// Accept a call with SDP answer.
-    Answer { call_id: [u8; 16], sdp: String },
+    Answer {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+        sdp: String,
+    },
     /// Reject an incoming call.
-    Reject { call_id: [u8; 16] },
+    Reject {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+    },
     /// End an active call.
-    Hangup { call_id: [u8; 16] },
+    Hangup {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+    },
     /// Toggle mute status.
-    Mute { call_id: [u8; 16], muted: bool },
+    Mute {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+        muted: bool,
+    },
     /// Start screen sharing (PNP-007 Section 6.7.4).
     ScreenShareStart {
+        #[serde(with = "serde_bytes")]
         call_id: [u8; 16],
         config: VideoConfig,
     },
     /// Stop screen sharing (PNP-007 Section 6.7.4).
-    ScreenShareStop { call_id: [u8; 16] },
+    ScreenShareStop {
+        #[serde(with = "serde_bytes")]
+        call_id: [u8; 16],
+    },
 }
 
 /// Call state machine states (PNP-007 Section 4).

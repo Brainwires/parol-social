@@ -169,6 +169,21 @@ impl DoubleRatchetSession {
         self.send_n
     }
 
+    /// The header the next [`RatchetSession::encrypt`] would put on its message, with `pq` as
+    /// its post-quantum elements, or `None` when this session cannot send now. Changes
+    /// nothing; for measuring a message before it is encrypted (PNP-015 §5.7).
+    pub fn next_send_header(&self, pq: Option<PqHeader>) -> Option<RatchetHeader> {
+        if !self.can_send() || self.send_n >= MAX_CHAIN_LENGTH {
+            return None;
+        }
+        Some(RatchetHeader {
+            ratchet_key: self.our_ratchet_public_key()?,
+            previous_chain_length: self.previous_send_n,
+            message_number: self.send_n,
+            pq,
+        })
+    }
+
     /// Get our current ratchet public key.
     pub fn our_ratchet_public_key(&self) -> Option<[u8; 32]> {
         self.dh_self

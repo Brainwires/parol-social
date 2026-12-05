@@ -1,0 +1,318 @@
+//! Byte fields on the wire are CBOR byte strings (major type 2), never arrays of integers.
+//!
+//! Every specification writes them `bstr` (PNP-001 §3.3 `body`; PNP-005 §3 `src`; PNP-007 §4
+//! and §7 `call_id`, `file_id`, `sha256`; PNP-009 §5 to §9 `group_id`, `peer_id`,
+//! `sender_peer_id`, `chain_key`, `signing_public_key`, `ciphertext`, `signature`; PNP-002 §8
+//! the rotation payload). serde writes a `Vec<u8>` or a `[u8; N]` as an array unless the field
+//! says otherwise, which doubled the size of a text in a PNP-014 device envelope (each byte
+//! of 24 or more is two bytes as an array element). Each wire struct is encoded here and
+//! every named byte field checked; a walk over the whole value also refuses any array that
+//! looks like bytes, so a byte field added later without `serde_bytes` fails too.
+
+use ciborium::Value;
+use parolnet_core::group_file::GroupFileChunk;
+use parolnet_crypto::sender_key::{SenderKeyDistribution, SenderKeyMessage};
+use parolnet_protocol::address::{BridgeAddress, PeerId};
+use parolnet_protocol::envelope::PayloadContent;
+use parolnet_protocol::file::{FileAction, FileChunkHeader, FileControl, FileOffer};
+use parolnet_protocol::gossip::{PeerAnnouncement, SenderBinding};
+use parolnet_protocol::group::{
+    GroupCallSignal, GroupCallSignalType, GroupId, GroupMember, GroupMetadataPayload, GroupOpType,
+    GroupOperation, GroupRole,
+};
+use parolnet_protocol::identity_rotation::IdentityRotationPayload;
+use parolnet_protocol::media::{CallSignalMessage, VideoConfig};
+use parolnet_protocol::message::MessageFlags;
+use serde::Serialize;
+
+fn cbor<T: Serialize>(v: &T) -> Value {
+    let mut out = Vec::new();
+    ciborium::into_writer(v, &mut out).unwrap();
+    ciborium::from_reader(out.as_slice()).unwrap()
+}
+
+/// No array of eight or more small integers anywhere in `v`: that is a byte field written as
+/// an array.
+fn no_byte_arrays(v: &Value, path: &str) {
+    match v {
+        Value::Array(items) => {
+            let bytes_like = items.len() >= 8
+                && items.iter().all(|i| {
+                    matches!(i, Value::Integer(n) if i128::from(*n) >= 0 && i128::from(*n) <= 255)
+                });
+            assert!(!bytes_like, "{path}: a byte field encoded as an array");
+            for (n, i) in items.iter().enumerate() {
+                no_byte_arrays(i, &format!("{path}[{n}]"));
+            }
+        }
+        Value::Map(entries) => {
+            for (k, val) in entries {
+                let key = k.as_text().map_or_else(|| format!("{k:?}"), str::to_owned);
+                no_byte_arrays(val, &format!("{path}.{key}"));
+            }
+        }
+        Value::Tag(_, inner) => no_byte_arrays(inner, path),
+        _ => {}
+    }
+}
+
+/// The field at `path` (map keys, through externally tagged enum maps) is a byte string of
+/// `len` bytes.
+fn bytes_at(v: &Value, path: &[&str], len: usize) {
+    let mut cur = v;
+    for key in path {
+        let Value::Map(entries) = cur else {
+            panic!("{path:?}: not a map at {key}")
+        };
+        cur = entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(*key))
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("{path:?}: no {key}"));
+    }
+    match cur {
+        Value::Bytes(b) => assert_eq!(b.len(), len, "{path:?}"),
+        other => panic!("{path:?}: major type 2 expected, got {other:?}"),
+    }
+}
+
+fn check<T: Serialize>(what: &str, v: &T, fields: &[(&[&str], usize)]) {
+    let value = cbor(v);
+    no_byte_arrays(&value, what);
+    for (path, len) in fields {
+        bytes_at(&value, path, *len);
+    }
+}
+
+#[test]
+fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
+    let peer = PeerId([0x31; 32]);
+    let group = GroupId([0x32; 32]);
+
+    // PNP-001 §3.3: the plaintext map of a device envelope (PNP-014 §4.6).
+    check(
+        "PayloadContent",
+        &PayloadContent {
+            body: b"a text of thirty-one bytes, ok!".to_vec(),
+            chain: 0,
+            dlv: Some(3),
+            flags: MessageFlags::default(),
+            pad: Vec::new(),
+            seq: 1,
+        },
+        &[(&["body"], 31)],
+    );
+
+    // PNP-005.
+    check(
+        "PeerAnnouncement",
+        &PeerAnnouncement {
+            peer_id: peer,
+            addrs: vec!["127.0.0.1:1".into()],
+        },
+        &[(&["peer_id"], 32)],
+    );
+    check(
+        "SenderBinding",
+        &SenderBinding {
+            sender: peer,
+            sender_pubkey: vec![1; 32],
+            body: vec![2; 40],
+        },
+        &[(&["sender"], 32), (&["sender_pubkey"], 32), (&["body"], 40)],
+    );
+
+    // PNP-007: call signals and file transfer.
+    check(
+        "CallSignalMessage::Offer",
+        &CallSignalMessage::Offer {
+            call_id: [0x41; 16],
+            sdp: "v=0".into(),
+        },
+        &[(&["Offer", "call_id"], 16)],
+    );
+    check(
+        "CallSignalMessage::ScreenShareStart",
+        &CallSignalMessage::ScreenShareStart {
+            call_id: [0x42; 16],
+            config: VideoConfig::default(),
+        },
+        &[(&["ScreenShareStart", "call_id"], 16)],
+    );
+    check(
+        "CallSignalMessage::Hangup",
+        &CallSignalMessage::Hangup {
+            call_id: [0x43; 16],
+        },
+        &[(&["Hangup", "call_id"], 16)],
+    );
+    check(
+        "FileOffer",
+        &FileOffer {
+            file_id: [0x51; 16],
+            file_name: "a.txt".into(),
+            file_size: 10,
+            chunk_size: 4096,
+            sha256: [0x52; 32],
+            mime_type: None,
+        },
+        &[(&["file_id"], 16), (&["sha256"], 32)],
+    );
+    check(
+        "FileChunkHeader",
+        &FileChunkHeader {
+            file_id: [0x53; 16],
+            chunk_index: 0,
+            chunk_size: 10,
+            is_last: true,
+        },
+        &[(&["file_id"], 16)],
+    );
+    check(
+        "FileControl",
+        &FileControl {
+            file_id: [0x54; 16],
+            action: FileAction::Accept,
+            resume_from: None,
+        },
+        &[(&["file_id"], 16)],
+    );
+
+    // PNP-009: groups, sender keys, group calls and files.
+    check(
+        "GroupOperation",
+        &GroupOperation {
+            group_id: group,
+            version: 1,
+            op: GroupOpType::AddMember { peer_id: peer },
+            admin_peer_id: peer,
+            signature: vec![0x61; 64],
+            timestamp: 0,
+        },
+        &[
+            (&["group_id"], 32),
+            (&["admin_peer_id"], 32),
+            (&["signature"], 64),
+            (&["op", "AddMember", "peer_id"], 32),
+        ],
+    );
+    check(
+        "GroupMetadataPayload",
+        &GroupMetadataPayload {
+            group_id: group,
+            version: 1,
+            name: "g".into(),
+            members: vec![GroupMember {
+                peer_id: peer,
+                role: GroupRole::Admin,
+                joined_at: 0,
+            }],
+            created_by: peer,
+            created_at: 0,
+            max_members: 8,
+        },
+        &[(&["group_id"], 32), (&["created_by"], 32)],
+    );
+    check(
+        "GroupCallSignal",
+        &GroupCallSignal {
+            group_id: group,
+            call_id: [0x62; 16],
+            signal: GroupCallSignalType::Invite { sdp: "v=0".into() },
+        },
+        &[(&["group_id"], 32), (&["call_id"], 16)],
+    );
+    check(
+        "GroupFileChunk",
+        &GroupFileChunk {
+            file_id: [0x63; 16],
+            chunk_index: 0,
+            data: vec![0x64; 100],
+        },
+        &[(&["file_id"], 16), (&["data"], 100)],
+    );
+    check(
+        "SenderKeyDistribution",
+        &SenderKeyDistribution {
+            sender_peer_id: [0x71; 32],
+            chain_key: [0x72; 32],
+            chain_index: 0,
+            signing_public_key: [0x73; 32],
+        },
+        &[
+            (&["sender_peer_id"], 32),
+            (&["chain_key"], 32),
+            (&["signing_public_key"], 32),
+        ],
+    );
+    check(
+        "SenderKeyMessage",
+        &SenderKeyMessage {
+            chain_index: 0,
+            ciphertext: vec![0x74; 50],
+            signature: vec![0x75; 64],
+        },
+        &[(&["ciphertext"], 50), (&["signature"], 64)],
+    );
+
+    // PNP-002 §8: the identity rotation payload.
+    check(
+        "IdentityRotationPayload",
+        &IdentityRotationPayload {
+            old_peer_id: [0x81; 32],
+            new_peer_id: [0x82; 32],
+            new_ed25519_pub: [0x83; 32],
+            rotated_at: 1,
+            grace_expires_at: 2,
+            signature: vec![0x84; 64],
+        },
+        &[
+            (&["old_peer_id"], 32),
+            (&["new_peer_id"], 32),
+            (&["new_ed25519_pub"], 32),
+            (&["signature"], 64),
+        ],
+    );
+
+    // A bridge line's pinned fingerprint.
+    let mut bridge = BridgeAddress::new("example.org".into(), 443);
+    bridge.fingerprint = Some([0x91; 32]);
+    check("BridgeAddress", &bridge, &[(&["fingerprint"], 32)]);
+}
+
+/// The doubling this fixes: a device envelope's plaintext map grows by one byte per byte of
+/// body (plus the fixed head), whatever the bytes are.
+#[test]
+fn a_text_body_costs_one_byte_per_byte_in_the_plaintext_map() {
+    let map = |body: &[u8]| {
+        let mut out = Vec::new();
+        ciborium::into_writer(
+            &PayloadContent {
+                body: body.to_vec(),
+                chain: 0,
+                dlv: Some(3),
+                flags: MessageFlags::default(),
+                pad: Vec::new(),
+                seq: 0,
+            },
+            &mut out,
+        )
+        .unwrap();
+        out.len()
+    };
+    assert_eq!(map(&[b'a'; 1300]) - map(&[b'a'; 300]), 1000);
+    assert_eq!(map(&[0xff; 1300]), map(&[b'a'; 1300]));
+    // Round trip.
+    let mut out = Vec::new();
+    let pc = PayloadContent {
+        body: "héllo".as_bytes().to_vec(),
+        chain: 7,
+        dlv: None,
+        flags: MessageFlags::default(),
+        pad: Vec::new(),
+        seq: 9,
+    };
+    ciborium::into_writer(&pc, &mut out).unwrap();
+    let back: PayloadContent = ciborium::from_reader(out.as_slice()).unwrap();
+    assert_eq!(back.body, pc.body);
+}

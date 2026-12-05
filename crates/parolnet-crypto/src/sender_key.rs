@@ -66,8 +66,10 @@ pub struct SenderKeyMessage {
     /// Chain index at which this message was encrypted.
     pub chain_index: u32,
     /// The encrypted message payload.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
     /// Ed25519 signature over (chain_index || ciphertext). 64 bytes.
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -75,12 +77,15 @@ pub struct SenderKeyMessage {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SenderKeyDistribution {
     /// PeerId of the sender.
+    #[serde(with = "serde_bytes")]
     pub sender_peer_id: [u8; 32],
     /// Current chain key.
+    #[serde(with = "serde_bytes")]
     pub chain_key: [u8; 32],
     /// Current chain index.
     pub chain_index: u32,
     /// Sender's Ed25519 public key.
+    #[serde(with = "serde_bytes")]
     pub signing_public_key: [u8; 32],
 }
 

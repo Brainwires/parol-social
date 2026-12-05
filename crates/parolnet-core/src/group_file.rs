@@ -18,8 +18,10 @@ use crate::CoreError;
 /// A chunk of file data for group file transfer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupFileChunk {
+    #[serde(with = "serde_bytes")]
     pub file_id: [u8; 16],
     pub chunk_index: u32,
+    #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
 }
 

@@ -1795,14 +1795,16 @@ export class Engine {
       if (!conn) return sent;
       const chunk = this.outbox.filter((e) => e.peerId === peer).slice(0, FLUSH_CHUNK);
       if (chunk.length === 0) return sent;
-      const ready: { entry: OutboxRow; envelope: string }[] = [];
+      // Each entry's envelopes in wire order: with a post-quantum key or ciphertext due and a
+      // text near the limit, an empty CONTROL that carries it comes first (PNP-015 §5.7).
+      const ready: { entry: OutboxRow; envelopes: string[] }[] = [];
       const failed: OutboxRow[] = [];
       for (const entry of chunk) {
         const plaintext = utf8(entry.text);
         try {
           ready.push({
             entry,
-            envelope: wasm.envelope_encode(
+            envelopes: wasm.envelope_seal(
               peer,
               MsgType.TEXT,
               plaintext,
@@ -1823,7 +1825,8 @@ export class Engine {
       const delivered: OutboxRow[] = [];
       for (const r of ready) {
         if (
-          this.verifiedConn(peer) !== conn || !this.sendRaw(conn, r.envelope)
+          this.verifiedConn(peer) !== conn ||
+          !r.envelopes.every((envelope) => this.sendRaw(conn, envelope))
         ) break;
         delivered.push(r.entry);
       }

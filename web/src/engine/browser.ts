@@ -112,6 +112,7 @@ const WASM_EXPORTS: readonly (keyof WasmApi)[] = [
   "relay_name",
   "sign_relay_register",
   "envelope_encode",
+  "envelope_seal",
   "envelope_decode",
   "has_session",
   "export_sessions",

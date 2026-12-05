@@ -85,6 +85,56 @@ Deno.test(
 );
 
 Deno.test(
+  "chat: a 15000-byte text with a post-quantum key or ciphertext due follows an empty CONTROL carrier (PNP-015 §5.7)",
+  withWorld(async (w) => {
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+    const sizes = (d: Device) =>
+      d.pcs.flatMap((pc) => pc.channels.flatMap((c) => c.sent))
+        .map((s) => JSON.parse(s))
+        .filter((f) => f.type === "chat")
+        .map((f) => f.payload.length / 2);
+    const before = [sizes(a).length, sizes(b).length];
+    // Only near-limit texts, 30 each way: past PQ_EPOCH_MESSAGES (50, PNP-015-MUST-008) the
+    // holder of epoch 1 starts it with its next message, which is one of these, so the key
+    // cannot ride in it (16384 bytes with the text alone) and goes in a carrier first.
+    const big: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      for (const [from, to] of [[a, b], [b, a]] as const) {
+        const text = String.fromCharCode(0x41 + (big.length % 26)).repeat(MAX_TEXT_BYTES);
+        big.push(text);
+        assertEquals((await from.engine.sendText(to.id, text)).state, "Sent", `text ${big.length}`);
+        await w.settle();
+      }
+    }
+    // Every text arrived whole, in order.
+    const received = async (d: Device, peer: Device) =>
+      (await d.engine.messages(peer.id))
+        .filter((m) => m.direction === "Received")
+        .map((m) => m.text);
+    assertEquals(await received(b, a), big.filter((_, i) => i % 2 === 0));
+    assertEquals(await received(a, b), big.filter((_, i) => i % 2 === 1));
+    // Every envelope is a bucket (PNP-001-MUST-010), and the holder's key went in a 4096-byte
+    // envelope right before a 16384-byte one: the carrier, then the text.
+    const after = [sizes(a).slice(before[0]), sizes(b).slice(before[1])];
+    for (const s of after) {
+      for (const n of s) assert([256, 1024, 4096, 16384].includes(n), `bucket ${n}`);
+    }
+    assert(
+      after.some((s) => s.some((n, i) => n === 4096 && s[i + 1] === 16384)),
+      `a carrier before a near-limit text: ${JSON.stringify(after)}`,
+    );
+    // The epoch completed: later messages both ways still go through.
+    assertEquals((await a.engine.sendText(b.id, "after a")).state, "Sent");
+    assertEquals((await b.engine.sendText(a.id, "after b")).state, "Sent");
+    await w.settle();
+    assert((await texts(b, a)).includes("Received:Received:after a"));
+    assert((await texts(a, b)).includes("Received:Received:after b"));
+  }),
+);
+
+Deno.test(
   "queue: messages wait while the contact is away and flush in order when the channel verifies",
   withWorld(async (w) => {
     const a = await w.device("a");

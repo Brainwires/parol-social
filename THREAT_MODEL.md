@@ -246,7 +246,10 @@ policy override of PNP-002-MAY-005 is not):**
 
 **Cost and what the path sees.** A post-quantum bundle is about 3.2 KB larger, a handshake init
 1.6 KB larger, and twice per PNP-015 epoch an envelope carries a 1.6 KB key or ciphertext: those
-envelopes are in the 4096-byte bucket instead of the 256 one (PNP-001 §3.6, PNP-015 §8). A relay can count such envelopes and guess that a session is post-quantum; it already
+envelopes are in the 4096-byte bucket instead of the 256 one (PNP-001 §3.6, PNP-015 §8). When the
+message due to carry one is a text near the 15000-byte limit, the key or ciphertext goes first, in an
+empty CONTROL envelope of 4096 bytes, and the text follows in 16384 (PNP-015 §5.7): a 4096-byte
+envelope right before a 16384-byte one, as a short message followed by a long one looks. A relay can count such envelopes and guess that a session is post-quantum; it already
 sees sizes to the bucket (§5). Nothing else about the metadata statement changes.
 
 **Trust in the primitives.** ML-KEM is NIST's FIPS 203 (2024); ParolNet's own handshake and
@@ -312,4 +315,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 1.0 (outline) | 2026-12-04 | Post-quantum: §8 added (the harvest-now-decrypt-later adversary, what is and is not post-quantum per path once PNP-002 §11 and PNP-015 are implemented), a row in §2, an M3 line in §7. Nothing implemented yet; no other promise changes |
 | 1.0 (outline) | 2026-12-05 | §8 final for the implementation: what is post-quantum (handshake confidentiality, ratchet PCS through epochs, no session in a backup) and what is not (Ed25519 authentication; call media, whose DTLS is classical with `rtci` 0.6.4 on ring; TURN; groups). The earlier row that called call media post-quantum between ParolNet clients is corrected |
 | 1.0 (outline) | 2026-12-04 | §8 and §2: call media between two native clients is post-quantum (`rtci` 0.6.5: DTLS 1.3 with `X25519MLKEM768` offered first on the ring provider), with a test; with a browser peer it is not claimed. Replaces the statement that call media is classical with `rtci` 0.6.4. The relay-TLS row: native clients offer `X25519MLKEM768` first; the parol.social edge negotiates it |
-| 1.0 (outline) | 2026-12-05 | §8 and §2: ParolNet's handshake (PQXDH) and ratchet (PNP-015) use ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4), with the reason; relay TLS and call DTLS keep `X25519MLKEM768`. Sizes in "Cost" updated |
+| 1.0 (outline) | 2026-12-05 | §8 and §2: ParolNet's handshake (PQXDH) and ratchet (PNP-015) use ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4), with the reason; relay TLS and call DTLS keep `X25519MLKEM768`. Sizes in "Cost" updated; the carrier of PNP-015 §5.7 in "Cost" |

@@ -39,8 +39,8 @@
 //! and every envelope made before PNP-014) carries the raw body as plaintext, as before. The
 //! header says which form the plaintext takes, and the header is under the AEAD.
 
-use parolnet_crypto::RatchetSession;
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
+use parolnet_crypto::{RatchetHeader, RatchetSession};
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::codec::{CborCodec, decode_header, encode_header};
 use parolnet_protocol::envelope::{CleartextHeader, Envelope, PayloadContent};
@@ -171,19 +171,17 @@ pub fn encrypt_into_device_envelope(
     // 1. Cleartext header.
     let mut message_id = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut message_id);
-    let mut cleartext_header = CleartextHeader::new(
-        1,
+    let cleartext_header = cleartext_header_for(
+        dest_peer_id,
+        dest_device_id,
         msg_type,
-        *dest_peer_id,
         message_id,
         now_secs,
-        DEFAULT_TTL,
         source_hint,
     );
     let device_plaintext;
     let plaintext: &[u8] = match dest_device_id {
-        Some(device) => {
-            cleartext_header = cleartext_header.with_dest_device(device);
+        Some(_) => {
             device_plaintext = encode_device_plaintext(body, dlv)?;
             &device_plaintext
         }
@@ -215,11 +213,8 @@ pub fn encrypt_into_device_envelope(
     //    `padding` bstr's length prefix grows by a byte at 24, 256 and 65536 bytes, so four
     //    gaps above `base_len` cannot be hit exactly by any pad length (`pad_len_for`); such a
     //    bucket does not accommodate the envelope and the next one is taken.
-    let (bucket, pad_len) = BUCKET_SIZES
-        .iter()
-        .filter(|&&b| b >= base_len)
-        .find_map(|&b| pad_len_for(b - base_len).map(|n| (b, n)))
-        .ok_or(parolnet_protocol::ProtocolError::MessageTooLarge {
+    let (bucket, pad_len) =
+        pick_bucket(base_len).ok_or(parolnet_protocol::ProtocolError::MessageTooLarge {
             size: base_len,
             max: *BUCKET_SIZES.last().unwrap(),
         })?;
@@ -237,6 +232,166 @@ pub fn encrypt_into_device_envelope(
         )));
     }
     Ok((bytes, message_id))
+}
+
+/// The cleartext header of an envelope (PNP-001 §3.2), naming the device under PNP-014.
+fn cleartext_header_for(
+    dest_peer_id: &PeerId,
+    dest_device_id: Option<DeviceId>,
+    msg_type: u8,
+    message_id: [u8; 16],
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+) -> CleartextHeader {
+    let header = CleartextHeader::new(
+        1,
+        msg_type,
+        *dest_peer_id,
+        message_id,
+        now_secs,
+        DEFAULT_TTL,
+        source_hint,
+    );
+    match dest_device_id {
+        Some(device) => header.with_dest_device(device),
+        None => header,
+    }
+}
+
+/// The smallest bucket an envelope measured at `base_len` bytes with an empty `padding` can
+/// be padded to exactly, and the padding length (PNP-001 §3.6 steps 4 and 5, MUST-011); `None`
+/// when no bucket can be reached.
+fn pick_bucket(base_len: usize) -> Option<(usize, usize)> {
+    BUCKET_SIZES
+        .iter()
+        .filter(|&&b| b >= base_len)
+        .find_map(|&b| pad_len_for(b - base_len).map(|n| (b, n)))
+}
+
+/// `msg_type` of an empty CONTROL message (PNP-001 §3.4): the carrier of PNP-015 §5.7.
+pub const CARRIER_MSG_TYPE: u8 = 0x03;
+
+/// What [`seal_device_envelope`] produced: the envelope of the message and, when the carrier
+/// rule of PNP-015 §5.7 applied, the empty CONTROL envelope that carries the due key or
+/// ciphertext and goes on the wire first, on the same path, to the same device.
+#[derive(Clone, Debug)]
+pub struct Sealed {
+    /// Send this first, when present.
+    pub carrier: Option<Vec<u8>>,
+    /// The message's own envelope.
+    pub envelope: Vec<u8>,
+    /// The message's `message_id`.
+    pub message_id: [u8; 16],
+}
+
+impl Sealed {
+    /// The envelopes in the order they go on the wire.
+    pub fn in_order(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.carrier.iter().chain(std::iter::once(&self.envelope))
+    }
+}
+
+/// The carrier rule of PNP-015 §5.7: whether the message about to be encrypted would carry a
+/// PNP-015 key or ciphertext, would reach no bucket of PNP-001 §3.6 with them, and would
+/// reach one without them. Decided from lengths alone, before anything is encrypted.
+#[allow(clippy::too_many_arguments)]
+fn needs_carrier(
+    session: &impl EnvelopeSession,
+    dest_peer_id: &PeerId,
+    dest_device_id: Option<DeviceId>,
+    msg_type: u8,
+    body: &[u8],
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+    dlv: Option<u64>,
+) -> Result<bool, CoreError> {
+    let Some((with, without)) = session.carrier_preview(now_secs) else {
+        return Ok(false);
+    };
+    if msg_type == CARRIER_MSG_TYPE && body.is_empty() {
+        // An empty CONTROL message is a carrier itself; with at most 3146 bytes of elements it
+        // is in the 4096 bucket.
+        return Ok(false);
+    }
+    let plaintext_len = match dest_device_id {
+        Some(_) => encode_device_plaintext(body, dlv)?.len(),
+        None => body.len(),
+    };
+    let measure = |ratchet_header: RatchetHeader| -> Result<usize, CoreError> {
+        let envelope = Envelope {
+            cleartext_header: cleartext_header_for(
+                dest_peer_id,
+                dest_device_id,
+                msg_type,
+                [0u8; 16],
+                now_secs,
+                source_hint,
+            ),
+            ratchet_header,
+            // The AEAD adds its 16-byte tag (ChaCha20-Poly1305, PNP-001 §3.3).
+            encrypted_payload: vec![0u8; plaintext_len + 16],
+            padding: Vec::new(),
+        };
+        Ok(CborCodec.encode(&envelope)?.len())
+    };
+    Ok(pick_bucket(measure(with)?).is_none() && pick_bucket(measure(without)?).is_some())
+}
+
+/// [`encrypt_into_device_envelope`] with the carrier rule of PNP-015 §5.7: when the message
+/// would carry a due PNP-015 key or ciphertext and could not be padded to a bucket with it, an
+/// empty CONTROL message is encrypted first and takes the key or ciphertext, and the message
+/// follows without it. Every path that sends content uses this; the carrier is sent before
+/// the message (see [`Sealed::in_order`]).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_device_envelope(
+    session: &mut impl EnvelopeSession,
+    dest_peer_id: &PeerId,
+    dest_device_id: Option<DeviceId>,
+    msg_type: u8,
+    body: &[u8],
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+    dlv: Option<u64>,
+) -> Result<Sealed, CoreError> {
+    let carrier = if needs_carrier(
+        session,
+        dest_peer_id,
+        dest_device_id,
+        msg_type,
+        body,
+        now_secs,
+        source_hint,
+        dlv,
+    )? {
+        let (carrier, _) = encrypt_into_device_envelope(
+            session,
+            dest_peer_id,
+            dest_device_id,
+            CARRIER_MSG_TYPE,
+            &[],
+            now_secs,
+            None,
+            dlv,
+        )?;
+        Some(carrier)
+    } else {
+        None
+    };
+    let (envelope, message_id) = encrypt_into_device_envelope(
+        session,
+        dest_peer_id,
+        dest_device_id,
+        msg_type,
+        body,
+        now_secs,
+        source_hint,
+        dlv,
+    )?;
+    Ok(Sealed {
+        carrier,
+        envelope,
+        message_id,
+    })
 }
 
 /// The `padding` length that makes an envelope measured at `base_len` bytes with an empty
@@ -392,6 +547,30 @@ pub fn encrypt_for_peer(
     })
 }
 
+/// [`encrypt_for_peer`] with the carrier rule of PNP-015 §5.7 ([`seal_device_envelope`]):
+/// the web client's content path (the single-device form, PNP-014 §9.7).
+pub fn seal_for_peer(
+    sessions: &SessionManager,
+    dest_peer_id: &PeerId,
+    msg_type: u8,
+    plaintext: &[u8],
+    now_secs: u64,
+    source_hint: Option<PeerId>,
+) -> Result<Sealed, CoreError> {
+    sessions.with_session_mut(dest_peer_id, |ratchet| {
+        seal_device_envelope(
+            ratchet,
+            dest_peer_id,
+            None,
+            msg_type,
+            plaintext,
+            now_secs,
+            source_hint,
+            None,
+        )
+    })
+}
+
 /// Session-manager variant of `decrypt_from_envelope` keyed by source peer.
 pub fn decrypt_for_peer(
     sessions: &SessionManager,
@@ -429,6 +608,29 @@ pub fn encrypt_for_key(
 ) -> Result<(Vec<u8>, [u8; 16]), CoreError> {
     sessions.with_session_keyed_mut(key, |ratchet| {
         encrypt_into_device_envelope(
+            ratchet,
+            &key.peer_id,
+            key.device_id,
+            msg_type,
+            body,
+            now_secs,
+            None,
+            dlv,
+        )
+    })
+}
+
+/// [`encrypt_for_key`] with the carrier rule of PNP-015 §5.7 ([`seal_device_envelope`]).
+pub fn seal_for_key(
+    sessions: &SessionManager,
+    key: &SessionKey,
+    msg_type: u8,
+    body: &[u8],
+    now_secs: u64,
+    dlv: Option<u64>,
+) -> Result<Sealed, CoreError> {
+    sessions.with_session_keyed_mut(key, |ratchet| {
+        seal_device_envelope(
             ratchet,
             &key.peer_id,
             key.device_id,

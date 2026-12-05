@@ -96,9 +96,18 @@ pub use reconnect::ReconnectConfig;
 pub use store::KeyStorage;
 pub use transfer::{CancelReason, TransferInfo, TransferState};
 
+/// The longest text a client sends, in UTF-8 bytes (PNP-001 §3.6, "Text messages"): the same
+/// limit as the web client's `MAX_TEXT_BYTES`. A text of this length fits the 16384-byte
+/// bucket in either envelope form, with a PNP-015 key or ciphertext moved to a carrier when
+/// one is due (PNP-015 §5.7). Longer texts are refused at [`AppHandle::send_text`].
+pub const MAX_TEXT_BYTES: usize = 15_000;
+
 /// Errors surfaced to the client.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    /// A text longer than [`MAX_TEXT_BYTES`]: refused when it is sent, nothing is queued.
+    #[error("that message is too long to send in one piece ({len} bytes; at most {max})")]
+    TextTooLong { len: usize, max: usize },
     #[error("storage: {0}")]
     Store(String),
     #[error("io: {0}")]
@@ -144,6 +153,17 @@ pub enum AppError {
     ReadOnlyViaSibling(String),
     #[error("the app core has stopped")]
     Stopped,
+}
+
+/// [`MAX_TEXT_BYTES`], checked where a text enters the app.
+pub(crate) fn check_text_len(text: &str) -> Result<(), AppError> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(AppError::TextTooLong {
+            len: text.len(),
+            max: MAX_TEXT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// How the app starts.
@@ -733,7 +753,10 @@ impl AppHandle {
     /// [`AppEvent::MessageState`] once the contact's end has acknowledged the message; until
     /// then it stays in the encrypted store, and a connection that ends first does not
     /// lose it: the next one sends it again.
+    /// Send a text. A text longer than [`MAX_TEXT_BYTES`] is refused at once with
+    /// [`AppError::TextTooLong`], before anything is stored or queued.
     pub async fn send_text(&self, peer_id: &str, text: &str) -> Result<ChatMessage, AppError> {
+        check_text_len(text)?;
         let (p, t) = (peer_id.to_owned(), text.to_owned());
         self.ask(|tx| Command::SendText(p, t, tx)).await?
     }
@@ -996,4 +1019,23 @@ pub fn paths(snapshot: &Snapshot) -> HashMap<String, PathState> {
         .iter()
         .map(|c| (c.contact.peer_id.clone(), c.path))
         .collect()
+}
+
+#[cfg(test)]
+mod text_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_text_longer_than_max_text_bytes_is_refused_with_its_length() {
+        assert!(check_text_len(&"x".repeat(MAX_TEXT_BYTES)).is_ok());
+        // Counted in UTF-8 bytes, as the web client counts: 7500 two-byte characters fit.
+        assert!(check_text_len(&"é".repeat(MAX_TEXT_BYTES / 2)).is_ok());
+        let err = check_text_len(&"é".repeat(MAX_TEXT_BYTES / 2 + 1)).unwrap_err();
+        assert!(
+            matches!(err, AppError::TextTooLong { len, max } if len == MAX_TEXT_BYTES + 2 && max == MAX_TEXT_BYTES),
+            "{err}"
+        );
+        assert!(err.to_string().contains("too long"));
+        assert_eq!(MAX_TEXT_BYTES, 15_000, "the web client's MAX_TEXT_BYTES");
+    }
 }

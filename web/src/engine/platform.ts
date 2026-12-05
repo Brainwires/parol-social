@@ -97,6 +97,19 @@ export interface WasmApi {
     nowSecs: bigint,
     sourceHintHex?: string | null,
   ): string;
+  /**
+   * `envelope_encode` for content, with the carrier rule of PNP-015 §5.7: the envelopes to
+   * send, in order (hex). Two when a post-quantum key or ciphertext is due and the message
+   * would not fit the largest bucket with it: an empty CONTROL that carries it, then the
+   * message. Advances the ratchet once per envelope.
+   */
+  envelope_seal(
+    destPeerIdHex: string,
+    msgType: number,
+    plaintext: Uint8Array,
+    nowSecs: bigint,
+    sourceHintHex?: string | null,
+  ): string[];
   /** Decrypt with the session of one peer. Throws when it does not decrypt. */
   envelope_decode(
     sourcePeerIdHex: string,

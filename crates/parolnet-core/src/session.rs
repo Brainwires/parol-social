@@ -115,6 +115,14 @@ pub trait EnvelopeSession {
         extra_aad: &[u8],
         now_secs: u64,
     ) -> Result<RatchetReceipt, CryptoError>;
+
+    /// When the next [`Self::encrypt_at`] at `now_secs` would carry a PNP-015 key or
+    /// ciphertext: the ratchet header it would produce with them and without them (PNP-015
+    /// §5.7, the carrier rule measures both). `None` when it would carry neither, and always
+    /// for a classical session.
+    fn carrier_preview(&self, _now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
+        None
+    }
 }
 
 impl EnvelopeSession for DoubleRatchetSession {
@@ -148,6 +156,17 @@ impl EnvelopeSession for DoubleRatchetSession {
 }
 
 impl EnvelopeSession for PqRatchetSession {
+    fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
+        let (ek, ct) = self.elements_due(now_secs);
+        if !ek && !ct {
+            return None;
+        }
+        Some((
+            self.preview_header(now_secs, true)?,
+            self.preview_header(now_secs, false)?,
+        ))
+    }
+
     fn encrypt_at(
         &mut self,
         plaintext: &[u8],
@@ -310,6 +329,13 @@ impl Ratchet {
 }
 
 impl EnvelopeSession for Ratchet {
+    fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
+        match self {
+            Ratchet::Classical(_) => None,
+            Ratchet::PostQuantum(s) => s.carrier_preview(now_secs),
+        }
+    }
+
     fn encrypt_at(
         &mut self,
         plaintext: &[u8],
