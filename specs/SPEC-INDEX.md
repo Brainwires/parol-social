@@ -15,7 +15,7 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
 | PNP-006 | Traffic Shaping & Camouflage | 0.3 | CANDIDATE | 45 | 15 | 5 | 65 | M 39/45 · S 12/15 · MAY 0/5 |
 | PNP-007 | Media & File Transfer | 0.4 | CANDIDATE | 90 | 13 | 3 | 106 | M 90/90 · S 12/13 · MAY 0/3 |
-| PNP-008 | Relay Federation & Network Resilience | 0.8 | CANDIDATE | 102 | 11 | 3 | 116 | M 102/102 · S 11/11 · MAY 0/3 |
+| PNP-008 | Relay Federation & Network Resilience | 0.9 | CANDIDATE | 102 | 11 | 3 | 116 | M 102/102 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.5 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
