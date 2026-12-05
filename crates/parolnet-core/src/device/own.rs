@@ -5,7 +5,7 @@
 //! it, and its own pre-keys, signed by the device key. The account key itself is on
 //! link-capable devices only (PNP-014-MUST-003).
 //!
-//! The pre-keys are post-quantum (PNP-002 §11.1, PNP-014 §3.4 v0.2): an ML-KEM-768 last-resort
+//! The pre-keys are post-quantum (PNP-002 §11.1, PNP-014 §3.4 v0.2): an ML-KEM-1024 last-resort
 //! pre-key signed together with the SPK (PNP-002-MUST-050) and a pool of signed one-time PQ
 //! pre-keys (MUST-051), all by the device key (§11.8). Their secrets are the 64-byte seeds
 //! (PNP-015-MAY-002), stored with the classical pre-key secrets and zeroized in memory
@@ -20,7 +20,7 @@
 
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
 use parolnet_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
-use parolnet_crypto::mlkem::ML_KEM_768_SEED_LEN;
+use parolnet_crypto::mlkem::{KEM_ID, ML_KEM_1024_SEED_LEN};
 use parolnet_crypto::pqxdh::{
     DevicePreKeyBundleKind, MAX_PQOPKS_PER_BUNDLE, PqDevicePreKeyBundle, PqOneTimePreKeyPair,
     PqPreKeys, PqSignedPreKey,
@@ -136,6 +136,21 @@ struct StoredPreKeys {
     /// The previous generation (PNP-002-SHOULD-006), until it is deleted (MUST-031).
     #[serde(default)]
     previous: Option<StoredGeneration>,
+    /// The `kem_id` (PNP-002 §11.2) the PQ seeds above are for. Absent in a store written
+    /// under PNP-002 v0.11 or earlier, whose seeds are ML-KEM-768 keys: such a store is refused
+    /// ([`parolnet_crypto::CryptoError::RetiredKemState`]), since a 64-byte seed is also a
+    /// valid ML-KEM-1024 seed and would silently become a different key than the one signed
+    /// and published.
+    #[serde(default)]
+    pq_kem_id: Option<u8>,
+}
+
+impl StoredPreKeys {
+    fn has_pq_keys(&self) -> bool {
+        self.pqspk.is_some()
+            || !self.pqopks.is_empty()
+            || self.previous.as_ref().is_some_and(|g| g.pqspk.is_some())
+    }
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -161,7 +176,7 @@ struct StoredPqKey {
     seed: Vec<u8>,
 }
 
-fn seed_of(bytes: &[u8]) -> Result<[u8; ML_KEM_768_SEED_LEN], CoreError> {
+fn seed_of(bytes: &[u8]) -> Result<[u8; ML_KEM_1024_SEED_LEN], CoreError> {
     bytes
         .try_into()
         .map_err(|_| CoreError::SessionError("stored PQ pre-key seed".into()))
@@ -333,6 +348,13 @@ impl OwnDevice {
         let mut own = Self::from_grant(device, cert, account_secret)?;
         let prekeys: StoredPreKeys = ciborium::from_reader(stored.prekeys.as_slice())
             .map_err(|e| CoreError::SessionError(format!("stored pre-keys: {e}")))?;
+        if prekeys.has_pq_keys() && prekeys.pq_kem_id != Some(KEM_ID) {
+            return Err(CoreError::Crypto(
+                parolnet_crypto::CryptoError::RetiredKemState {
+                    what: "post-quantum pre-keys",
+                },
+            ));
+        }
         // The stored generations come back as they were, of whichever kind: a classical one
         // (a store written by a build that published classical bundles) is replaced at the
         // next rotation check, which [`Self::rotate_signed_prekeys`] makes due at once for a
@@ -416,6 +438,7 @@ impl OwnDevice {
                 pqspk: store_pqspk(&g.pqspk),
                 created: g.created,
             }),
+            pq_kem_id: Some(KEM_ID),
         };
         let mut bytes = Zeroizing::new(Vec::new());
         ciborium::into_writer(&prekeys, &mut *bytes)
@@ -812,6 +835,52 @@ mod tests {
 
         // Another account's secret does not match the certificate.
         assert!(OwnDevice::restore(&stored, Some(&[0x55; 32])).is_err());
+    }
+
+    /// Pre-keys stored under PNP-002 v0.11 (ML-KEM-768 seeds, no `pq_kem_id`) or under any
+    /// other `kem_id` are refused by name, not read as ML-KEM-1024 seeds; a store with no PQ
+    /// pre-keys at all (before post-quantum bundles) still restores.
+    #[test]
+    fn stored_pre_keys_of_another_kem_are_refused() {
+        let (own, _) = OwnDevice::create_account(1, None).unwrap();
+        let stored = own.to_stored().unwrap();
+        let reencode = |edit: &dyn Fn(&mut StoredPreKeys)| -> StoredDevice {
+            let mut prekeys: StoredPreKeys =
+                ciborium::from_reader(stored.prekeys.as_slice()).unwrap();
+            assert_eq!(prekeys.pq_kem_id, Some(KEM_ID));
+            edit(&mut prekeys);
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&prekeys, &mut bytes).unwrap();
+            StoredDevice {
+                device_secret: stored.device_secret,
+                account_public: stored.account_public,
+                certificate: stored.certificate.clone(),
+                prekeys: bytes,
+            }
+        };
+        for kem in [
+            None,
+            Some(parolnet_crypto::mlkem::RETIRED_KEM_ID_ML_KEM_768),
+            Some(0x7f),
+        ] {
+            let old = reencode(&|p| p.pq_kem_id = kem);
+            assert!(
+                matches!(
+                    OwnDevice::restore(&old, None),
+                    Err(CoreError::Crypto(
+                        parolnet_crypto::CryptoError::RetiredKemState { .. }
+                    ))
+                ),
+                "kem_id {kem:?}"
+            );
+        }
+        let classical = reencode(&|p| {
+            p.pq_kem_id = None;
+            p.pqspk = None;
+            p.pqopks.clear();
+            p.previous = None;
+        });
+        assert!(OwnDevice::restore(&classical, None).is_ok());
     }
 
     #[test]

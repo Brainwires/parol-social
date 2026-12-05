@@ -11,7 +11,7 @@
 //! - Deniable authentication primitives
 //! - Device keys, device certificates and the link-exchange cryptography of multi-device
 //!   accounts (PNP-014)
-//! - ML-KEM-768 (FIPS 203), PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015), all
+//! - ML-KEM-1024 (FIPS 203), PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015), all
 //!   pure Rust
 //! - Secure memory wiping utilities
 //!
@@ -27,6 +27,8 @@ pub mod identity;
 pub mod kdf;
 pub mod link;
 pub mod mlkem;
+#[cfg(test)]
+mod mlkem_acvp_kat;
 pub mod pq_ratchet;
 pub mod pqxdh;
 pub mod sender_key;

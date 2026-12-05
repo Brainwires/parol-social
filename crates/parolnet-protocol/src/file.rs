@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 /// File transfer offer — sent by the sender to propose a file transfer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileOffer {
+    #[serde(with = "serde_bytes")]
     pub file_id: [u8; 16],
     pub file_name: String,
     pub file_size: u64,
     pub chunk_size: u32,
+    #[serde(with = "serde_bytes")]
     pub sha256: [u8; 32],
     pub mime_type: Option<String>,
 }
@@ -16,6 +18,7 @@ pub struct FileOffer {
 /// Header for each file chunk.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileChunkHeader {
+    #[serde(with = "serde_bytes")]
     pub file_id: [u8; 16],
     pub chunk_index: u32,
     pub chunk_size: u16,
@@ -35,6 +38,7 @@ pub enum FileAction {
 /// File transfer control message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileControl {
+    #[serde(with = "serde_bytes")]
     pub file_id: [u8; 16],
     pub action: FileAction,
     pub resume_from: Option<u32>,

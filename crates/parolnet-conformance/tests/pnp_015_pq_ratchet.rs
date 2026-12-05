@@ -7,7 +7,10 @@
 use parolnet_clause::clause;
 use parolnet_conformance::vectors;
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
-use parolnet_crypto::mlkem::{MlKemCiphertext, MlKemDecapsulationKey, MlKemEncapsulationKey};
+use parolnet_crypto::mlkem::{
+    ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, MlKemCiphertext, MlKemDecapsulationKey,
+    MlKemEncapsulationKey,
+};
 use parolnet_crypto::pq_ratchet::{
     MAX_PQ_EPOCH, PQ_EPOCH_AGE_SECS, PQ_EPOCH_MESSAGES, PQ_EPOCHS_KEPT, PQ_HOLD_NUDGE_SECS,
     PQ_MAX_HELD, PqReceive, PqSchedule, Role, epoch0_key, hybrid_message_key, next_epoch_key,
@@ -277,11 +280,12 @@ fn header_bytes_and_wire_headers_match_the_vector() {
         encode_ratchet_header(&with_ct).unwrap().len(),
         u64_at(e, &["wire_header_with_ct_len"]) as usize
     );
-    // The growth of §3.3: +3 for a plain header at a small epoch, +1189 / +1093 with material.
+    // The growth of §3.3: +3 for a plain header at a small epoch, +1573 with a key or a
+    // ciphertext (ML-KEM-1024: 1568 bytes and a 3-byte bstr head, an epoch, a null).
     let base = encode_ratchet_header(&classical).unwrap().len();
     assert_eq!(encode_ratchet_header(&plain).unwrap().len() - base, 3);
-    assert_eq!(encode_ratchet_header(&with_ek).unwrap().len() - base, 1189);
-    assert_eq!(encode_ratchet_header(&with_ct).unwrap().len() - base, 1093);
+    assert_eq!(encode_ratchet_header(&with_ek).unwrap().len() - base, 1573);
+    assert_eq!(encode_ratchet_header(&with_ct).unwrap().len() - base, 1573);
     let big_epoch = header(Some(PqHeader {
         epoch: MAX_PQ_EPOCH,
         ek: None,
@@ -319,42 +323,24 @@ fn a_ratchet_header_with_another_element_count_or_a_wrong_length_is_rejected() {
         vec![rk.clone(), u(2), u(5), u(1)],
         vec![rk.clone(), u(2), u(5), u(1), C::Null],
         vec![rk.clone(), u(2), u(5), u(1), C::Null, C::Null, C::Null],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Bytes(vec![0; 1183]),
-            C::Null,
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Bytes(vec![0; 1185]),
-            C::Null,
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Null,
-            C::Bytes(vec![0; 1087]),
-        ],
-        vec![
-            rk.clone(),
-            u(2),
-            u(5),
-            u(1),
-            C::Null,
-            C::Bytes(vec![0; 1089]),
-        ],
         vec![rk.clone(), u(2), u(5), u(1u64 << 32), C::Null, C::Null],
     ] {
         let n = bad.len();
         assert!(decode_ratchet_header(&enc(bad)).is_err(), "{n} elements");
+    }
+    // `pq_ek` and `pq_ct` are null or exactly 1568 bytes (ML-KEM-1024), nothing else.
+    let with = |ek: C, ct: C| enc(vec![rk.clone(), u(2), u(5), u(1), ek, ct]);
+    assert!(decode_ratchet_header(&with(C::Bytes(vec![0; 1568]), C::Null)).is_ok());
+    assert!(decode_ratchet_header(&with(C::Null, C::Bytes(vec![0; 1568]))).is_ok());
+    for len in [0, 1088, 1184, 1567, 1569, 3136] {
+        assert!(
+            decode_ratchet_header(&with(C::Bytes(vec![0; len]), C::Null)).is_err(),
+            "pq_ek of {len} bytes"
+        );
+        assert!(
+            decode_ratchet_header(&with(C::Null, C::Bytes(vec![0; len]))).is_err(),
+            "pq_ct of {len} bytes"
+        );
     }
 
     // A session is one kind for its lifetime: a classical session refuses a six-element
@@ -416,7 +402,7 @@ fn altering_stripping_or_swapping_the_pq_elements_fails_authentication() {
     ));
     // A ciphertext glued on.
     let mut t = h.clone();
-    t.pq.as_mut().unwrap().ct = Some(MlKemCiphertext([1; 1088]));
+    t.pq.as_mut().unwrap().ct = Some(MlKemCiphertext([1; ML_KEM_1024_CT_LEN]));
     assert!(matches!(
         b.decrypt(&t, &ct, AAD, T0),
         Err(CryptoError::DecryptionFailed)
@@ -1140,12 +1126,12 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     assert_eq!(bytes[dk_flag], 1);
     let ek_flag = dk_flag + 1 + 64;
     assert_eq!(bytes[ek_flag], 1);
-    let ct_flag = ek_flag + 1 + 1184;
+    let ct_flag = ek_flag + 1 + ML_KEM_1024_EK_LEN;
     assert_eq!(bytes[ct_flag], 0);
     // dk without ek
     let mut bad = bytes.clone();
     bad[ek_flag] = 0;
-    bad.drain(ek_flag + 1..ek_flag + 1 + 1184);
+    bad.drain(ek_flag + 1..ek_flag + 1 + ML_KEM_1024_EK_LEN);
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     // ek without dk
     let mut bad = bytes.clone();
@@ -1155,7 +1141,7 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     // dk and ct
     let mut bad = bytes.clone();
     bad[ct_flag] = 1;
-    bad.splice(ct_flag + 1..ct_flag + 1, [0u8; 1088]);
+    bad.splice(ct_flag + 1..ct_flag + 1, [0u8; ML_KEM_1024_CT_LEN]);
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     // epoch above the limit
     let mut bad = bytes.clone();
@@ -1170,8 +1156,17 @@ fn epoch_state_is_exported_with_the_double_ratchet_and_inconsistent_state_is_ref
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
     assert!(PqRatchetSession::import_bytes(&bytes[..bytes.len() - 1]).is_err());
     let mut bad = bytes.clone();
-    bad[0] = 0x02;
+    bad[0] = 0x03;
     assert!(PqRatchetSession::import_bytes(&bad).is_err());
+    // Version 0x01 is the ML-KEM-768 ratchet of PNP-015 v0.3 and earlier: refused by name,
+    // never parsed as ML-KEM-1024 state.
+    assert_eq!(bytes[0], 0x02);
+    let mut bad = bytes.clone();
+    bad[0] = 0x01;
+    assert!(matches!(
+        PqRatchetSession::import_bytes(&bad),
+        Err(CryptoError::RetiredKemState { .. })
+    ));
     PqRatchetSession::import_bytes(&bytes).unwrap();
 }
 
@@ -1257,4 +1252,165 @@ fn a_message_under_the_wrong_epoch_key_does_not_decrypt() {
         PqReceive::Plaintext { plaintext, .. } => assert_eq!(plaintext, b"under K_1"),
         PqReceive::Held => panic!(),
     }
+}
+
+// ── §5.7: carriers ─────────────────────────────────────────────────────────────
+
+/// The ratchet header of a wire envelope.
+fn wire_pq(envelope: &[u8]) -> PqHeader {
+    use parolnet_protocol::ProtocolCodec as _;
+    parolnet_protocol::codec::CborCodec
+        .decode(envelope)
+        .unwrap()
+        .ratchet_header
+        .pq
+        .expect("a post-quantum header")
+}
+
+/// Receive one envelope: its message type and plaintext (the body of a device envelope).
+fn deliver_envelope(to: &mut PqRatchetSession, envelope: &[u8]) -> (u8, Vec<u8>) {
+    match parolnet_core::envelope::receive_envelope(to, envelope, T0).unwrap() {
+        parolnet_core::envelope::EnvelopeReceipt::Decrypted { envelope, .. } => {
+            (envelope.msg_type, envelope.plaintext)
+        }
+        parolnet_core::envelope::EnvelopeReceipt::Held => panic!("held"),
+    }
+}
+
+/// PNP-015 §5.7, in both envelope forms (a PNP-014 device envelope, the single-device form of
+/// PNP-014 §9.7): a 15000-byte text (the clients' `MAX_TEXT_BYTES`) when a key, then a
+/// ciphertext, is due goes after an empty CONTROL carrier that takes it; every envelope is
+/// exactly a bucket; the epoch completes; a message that fits with the element carries it
+/// itself, with no carrier.
+#[clause(
+    "PNP-015-MUST-008",
+    "PNP-015-MUST-009",
+    "PNP-015-MUST-012",
+    "PNP-015-MUST-014",
+    "PNP-015-SHOULD-001",
+    "PNP-001-MUST-010"
+)]
+#[test]
+fn a_near_limit_message_with_a_due_key_or_ciphertext_goes_after_a_carrier() {
+    use parolnet_core::envelope::{CARRIER_MSG_TYPE, seal_device_envelope};
+    use parolnet_protocol::PeerId;
+    const TEXT: u8 = 0x01;
+    let (to_a, to_b) = (PeerId([0xa0; 32]), PeerId([0xb0; 32]));
+    for device in [Some([0x44u8; 32]), None] {
+        let dlv = device.map(|_| 3);
+        let body = vec![b'x'; 15_000];
+        let (mut a, mut b) = pair();
+
+        // The key (MUST-008): A starts epoch 1 with its next message, a near-limit text.
+        a.request_epoch();
+        let sealed =
+            seal_device_envelope(&mut a, &to_b, device, TEXT, &body, T0, None, dlv).unwrap();
+        let carrier = sealed.carrier.clone().expect("a carrier for the key");
+        assert_eq!(carrier.len(), 4096, "{device:?}: the carrier");
+        assert_eq!(sealed.envelope.len(), 16384, "{device:?}: the text");
+        let (c, m) = (wire_pq(&carrier), wire_pq(&sealed.envelope));
+        assert!(c.ek.is_some() && c.ct.is_none(), "the carrier has the key");
+        assert!(m.ek.is_none() && m.ct.is_none(), "the text has no element");
+        assert_eq!((c.epoch, m.epoch), (0, 0));
+        assert_eq!(
+            sealed.in_order().collect::<Vec<_>>(),
+            [&carrier, &sealed.envelope],
+            "the carrier goes first"
+        );
+        assert_eq!(
+            deliver_envelope(&mut b, &carrier),
+            (CARRIER_MSG_TYPE, Vec::new())
+        );
+        assert_eq!(b.epoch(), 1, "the encapsulator answered the carrier's key");
+        assert_eq!(
+            deliver_envelope(&mut b, &sealed.envelope),
+            (TEXT, body.clone())
+        );
+
+        // The ciphertext (MUST-012, MUST-014 (a)): B's near-limit reply.
+        assert!(b.repeat_due());
+        let sealed =
+            seal_device_envelope(&mut b, &to_a, device, TEXT, &body, T0, None, dlv).unwrap();
+        let carrier = sealed
+            .carrier
+            .clone()
+            .expect("a carrier for the ciphertext");
+        assert_eq!((carrier.len(), sealed.envelope.len()), (4096, 16384));
+        let (c, m) = (wire_pq(&carrier), wire_pq(&sealed.envelope));
+        assert!(
+            c.ct.is_some() && c.ek.is_none(),
+            "the carrier has the ciphertext"
+        );
+        assert!(m.ek.is_none() && m.ct.is_none());
+        assert_eq!((c.epoch, m.epoch), (1, 1));
+        assert!(!b.repeat_due(), "the carrier sent it");
+        assert_eq!(
+            deliver_envelope(&mut a, &carrier),
+            (CARRIER_MSG_TYPE, Vec::new())
+        );
+        assert_eq!(
+            a.epoch(),
+            1,
+            "PNP-015-MUST-013: epoch 1 completed on the carrier"
+        );
+        assert_eq!(
+            deliver_envelope(&mut a, &sealed.envelope),
+            (TEXT, body.clone())
+        );
+
+        // A message that fits with the element carries it, and nothing goes before it: A
+        // shows B epoch 1 (B's pending ciphertext clears), B starts epoch 2 with 13000 bytes.
+        let sealed =
+            seal_device_envelope(&mut a, &to_b, device, TEXT, b"at 1", T0, None, dlv).unwrap();
+        assert!(sealed.carrier.is_none());
+        deliver_envelope(&mut b, &sealed.envelope);
+        assert!(!b.has_pending_ciphertext());
+        b.request_epoch();
+        let fits = vec![b'y'; 13_000];
+        let sealed =
+            seal_device_envelope(&mut b, &to_a, device, TEXT, &fits, T0, None, dlv).unwrap();
+        assert!(sealed.carrier.is_none(), "13000 bytes fit with the key");
+        assert_eq!(sealed.envelope.len(), 16384);
+        assert!(
+            wire_pq(&sealed.envelope).ek.is_some(),
+            "the key rides in the text"
+        );
+        assert_eq!(deliver_envelope(&mut a, &sealed.envelope), (TEXT, fits));
+        assert_eq!(a.epoch(), 2, "A encapsulated epoch 2");
+
+        // Nothing due, a near-limit text: no carrier (the rule is only for due elements).
+        let sealed = seal_device_envelope(&mut b, &to_a, device, TEXT, &body, T0, None, dlv);
+        let sealed = sealed.unwrap();
+        assert!(sealed.carrier.is_none());
+        assert_eq!(sealed.envelope.len(), 16384);
+    }
+}
+
+/// The carrier rule needs a bucket without the elements: a message too large even without
+/// them is refused as too large (PNP-001 §3.9), not split into a carrier and a failure.
+#[clause("PNP-015-MUST-014", "PNP-001-MUST-011")]
+#[test]
+fn a_message_too_large_without_the_elements_gets_no_carrier() {
+    use parolnet_core::envelope::seal_device_envelope;
+    let (mut a, _b) = pair();
+    a.request_epoch();
+    let r = seal_device_envelope(
+        &mut a,
+        &parolnet_protocol::PeerId([0xb0; 32]),
+        None,
+        0x01,
+        &vec![b'z'; 16_400],
+        T0,
+        None,
+        None,
+    );
+    assert!(
+        matches!(
+            r,
+            Err(parolnet_core::CoreError::Protocol(
+                parolnet_protocol::ProtocolError::MessageTooLarge { .. }
+            ))
+        ),
+        "{r:?}"
+    );
 }

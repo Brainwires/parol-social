@@ -395,9 +395,12 @@ struct RawDcFrame {
 /// second `rtc_offer` with the connection's DTLS fingerprint and new ICE credentials.
 pub const FEATURE_ICE_RESTART: &str = "ice-restart";
 
-/// Hex of at most this many bytes is taken for a bundle or a list in a frame (a list of 8
-/// devices with 64-byte labels is under 2 KiB; a bundle with 8 one-time pre-keys under 1).
-const MAX_FRAME_CBOR: usize = 8192;
+/// Hex of at most this many bytes is taken for a bundle or a list in a frame: the largest
+/// envelope bucket (PNP-001 §3.6). A list of 8 devices with 64-byte labels is under 2 KiB; a
+/// device's post-quantum bundle (8 classical one-time pre-keys, an ML-KEM-1024 last-resort
+/// key and 4 one-time ones, PNP-002 §11.1) is about 9 KiB, above the 8192 this was before
+/// PNP-002 v0.12 moved the KEM from ML-KEM-768 to ML-KEM-1024.
+const MAX_FRAME_CBOR: usize = 16384;
 
 fn frame_cbor(hex_text: Option<&str>) -> Option<Vec<u8>> {
     let h = hex_text?;
@@ -674,6 +677,31 @@ mod tests {
         assert_eq!(
             ServerFrame::parse(r#"{"type":"stats"}"#),
             Some(ServerFrame::Other("stats".into()))
+        );
+    }
+
+    /// A device's real bundle (four ML-KEM-1024 one-time PQ pre-keys and eight classical ones,
+    /// PNP-002 §11.1) and its list travel in the identity frame whole (PNP-014-MUST-013).
+    #[test]
+    fn the_identity_frame_carries_a_full_post_quantum_device_bundle() {
+        use parolnet_core::device::OwnDevice;
+        use parolnet_protocol::device::LinkBundle;
+        let (own, list) = OwnDevice::create_account(1_700_000_000, None).unwrap();
+        let bundle = LinkBundle::from(&own.bundle()).to_cbor().unwrap();
+        assert!(bundle.len() > 8192, "{}", bundle.len());
+        assert!(bundle.len() <= MAX_FRAME_CBOR, "{}", bundle.len());
+        let device = DeviceIdentity {
+            device_id: hex::encode(own.device_id()),
+            bundle,
+            list: list.to_cbor().unwrap(),
+        };
+        assert_eq!(
+            DcFrame::parse(DcFrame::identity("abc", false, Some(&device)).as_bytes()),
+            DcFrame::Identity {
+                peer_id: "abc".into(),
+                device: Some(device),
+                features: vec![],
+            }
         );
     }
 

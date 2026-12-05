@@ -67,11 +67,17 @@ pub enum CryptoError {
         limit: u64,
     },
 
-    /// An ML-KEM-768 encapsulation key failed the check of FIPS 203 §7.2 (type or modulus
+    /// An ML-KEM-1024 encapsulation key failed the check of FIPS 203 §7.2 (type or modulus
     /// check). In a bundle the bundle is rejected (PNP-002-MUST-054); in a ratchet header it
     /// is an unrecoverable error of the session (PNP-015-MUST-011).
-    #[error("invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 check failed)")]
+    #[error("invalid ML-KEM-1024 encapsulation key (FIPS 203 §7.2 check failed)")]
     InvalidEncapsulationKey,
+
+    /// Stored state written under the retired ML-KEM-768 parameter set (PNP-002 v0.11 and
+    /// earlier, PNP-015 v0.3 and earlier). Refused, never reinterpreted: a 64-byte seed `d || z`
+    /// is the same length for both parameter sets and would give an unrelated ML-KEM-1024 key.
+    #[error("stored {what} was written for ML-KEM-768, which this build no longer uses")]
+    RetiredKemState { what: &'static str },
 
     /// The local policy `pq_policy` is `required` and the peer's bundle is classical
     /// (PNP-002-MUST-060): no session, and the user is told the contact's device offers no

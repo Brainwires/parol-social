@@ -1,4 +1,4 @@
-//! ML-KEM-768 (FIPS 203) for PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015).
+//! ML-KEM-1024 (FIPS 203) for PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015).
 //!
 //! A thin, typed layer over RustCrypto `ml-kem` (pure Rust; CLAUDE.md invariant 6):
 //!
@@ -17,23 +17,27 @@
 
 use crate::CryptoError;
 use core::convert::Infallible;
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 use ml_kem::B32;
 use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
-use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed};
+use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem1024, Seed};
 use rand_core::RngCore as _;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// `kem_id` of ML-KEM-768 (PNP-002 §11.2): the only value this version defines.
-pub const KEM_ID: u8 = 0x01;
-/// Length of an ML-KEM-768 encapsulation key (FIPS 203 Table 3).
-pub const ML_KEM_768_EK_LEN: usize = 1184;
-/// Length of an ML-KEM-768 ciphertext (FIPS 203 Table 3).
-pub const ML_KEM_768_CT_LEN: usize = 1088;
+/// `kem_id` of ML-KEM-1024 (PNP-002 §11.2, v0.12): the only value this version defines.
+/// `0x01` was ML-KEM-768 (PNP-002 v0.9 to v0.11) and is no longer accepted anywhere.
+pub const KEM_ID: u8 = 0x02;
+/// `kem_id` of ML-KEM-768 under PNP-002 v0.9 to v0.11; retired. Kept only so that state
+/// written under it can be recognised and refused.
+pub const RETIRED_KEM_ID_ML_KEM_768: u8 = 0x01;
+/// Length of an ML-KEM-1024 encapsulation key (FIPS 203 Table 3).
+pub const ML_KEM_1024_EK_LEN: usize = 1568;
+/// Length of an ML-KEM-1024 ciphertext (FIPS 203 Table 3).
+pub const ML_KEM_1024_CT_LEN: usize = 1568;
 /// Length of the seed `d || z` that stands for a decapsulation key (FIPS 203 §7.1).
-pub const ML_KEM_768_SEED_LEN: usize = 64;
+pub const ML_KEM_1024_SEED_LEN: usize = 64;
 /// Length of the shared secret.
-pub const ML_KEM_768_SS_LEN: usize = 32;
+pub const ML_KEM_1024_SS_LEN: usize = 32;
 
 /// The crate's operating-system RNG (`rand` 0.8, `getrandom` 0.2, with `js` on WASM) seen
 /// through the RNG traits `ml-kem` 0.3 encapsulates and generates with (`rand_core` 0.10).
@@ -60,13 +64,13 @@ impl rand_core_010::TryRng for OsRng010 {
 
 impl rand_core_010::TryCryptoRng for OsRng010 {}
 
-/// An ML-KEM-768 encapsulation key: 1184 public bytes.
+/// An ML-KEM-1024 encapsulation key: 1568 public bytes.
 ///
 /// Holding one says nothing about its validity; [`Self::encapsulate`] runs the FIPS 203 §7.2
 /// check first, and [`Self::check`] runs it alone. Zeroizable so that a session's pending key
 /// is wiped with the rest of its state (PNP-015-MUST-006).
 #[derive(Clone, PartialEq, Eq, Zeroize)]
-pub struct MlKemEncapsulationKey(pub [u8; ML_KEM_768_EK_LEN]);
+pub struct MlKemEncapsulationKey(pub [u8; ML_KEM_1024_EK_LEN]);
 
 impl core::fmt::Debug for MlKemEncapsulationKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -79,31 +83,31 @@ impl core::fmt::Debug for MlKemEncapsulationKey {
 }
 
 impl MlKemEncapsulationKey {
-    /// The type check alone (FIPS 203 §7.2 step 1): exactly 1184 bytes.
+    /// The type check alone (FIPS 203 §7.2 step 1): exactly 1568 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; ML_KEM_768_EK_LEN] =
+        let arr: [u8; ML_KEM_1024_EK_LEN] =
             bytes
                 .try_into()
                 .map_err(|_| CryptoError::InvalidKeyLength {
-                    expected: ML_KEM_768_EK_LEN,
+                    expected: ML_KEM_1024_EK_LEN,
                     got: bytes.len(),
                 })?;
         Ok(Self(arr))
     }
 
     /// The key bytes.
-    pub fn as_bytes(&self) -> &[u8; ML_KEM_768_EK_LEN] {
+    pub fn as_bytes(&self) -> &[u8; ML_KEM_1024_EK_LEN] {
         &self.0
     }
 
     /// The encapsulation key check of FIPS 203 §7.2: type check (the length is the type's)
-    /// and modulus check (`ByteEncode12(ByteDecode12(ek[0..1152])) == ek[0..1152]`).
+    /// and modulus check (`ByteEncode12(ByteDecode12(ek[0..1536])) == ek[0..1536]`).
     pub fn check(&self) -> Result<(), CryptoError> {
         self.parsed().map(|_| ())
     }
 
-    fn parsed(&self) -> Result<EncapsulationKey<MlKem768>, CryptoError> {
-        EncapsulationKey::<MlKem768>::new(&self.0.into())
+    fn parsed(&self) -> Result<EncapsulationKey<MlKem1024>, CryptoError> {
+        EncapsulationKey::<MlKem1024>::new(&self.0.into())
             .map_err(|_| CryptoError::InvalidEncapsulationKey)
     }
 
@@ -115,8 +119,9 @@ impl MlKemEncapsulationKey {
     }
 
     /// `ML-KEM.Encaps_internal` (FIPS 203 Algorithm 17) with the given `m`, after the §7.2
-    /// check. For reproducing the specification's vectors only: `m` must never repeat.
-    #[cfg(feature = "test-hooks")]
+    /// check. For reproducing the specification's vectors and the NIST ACVP known answers
+    /// only: `m` must never repeat.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn encapsulate_with_m(
         &self,
         m: &[u8; 32],
@@ -127,22 +132,22 @@ impl MlKemEncapsulationKey {
     }
 
     fn outputs(
-        ct: ml_kem::kem::Ciphertext<MlKem768>,
+        ct: ml_kem::kem::Ciphertext<MlKem1024>,
         mut ss: ml_kem::SharedKey,
     ) -> (MlKemCiphertext, KemSharedSecret) {
-        let mut ct_bytes = [0u8; ML_KEM_768_CT_LEN];
+        let mut ct_bytes = [0u8; ML_KEM_1024_CT_LEN];
         ct_bytes.copy_from_slice(ct.as_slice());
-        let mut secret = KemSharedSecret([0u8; ML_KEM_768_SS_LEN]);
+        let mut secret = KemSharedSecret([0u8; ML_KEM_1024_SS_LEN]);
         secret.0.copy_from_slice(ss.as_slice());
         AsMut::<[u8]>::as_mut(&mut ss).zeroize();
         (MlKemCiphertext(ct_bytes), secret)
     }
 }
 
-/// An ML-KEM-768 ciphertext: 1088 bytes. Public, but a session's pending ciphertext is wiped
+/// An ML-KEM-1024 ciphertext: 1568 bytes. Public, but a session's pending ciphertext is wiped
 /// with its state (PNP-015-MUST-006), so it zeroizes.
 #[derive(Clone, PartialEq, Eq, Zeroize)]
-pub struct MlKemCiphertext(pub [u8; ML_KEM_768_CT_LEN]);
+pub struct MlKemCiphertext(pub [u8; ML_KEM_1024_CT_LEN]);
 
 impl core::fmt::Debug for MlKemCiphertext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -151,20 +156,20 @@ impl core::fmt::Debug for MlKemCiphertext {
 }
 
 impl MlKemCiphertext {
-    /// The decapsulation input check on the ciphertext (FIPS 203 §7.3): exactly 1088 bytes.
+    /// The decapsulation input check on the ciphertext (FIPS 203 §7.3): exactly 1568 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; ML_KEM_768_CT_LEN] =
+        let arr: [u8; ML_KEM_1024_CT_LEN] =
             bytes
                 .try_into()
                 .map_err(|_| CryptoError::InvalidKeyLength {
-                    expected: ML_KEM_768_CT_LEN,
+                    expected: ML_KEM_1024_CT_LEN,
                     got: bytes.len(),
                 })?;
         Ok(Self(arr))
     }
 
     /// The ciphertext bytes.
-    pub fn as_bytes(&self) -> &[u8; ML_KEM_768_CT_LEN] {
+    pub fn as_bytes(&self) -> &[u8; ML_KEM_1024_CT_LEN] {
         &self.0
     }
 }
@@ -172,7 +177,7 @@ impl MlKemCiphertext {
 /// The 32-byte shared secret of an encapsulation or decapsulation. Zeroized on drop; derive
 /// from it and drop it.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct KemSharedSecret(pub [u8; ML_KEM_768_SS_LEN]);
+pub struct KemSharedSecret(pub [u8; ML_KEM_1024_SS_LEN]);
 
 impl core::fmt::Debug for KemSharedSecret {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -180,12 +185,12 @@ impl core::fmt::Debug for KemSharedSecret {
     }
 }
 
-/// An ML-KEM-768 decapsulation key, held as the 64-byte seed `d || z` (FIPS 203 §7.1,
+/// An ML-KEM-1024 decapsulation key, held as the 64-byte seed `d || z` (FIPS 203 §7.1,
 /// PNP-015-MAY-002). The seed is key material (PNP-002-MUST-062): zeroized on drop, never
 /// logged, never in a backup.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MlKemDecapsulationKey {
-    seed: [u8; ML_KEM_768_SEED_LEN],
+    seed: [u8; ML_KEM_1024_SEED_LEN],
 }
 
 impl core::fmt::Debug for MlKemDecapsulationKey {
@@ -198,32 +203,32 @@ impl MlKemDecapsulationKey {
     /// `ML-KEM.KeyGen` (FIPS 203 Algorithm 19): a fresh `d || z` from the operating system's
     /// generator (PNP-002-MUST-062, PNP-015-MUST-008).
     pub fn generate() -> Self {
-        let mut seed = [0u8; ML_KEM_768_SEED_LEN];
+        let mut seed = [0u8; ML_KEM_1024_SEED_LEN];
         rand::rngs::OsRng.fill_bytes(&mut seed);
         Self { seed }
     }
 
     /// The key of a stored seed (`ML-KEM.KeyGen_internal(d, z)`, FIPS 203 Algorithm 16).
-    pub fn from_seed(seed: &[u8; ML_KEM_768_SEED_LEN]) -> Self {
+    pub fn from_seed(seed: &[u8; ML_KEM_1024_SEED_LEN]) -> Self {
         Self { seed: *seed }
     }
 
     /// The seed `d || z`, for persistence. SECURITY: store it encrypted; it is the key.
-    pub fn seed(&self) -> &[u8; ML_KEM_768_SEED_LEN] {
+    pub fn seed(&self) -> &[u8; ML_KEM_1024_SEED_LEN] {
         &self.seed
     }
 
-    fn expanded(&self) -> DecapsulationKey<MlKem768> {
+    fn expanded(&self) -> DecapsulationKey<MlKem1024> {
         // `Seed` is consumed by `from_seed`, which boxes `d` and `z`; the expanded key
         // zeroizes itself on drop (`ml-kem/zeroize`).
-        DecapsulationKey::<MlKem768>::from_seed(Seed::from(self.seed))
+        DecapsulationKey::<MlKem1024>::from_seed(Seed::from(self.seed))
     }
 
     /// The matching encapsulation key.
     pub fn encapsulation_key(&self) -> MlKemEncapsulationKey {
         let dk = self.expanded();
         let bytes = dk.encapsulation_key().to_bytes();
-        let mut out = [0u8; ML_KEM_768_EK_LEN];
+        let mut out = [0u8; ML_KEM_1024_EK_LEN];
         out.copy_from_slice(bytes.as_slice());
         MlKemEncapsulationKey(out)
     }
@@ -234,7 +239,7 @@ impl MlKemDecapsulationKey {
     pub fn decapsulate(&self, ct: &MlKemCiphertext) -> KemSharedSecret {
         let dk = self.expanded();
         let mut ss = dk.decapsulate(&ct.0.into());
-        let mut secret = KemSharedSecret([0u8; ML_KEM_768_SS_LEN]);
+        let mut secret = KemSharedSecret([0u8; ML_KEM_1024_SS_LEN]);
         secret.0.copy_from_slice(ss.as_slice());
         AsMut::<[u8]>::as_mut(&mut ss).zeroize();
         secret
@@ -289,13 +294,13 @@ macro_rules! bytes_serde {
 
 bytes_serde!(
     MlKemEncapsulationKey,
-    ML_KEM_768_EK_LEN,
-    "an ML-KEM-768 encapsulation key"
+    ML_KEM_1024_EK_LEN,
+    "an ML-KEM-1024 encapsulation key"
 );
 bytes_serde!(
     MlKemCiphertext,
-    ML_KEM_768_CT_LEN,
-    "an ML-KEM-768 ciphertext"
+    ML_KEM_1024_CT_LEN,
+    "an ML-KEM-1024 ciphertext"
 );
 
 /// A secret that is zeroized when the scope ends.
@@ -339,10 +344,113 @@ mod tests {
 
     #[test]
     fn lengths_are_checked() {
-        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1183]).is_err());
-        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1185]).is_err());
-        assert!(MlKemCiphertext::from_slice(&[0u8; 1087]).is_err());
-        assert!(MlKemCiphertext::from_slice(&[0u8; 1088]).is_ok());
+        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1567]).is_err());
+        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1569]).is_err());
+        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1568]).is_ok());
+        assert!(MlKemCiphertext::from_slice(&[0u8; 1567]).is_err());
+        assert!(MlKemCiphertext::from_slice(&[0u8; 1568]).is_ok());
+        // The ML-KEM-768 sizes of PNP-002 v0.11 are refused (FIPS 203 §7.2, §7.3 type checks).
+        assert!(MlKemEncapsulationKey::from_slice(&[0u8; 1184]).is_err());
+        assert!(MlKemCiphertext::from_slice(&[0u8; 1088]).is_err());
+    }
+
+    /// NIST ACVP ML-KEM-1024 known answers (FIPS 203 final; `src/mlkem_acvp_kat.rs`, scripted
+    /// from the raw ACVP-Server JSON): `ML-KEM.KeyGen_internal(d, z)` gives the whole `ek`, and
+    /// the whole expanded `dk` (by its SHA-256), through this module's seed form.
+    #[test]
+    fn acvp_keygen_known_answers() {
+        use crate::mlkem_acvp_kat::KEYGEN;
+        #[allow(deprecated)]
+        use ml_kem::ExpandedKeyEncoding as _;
+        use sha2::{Digest, Sha256};
+        assert!(!KEYGEN.is_empty());
+        for t in KEYGEN {
+            let mut seed = [0u8; ML_KEM_1024_SEED_LEN];
+            seed[..32].copy_from_slice(&hex::decode(t.d).unwrap());
+            seed[32..].copy_from_slice(&hex::decode(t.z).unwrap());
+            let dk = MlKemDecapsulationKey::from_seed(&seed);
+            assert_eq!(
+                dk.encapsulation_key().as_bytes().to_vec(),
+                hex::decode(t.ek).unwrap(),
+                "tcId {}: ek",
+                t.tc_id
+            );
+            #[allow(deprecated)]
+            let expanded = dk.expanded().to_expanded_bytes();
+            assert_eq!(expanded.len(), 3168, "tcId {}", t.tc_id);
+            assert_eq!(
+                hex::encode(Sha256::digest(expanded.as_slice())),
+                t.dk_sha256,
+                "tcId {}: dk",
+                t.tc_id
+            );
+        }
+    }
+
+    /// ACVP encapsulation: `ML-KEM.Encaps_internal(ek, m)` gives the whole ciphertext and the
+    /// shared secret, after this module's FIPS 203 §7.2 check.
+    #[test]
+    fn acvp_encapsulation_known_answers() {
+        use crate::mlkem_acvp_kat::ENCAP;
+        assert!(!ENCAP.is_empty());
+        for t in ENCAP {
+            let ek = MlKemEncapsulationKey::from_slice(&hex::decode(t.ek).unwrap()).unwrap();
+            let m: [u8; 32] = hex::decode(t.m).unwrap().try_into().unwrap();
+            let (ct, ss) = ek.encapsulate_with_m(&m).unwrap();
+            assert_eq!(
+                ct.as_bytes().to_vec(),
+                hex::decode(t.c).unwrap(),
+                "tcId {}: c",
+                t.tc_id
+            );
+            assert_eq!(
+                ss.0.to_vec(),
+                hex::decode(t.k).unwrap(),
+                "tcId {}: k",
+                t.tc_id
+            );
+        }
+    }
+
+    /// ACVP decapsulation, valid and modified ciphertexts: the shared secret, or for a modified
+    /// ciphertext the implicit-rejection key (FIPS 203 Algorithm 18), never an error. ACVP gives
+    /// the decapsulation key in its expanded form only, which this module never stores; the
+    /// test parses it with the library and decapsulates through the module's ciphertext type.
+    #[test]
+    fn acvp_decapsulation_known_answers() {
+        use crate::mlkem_acvp_kat::DECAP;
+        #[allow(deprecated)]
+        use ml_kem::ExpandedKeyEncoding as _;
+        assert!(DECAP.iter().any(|t| t.valid) && DECAP.iter().any(|t| !t.valid));
+        for t in DECAP {
+            let dk_bytes = hex::decode(t.dk).unwrap();
+            let arr: [u8; 3168] = dk_bytes.as_slice().try_into().unwrap();
+            #[allow(deprecated)]
+            let dk = DecapsulationKey::<MlKem1024>::from_expanded_bytes(&arr.into()).unwrap();
+            let ct = MlKemCiphertext::from_slice(&hex::decode(t.c).unwrap()).unwrap();
+            let ss = dk.decapsulate(&ct.0.into());
+            assert_eq!(
+                ss.as_slice().to_vec(),
+                hex::decode(t.k).unwrap(),
+                "tcId {} (valid: {})",
+                t.tc_id,
+                t.valid
+            );
+        }
+    }
+
+    /// ACVP encapsulationKeyCheck: this module's FIPS 203 §7.2 check agrees with NIST on every
+    /// case, refusing the keys with a coefficient at or above q.
+    #[test]
+    fn acvp_encapsulation_key_check_known_answers() {
+        use crate::mlkem_acvp_kat::EK_CHECK;
+        assert!(EK_CHECK.iter().any(|t| t.passed) && EK_CHECK.iter().any(|t| !t.passed));
+        for t in EK_CHECK {
+            let ok = MlKemEncapsulationKey::from_slice(&hex::decode(t.ek).unwrap())
+                .and_then(|ek| ek.check())
+                .is_ok();
+            assert_eq!(ok, t.passed, "tcId {}", t.tc_id);
+        }
     }
 
     #[test]

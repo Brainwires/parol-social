@@ -769,6 +769,91 @@ async fn relay_profile_bounds_token_issuance() {
     );
 }
 
+/// The largest envelope (the 16384-byte bucket, PNP-001 §3.6) goes through a relay-profile
+/// relay whole: its `message` frame is the envelope in hex (32768 characters) in JSON, about
+/// 33 KB, which the relay profile's 131072-byte WebSocket cap (PNP-001 §10.6) takes with
+/// room to spare. A signaling-only relay (32768 bytes) carries no envelope at all
+/// (PNP-001-MUST-071), so its smaller cap never meets one.
+#[tokio::test]
+async fn relay_profile_carries_a_largest_bucket_envelope_whole() {
+    use voprf::{EvaluationElement, OprfClient, Ristretto255};
+    let relay = Relay::start(&[("SIGNALING_ONLY", "0")]).await;
+    let (mut a, ida) = registered_peer(&relay).await;
+    let (mut b, idb) = registered_peer(&relay).await;
+
+    // One Privacy Pass token for A (PNP-001 §10.2): blind, issue, finalize.
+    let nonce: [u8; 32] = rand::random();
+    let blind = OprfClient::<Ristretto255>::blind(&nonce, &mut rand::rngs::OsRng).unwrap();
+    let challenge: [u8; 32] = rand::random();
+    use ed25519_dalek::Signer as _;
+    #[derive(serde::Serialize)]
+    struct Req {
+        ed25519_pubkey_hex: String,
+        ed25519_sig_hex: String,
+        challenge_nonce_hex: String,
+        blinded_bytes_list: Vec<serde_bytes::ByteBuf>,
+    }
+    let req = Req {
+        ed25519_pubkey_hex: hex::encode(ida.key.verifying_key().to_bytes()),
+        ed25519_sig_hex: hex::encode(ida.key.sign(&challenge).to_bytes()),
+        challenge_nonce_hex: hex::encode(challenge),
+        blinded_bytes_list: vec![serde_bytes::ByteBuf::from(
+            blind.message.serialize().to_vec(),
+        )],
+    };
+    let mut body = Vec::new();
+    ciborium::into_writer(&req, &mut body).unwrap();
+    let r = http_client()
+        .post(relay.http("/tokens/issue"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    #[derive(serde::Deserialize)]
+    struct Resp {
+        #[serde(with = "serde_bytes")]
+        epoch_id: Vec<u8>,
+        evaluated: Vec<serde_bytes::ByteBuf>,
+    }
+    let resp: Resp = ciborium::from_reader(r.bytes().await.unwrap().as_ref()).unwrap();
+    let evaluated = EvaluationElement::<Ristretto255>::deserialize(&resp.evaluated[0]).unwrap();
+    let output = blind.state.finalize(&nonce, &evaluated).unwrap();
+    let token = parolnet_relay::tokens::Token {
+        epoch_id: resp.epoch_id.as_slice().try_into().unwrap(),
+        nonce: nonce.to_vec(),
+        evaluation: output.to_vec(),
+    };
+    let mut token_cbor = Vec::new();
+    ciborium::into_writer(&token, &mut token_cbor).unwrap();
+
+    // A 16384-byte envelope (its bytes are opaque to the relay).
+    let envelope: Vec<u8> = (0..16384u32).map(|i| (i * 7 + 3) as u8).collect();
+    let frame = json!({
+        "type": "message",
+        "to": idb.peer_id,
+        "payload": hex::encode(&envelope),
+        "token": hex::encode(&token_cbor),
+    });
+    assert!(
+        frame.to_string().len() > 32 * 1024,
+        "over the signaling-only cap"
+    );
+    send(&mut a, frame).await;
+    let got = recv_type(&mut b, "message", 5000)
+        .await
+        .expect("the message frame");
+    assert_eq!(
+        hex::decode(got["payload"].as_str().unwrap()).unwrap(),
+        envelope,
+        "the envelope arrived whole"
+    );
+    assert!(
+        !closed_within(&mut a, 500).await,
+        "the sender's socket stays open"
+    );
+}
+
 #[tokio::test]
 async fn relay_profile_frame_cap() {
     let relay = Relay::start(&[("SIGNALING_ONLY", "0")]).await;

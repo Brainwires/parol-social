@@ -72,8 +72,11 @@ fn authority_endorsement_signs_the_deterministic_cbor_of_the_descriptor() {
     let e = make_endorsement(&authority, &d);
 
     // The descriptor's CBOR data model, keys in deterministic order (RFC 8949
-    // §4.2.1: by encoded key, so shorter names first).
+    // §4.2.1: by encoded key, so shorter names first). The PeerId and the keys are
+    // byte strings (PNP-008 v0.9); the socket address is serde's std form, its octets
+    // an array of four integers.
     let ints = |b: &[u8]| Value::Array(b.iter().map(|x| Value::from(*x)).collect());
+    let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
     let std::net::SocketAddr::V4(v4) = d.addr else {
         panic!("an IPv4 address")
     };
@@ -83,19 +86,19 @@ fn authority_endorsement_signs_the_deterministic_cbor_of_the_descriptor() {
     )]);
     let by_hand = Value::Map(vec![
         (Value::Text("addr".into()), addr),
-        (Value::Text("peer_id".into()), ints(&d.peer_id.0)),
+        (Value::Text("peer_id".into()), bytes(&d.peer_id.0)),
         (
             Value::Text("signature".into()),
             Value::Bytes(d.signature.to_vec()),
         ),
         (Value::Text("timestamp".into()), Value::from(d.timestamp)),
-        (Value::Text("x25519_key".into()), ints(&d.x25519_key)),
+        (Value::Text("x25519_key".into()), bytes(&d.x25519_key)),
         (Value::Text("next_pubkey".into()), Value::Null),
         (
             Value::Text("uptime_secs".into()),
             Value::from(d.uptime_secs),
         ),
-        (Value::Text("identity_key".into()), ints(&d.identity_key)),
+        (Value::Text("identity_key".into()), bytes(&d.identity_key)),
         (
             Value::Text("bandwidth_class".into()),
             Value::from(d.bandwidth_class),

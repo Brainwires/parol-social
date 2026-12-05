@@ -25,7 +25,7 @@ use parolnet_core::device::{
     Action, DeviceEngine, DeviceEvent, Outbound, OutboundKind, OwnDevice, Persist, ReceivedKind,
     StoredDevice, complete, initiate, initiator_device, respond,
 };
-use parolnet_core::envelope::encrypt_for_key;
+use parolnet_core::envelope::seal_for_key;
 use parolnet_core::identity_rotation::PayloadJson;
 use parolnet_core::session::{DeviceId, Ratchet, SessionKey};
 use parolnet_core::{CoreError, ParolNet};
@@ -301,7 +301,21 @@ impl Engine {
     /// for and arm its channel; `message_id` names the chat message a content copy to a
     /// contact's device carries (the copies to siblings carry none: their acknowledgement
     /// does not make the message sent).
-    fn enqueue_outbound(&mut self, out: Outbound, message_id: Option<u64>, now: u64) {
+    fn enqueue_outbound(&mut self, mut out: Outbound, message_id: Option<u64>, now: u64) {
+        // PNP-015 §5.7: the carrier goes into the queue first, so that it is sent first; it
+        // carries no message of the user's, so it has no delivery state of its own.
+        if let Some(carrier) = out.carrier.take() {
+            self.enqueue_outbound(
+                Outbound {
+                    to: out.to,
+                    envelope: carrier,
+                    kind: out.kind,
+                    carrier: None,
+                },
+                None,
+                now,
+            );
+        }
         let route = Route::from_key(&out.to);
         let message_id =
             message_id.filter(|_| out.kind == OutboundKind::Content && route.peer != self.me);
@@ -334,7 +348,7 @@ impl Engine {
     /// send (a responder's, before the initiator's first message).
     fn send_to_key(&mut self, key: SessionKey, msg_type: u8, body: &[u8], kind: OutboundKind) {
         if self.client.sessions().can_send(&key) == Some(true) {
-            match encrypt_for_key(
+            match seal_for_key(
                 self.client.sessions(),
                 &key,
                 msg_type,
@@ -342,12 +356,13 @@ impl Engine {
                 now_secs(),
                 None,
             ) {
-                Ok((envelope, _)) => {
+                Ok(sealed) => {
                     self.enqueue_outbound(
                         Outbound {
                             to: key,
-                            envelope,
+                            envelope: sealed.envelope,
                             kind,
+                            carrier: sealed.carrier,
                         },
                         None,
                         now_ms(),
@@ -420,14 +435,14 @@ impl Engine {
         };
         for p in raw {
             if let Ok(body) = hex::decode(&p.body)
-                && let Ok((envelope, _)) =
-                    encrypt_for_key(sessions, key, p.msg_type, &body, now, None)
+                && let Ok(sealed) = seal_for_key(sessions, key, p.msg_type, &body, now, None)
             {
                 outs.push((
                     Outbound {
                         to: *key,
-                        envelope,
+                        envelope: sealed.envelope,
                         kind: OutboundKind::DeviceLink,
+                        carrier: sealed.carrier,
                     },
                     None,
                 ));
@@ -461,7 +476,16 @@ impl Engine {
         let mut rest = Vec::new();
         for action in actions {
             match action {
-                Action::Send(out) if Route::from_key(&out.to) == *route => {
+                Action::Send(mut out) if Route::from_key(&out.to) == *route => {
+                    // The carrier of PNP-015 §5.7 first; whatever cannot be written now is
+                    // queued in order.
+                    if let Some(carrier) = out.carrier.take()
+                        && !self.send_raw(route, &hex::encode(&carrier))
+                    {
+                        out.carrier = Some(carrier);
+                        self.enqueue_outbound(out, None, now_ms());
+                        continue;
+                    }
                     let hex = hex::encode(&out.envelope);
                     if !self.send_raw(route, &hex) {
                         self.enqueue_outbound(out, None, now_ms());

@@ -3,7 +3,7 @@
 //!
 //! The vectors (`specs/vectors/PNP-002/{pqxdh,pq_prekey_signatures,pq_bundle}.json`) are
 //! reproduced byte for byte from their fixed seeds: Ed25519 and X25519 from the seeds they
-//! name, the ML-KEM-768 keys from `d || z` (FIPS 203 Algorithm 16) and the encapsulation
+//! name, the ML-KEM-1024 keys from `d || z` (FIPS 203 Algorithm 16) and the encapsulation
 //! from a fixed `m` (Algorithm 17) through the crate's `test-hooks`.
 
 use parolnet_clause::clause;
@@ -13,7 +13,7 @@ use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBund
 use parolnet_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
 use parolnet_crypto::kdf::hkdf_sha256_fixed;
 use parolnet_crypto::mlkem::{
-    KEM_ID, KemSharedSecret, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, MlKemCiphertext,
+    KEM_ID, KemSharedSecret, ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, MlKemCiphertext,
     MlKemDecapsulationKey, MlKemEncapsulationKey,
 };
 use parolnet_crypto::pqxdh::{
@@ -427,8 +427,8 @@ fn an_encapsulation_key_that_fails_the_fips_203_check_is_refused_before_encapsul
         Err(CryptoError::InvalidEncapsulationKey)
     ));
     // The ciphertext's type check (FIPS 203 §7.3).
-    assert!(MlKemCiphertext::from_slice(&[0u8; ML_KEM_768_CT_LEN - 1]).is_err());
-    assert!(MlKemEncapsulationKey::from_slice(&[0u8; ML_KEM_768_EK_LEN + 1]).is_err());
+    assert!(MlKemCiphertext::from_slice(&[0u8; ML_KEM_1024_CT_LEN - 1]).is_err());
+    assert!(MlKemEncapsulationKey::from_slice(&[0u8; ML_KEM_1024_EK_LEN + 1]).is_err());
 }
 
 // ── §11.2: signatures (pq_prekey_signatures.json) ─────────────────────────────
@@ -632,7 +632,8 @@ fn bundle_and_init_cbor_match_the_vector_and_land_in_the_stated_buckets() {
 
     // The sizes against the buckets of PNP-001 §3.6 (PNP-002 §11.1, §11.3): the classical
     // bundle and init fit the 256 bucket, the post-quantum ones the 4096 one; the largest
-    // bundle (four PQOPKs, eight classical OPKs) stays under 8 KiB, inside the 16384 bucket.
+    // bundle (four PQOPKs, eight classical OPKs) is 8710 bytes with ML-KEM-1024, under 9 KiB,
+    // inside the 16384 bucket.
     assert_eq!(select_bucket(cl_cbor.len()), Some(256));
     assert_eq!(select_bucket(pq_cbor.len()), Some(4096));
     assert_eq!(select_bucket(cl_init_cbor.len()), Some(256));
@@ -655,7 +656,8 @@ fn bundle_and_init_cbor_match_the_vector_and_land_in_the_stated_buckets() {
     let largest_cbor = WirePreKeyBundle::from_post_quantum(&largest)
         .to_cbor()
         .unwrap();
-    assert!(largest_cbor.len() < 8192, "{}", largest_cbor.len());
+    assert_eq!(largest_cbor.len(), 8710);
+    assert!(largest_cbor.len() < 9 * 1024, "{}", largest_cbor.len());
     assert_eq!(select_bucket(largest_cbor.len()), Some(16384));
 }
 
@@ -708,21 +710,51 @@ fn a_bundle_with_some_of_the_pq_fields_or_too_many_pqopks_is_malformed() {
             .is_err()
     );
     assert!(five.verify().is_err());
-    // A key of another length.
-    let mut m = entries.clone();
-    for (k, v) in m.iter_mut() {
-        if k.as_text() == Some("pqspk") {
-            *v = ciborium::Value::Bytes(vec![0u8; 1183]);
+    // A key of another length, the last-resort one or a one-time one: among them the
+    // ML-KEM-768 size of PNP-002 v0.11 (1184 bytes), which is refused, not truncated or padded.
+    for len in [1184, 1567, 1569] {
+        let mut m = entries.clone();
+        for (k, v) in m.iter_mut() {
+            if k.as_text() == Some("pqspk") {
+                *v = ciborium::Value::Bytes(vec![0u8; len]);
+            }
         }
+        let mut out = Vec::new();
+        ciborium::into_writer(&ciborium::Value::Map(m), &mut out).unwrap();
+        assert!(
+            WirePreKeyBundle::from_cbor(&out)
+                .unwrap()
+                .into_kind()
+                .is_err(),
+            "pqspk of {len} bytes"
+        );
+
+        let mut m = entries.clone();
+        for (k, v) in m.iter_mut() {
+            if k.as_text() == Some("pqopks") {
+                let ciborium::Value::Array(opks) = v else {
+                    panic!("an array")
+                };
+                let ciborium::Value::Map(opk) = &mut opks[0] else {
+                    panic!("a map")
+                };
+                for (ok, ov) in opk.iter_mut() {
+                    if ok.as_text() == Some("key") {
+                        *ov = ciborium::Value::Bytes(vec![0u8; len]);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        ciborium::into_writer(&ciborium::Value::Map(m), &mut out).unwrap();
+        assert!(
+            WirePreKeyBundle::from_cbor(&out)
+                .unwrap()
+                .into_kind()
+                .is_err(),
+            "pqopks[0].key of {len} bytes"
+        );
     }
-    let mut out = Vec::new();
-    ciborium::into_writer(&ciborium::Value::Map(m), &mut out).unwrap();
-    assert!(
-        WirePreKeyBundle::from_cbor(&out)
-            .unwrap()
-            .into_kind()
-            .is_err()
-    );
 }
 
 #[clause("PNP-002-MUST-056")]
@@ -756,9 +788,14 @@ fn an_init_with_both_ids_or_no_id_or_a_short_ciphertext_is_malformed() {
     // Both null.
     let none = edit(&|m| set(m, "pqopk_id_b", ciborium::Value::Null));
     assert!(WireHandshakeInit::from_cbor(&none).unwrap().pq().is_err());
-    // A short ciphertext.
-    let short = edit(&|m| set(m, "pq_ct", ciborium::Value::Bytes(vec![0u8; 1087])));
-    assert!(WireHandshakeInit::from_cbor(&short).unwrap().pq().is_err());
+    // A ciphertext of another length, the ML-KEM-768 one (1088 bytes) among them.
+    for len in [1088, 1567, 1569] {
+        let short = edit(&|m| set(m, "pq_ct", ciborium::Value::Bytes(vec![0u8; len])));
+        assert!(
+            WireHandshakeInit::from_cbor(&short).unwrap().pq().is_err(),
+            "pq_ct of {len} bytes"
+        );
+    }
     // Some but not all of the fields.
     let partial = edit(&|m| m.retain(|(k, _)| k.as_text() != Some("pq_ct")));
     assert!(
@@ -1181,7 +1218,7 @@ fn decapsulation_keys_seeds_and_shared_secrets_are_zeroized() {
     assert_eq!(ss.0, [0u8; 32]);
     opk.zeroize();
     assert_eq!(opk.secret.seed(), &[0u8; 64]);
-    assert_eq!(opk.public.0, [0u8; 1184]);
+    assert_eq!(opk.public.0, [0u8; ML_KEM_1024_EK_LEN]);
     assert_eq!(opk.signature, [0u8; 64]);
     assert_eq!(opk.id, 0);
 
@@ -1190,7 +1227,9 @@ fn decapsulation_keys_seeds_and_shared_secrets_are_zeroized() {
     let b = PqSignedPreKey::generate(1);
     assert_ne!(a.public, b.public);
     assert_ne!(a.secret.seed(), b.secret.seed());
-    assert_eq!(KEM_ID, 0x01);
+    // PNP-002 v0.12: kem_id 0x02 is ML-KEM-1024; 0x01 (ML-KEM-768) is retired.
+    assert_eq!(KEM_ID, 0x02);
+    assert_eq!((ML_KEM_1024_EK_LEN, ML_KEM_1024_CT_LEN), (1568, 1568));
 }
 
 // ── Property-style round trips ────────────────────────────────────────────────

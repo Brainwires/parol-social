@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 /// This is the only form of identity in ParolNet. No phone numbers,
 /// email addresses, usernames, or any other external identifiers exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PeerId(pub [u8; 32]);
+/// A CBOR byte string on the wire (`bstr(32)`, PNP-005 §3, PNP-009 §6), not an array.
+pub struct PeerId(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 impl PeerId {
     /// Create a PeerId from an Ed25519 public key by hashing it.
@@ -56,6 +57,7 @@ pub struct BridgeAddress {
     pub front_domain: Option<String>,
     /// Optional fingerprint (SHA-256 of relay's Ed25519 public key)
     /// for pinning the relay identity.
+    #[serde(default, with = "serde_bytes")]
     pub fingerprint: Option<[u8; 32]>,
 }
 
