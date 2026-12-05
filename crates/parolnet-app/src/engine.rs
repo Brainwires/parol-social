@@ -1359,6 +1359,7 @@ impl Engine {
     }
 
     fn send_text(&mut self, peer: &str, text: &str) -> Result<ChatMessage, AppError> {
+        crate::check_text_len(text)?;
         if self.read_only_via_sibling(peer) {
             return Err(AppError::ReadOnlyViaSibling(peer.to_owned()));
         }
