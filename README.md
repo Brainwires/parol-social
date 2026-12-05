@@ -39,7 +39,9 @@ relying on it.
   so that messages and files recorded today cannot be read by a quantum computer later; signed
   pre-keys rotate weekly, `pq_policy` (default `required`) is a stored setting, and no session is
   ever in a backup. Calls between two native clients are keyed post-quantum too: DTLS 1.3 with
-  the hybrid `X25519MLKEM768`, which the engine (`rtci` 0.6.5) offers first. Not post-quantum:
+  the hybrid `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, RFC 10024), which the engine
+  (`rtci` 0.6.7) offers first at ParolNet's setting, with `X25519MLKEM768` second for browser
+  peers. Not post-quantum:
   signatures (Ed25519); a call with a browser peer is as the browser's DTLS is, and is not
   claimed. The per-path statement is
   [THREAT_MODEL.md §8](THREAT_MODEL.md).

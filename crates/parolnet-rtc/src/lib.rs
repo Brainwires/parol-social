@@ -1220,7 +1220,15 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         // master key has a sixteenth of its lifetime left the engine raises negotiation-needed
         // and its next offer carries a new `a=tls-id` and new ICE credentials. The re-offer is
         // made here, on `OnSrtpKeyLifetimeExpiring` (`Driver::drain_events`).
-        .with_srtp_key_lifetime(config.srtp_key_lifetime);
+        .with_srtp_key_lifetime(config.srtp_key_lifetime)
+        // DTLS 1.3 keys with SecP384r1MLKEM1024 (RFC 10024, 0x11ED) first: as DTLS client the
+        // engine sends its key share and keeps X25519MLKEM768's second, so two ParolNet peers
+        // use SecP384r1MLKEM1024 and a browser server (X25519MLKEM768 only) selects the
+        // second share with no HelloRetryRequest. As DTLS server the engine takes the first
+        // of the client's groups it has a share for, so a browser client still gets
+        // X25519MLKEM768. The ClientHello grows to three datagrams at the default MTU.
+        // PNP-011 section 5.2.
+        .with_prefer_post_quantum_1024(true);
     if let Some(role) = config.answering_dtls_role {
         settings = settings.with_answering_dtls_role(role);
     }

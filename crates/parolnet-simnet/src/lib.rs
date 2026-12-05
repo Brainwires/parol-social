@@ -169,6 +169,11 @@ pub struct LinkStats {
     /// DTLS 1.3 ServerHello has: the key exchange the handshake used, e.g. 0x11EC for
     /// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem) or 0x001D for X25519.
     pub last_dtls_key_share_group: Option<u16>,
+    /// Of those, datagrams that start with a DTLS ClientHello fragment (epoch 0): the
+    /// datagrams a DTLS client's first flight took, retransmissions included. Two with
+    /// X25519MLKEM768's key share alone at the default MTU, three when SecP384r1MLKEM1024's
+    /// (1665 bytes) comes first.
+    pub sent_dtls_client_hello_datagrams: u64,
     /// Lost at random.
     pub lost: u64,
     /// Dropped by the capped link's full queue.
@@ -201,6 +206,18 @@ fn stun_has_software(data: &[u8]) -> Option<bool> {
         at += 4 + len.div_ceil(4) * 4;
     }
     Some(false)
+}
+
+/// Whether `data` starts with a DTLS handshake record (epoch 0) carrying a fragment of a
+/// ClientHello (RFC 9147 section 5.2, RFC 6347 section 4.2.2), read from the wire format.
+fn dtls_client_hello(data: &[u8]) -> bool {
+    const HANDSHAKE: u8 = 22;
+    const CLIENT_HELLO: u8 = 1;
+    data.len() >= 13 + 12
+        && data[0] == HANDSHAKE
+        && data[1] == 254
+        && data[3..5] == [0, 0]
+        && data[13] == CLIENT_HELLO
 }
 
 /// What a DTLS ServerHello (or HelloRetryRequest) at the start of a datagram says.
@@ -321,6 +338,9 @@ impl World {
                 if software {
                     stats.sent_stun_with_software += 1;
                 }
+            }
+            if dtls_client_hello(datagram.data) {
+                stats.sent_dtls_client_hello_datagrams += 1;
             }
             if let Some(hello) = dtls_server_hello(datagram.data) {
                 if hello.hello_retry {
@@ -785,9 +805,15 @@ mod tests {
         let mut client_hello = whole.clone();
         client_hello[13] = 1;
         assert_eq!(dtls_server_hello(&client_hello), None);
+        assert!(dtls_client_hello(&client_hello));
+        assert!(!dtls_client_hello(&whole));
         let mut epoch_2 = whole.clone();
         epoch_2[4] = 2;
         assert_eq!(dtls_server_hello(&epoch_2), None);
+        let mut client_epoch_2 = client_hello.clone();
+        client_epoch_2[4] = 2;
+        assert!(!dtls_client_hello(&client_epoch_2));
+        assert!(!dtls_client_hello(&[0u8; 40]));
         assert_eq!(dtls_server_hello(&[0u8; 40]), None);
         assert_eq!(dtls_server_hello(&[0x80; 40]), None);
     }

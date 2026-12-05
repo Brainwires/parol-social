@@ -173,6 +173,8 @@ mod tests {
             groups,
             [
                 NamedGroup::X25519MLKEM768,
+                // SecP384r1MLKEM1024 (RFC 10024): rustls 0.23 has no name for it.
+                NamedGroup::Unknown(0x11ed),
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1
@@ -218,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn a_classical_server_still_connects_after_a_hello_retry() {
+    fn a_classical_server_takes_the_x25519_share_without_a_hello_retry() {
         // rustls's own ring provider: X25519, secp256r1, secp384r1, no ML-KEM.
         let (server, anchor) = server(rustls::crypto::ring::default_provider());
         let (client, _server) = handshake(server, anchor);
@@ -227,10 +229,8 @@ mod tests {
             client.negotiated_key_exchange_group().map(|g| g.name()),
             Some(NamedGroup::X25519)
         );
-        // The hybrid share was the only one offered, so the server asked for X25519.
-        assert_eq!(
-            client.handshake_kind(),
-            Some(HandshakeKind::FullWithHelloRetryRequest)
-        );
+        // The ClientHello carries X25519MLKEM768's share and, beside it, an X25519 share (the
+        // hybrid's X25519 half, rtci-dtls 0.6.6+), which the server takes at once.
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
     }
 }
