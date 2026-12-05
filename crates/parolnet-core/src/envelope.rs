@@ -305,6 +305,10 @@ fn needs_carrier(
     source_hint: Option<PeerId>,
     dlv: Option<u64>,
 ) -> Result<bool, CoreError> {
+    // MUTANT: the carrier rule disabled; a due key or ciphertext always rides in the message.
+    if msg_type != 0xFF {
+        return Ok(false);
+    }
     let Some((with, without)) = session.carrier_preview(now_secs) else {
         return Ok(false);
     };
