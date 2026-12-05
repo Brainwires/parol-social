@@ -11,7 +11,8 @@
 //!   link did with them, the retransmissions, the receiver's RTCP, the frames it assembled,
 //!   its keyframe requests (PLI), when they reached the sender's encoder and the keyframes
 //!   that answered. `SIMNET_SEED` picks the seed (default 2), `SIMNET_PROFILE` the profile
-//!   (`loss`, the default, `cap` or `jitter`).
+//!   (`loss`, the default, `cap` or `jitter`), `SIMNET_BEFORE_MS` how much before the freeze
+//!   is shown (1500), `SIMNET_QUIET` leaves out the video packets that arrived.
 
 use std::time::Duration;
 
@@ -347,10 +348,16 @@ fn timeline(run: &Run, receiver: usize) -> Vec<(Duration, String)> {
     let (m, o) = (&run.metrics[receiver], &run.metrics[sender]);
     let (gap_from, gap_to) = m.video.longest_gap_span(run.connected + secs(2), run.end);
     let (from, to) = (
-        gap_from.saturating_sub(Duration::from_millis(1500)),
+        gap_from.saturating_sub(Duration::from_millis(
+            std::env::var("SIMNET_BEFORE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1500),
+        )),
         gap_to + Duration::from_millis(300),
     );
     let within = |t: &Duration| *t >= from && *t <= to;
+    let quiet = std::env::var_os("SIMNET_QUIET").is_some();
     let mut lines = vec![
         line(
             gap_from,
@@ -365,7 +372,11 @@ fn timeline(run: &Run, receiver: usize) -> Vec<(Duration, String)> {
                 ssrc,
                 marker,
                 seq,
-            } if sent.host == sender && pt != OPUS => {
+            } if sent.host == sender
+                && pt != OPUS
+                // `SIMNET_QUIET`: only the lost video packets and every retransmission.
+                && !(quiet && pt == VP8 && sent.fate == SentFate::Passed) =>
+            {
                 let kind = if pt == VP8 {
                     "video"
                 } else if pt == RTX_PAYLOAD_TYPE {
