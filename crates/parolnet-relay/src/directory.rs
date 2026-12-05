@@ -35,8 +35,12 @@ pub const DESCRIPTOR_REFRESH_SECS: u64 = 21600;
 /// A signed relay descriptor (PNP-004 Section 5.6).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelayDescriptor {
+    /// The byte fields are CBOR byte strings (PNP-008 §3, v0.9): the PeerId (its own serde)
+    /// and the two keys.
     pub peer_id: PeerId,
+    #[serde(with = "serde_bytes")]
     pub identity_key: [u8; 32],
+    #[serde(with = "serde_bytes")]
     pub x25519_key: [u8; 32],
     pub addr: std::net::SocketAddr,
     pub bandwidth_class: u8,
@@ -47,6 +51,7 @@ pub struct RelayDescriptor {
     /// Estimated bandwidth in bytes/sec for weighted relay selection.
     pub bandwidth_estimate: u64,
     /// Optional next public key for future key rotation.
+    #[serde(default, with = "serde_bytes")]
     pub next_pubkey: Option<[u8; 32]>,
 }
 

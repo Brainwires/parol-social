@@ -38,7 +38,8 @@ mod sig_bytes {
 /// endorsement on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorityEndorsement {
-    /// Authority's Ed25519 public key.
+    /// Authority's Ed25519 public key (`bstr32`, PNP-008 §3).
+    #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     /// Ed25519 signature over [`RelayDescriptor::endorsement_signable_bytes`].
     #[serde(with = "sig_bytes")]
@@ -62,6 +63,7 @@ pub struct SignedDirectory {
     /// Unix timestamp of this directory snapshot.
     pub timestamp: u64,
     /// Authority public key that signed this directory.
+    #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     /// Ed25519 signature over SHA-256(CBOR(descriptors || timestamp)).
     #[serde(with = "sig_bytes")]
