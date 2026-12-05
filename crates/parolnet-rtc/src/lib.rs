@@ -48,8 +48,8 @@ use bytes::BytesMut;
 use rtci::ice::NominationAcceptance;
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{
-    GccHandle, GccInterceptorBuilder, Interceptor as _, PassThroughInterceptor, Registry,
-    RtcpSessionBuilder, Slot,
+    GccHandle, GccInterceptorBuilder, Interceptor as _, NackGeneratorBuilder,
+    PassThroughInterceptor, Registry, RtcpSessionBuilder, Slot,
 };
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
@@ -288,6 +288,24 @@ const ESTIMATE_INTERVAL: Duration = Duration::from_millis(100);
 /// a picture asks again. libwebrtc's interval (`video/encoder_rtcp_feedback.cc`,
 /// `min_keyframe_send_interval`, 300 ms).
 pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
+/// A receiver whose decoder has no picture to build on (a gap given up, a keyframe request
+/// or the keyframe lost) asks for a keyframe again this long after its last request, for as
+/// long as it has none. The same as [`KEYFRAME_REQUEST_INTERVAL`], so a repeated request is
+/// never one the sender drops. A second was too long: one lost PLI froze the picture for 1.5 s
+/// at 2% loss (`parolnet-simnet`, seed 27). libwebrtc asks again after 200 ms
+/// (`video/video_receive_stream2.cc`, `max_wait_for_keyframe`).
+pub const KEYFRAME_REQUEST_RETRY: Duration = KEYFRAME_REQUEST_INTERVAL;
+/// How often the NACK generator looks for missing packets (`NackGeneratorBuilder::with_interval`,
+/// 100 ms by default). A packet is asked for at the first look after it is found missing and
+/// again a round trip after each request, so the look's period is added to every repair
+/// round: at 100 ms three rounds (two lost retransmissions) no longer fit in the sample
+/// builder's 300 ms gap bound. libwebrtc looks every 20 ms (`modules/video_coding/
+/// nack_requester.cc`, `kProcessIntervalMs`) and asks at once when a gap appears.
+const NACK_INTERVAL: Duration = Duration::from_millis(20);
+/// The round trip the NACK generator assumes until the RTCP session has measured one, so that
+/// the short [`NACK_INTERVAL`] does not ask for a packet every 20 ms before then (libwebrtc's
+/// `kDefaultRttMs`, 100 ms).
+const NACK_INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// One connection's configuration.
 #[derive(Debug, Clone)]
@@ -1163,7 +1181,15 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     // The engine's default set (`register_default_interceptors`), spelled out so that the
     // transport-wide feedback half can be the receiver alone or, with congestion control,
     // both halves under the congestion controller.
-    let registry = configure_nack(Registry::new(), &mut media_engine);
+    // The engine's NACK pair, the generator looking for missing packets every
+    // `NACK_INTERVAL` instead of its 100 ms (a slot holds one interceptor: this replaces it).
+    let registry = configure_nack(Registry::new(), &mut media_engine).with(
+        Slot::NackGenerator,
+        NackGeneratorBuilder::new()
+            .with_interval(NACK_INTERVAL)
+            .with_round_trip_time(NACK_INITIAL_RTT)
+            .build(),
+    );
     configure_simulcast_extension_headers(&mut media_engine)?;
     // `configure_rtcp_reports`: `T_rr_interval` zero (RFC 4585 section 4.2's default).
     let rtcp_session = RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO);

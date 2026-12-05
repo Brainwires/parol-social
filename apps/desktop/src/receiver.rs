@@ -277,7 +277,7 @@ async fn run_session(
                 }
             }
             Some(()) = keyframe_rx.recv() => {
-                if last_keyframe_request.elapsed() > Duration::from_secs(1)
+                if last_keyframe_request.elapsed() >= parolnet_rtc::KEYFRAME_REQUEST_RETRY
                     && let Some(track) = &video_track
                 {
                     last_keyframe_request = Instant::now();
