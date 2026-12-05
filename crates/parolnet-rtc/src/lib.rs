@@ -39,7 +39,7 @@
 //! `MockRuntime` (`parolnet-simnet`) the same loop runs in virtual time. Still to come: TURN
 //! over TCP and TLS.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,12 +48,13 @@ use bytes::BytesMut;
 use rtci::ice::NominationAcceptance;
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{
-    GccHandle, GccInterceptorBuilder, Interceptor as _, PassThroughInterceptor, Registry, Slot,
+    GccHandle, GccInterceptorBuilder, Interceptor as _, PassThroughInterceptor, Registry,
+    RtcpSessionBuilder, Slot,
 };
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
     configure_key_frame_requests, configure_nack, configure_receiver_reference_time,
-    configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc,
+    configure_rtcp_reports_with, configure_simulcast_extension_headers, configure_twcc,
     configure_twcc_receiver_only,
 };
 use rtci::peer_connection::configuration::media_engine::{
@@ -97,11 +98,14 @@ pub use rtci_stream_driver;
 
 pub mod jitter;
 pub mod monitor;
+mod reproducible;
 #[cfg(feature = "test-turn")]
 pub mod test_turn;
 mod turn_server;
 
 pub use monitor::NetworkMonitor;
+#[cfg(feature = "reproducible")]
+pub use reproducible::{Reproducible, WALL_CLOCK_EPOCH};
 pub use turn_server::{TurnServer, parse_turn_uri};
 
 /// The clock of the default runtime ([`TokioRuntime`]): the system's monotonic clock. A
@@ -214,7 +218,7 @@ pub struct MediaConfig {
 }
 
 /// The kind of a local track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MediaKind {
     Audio,
     Video,
@@ -358,6 +362,10 @@ pub struct RtcConfig {
     /// (RFC 5764 section 4.4, RFC 8842; PNP-011 section 7.6). Tests set a short one to run
     /// re-keying in a call.
     pub srtp_key_lifetime: Option<rtci::srtp::keying::KeyLifetime>,
+    /// Draw every random number and wall-clock time from a seed (feature `reproducible`,
+    /// for `parolnet-simnet` only: the keys are predictable). See [`Reproducible`].
+    #[cfg(feature = "reproducible")]
+    pub reproducible: Option<Reproducible>,
 }
 
 impl Default for RtcConfig {
@@ -384,6 +392,8 @@ impl Default for RtcConfig {
             loopback_for_tests: false,
             quality_interval: None,
             srtp_key_lifetime: None,
+            #[cfg(feature = "reproducible")]
+            reproducible: None,
         }
     }
 }
@@ -937,8 +947,8 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         describing: None,
         events: ev_tx,
         data_channel: config.data_channel,
-        tracks: HashMap::new(),
-        audio_jitter: config.jitter_buffer.then(HashMap::new),
+        tracks: BTreeMap::new(),
+        audio_jitter: config.jitter_buffer.then(BTreeMap::new),
         dropped_rtp: 0,
         ack_waits: Vec::new(),
         senders: built
@@ -956,13 +966,14 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
             })
             .collect(),
         codecs: built.codecs,
+        ids: built.ids,
         ever_connected: false,
         relay_only,
         polite: config.polite,
         negotiation: Negotiation::default(),
-        remote_sending: HashMap::new(),
+        remote_sending: BTreeMap::new(),
         remote_opus: None,
-        local_sending: HashMap::new(),
+        local_sending: BTreeMap::new(),
         congestion: config.congestion,
         estimate: built.estimate,
         last_target: None,
@@ -1022,9 +1033,10 @@ struct Built {
     codecs: Codecs,
     /// The congestion controller's estimate, when it runs.
     estimate: Option<GccHandle>,
+    ids: reproducible::Ids,
 }
 
-fn local_track(kind: MediaKind, codec: &RTCRtpCodec) -> MediaStreamTrack {
+fn local_track(kind: MediaKind, codec: &RTCRtpCodec, ids: &reproducible::Ids) -> MediaStreamTrack {
     let name = match kind {
         MediaKind::Audio => "audio",
         MediaKind::Video => "video",
@@ -1036,10 +1048,10 @@ fn local_track(kind: MediaKind, codec: &RTCRtpCodec) -> MediaStreamTrack {
         kind.codec_kind(),
         vec![RTCRtpEncodingParameters {
             rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(rand_ssrc()),
+                ssrc: Some(ids.ssrc()),
                 // Video is repaired on a retransmission stream of its own (RFC 4588), when
                 // the peer negotiates it.
-                rtx: (kind == MediaKind::Video).then(|| RTCRtpRtxParameters { ssrc: rand_ssrc() }),
+                rtx: (kind == MediaKind::Video).then(|| RTCRtpRtxParameters { ssrc: ids.ssrc() }),
                 ..Default::default()
             },
             codec: codec.clone(),
@@ -1050,7 +1062,7 @@ fn local_track(kind: MediaKind, codec: &RTCRtpCodec) -> MediaStreamTrack {
 
 /// A random SSRC (RFC 3550 §8.1) without pulling in a RNG crate: the std hasher is seeded
 /// randomly per process, mixed with the time and a counter.
-fn rand_ssrc() -> u32 {
+pub(crate) fn rand_ssrc() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1088,6 +1100,11 @@ fn ice_servers(config: &RtcConfig) -> Result<Vec<RTCIceServer>, RtcError> {
 }
 
 fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
+    #[cfg(feature = "reproducible")]
+    let reproducible = config
+        .reproducible
+        .map(|r| reproducible::Setup::new(r, config.runtime.now()))
+        .transpose()?;
     let vp8 = RTCRtpCodec {
         mime_type: MIME_TYPE_VP8.to_owned(),
         clock_rate: 90_000,
@@ -1148,7 +1165,16 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     // both halves under the congestion controller.
     let registry = configure_nack(Registry::new(), &mut media_engine);
     configure_simulcast_extension_headers(&mut media_engine)?;
-    let registry = configure_rtcp_reports(registry);
+    // `configure_rtcp_reports`: `T_rr_interval` zero (RFC 4585 section 4.2's default).
+    let rtcp_session = RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO);
+    #[cfg(feature = "reproducible")]
+    let rtcp_session = match &reproducible {
+        Some(setup) => rtcp_session
+            .with_random(setup.rtcp_random())
+            .with_wall_clock(setup.wall_clock),
+        None => rtcp_session,
+    };
+    let registry = configure_rtcp_reports_with(registry, rtcp_session);
     configure_receiver_reference_time(&mut media_engine);
     let registry = configure_key_frame_requests(registry);
     let mut estimate = None;
@@ -1232,7 +1258,22 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     if let Some(role) = config.answering_dtls_role {
         settings = settings.with_answering_dtls_role(role);
     }
+    #[allow(unused_mut)]
+    let mut certificates = Vec::new();
+    #[allow(unused_mut)]
+    let mut ids = reproducible::Ids::default();
+    #[cfg(feature = "reproducible")]
+    {
+        if let Some(setup) = reproducible {
+            settings = settings
+                .with_crypto_provider(setup.provider.clone())
+                .with_wall_clock(setup.wall_clock);
+            ids = setup.ids();
+            certificates.push(setup.certificate);
+        }
+    }
     let rtc_config = RTCConfigurationBuilder::new()
+        .with_certificates(certificates)
         .with_ice_servers(ice_servers(config)?)
         .with_ice_transport_policy(if relay_only {
             RTCIceTransportPolicy::Relay
@@ -1257,13 +1298,13 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     // Audio before video, as browsers order getUserMedia's tracks.
     let mut senders = Vec::new();
     if config.media.send_opus {
-        let id = pc.add_track(local_track(MediaKind::Audio, &opus))?;
+        let id = pc.add_track(local_track(MediaKind::Audio, &opus, &ids))?;
         senders.push((MediaKind::Audio, id));
     } else if config.media.recv_opus {
         pc.add_transceiver_from_kind(RtpCodecKind::Audio, recvonly())?;
     }
     if config.media.send_vp8 {
-        let id = pc.add_track(local_track(MediaKind::Video, &vp8))?;
+        let id = pc.add_track(local_track(MediaKind::Video, &vp8, &ids))?;
         senders.push((MediaKind::Video, id));
     } else if config.media.recv_vp8 {
         pc.add_transceiver_from_kind(RtpCodecKind::Video, recvonly())?;
@@ -1273,6 +1314,7 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         senders,
         codecs: Codecs { vp8, opus },
         estimate,
+        ids,
     })
 }
 
@@ -1362,16 +1404,18 @@ struct Driver {
     events: mpsc::Sender<RtcEvent>,
     data_channel: Option<String>,
     /// track id → (receiver, whether its first packet was reported)
-    tracks: HashMap<MediaStreamTrackId, (RTCRtpReceiverId, bool)>,
+    tracks: BTreeMap<MediaStreamTrackId, (RTCRtpReceiverId, bool)>,
     /// Audio tracks whose packets are de-jittered before they are delivered.
-    audio_jitter: Option<HashMap<MediaStreamTrackId, jitter::AudioJitterBuffer>>,
+    audio_jitter: Option<BTreeMap<MediaStreamTrackId, jitter::AudioJitterBuffer>>,
     dropped_rtp: u64,
     /// Messages sent with [`RtcHandle::send_text_acked`] that the peer has not acknowledged
     /// yet, oldest first.
     ack_waits: Vec<AckWait>,
     /// Local tracks.
-    senders: HashMap<MediaKind, LocalSender>,
+    senders: BTreeMap<MediaKind, LocalSender>,
     codecs: Codecs,
+    /// Where our SSRCs and first sequence numbers come from.
+    ids: reproducible::Ids,
     /// The peer connection reached `connected` once (SRTP keys exist). An ICE restart takes
     /// the state back to `connecting` while the session, and the path it had, stay usable.
     ever_connected: bool,
@@ -1380,11 +1424,11 @@ struct Driver {
     polite: bool,
     negotiation: Negotiation,
     /// Whether the peer's description sends each kind, as last reported.
-    remote_sending: HashMap<MediaKind, bool>,
+    remote_sending: BTreeMap<MediaKind, bool>,
     /// The peer's Opus parameters, as last reported.
     remote_opus: Option<String>,
     /// Whether our tracks are negotiated to send, as last reported.
-    local_sending: HashMap<MediaKind, bool>,
+    local_sending: BTreeMap<MediaKind, bool>,
     congestion: Option<CongestionConfig>,
     estimate: Option<GccHandle>,
     /// The last estimate reported.
@@ -2202,7 +2246,7 @@ impl Driver {
         }
         // No sender of this kind yet. A transceiver the peer's offer created (it sends this
         // kind, we only receive it) gets our track; otherwise a new section is added.
-        let track = local_track(kind, self.codecs.of(kind));
+        let track = local_track(kind, self.codecs.of(kind), &self.ids);
         let ids: Vec<RTCRtpTransceiverId> = self.driver.pc_mut().get_transceivers().collect();
         let mut reusable = None;
         for id in ids {
@@ -2370,7 +2414,7 @@ impl Driver {
                 codec.payload_type,
                 ssrc,
                 codec.rtp_codec.payloader()?,
-                Box::new(rtci::rtp::sequence::new_random_sequencer()),
+                self.ids.sequencer(),
                 codec.rtp_codec.clock_rate,
             )));
         }

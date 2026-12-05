@@ -1192,11 +1192,22 @@ async fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u6
     }
 }
 
+/// The seeds of a sweep: `SIMNET_SEEDS` (`first-last`) when set, `default` otherwise.
+fn sweep_seeds(default: std::ops::RangeInclusive<u64>) -> std::ops::RangeInclusive<u64> {
+    std::env::var("SIMNET_SEEDS")
+        .ok()
+        .and_then(|s| {
+            let (first, last) = s.split_once('-')?;
+            Some(first.trim().parse().ok()?..=last.trim().parse().ok()?)
+        })
+        .unwrap_or(default)
+}
+
 #[test]
 #[ignore = "a measurement sweep for engine comparisons, not a check"]
 fn sweep_profile_two_percent_loss() {
     parolnet_simnet::run(async {
-        sweep("2% loss", LinkProfile::lossy(), 1..=16).await;
+        sweep("2% loss", LinkProfile::lossy(), sweep_seeds(1..=16)).await;
     });
 }
 
@@ -1204,7 +1215,12 @@ fn sweep_profile_two_percent_loss() {
 #[ignore = "a measurement sweep for engine comparisons, not a check"]
 fn sweep_profile_300_kbps_cap() {
     parolnet_simnet::run(async {
-        sweep("300 kbit/s cap", LinkProfile::capped_300k(), 1..=8).await;
+        sweep(
+            "300 kbit/s cap",
+            LinkProfile::capped_300k(),
+            sweep_seeds(1..=8),
+        )
+        .await;
     });
 }
 

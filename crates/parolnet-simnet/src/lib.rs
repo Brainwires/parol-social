@@ -16,10 +16,11 @@
 //! the clock moving to the next timer whenever nothing can run, so a ten-second call takes as
 //! long as its packets take to compute, and nothing depends on the machine's load. Loss comes
 //! from a generator seeded per [`SimNet`], jitter from the runtime's (the draws continue
-//! across the networks of one test); deliveries are ordered by time. What the engine
-//! randomizes (ICE credentials, certificates, SSRCs) still differs from run to run, so byte
-//! counts vary by a few bytes and a rate-capped run is reproducible in its shape, not bit for
-//! bit.
+//! across the networks of one test); deliveries are ordered by time. The call's connections
+//! draw their own random numbers and wall-clock times from the call's seed too
+//! (`parolnet-rtc`'s feature `reproducible`, [`call`]), so a call replays from its seed
+//! datagram for datagram: [`SimNet::trace`] is the same in every run (what still varies is
+//! listed in `call`'s documentation).
 //!
 //! How the profile maps onto the mock network: delay, jitter, reordering and the rate cap are
 //! the `LinkConfig` of every link from one of the host's addresses to another host's address
@@ -294,6 +295,92 @@ struct Host {
 struct World {
     hosts: Vec<Host>,
     rng: u64,
+    /// Every datagram the filter saw, in order.
+    trace: Vec<Sent>,
+    /// When the network was made: the trace's times count from here.
+    start: Instant,
+}
+
+/// One datagram a host sent, as the network saw it ([`SimNet::trace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    /// When, since the network was made.
+    pub at: Duration,
+    /// The sending host (in the order the hosts were added).
+    pub host: usize,
+    pub from: SocketAddr,
+    pub to: SocketAddr,
+    pub len: usize,
+    pub wire: Wire,
+    pub fate: SentFate,
+}
+
+/// What a datagram is, read from its header (RFC 7983's demultiplexing by first byte); only
+/// the fields a seeded connection sends the same in every run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// A STUN message and its type.
+    Stun(u16),
+    /// A DTLS record and its first byte (content type, or the DTLS 1.3 unified header).
+    Dtls(u8),
+    /// An (S)RTP packet: payload type, SSRC, marker bit and sequence number. The sequence
+    /// number of a retransmission stream (RFC 4588) is left out: the engine draws its first
+    /// one from the system's generator.
+    Rtp {
+        pt: u8,
+        ssrc: u32,
+        marker: bool,
+        seq: Option<u16>,
+    },
+    /// An (S)RTCP packet: the type and count / format of its first packet (the rest of a
+    /// compound packet is encrypted).
+    Rtcp {
+        pt: u8,
+        count: u8,
+    },
+    Other(u8),
+}
+
+/// The payload type of VP8's retransmissions (RFC 4588), as `parolnet-rtc` registers it.
+pub const RTX_PAYLOAD_TYPE: u8 = 97;
+
+impl Wire {
+    fn of(data: &[u8]) -> Wire {
+        match data.first().copied() {
+            Some(0..=3) if data.len() >= 2 => Wire::Stun(u16::from_be_bytes([data[0], data[1]])),
+            Some(b @ 20..=63) => Wire::Dtls(b),
+            Some(b @ 128..=191) if data.len() >= 12 => {
+                if (192..=223).contains(&data[1]) {
+                    Wire::Rtcp {
+                        pt: data[1],
+                        count: b & 0x1f,
+                    }
+                } else {
+                    let pt = data[1] & 0x7f;
+                    Wire::Rtp {
+                        pt,
+                        ssrc: u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+                        marker: data[1] & 0x80 != 0,
+                        seq: (pt != RTX_PAYLOAD_TYPE)
+                            .then(|| u16::from_be_bytes([data[2], data[3]])),
+                    }
+                }
+            }
+            Some(b) => Wire::Other(b),
+            None => Wire::Other(0),
+        }
+    }
+}
+
+/// What the filter did with a datagram (a capped link's queue may still drop one it passed:
+/// [`LinkStats::queue_drops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentFate {
+    Passed,
+    Lost,
+    Unroutable,
+    /// From an address no host has.
+    Foreign,
 }
 
 impl World {
@@ -318,8 +405,22 @@ impl World {
     /// The datagram filter: counts what each host sends, drops what an address the host no
     /// longer has sends or is sent, and what the link loses.
     fn pass(&mut self, datagram: &MockDatagram<'_>) -> bool {
+        let fate = self.decide(datagram);
+        self.trace.push(Sent {
+            at: datagram.at.saturating_duration_since(self.start),
+            host: self.sender(datagram.from.ip()).unwrap_or(usize::MAX),
+            from: datagram.from,
+            to: datagram.to,
+            len: datagram.data.len(),
+            wire: Wire::of(datagram.data),
+            fate,
+        });
+        matches!(fate, SentFate::Passed | SentFate::Foreign)
+    }
+
+    fn decide(&mut self, datagram: &MockDatagram<'_>) -> SentFate {
         let Some(id) = self.sender(datagram.from.ip()) else {
-            return true;
+            return SentFate::Foreign;
         };
         let size = datagram.data.len() as u64;
         {
@@ -359,14 +460,14 @@ impl World {
             && (to.is_multicast() || self.hosts.iter().any(|h| h.addresses.contains(&to)));
         if !routable {
             self.hosts[id].stats.unroutable += 1;
-            return false;
+            return SentFate::Unroutable;
         }
         let loss = self.hosts[id].profile.loss;
         if loss > 0.0 && self.unit() < loss {
             self.hosts[id].stats.lost += 1;
-            return false;
+            return SentFate::Lost;
         }
-        true
+        SentFate::Passed
     }
 }
 
@@ -398,6 +499,8 @@ impl SimNet {
         let world = Arc::new(Mutex::new(World {
             hosts: Vec::new(),
             rng: seed,
+            trace: Vec::new(),
+            start: runtime.now(),
         }));
         let filtered = world.clone();
         let net = runtime.net();
@@ -436,6 +539,12 @@ impl SimNet {
     /// The virtual clock.
     pub fn now(&self) -> Instant {
         self.runtime.now()
+    }
+
+    /// Every datagram sent on this network so far, in the order sent, with what the filter
+    /// did with it. Two runs of the same seeded call give the same trace.
+    pub fn trace(&self) -> Vec<Sent> {
+        lock(&self.world).trace.clone()
     }
 
     /// Wait `time` of virtual time.
