@@ -116,6 +116,13 @@ pub trait EnvelopeSession {
         now_secs: u64,
     ) -> Result<RatchetReceipt, CryptoError>;
 
+    /// The ratchet header the next [`Self::encrypt_at`] at `now_secs` would produce (a
+    /// PNP-015 key or ciphertext stood in for by zero bytes of its length), or `None` when the
+    /// session cannot send. Changes nothing: the envelope layer measures a message with it
+    /// before encrypting, so a message too large is refused with the session untouched
+    /// (PNP-002-MUST-048).
+    fn next_header(&self, now_secs: u64) -> Option<RatchetHeader>;
+
     /// When the next [`Self::encrypt_at`] at `now_secs` would carry a PNP-015 key or
     /// ciphertext: the ratchet header it would produce with them and without them (PNP-015
     /// §5.7, the carrier rule measures both). `None` when it would carry neither, and always
@@ -126,6 +133,10 @@ pub trait EnvelopeSession {
 }
 
 impl EnvelopeSession for DoubleRatchetSession {
+    fn next_header(&self, _now_secs: u64) -> Option<RatchetHeader> {
+        self.next_send_header(None)
+    }
+
     fn encrypt_at(
         &mut self,
         plaintext: &[u8],
@@ -156,6 +167,11 @@ impl EnvelopeSession for DoubleRatchetSession {
 }
 
 impl EnvelopeSession for PqRatchetSession {
+    fn next_header(&self, now_secs: u64) -> Option<RatchetHeader> {
+        // With the elements as `encrypt` will put them in (`elements_due`).
+        self.preview_header(now_secs, true)
+    }
+
     fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
         let (ek, ct) = self.elements_due(now_secs);
         if !ek && !ct {
@@ -329,6 +345,13 @@ impl Ratchet {
 }
 
 impl EnvelopeSession for Ratchet {
+    fn next_header(&self, now_secs: u64) -> Option<RatchetHeader> {
+        match self {
+            Ratchet::Classical(s) => s.next_header(now_secs),
+            Ratchet::PostQuantum(s) => s.next_header(now_secs),
+        }
+    }
+
     fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
         match self {
             Ratchet::Classical(_) => None,

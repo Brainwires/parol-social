@@ -1414,3 +1414,150 @@ fn a_message_too_large_without_the_elements_gets_no_carrier() {
         "{r:?}"
     );
 }
+
+fn is_too_large(r: &Result<parolnet_core::envelope::Sealed, parolnet_core::CoreError>) -> bool {
+    matches!(
+        r,
+        Err(parolnet_core::CoreError::Protocol(
+            parolnet_protocol::ProtocolError::MessageTooLarge { .. }
+        ))
+    )
+}
+
+/// A message refused as too large, with a key due, leaves the session byte for byte as it was
+/// (PNP-002-MUST-048): no key generated, no message key used, no carrier. The next message
+/// carries the key and decrypts on the peer, which then answers it.
+#[clause("PNP-002-MUST-048", "PNP-015-MUST-014")]
+#[test]
+fn a_send_refused_as_too_large_leaves_the_session_unchanged() {
+    use parolnet_core::envelope::seal_device_envelope;
+    use parolnet_protocol::PeerId;
+    let to_b = PeerId([0xb0; 32]);
+    for device in [Some([0x44u8; 32]), None] {
+        let dlv = device.map(|_| 3);
+        let (mut a, mut b) = pair();
+        send(&mut a, &mut b, b"open", T0);
+        a.request_epoch();
+        let before = snapshot(&a);
+        let r = seal_device_envelope(
+            &mut a,
+            &to_b,
+            device,
+            0x01,
+            &vec![b'z'; 16_400],
+            T0,
+            None,
+            dlv,
+        );
+        assert!(is_too_large(&r), "{device:?}: {r:?}");
+        assert!(
+            snapshot(&a) == before,
+            "{device:?}: MUST-048: a refused send changed the session"
+        );
+        assert!(!a.has_pending_decapsulation_key(), "{device:?}");
+
+        let sealed =
+            seal_device_envelope(&mut a, &to_b, device, 0x01, b"after", T0, None, dlv).unwrap();
+        assert!(sealed.carrier.is_none());
+        assert!(wire_pq(&sealed.envelope).ek.is_some(), "the key rides now");
+        assert_eq!(
+            deliver_envelope(&mut b, &sealed.envelope),
+            (0x01, b"after".to_vec())
+        );
+        assert_eq!(b.epoch(), 1, "{device:?}: B encapsulated");
+    }
+}
+
+/// §5.7 measures M without the elements at the number M takes after the carrier. A message at
+/// `message_number` 23 that reaches the 16384 bucket exactly does not reach it at 24, where
+/// CBOR writes the number in two bytes: with a key due it gets no carrier and is refused before
+/// anything is encrypted, the session unchanged (v0.4 sent the carrier and then failed the
+/// message, with the session advanced past the carrier).
+#[clause("PNP-015-MUST-014", "PNP-002-MUST-048", "PNP-001-MUST-011")]
+#[test]
+fn a_message_that_fits_only_at_the_carriers_number_is_refused_without_a_carrier() {
+    use parolnet_core::envelope::seal_device_envelope;
+    use parolnet_protocol::PeerId;
+    let to_b = PeerId([0xb0; 32]);
+    for device in [Some([0x44u8; 32]), None] {
+        let dlv = device.map(|_| 3);
+        let (mut a, mut b) = pair();
+        for i in 0..23u8 {
+            send(&mut a, &mut b, &[i], T0);
+        }
+        assert_eq!(a.preview_header(T0, false).unwrap().message_number, 23);
+
+        // The longest body that fits at number 23 with nothing due: exactly the 16384 bucket.
+        let longest = (15_000..=16_400usize)
+            .rev()
+            .find(|&len| {
+                let mut copy = PqRatchetSession::import_bytes(&a.export_bytes()).unwrap();
+                seal_device_envelope(
+                    &mut copy,
+                    &to_b,
+                    device,
+                    0x01,
+                    &vec![b'x'; len],
+                    T0,
+                    None,
+                    dlv,
+                )
+                .is_ok_and(|s| s.carrier.is_none() && s.envelope.len() == 16384)
+            })
+            .expect("a body that fits");
+        let mut copy = PqRatchetSession::import_bytes(&a.export_bytes()).unwrap();
+        let r = seal_device_envelope(
+            &mut copy,
+            &to_b,
+            device,
+            0x01,
+            &vec![b'x'; longest + 1],
+            T0,
+            None,
+            dlv,
+        );
+        assert!(
+            is_too_large(&r),
+            "{device:?}: one byte more reaches no bucket"
+        );
+
+        // With a key due: no carrier, refused, nothing changed.
+        a.request_epoch();
+        let before = snapshot(&a);
+        let r = seal_device_envelope(
+            &mut a,
+            &to_b,
+            device,
+            0x01,
+            &vec![b'x'; longest],
+            T0,
+            None,
+            dlv,
+        );
+        assert!(is_too_large(&r), "{device:?}: {r:?}");
+        assert!(
+            snapshot(&a) == before,
+            "{device:?}: MUST-048: the refused message's carrier changed the session"
+        );
+
+        // One byte shorter fits at 24 too: the carrier goes first, then the message.
+        let sealed = seal_device_envelope(
+            &mut a,
+            &to_b,
+            device,
+            0x01,
+            &vec![b'x'; longest - 1],
+            T0,
+            None,
+            dlv,
+        )
+        .unwrap();
+        let carrier = sealed.carrier.clone().expect("a carrier");
+        assert_eq!(sealed.envelope.len(), 16384);
+        deliver_envelope(&mut b, &carrier);
+        assert_eq!(
+            deliver_envelope(&mut b, &sealed.envelope),
+            (0x01, vec![b'x'; longest - 1])
+        );
+    }
+}
