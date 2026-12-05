@@ -171,6 +171,8 @@ struct SecretScalar([u8; 32]);
 /// `evaluate(epoch.server, nonce)` and compares in constant time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Token {
+    /// `bstr(4)` (PNP-001 §10.2), as the web client already writes it.
+    #[serde(with = "serde_bytes")]
     pub epoch_id: EpochId,
     #[serde(with = "serde_bytes")]
     pub nonce: Vec<u8>,

@@ -3,9 +3,9 @@
 //! Every specification writes them `bstr` (PNP-001 §3.3 `body`; PNP-005 §3 `src`; PNP-007 §4
 //! and §7 `call_id`, `file_id`, `sha256`; PNP-009 §5 to §9 `group_id`, `peer_id`,
 //! `sender_peer_id`, `chain_key`, `signing_public_key`, `ciphertext`, `signature`; PNP-002 §8
-//! the rotation payload). serde writes a `Vec<u8>` or a `[u8; N]` as an array unless the field
-//! says otherwise, which doubled the size of a text in a PNP-014 device envelope (each byte
-//! of 24 or more is two bytes as an array element). Each wire struct is encoded here and
+//! the rotation payload; PNP-001 §10.2 the token's `epoch_id`). serde writes a `Vec<u8>` or
+//! a `[u8; N]` as an array unless the field says otherwise, which doubled the size of a text
+//! in a PNP-014 device envelope (each byte of 24 or more is two bytes as an array element). Each wire struct is encoded here and
 //! every named byte field checked; a walk over the whole value also refuses any array that
 //! looks like bytes, so a byte field added later without `serde_bytes` fails too.
 
@@ -23,6 +23,7 @@ use parolnet_protocol::group::{
 use parolnet_protocol::identity_rotation::IdentityRotationPayload;
 use parolnet_protocol::media::{CallSignalMessage, VideoConfig};
 use parolnet_protocol::message::MessageFlags;
+use parolnet_relay::tokens::Token;
 use serde::Serialize;
 
 fn cbor<T: Serialize>(v: &T) -> Value {
@@ -278,6 +279,23 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
     let mut bridge = BridgeAddress::new("example.org".into(), 443);
     bridge.fingerprint = Some([0x91; 32]);
     check("BridgeAddress", &bridge, &[(&["fingerprint"], 32)]);
+
+    // PNP-001 §10.2: the Privacy Pass token of an outer relay frame. `epoch_id` is `bstr(4)`,
+    // too short for the array walk above to notice: named here.
+    let token = Token {
+        epoch_id: [0x0e, 0x90, 0x00, 0x01],
+        nonce: vec![0x4e; 32],
+        evaluation: vec![0xe7; 32],
+    };
+    check(
+        "Token",
+        &token,
+        &[(&["epoch_id"], 4), (&["nonce"], 32), (&["evaluation"], 32)],
+    );
+    let mut out = Vec::new();
+    ciborium::into_writer(&token, &mut out).unwrap();
+    let back: Token = ciborium::from_reader(out.as_slice()).unwrap();
+    assert_eq!(back.epoch_id, token.epoch_id);
 }
 
 /// The doubling this fixes: a device envelope's plaintext map grows by one byte per byte of
