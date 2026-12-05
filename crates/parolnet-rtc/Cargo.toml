@@ -19,6 +19,10 @@ zeroize.workspace = true
 # A minimal in-process TURN server (UDP, long-term credentials) for tests: this crate's and
 # parolnet-app's. Never enabled in a shipped build.
 test-turn = []
+# A connection that draws every random number and wall-clock time from a seed
+# (`RtcConfig::reproducible`): parolnet-simnet's calls replay exactly from their seed. The keys
+# are predictable: never enabled in a shipped build.
+reproducible = []
 
 [dev-dependencies]
 parolnet-rtc = { path = ".", features = ["test-turn"] }

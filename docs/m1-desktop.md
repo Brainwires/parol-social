@@ -324,9 +324,25 @@ cap what they send, from a seeded generator, with deliveries ordered by time and
 host is a `parolnet_rtc::Network`, and the driver takes every instant from tokio's clock, so
 the same driver that runs on UDP sockets runs there on a paused runtime in virtual time:
 thirty seconds of call take about five seconds of CPU in a debug build and do not depend on
-the machine's load. What the engine randomizes (ICE credentials, certificates, SSRCs) still
-differs between runs, so a run is reproducible in its shape, not byte for byte. NAT is not
-modelled.
+the machine's load. NAT is not modelled.
+
+**A seed replays exactly.** Both connections of a simulated call are built with
+`parolnet-rtc`'s feature `reproducible` (`RtcConfig::reproducible`, test-only: the keys are
+predictable, and only `parolnet-simnet` enables it): the engine's crypto provider draws its
+random numbers (ICE credentials and tie-breaker, consent-check intervals, DTLS randoms) from the
+seed, the RTCP session too (the report interval's randomisation and the feedback dither, which
+decide when every report, NACK and PLI leaves), our SSRCs and first sequence numbers, the
+certificate (Ed25519, from the seed) and the wall clock of the NTP times. Each seed runs on its
+own virtual-time runtime (`parolnet_simnet::run_seeded`), so a seed measures the same in a
+profile test, a sweep and a replay. `SimNet::trace` records every datagram with its fate;
+`tests/replay.rs` `a_seed_replays_exactly` runs a seed twice and compares traces and figures,
+and `freeze_timeline` (ignored; `SIMNET_SEED`, `SIMNET_PROFILE`) prints what surrounds each
+side's longest freeze. `scripts/simnet-replay.sh [first-last]` runs the check in two processes,
+the 2% sweep (`SIMNET_SEEDS`) and the timeline of the worst seed. What the engine still draws
+from the system changes bytes, not timing (key shares, the first sequence number of the RTX
+stream and the first RTP timestamp, the SSRCs of NACK and transport-wide feedback). Before
+this, the RTCP timing alone made the same seed's freeze vary between 0.19 and 0.40 s and once
+reach 2.07 s.
 
 `crates/parolnet-simnet/tests/m1.rs` puts two drivers in a call with `parolnet-media`'s
 synthetic sources (the tone through Opus into the desktop's playout buffer, popped on the
