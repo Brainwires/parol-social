@@ -451,15 +451,24 @@ async fn a_code_entered_before_registration_still_pairs() {
 
     let (bob, mut bob_rx) = start(config(&dir, &relay, "bob")).await;
     bob.pair_with_code(&code).await.unwrap();
-    // The case under test: Bob's socket had not registered yet when the code went in.
+    // The case under test: Bob's socket had not registered yet when the code went in. The
+    // engine emits both events from its one task into one ordered channel, so the order in
+    // the channel is the order the engine handled them: the pairing's `ContactAdded` must come
+    // before any `Registered`. (The registration may well be handled between the reply to
+    // `pair_with_code` and this drain; that is after the code went in and does not matter.)
     let mut early = Vec::new();
     while let Ok(ev) = bob_rx.try_recv() {
         early.push(ev);
     }
+    let added = early
+        .iter()
+        .position(|e| matches!(e, AppEvent::ContactAdded(_)))
+        .unwrap_or_else(|| panic!("the pairing added no contact: {early:?}"));
+    let registered_at = early
+        .iter()
+        .position(|e| matches!(e, AppEvent::Relay(RelayState::Registered { .. })));
     assert!(
-        !early
-            .iter()
-            .any(|e| matches!(e, AppEvent::Relay(RelayState::Registered { .. }))),
+        registered_at.is_none_or(|r| r > added),
         "bob registered before the code went in: {early:?}"
     );
 
