@@ -13,9 +13,10 @@ publish = false
 vpx = ["parolnet-media/vpx"]
 
 [dependencies]
-# `reproducible`: every random number and wall-clock time of a connection from its seed.
-parolnet-rtc = { workspace = true, features = ["reproducible"] }
-# The virtual-time runtime and in-memory network (`MockRuntime`) the simulation runs on.
+parolnet-rtc.workspace = true
+# The virtual-time runtime and in-memory network (`MockRuntime`) the simulation runs on;
+# `runtime-mock` also turns on rtci's test-only `deterministic` feature
+# (`MockRuntime::deterministic`: the engine's randomness and wall clock from the seed).
 rtci-stream-driver = { workspace = true, features = ["runtime-mock"] }
 # Default features only (pure Rust): the tone, Opus, the playout buffer.
 parolnet-media = { workspace = true, features = ["opus"] }
