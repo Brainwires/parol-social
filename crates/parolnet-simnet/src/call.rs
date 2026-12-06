@@ -19,17 +19,14 @@
 //! Signaling (offer, answer) crosses a channel with its own delay, outside the simulated
 //! links, as it does in the app (the relay, or the data connection).
 //!
-//! **Replay.** Both connections are `parolnet-rtc`'s reproducible ones
-//! (`RtcConfig::reproducible`, [`peer_seed`]): their random numbers (ICE, DTLS, the RTCP
-//! timing, SSRCs, first sequence numbers), their certificates and their wall clock follow
-//! [`CallConfig::seed`], as the network's losses do, so a call replays from its seed. What the
-//! engine still draws from the system's generator changes bytes only, not when anything is
-//! sent: the keys of the key exchanges (fixed sizes), the first sequence number of a
-//! retransmission stream and the first RTP timestamp of a stream (behaviour changes only in
-//! the rare run where one wraps), the SSRCs of NACK and transport-wide feedback senders. The
-//! engine's maps keyed by SSRC that it iterates are another possible source (std's hasher is
-//! seeded per process); `tests/replay.rs`'s `a_seed_replays_exactly` checks a call datagram
-//! for datagram.
+//! **Replay.** Both connections run on the simulation's deterministic runtime
+//! (rtci-stream-driver's `MockRuntime::deterministic`, made by [`crate::run_seeded`]): every
+//! random number the engine draws (ICE, DTLS and its keys, the RTCP timing, SSRCs, sequence
+//! numbers, RTP timestamps, SCTP tags, certificates) and every wall-clock time it writes come
+//! from the runtime's seed, in the order the executor runs the two sides, and the engine's
+//! maps that decide what is sent first are ordered. With [`CallConfig::seed`] the same as the
+//! runtime's (the network's losses follow it), a call replays from its seed;
+//! `tests/replay.rs`'s `a_seed_replays_exactly` checks a call datagram for datagram.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -45,8 +42,8 @@ use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::rtp::codec::vp8::Vp8Packet;
 use parolnet_rtc::{
-    CongestionConfig, ConnectionQuality, Gather, MediaConfig, MediaKind, Reproducible, RtcConfig,
-    RtcEvent, RtcHandle,
+    CongestionConfig, ConnectionQuality, Gather, MediaConfig, MediaKind, RtcConfig, RtcEvent,
+    RtcHandle,
 };
 use std::time::Instant;
 
@@ -84,17 +81,11 @@ pub enum VideoSourceKind {
     Pattern,
 }
 
-/// The seed of one side's connection in a call of `seed` (`index` 0 the caller, 1 the
-/// callee): the two must differ (equal seeds give both the same ICE credentials).
-pub fn peer_seed(seed: u64, index: usize) -> u64 {
-    seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (index as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-}
-
 /// How a simulated call is set up.
 #[derive(Debug, Clone)]
 pub struct CallConfig {
-    /// Seed of the network's losses and of both connections' random numbers ([`peer_seed`]).
+    /// Seed of the network's losses ([`SimNet::new`]); run the call in [`crate::run_seeded`]
+    /// with the same seed, whose runtime the connections' random numbers follow.
     pub seed: u64,
     /// Whether each side sends video from the start (`[caller, callee]`).
     pub video: [bool; 2],
@@ -610,9 +601,6 @@ async fn spawn_peer(
         mdns: false,
         quality_interval: Some(Duration::from_secs(1)),
         srtp_key_lifetime: config.srtp_key_lifetime[index],
-        reproducible: Some(Reproducible {
-            seed: peer_seed(config.seed, index),
-        }),
         ..Default::default()
     };
     let (handle, events) = parolnet_rtc::spawn(rtc_config).await.expect("spawn");

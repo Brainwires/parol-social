@@ -326,15 +326,17 @@ the same driver that runs on UDP sockets runs there on a paused runtime in virtu
 thirty seconds of call take about five seconds of CPU in a debug build and do not depend on
 the machine's load. NAT is not modelled.
 
-**A seed replays exactly.** Both connections of a simulated call are built with
-`parolnet-rtc`'s feature `reproducible` (`RtcConfig::reproducible`, test-only: the keys are
-predictable, and only `parolnet-simnet` enables it): the engine's crypto provider draws its
-random numbers (ICE credentials and tie-breaker, consent-check intervals, DTLS randoms) from the
-seed, the RTCP session too (the report interval's randomisation and the feedback dither, which
-decide when every report, NACK and PLI leaves), our SSRCs and first sequence numbers, the
-certificate (Ed25519, from the seed) and the wall clock of the NTP times. Each seed runs on its
-own virtual-time runtime (`parolnet_simnet::run_seeded`), so a seed measures the same in a
-profile test, a sweep and a replay. `SimNet::trace` records every datagram with its fate;
+**A seed replays exactly.** Each seed runs on its own virtual-time runtime
+(`parolnet_simnet::run_seeded`), rtci-stream-driver's `MockRuntime::deterministic(seed)`
+(rtci's `deterministic` features, turned on by `runtime-mock`; test-only: the keys are
+predictable, and only `parolnet-simnet` and `parolnet-rtc`'s tests use the mock runtime): every
+random number the engine draws on it (ICE credentials and tie-breaker, consent-check intervals,
+DTLS randoms and keys, the RTCP session's report-interval randomisation and feedback dither,
+which decide when every report, NACK and PLI leaves, SSRCs, sequence numbers, RTP timestamps,
+the certificate) and every wall-clock time it writes (NTP times, the SDP session version) follow
+the seed, and the engine's maps that decide what is sent first are ordered. `parolnet-rtc`'s own
+SSRCs are drawn through the engine's source (`rtci::shared::random`). So a seed measures the
+same in a profile test, a sweep and a replay. `SimNet::trace` records every datagram with its fate;
 `tests/replay.rs` `a_seed_replays_exactly` runs a seed twice and compares traces and figures,
 and `freeze_timeline` (ignored; `SIMNET_SEED`, `SIMNET_PROFILE`) prints what surrounds each
 side's longest freeze. `scripts/simnet-replay.sh [first-last]` runs the check in two processes,

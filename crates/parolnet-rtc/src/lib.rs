@@ -98,14 +98,11 @@ pub use rtci_stream_driver;
 
 pub mod jitter;
 pub mod monitor;
-mod reproducible;
 #[cfg(feature = "test-turn")]
 pub mod test_turn;
 mod turn_server;
 
 pub use monitor::NetworkMonitor;
-#[cfg(feature = "reproducible")]
-pub use reproducible::{Reproducible, WALL_CLOCK_EPOCH};
 pub use turn_server::{TurnServer, parse_turn_uri};
 
 /// The clock of the default runtime ([`TokioRuntime`]): the system's monotonic clock. A
@@ -368,10 +365,6 @@ pub struct RtcConfig {
     /// (RFC 5764 section 4.4, RFC 8842; PNP-011 section 7.6). Tests set a short one to run
     /// re-keying in a call.
     pub srtp_key_lifetime: Option<rtci::srtp::keying::KeyLifetime>,
-    /// Draw every random number and wall-clock time from a seed (feature `reproducible`,
-    /// for `parolnet-simnet` only: the keys are predictable). See [`Reproducible`].
-    #[cfg(feature = "reproducible")]
-    pub reproducible: Option<Reproducible>,
 }
 
 impl Default for RtcConfig {
@@ -398,8 +391,6 @@ impl Default for RtcConfig {
             loopback_for_tests: false,
             quality_interval: None,
             srtp_key_lifetime: None,
-            #[cfg(feature = "reproducible")]
-            reproducible: None,
         }
     }
 }
@@ -972,7 +963,6 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
             })
             .collect(),
         codecs: built.codecs,
-        ids: built.ids,
         ever_connected: false,
         relay_only,
         polite: config.polite,
@@ -1039,10 +1029,9 @@ struct Built {
     codecs: Codecs,
     /// The congestion controller's estimate, when it runs.
     estimate: Option<GccHandle>,
-    ids: reproducible::Ids,
 }
 
-fn local_track(kind: MediaKind, codec: &RTCRtpCodec, ids: &reproducible::Ids) -> MediaStreamTrack {
+fn local_track(kind: MediaKind, codec: &RTCRtpCodec) -> MediaStreamTrack {
     let name = match kind {
         MediaKind::Audio => "audio",
         MediaKind::Video => "video",
@@ -1054,10 +1043,10 @@ fn local_track(kind: MediaKind, codec: &RTCRtpCodec, ids: &reproducible::Ids) ->
         kind.codec_kind(),
         vec![RTCRtpEncodingParameters {
             rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ids.ssrc()),
+                ssrc: Some(rand_ssrc()),
                 // Video is repaired on a retransmission stream of its own (RFC 4588), when
                 // the peer negotiates it.
-                rtx: (kind == MediaKind::Video).then(|| RTCRtpRtxParameters { ssrc: ids.ssrc() }),
+                rtx: (kind == MediaKind::Video).then(|| RTCRtpRtxParameters { ssrc: rand_ssrc() }),
                 ..Default::default()
             },
             codec: codec.clone(),
@@ -1066,21 +1055,11 @@ fn local_track(kind: MediaKind, codec: &RTCRtpCodec, ids: &reproducible::Ids) ->
     )
 }
 
-/// A random SSRC (RFC 3550 §8.1) without pulling in a RNG crate: the std hasher is seeded
-/// randomly per process, mixed with the time and a counter.
+/// A random non-zero SSRC (RFC 3550 section 8.1), from the engine's random source
+/// (`shared::random`): the operating system's CSPRNG, or the seed of a deterministic mock
+/// runtime in `parolnet-simnet` (rtci-stream-driver's `MockRuntime::deterministic`).
 pub(crate) fn rand_ssrc() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-    );
-    (h.finish() as u32).max(1)
+    rtci::shared::random::random::<u32>().max(1)
 }
 
 /// The engine's ICE servers: [`RtcConfig::ice_servers`], the STUN servers (none when
@@ -1106,11 +1085,6 @@ fn ice_servers(config: &RtcConfig) -> Result<Vec<RTCIceServer>, RtcError> {
 }
 
 fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
-    #[cfg(feature = "reproducible")]
-    let reproducible = config
-        .reproducible
-        .map(|r| reproducible::Setup::new(r, config.runtime.now()))
-        .transpose()?;
     let vp8 = RTCRtpCodec {
         mime_type: MIME_TYPE_VP8.to_owned(),
         clock_rate: 90_000,
@@ -1173,13 +1147,6 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     configure_simulcast_extension_headers(&mut media_engine)?;
     // `configure_rtcp_reports`: `T_rr_interval` zero (RFC 4585 section 4.2's default).
     let rtcp_session = RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO);
-    #[cfg(feature = "reproducible")]
-    let rtcp_session = match &reproducible {
-        Some(setup) => rtcp_session
-            .with_random(setup.rtcp_random())
-            .with_wall_clock(setup.wall_clock),
-        None => rtcp_session,
-    };
     let registry = configure_rtcp_reports_with(registry, rtcp_session);
     configure_receiver_reference_time(&mut media_engine);
     let registry = configure_key_frame_requests(registry);
@@ -1264,22 +1231,7 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     if let Some(role) = config.answering_dtls_role {
         settings = settings.with_answering_dtls_role(role);
     }
-    #[allow(unused_mut)]
-    let mut certificates = Vec::new();
-    #[allow(unused_mut)]
-    let mut ids = reproducible::Ids::default();
-    #[cfg(feature = "reproducible")]
-    {
-        if let Some(setup) = reproducible {
-            settings = settings
-                .with_crypto_provider(setup.provider.clone())
-                .with_wall_clock(setup.wall_clock);
-            ids = setup.ids();
-            certificates.push(setup.certificate);
-        }
-    }
     let rtc_config = RTCConfigurationBuilder::new()
-        .with_certificates(certificates)
         .with_ice_servers(ice_servers(config)?)
         .with_ice_transport_policy(if relay_only {
             RTCIceTransportPolicy::Relay
@@ -1304,13 +1256,13 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     // Audio before video, as browsers order getUserMedia's tracks.
     let mut senders = Vec::new();
     if config.media.send_opus {
-        let id = pc.add_track(local_track(MediaKind::Audio, &opus, &ids))?;
+        let id = pc.add_track(local_track(MediaKind::Audio, &opus))?;
         senders.push((MediaKind::Audio, id));
     } else if config.media.recv_opus {
         pc.add_transceiver_from_kind(RtpCodecKind::Audio, recvonly())?;
     }
     if config.media.send_vp8 {
-        let id = pc.add_track(local_track(MediaKind::Video, &vp8, &ids))?;
+        let id = pc.add_track(local_track(MediaKind::Video, &vp8))?;
         senders.push((MediaKind::Video, id));
     } else if config.media.recv_vp8 {
         pc.add_transceiver_from_kind(RtpCodecKind::Video, recvonly())?;
@@ -1320,7 +1272,6 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         senders,
         codecs: Codecs { vp8, opus },
         estimate,
-        ids,
     })
 }
 
@@ -1420,8 +1371,6 @@ struct Driver {
     /// Local tracks.
     senders: BTreeMap<MediaKind, LocalSender>,
     codecs: Codecs,
-    /// Where our SSRCs and first sequence numbers come from.
-    ids: reproducible::Ids,
     /// The peer connection reached `connected` once (SRTP keys exist). An ICE restart takes
     /// the state back to `connecting` while the session, and the path it had, stay usable.
     ever_connected: bool,
@@ -2252,7 +2201,7 @@ impl Driver {
         }
         // No sender of this kind yet. A transceiver the peer's offer created (it sends this
         // kind, we only receive it) gets our track; otherwise a new section is added.
-        let track = local_track(kind, self.codecs.of(kind), &self.ids);
+        let track = local_track(kind, self.codecs.of(kind));
         let ids: Vec<RTCRtpTransceiverId> = self.driver.pc_mut().get_transceivers().collect();
         let mut reusable = None;
         for id in ids {
@@ -2420,7 +2369,7 @@ impl Driver {
                 codec.payload_type,
                 ssrc,
                 codec.rtp_codec.payloader()?,
-                self.ids.sequencer(),
+                Box::new(rtci::rtp::sequence::new_random_sequencer()),
                 codec.rtp_codec.clock_rate,
             )));
         }

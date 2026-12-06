@@ -16,11 +16,12 @@
 //! the clock moving to the next timer whenever nothing can run, so a ten-second call takes as
 //! long as its packets take to compute, and nothing depends on the machine's load. Loss comes
 //! from a generator seeded per [`SimNet`], jitter from the runtime's (the draws continue
-//! across the networks of one test); deliveries are ordered by time. The call's connections
-//! draw their own random numbers and wall-clock times from the call's seed too
-//! (`parolnet-rtc`'s feature `reproducible`, [`call`]), so a call replays from its seed
-//! datagram for datagram: [`SimNet::trace`] is the same in every run (what still varies is
-//! listed in `call`'s documentation).
+//! across the networks of one test); deliveries are ordered by time. The runtime is
+//! deterministic (`MockRuntime::deterministic`, rtci's test-only `deterministic` feature,
+//! which `runtime-mock` turns on): the engine draws every random number and wall-clock time of
+//! the call's connections from the runtime's seed too ([`run_seeded`], [`call`]), so a call
+//! replays from its seed datagram for datagram: [`SimNet::trace`] is the same in every run and
+//! every process.
 //!
 //! How the profile maps onto the mock network: delay, jitter, reordering and the rate cap are
 //! the `LinkConfig` of every link from one of the host's addresses to another host's address
@@ -65,11 +66,13 @@ pub fn run<F: Future>(future: F) -> F::Output {
     run_seeded(1, future)
 }
 
-/// [`run`] on a runtime whose jitter draws follow `seed` ([`run`]'s is 1). A call measured
-/// per seed runs on its own: `run_seeded(seed, ...)` with a [`SimNet::new`]`(seed)` inside is
-/// the same call every time, whatever ran before it in the process.
+/// [`run`] on a runtime whose jitter draws, and the engine's random numbers and wall clock
+/// (`MockRuntime::deterministic`; test only: every key is predictable), follow `seed`
+/// ([`run`]'s is 1). A call measured per seed runs on its own: `run_seeded(seed, ...)` with a
+/// [`SimNet::new`]`(seed)` inside is the same call every time, whatever ran before it in the
+/// process.
 pub fn run_seeded<F: Future>(seed: u64, future: F) -> F::Output {
-    let runtime = MockRuntime::with_seed(seed);
+    let runtime = MockRuntime::deterministic(seed);
     let previous = CURRENT.with(|c| c.replace(Some(runtime.clone())));
     struct Restore(Option<MockRuntime>);
     impl Drop for Restore {
