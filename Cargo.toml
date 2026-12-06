@@ -48,11 +48,11 @@ parolnet-transfer = { path = "crates/parolnet-transfer" }
 # Realtime engine: `rtci`, Brainwires' fork of webrtc-rs/rtc (sans-I/O), renamed from `rtc`.
 # Its DTLS / SRTP provider is ring (C and assembly); the E2EE layer stays pure Rust.
 # Released on crates.io; the exact version is pinned in Cargo.lock.
-rtci = "0.6.7"
+rtci = "0.6.8"
 # The engine's socket driver: `PeerDriver` (a whole peer connection over sockets it owns) on an
 # async runtime (`TokioRuntime`; `MockRuntime`, virtual time and an in-memory network, for
 # parolnet-simnet). Same release as `rtci`.
-rtci-stream-driver = { version = "0.6.7", default-features = false, features = ["peer", "runtime-tokio"] }
+rtci-stream-driver = { version = "0.6.8", default-features = false, features = ["peer", "runtime-tokio"] }
 
 # Crypto
 x25519-dalek = { version = "2", features = ["static_secrets"] }
