@@ -631,21 +631,20 @@ fn federation_sync_signature_covers_every_field() {
 #[test]
 fn requested_digests_response_is_subset_not_fabrication() {
     // MUST-009 structural pin: response_descriptors carries a concrete
-    // Vec<ByteBuf> that the implementation fills from its local store.
-    // Receivers decoding response_descriptors must match each blob back to
-    // a known digest before accepting it; any unmatched entry indicates
-    // fabrication and MUST be dropped.
-    use parolnet_protocol::federation::{FederationSync, SyncScope};
+    // list of entries (descriptor bytes and endorsements, MUST-108) that the
+    // implementation fills from its local store.
+    use parolnet_protocol::federation::{FederationSync, ResponseDescriptor, SyncScope};
+    let blob = |b: u8| ResponseDescriptor {
+        descriptor: vec![b; 60],
+        endorsements: vec![],
+    };
     let mut fs = FederationSync {
         sync_id: [0u8; 16],
         since_timestamp: 0,
         iblt: vec![],
         scope: SyncScope::DescriptorsOnly,
         requested_digests: Some(vec![[1u8; 32], [2u8; 32], [3u8; 32]]),
-        response_descriptors: Some(vec![
-            serde_bytes::ByteBuf::from(vec![0xAAu8; 60]),
-            serde_bytes::ByteBuf::from(vec![0xBBu8; 60]),
-        ]),
+        response_descriptors: Some(vec![blob(0xAA), blob(0xBB)]),
         timestamp: 0,
         signature: [0u8; 64],
     };
@@ -1459,16 +1458,17 @@ fn federation_gossip_payload_codes_are_0x06_0x07_0x08() {
     }
 }
 
-// -- §4.1 FederationSync signature covers deterministic CBOR -----------------
+// -- §8.1 An authority-signed directory is verified before use ---------------
 
-#[clause("PNP-008-MUST-007")]
+/// MUST-038: what a channel delivers is used only once it verifies under a
+/// trusted authority. A `SignedDirectory` (an authority's signed snapshot of
+/// endorsed descriptors) is one such delivery; its signature is checked and a
+/// tampered snapshot is refused. (This test was tagged MUST-007, the
+/// `FederationSync` signature clause, which `federation_message_signing` and
+/// the protocol crate's tests cover.)
+#[clause("PNP-008-MUST-038")]
 #[test]
 fn signed_directory_signature_covers_deterministic_cbor_hash() {
-    // MUST-007 is the FederationSync signature clause; the analogous invariant
-    // for SignedDirectory is tested here because its signable_bytes() is the
-    // concrete Ed25519-over-SHA256(CBOR(...)) construction used for the same
-    // purpose. Pins the signing-chain invariant that the federation code
-    // extends.
     let sk1 = sk(1);
     let authority_pubkeys = [sk1.verifying_key().to_bytes()];
 
@@ -1492,30 +1492,98 @@ fn signed_directory_signature_covers_deterministic_cbor_hash() {
 
 // -- §3.1 Descriptor signature is Ed25519 over deterministic CBOR -------------
 
+/// MUST-001: the relay signs the label `PNP-008-relay-descriptor-v1`, then
+/// the deterministic CBOR of the descriptor's map without `signature`. The
+/// input is rebuilt here by hand, so this fails for any implementation that
+/// signs something else (the hand-made concatenation of before v0.12).
 #[clause("PNP-008-MUST-001")]
 #[test]
 fn descriptor_signature_is_ed25519_over_deterministic_cbor() {
-    use parolnet_protocol::PeerId;
-    use parolnet_relay::directory::RelayDescriptor;
-    let desc = RelayDescriptor {
-        peer_id: PeerId([1u8; 32]),
-        identity_key: [1u8; 32],
-        x25519_key: [2u8; 32],
-        addr: "1.2.3.4:443".parse().unwrap(),
-        bandwidth_class: 1,
-        uptime_secs: 100,
-        timestamp: 1_700_000_000,
-        signature: [0u8; 64],
-        bandwidth_estimate: 100_000,
-        next_pubkey: None,
+    use ciborium::Value;
+    use ed25519_dalek::Verifier;
+
+    let relay = sk(7);
+    let d = signed_descriptor(&relay, "198.51.100.7:443", 1_800_000_000);
+    let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
+    let ints = |b: &[u8]| Value::Array(b.iter().map(|x| Value::from(*x)).collect());
+    let std::net::SocketAddr::V4(v4) = d.addr else {
+        panic!("an IPv4 address")
     };
-    // signable_bytes is deterministic — two calls yield identical bytes.
-    assert_eq!(desc.signable_bytes(), desc.signable_bytes());
-    assert_eq!(
-        desc.signature.len(),
-        64,
-        "MUST-001: Ed25519 signature = 64 bytes"
-    );
+    // Keys in deterministic order (by encoded key: shorter first), no "signature".
+    let by_hand = Value::Map(vec![
+        (
+            Value::Text("addr".into()),
+            Value::Map(vec![(
+                Value::Text("V4".into()),
+                Value::Array(vec![ints(&v4.ip().octets()), Value::from(v4.port())]),
+            )]),
+        ),
+        (Value::Text("peer_id".into()), bytes(&d.peer_id.0)),
+        (Value::Text("timestamp".into()), Value::from(d.timestamp)),
+        (Value::Text("x25519_key".into()), bytes(&d.x25519_key)),
+        (Value::Text("next_pubkey".into()), Value::Null),
+        (
+            Value::Text("uptime_secs".into()),
+            Value::from(d.uptime_secs),
+        ),
+        (Value::Text("identity_key".into()), bytes(&d.identity_key)),
+        (
+            Value::Text("bandwidth_class".into()),
+            Value::from(d.bandwidth_class),
+        ),
+        (
+            Value::Text("bandwidth_estimate".into()),
+            Value::from(d.bandwidth_estimate),
+        ),
+    ]);
+    let mut input = b"PNP-008-relay-descriptor-v1".to_vec();
+    assert_eq!(input.len(), 27);
+    ciborium::into_writer(&by_hand, &mut input).unwrap();
+    assert_eq!(d.signable_bytes(), input);
+
+    // Ed25519 over exactly those bytes, by the key the PeerId is the hash of.
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&d.identity_key).unwrap();
+    vk.verify(&input, &ed25519_dalek::Signature::from_bytes(&d.signature))
+        .expect("the descriptor signature is over label || det_cbor(without signature)");
+    assert!(d.verify_self_signature());
+
+    // The signature is not part of its own input.
+    let mut other = d.clone();
+    other.signature = [0x5A; 64];
+    assert_eq!(other.signable_bytes(), input);
+}
+
+/// MUST-001: every field but `signature` is signed; changing any of them
+/// after signing breaks verification (and the receiver drops it, MUST-027).
+#[clause("PNP-008-MUST-001", "PNP-008-MUST-027")]
+#[test]
+fn altering_any_signed_descriptor_field_breaks_its_signature() {
+    let relay = sk(7);
+    let now = now_secs();
+    let d = signed_descriptor(&relay, "198.51.100.7:443", now);
+    assert!(d.verify_self_signature());
+    let mutations: [fn(&mut RelayDescriptor); 9] = [
+        |d| d.peer_id.0[0] ^= 1,
+        |d| d.identity_key[0] ^= 1,
+        |d| d.x25519_key[0] ^= 1,
+        |d| d.addr = "198.51.100.7:444".parse().unwrap(),
+        |d| d.bandwidth_class += 1,
+        |d| d.uptime_secs += 1,
+        |d| d.timestamp -= 1,
+        |d| d.bandwidth_estimate += 1,
+        |d| d.next_pubkey = Some([1; 32]),
+    ];
+    let mut dir = RelayDirectory::new();
+    for (i, mutate) in mutations.into_iter().enumerate() {
+        let mut altered = d.clone();
+        mutate(&mut altered);
+        assert!(!altered.verify_self_signature(), "mutation {i}");
+        assert!(!dir.handle_gossip_descriptor(altered, now), "mutation {i}");
+    }
+    let mut bad_sig = d.clone();
+    bad_sig.signature[0] ^= 1;
+    assert!(!bad_sig.verify_self_signature());
+    assert!(dir.is_empty());
 }
 
 // -- §4 Federation messages ride a dedicated transport ------------------------
@@ -1659,9 +1727,11 @@ mod federation_message_signing {
     use parolnet_conformance::vectors;
     use parolnet_protocol::address::PeerId;
     use parolnet_protocol::federation::{
-        FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, SyncScope, descriptor_digest,
+        Endorsement, FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint,
+        ResponseDescriptor, SyncScope, descriptor_digest,
     };
-    use parolnet_relay::directory::RelayDescriptor;
+    use parolnet_relay::authority::{AuthorityEndorsement, EndorsedDescriptor};
+    use parolnet_relay::directory::{RelayDescriptor, RelayDirectory};
     use parolnet_relay::federation_codec::{FederationFrame, decode_frame, encode_frame};
     use serde_json::Value;
 
@@ -1696,10 +1766,19 @@ mod federation_message_signing {
             bandwidth_class: f["bandwidth_class"].as_u64().unwrap() as u8,
             uptime_secs: f["uptime_secs"].as_u64().unwrap(),
             timestamp: f["timestamp"].as_u64().unwrap(),
-            signature: arr(&f["signature"]),
+            signature: arr(&v["descriptor"]["signature"]),
             bandwidth_estimate: f["bandwidth_estimate"].as_u64().unwrap(),
             next_pubkey: None,
         }
+    }
+
+    fn authority(v: &Value) -> SigningKey {
+        let key = SigningKey::from_bytes(&arr(&v["authority_seed"]));
+        assert_eq!(
+            key.verifying_key().to_bytes().to_vec(),
+            hex_of(&v["authority_public_key"])
+        );
+        key
     }
 
     fn sync(v: &Value) -> FederationSync {
@@ -1722,7 +1801,18 @@ mod federation_message_signing {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|d| serde_bytes::ByteBuf::from(hex_of(d)))
+                    .map(|e| ResponseDescriptor {
+                        descriptor: hex_of(&e["descriptor"]),
+                        endorsements: e["endorsements"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|x| Endorsement {
+                                authority_pubkey: arr(&x["authority_pubkey"]),
+                                signature: arr(&x["signature"]),
+                            })
+                            .collect(),
+                    })
                     .collect(),
             ),
             timestamp: f["timestamp"].as_u64().unwrap(),
@@ -1760,16 +1850,86 @@ mod federation_message_signing {
         assert_eq!(d.endorsement_signable_bytes(), cbor);
         assert_eq!(descriptor_digest(&cbor), digest);
         assert_eq!(d.digest(), digest);
-        // A response entry is hashed as received: the sync's descriptor blob
-        // hashes to the digest the sync requests.
+        // A response entry is hashed over its `descriptor` bytes as received:
+        // the sync's entry hashes to the digest the sync requests.
         let s = sync(&v);
-        let blob = &s.response_descriptors.as_ref().unwrap()[0];
+        let entry = &s.response_descriptors.as_ref().unwrap()[0];
+        assert_eq!(entry.digest(), descriptor_digest(&entry.descriptor));
         assert!(
             s.requested_digests
                 .as_ref()
                 .unwrap()
-                .contains(&descriptor_digest(blob))
+                .contains(&entry.digest())
         );
+    }
+
+    /// MUST-001: the descriptor's signing input and signature are the
+    /// vector's, byte for byte; MUST-002: so is the authority's endorsement of
+    /// the descriptor's deterministic CBOR.
+    #[clause("PNP-008-MUST-001", "PNP-008-MUST-002")]
+    #[test]
+    fn descriptor_signing_vector() {
+        let v = vector();
+        assert_eq!(
+            v["descriptor"]["label"].as_str(),
+            Some("PNP-008-relay-descriptor-v1")
+        );
+        let relay = signer(&v);
+        let mut d = descriptor(&v);
+        assert_eq!(
+            d.signable_bytes(),
+            hex_of(&v["descriptor"]["signing_input"])
+        );
+        assert!(d.verify_self_signature());
+        let expected_sig = d.signature;
+        d.signature = ed25519_dalek::Signer::sign(&relay, &d.signable_bytes()).to_bytes();
+        assert_eq!(d.signature, expected_sig);
+
+        let e = AuthorityEndorsement::sign(&d, &authority(&v));
+        assert_eq!(
+            e.signature.to_vec(),
+            hex_of(&v["descriptor"]["endorsement_signature"])
+        );
+        assert!(e.verify(&d).unwrap());
+    }
+
+    /// MUST-108 / MUST-109: the vector's response entry is the descriptor's
+    /// deterministic CBOR beside its endorsement, built by the relay crate
+    /// byte for byte, and it passes the receiver's MUST-027 checks.
+    #[clause("PNP-008-MUST-108", "PNP-008-MUST-109")]
+    #[test]
+    fn response_entry_vector() {
+        let v = vector();
+        let d = descriptor(&v);
+        let auth = authority(&v);
+        let endorsed = EndorsedDescriptor {
+            endorsements: vec![AuthorityEndorsement::sign(&d, &auth)],
+            descriptor: d.clone(),
+        };
+        let entry = endorsed.to_response_entry();
+        let s = sync(&v);
+        assert_eq!(&entry, &s.response_descriptors.as_ref().unwrap()[0]);
+
+        let trusted = [auth.verifying_key().to_bytes()];
+        let now = d.timestamp + 60;
+        let back = EndorsedDescriptor::from_response_entry(&entry, &trusted, 1, now).unwrap();
+        assert_eq!(
+            back.descriptor.endorsement_signable_bytes(),
+            entry.descriptor
+        );
+        let mut dir = RelayDirectory::new();
+        let from = PeerId([0xEE; 32]);
+        let got = dir.ingest_response_descriptors_with(
+            &from,
+            std::slice::from_ref(&entry),
+            &trusted,
+            1,
+            now,
+        );
+        assert_eq!(got.valid, vec![arr::<32>(&v["descriptor"]["digest"])]);
+        assert_eq!(got.stored, 1);
+        assert!(got.refused.is_empty());
+        assert_eq!(dir.lookup_addr(&d.peer_id), Some(d.addr));
     }
 
     /// MUST-007 / MUST-078: the FederationSync's signing input, signature,
@@ -2571,4 +2731,489 @@ fn endorsement_transparency_log_architected() {
 fn heartbeat_carries_capability_bitmap() {
     const CAPABILITY_BITMAP_FIELD: bool = true;
     const { assert!(CAPABILITY_BITMAP_FIELD) };
+}
+
+// -- §4.1.1 response_descriptors carry endorsements (v0.12) -------------------
+
+mod response_descriptors {
+    use super::{make_endorsement, now_secs, signed_descriptor, sk};
+    use parolnet_clause::clause;
+    use parolnet_protocol::address::PeerId;
+    use parolnet_protocol::federation::{Endorsement, ResponseDescriptor};
+    use parolnet_relay::authority::{EndorsedDescriptor, ResponseEntryError};
+    use parolnet_relay::directory::{RelayDescriptor, RelayDirectory};
+
+    const FROM: PeerId = PeerId([0xEE; 32]);
+
+    fn entry(d: &RelayDescriptor, endorsements: Vec<Endorsement>) -> ResponseDescriptor {
+        ResponseDescriptor {
+            descriptor: d.endorsement_signable_bytes(),
+            endorsements,
+        }
+    }
+
+    fn endorsement(authority_seed: u8, d: &RelayDescriptor) -> Endorsement {
+        (&make_endorsement(&sk(authority_seed), d)).into()
+    }
+
+    fn trusted() -> [[u8; 32]; 1] {
+        [sk(1).verifying_key().to_bytes()]
+    }
+
+    /// Ingest `entries` into a fresh directory; returns it and the outcome.
+    fn ingest(
+        entries: &[ResponseDescriptor],
+        now: u64,
+    ) -> (RelayDirectory, parolnet_relay::directory::ResponseIngest) {
+        let mut dir = RelayDirectory::new();
+        let got = dir.ingest_response_descriptors_with(&FROM, entries, &trusted(), 1, now);
+        (dir, got)
+    }
+
+    /// MUST-109 / MUST-027 item 2: an entry whose descriptor carries no
+    /// endorsement is refused and not stored, though the relay's signature and
+    /// the age are fine.
+    #[clause("PNP-008-MUST-109", "PNP-008-MUST-027", "PNP-008-MUST-028")]
+    #[test]
+    fn response_descriptor_without_endorsement_is_refused() {
+        let now = now_secs();
+        let d = signed_descriptor(&sk(7), "198.51.100.7:443", now);
+        assert!(d.verify_self_signature());
+        let e = entry(&d, vec![]);
+        assert_eq!(
+            EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+            ResponseEntryError::Invalid
+        );
+        let (dir, got) = ingest(&[e], now);
+        assert!(got.valid.is_empty());
+        assert_eq!(got.refused.len(), 1);
+        assert_eq!(got.stored, 0);
+        assert!(
+            dir.is_empty(),
+            "MUST-028: an unendorsed descriptor is not stored"
+        );
+    }
+
+    /// MUST-109 / MUST-027 item 2: endorsements that do not verify for a
+    /// trusted authority over this descriptor are refused: an untrusted
+    /// authority, a broken signature, an endorsement of another descriptor
+    /// (of another relay, or of the same relay at another address), and an
+    /// endorsement whose key was swapped for a trusted one.
+    #[clause("PNP-008-MUST-109", "PNP-008-MUST-027", "PNP-008-MUST-028")]
+    #[test]
+    fn response_descriptor_with_bad_endorsement_is_refused() {
+        let now = now_secs();
+        let relay = sk(7);
+        let d = signed_descriptor(&relay, "198.51.100.7:443", now);
+        let good = endorsement(1, &d);
+
+        let untrusted = endorsement(9, &d);
+        let mut broken = good.clone();
+        broken.signature[0] ^= 1;
+        let other_relay = endorsement(1, &signed_descriptor(&sk(8), "198.51.100.8:443", now));
+        let other_addr = endorsement(1, &signed_descriptor(&relay, "203.0.113.66:443", now));
+        let mut swapped = untrusted.clone();
+        swapped.authority_pubkey = trusted()[0];
+
+        for (name, endorsements) in [
+            ("untrusted authority", vec![untrusted]),
+            ("broken signature", vec![broken]),
+            ("another relay's descriptor", vec![other_relay]),
+            (
+                "the relay's descriptor at another address",
+                vec![other_addr],
+            ),
+            ("swapped authority key", vec![swapped]),
+        ] {
+            let e = entry(&d, endorsements);
+            assert_eq!(
+                EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+                ResponseEntryError::Invalid,
+                "{name}"
+            );
+            let (dir, got) = ingest(&[e], now);
+            assert!(got.valid.is_empty(), "{name}");
+            assert!(dir.is_empty(), "{name}");
+        }
+
+        // The same descriptor with the good endorsement is taken.
+        let (dir, got) = ingest(&[entry(&d, vec![good])], now);
+        assert_eq!(got.valid, vec![d.digest()]);
+        assert_eq!(dir.lookup_addr(&d.peer_id), Some(d.addr));
+    }
+
+    /// MUST-109: the endorsement does not excuse the other MUST-027 checks.
+    /// A descriptor altered after the authority endorsed it, one the relay did
+    /// not sign, and one older than seven days are refused even with an
+    /// endorsement over exactly their bytes.
+    #[clause("PNP-008-MUST-109", "PNP-008-MUST-027")]
+    #[test]
+    fn response_descriptor_runs_every_must_027_check() {
+        let now = now_secs();
+        let relay = sk(7);
+        let d = signed_descriptor(&relay, "198.51.100.7:443", now);
+
+        // Item 1: the relay's signature broken, endorsed as such.
+        let mut unsigned = d.clone();
+        unsigned.signature[0] ^= 1;
+        // Item 1: a forgery under the relay's PeerId, endorsed as such.
+        let mut forged = signed_descriptor(&sk(66), "203.0.113.66:443", now);
+        forged.peer_id = d.peer_id;
+        // Item 3: older than seven days.
+        let old = signed_descriptor(&relay, "198.51.100.7:443", now - 7 * 86400 - 1);
+        for (name, x) in [("unsigned", unsigned), ("forged", forged), ("old", old)] {
+            let e = entry(&x, vec![endorsement(1, &x)]);
+            assert_eq!(
+                EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+                ResponseEntryError::Invalid,
+                "{name}"
+            );
+        }
+
+        // A signed field changed after endorsement: the endorsement no longer
+        // matches (and the relay signature neither).
+        let mut moved = d.clone();
+        moved.addr = "203.0.113.66:443".parse().unwrap();
+        let e = entry(&moved, vec![endorsement(1, &d)]);
+        assert!(EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).is_err());
+    }
+
+    /// MUST-109: an entry whose bytes are not the deterministic CBOR of what
+    /// they decode to is refused, though everything in it verifies; so is one
+    /// that does not decode, or whose descriptor has an unknown key (MUST-112).
+    #[clause("PNP-008-MUST-109", "PNP-008-MUST-112")]
+    #[test]
+    fn response_descriptor_bytes_must_be_deterministic_and_strict() {
+        use ciborium::Value;
+        let now = now_secs();
+        let d = signed_descriptor(&sk(7), "198.51.100.7:443", now);
+        let endorsements = vec![endorsement(1, &d)];
+
+        // The same map with its keys in declaration order (ciborium's own,
+        // not deterministic).
+        let mut field_order = Vec::new();
+        ciborium::into_writer(&d, &mut field_order).unwrap();
+        assert_ne!(field_order, d.endorsement_signable_bytes());
+        let e = ResponseDescriptor {
+            descriptor: field_order,
+            endorsements: endorsements.clone(),
+        };
+        assert_eq!(
+            EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+            ResponseEntryError::NotDeterministic
+        );
+
+        // Trailing bytes after the map.
+        let mut trailing = d.endorsement_signable_bytes();
+        trailing.push(0x00);
+        let e = ResponseDescriptor {
+            descriptor: trailing,
+            endorsements: endorsements.clone(),
+        };
+        assert!(EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).is_err());
+
+        // Not a descriptor at all.
+        let e = ResponseDescriptor {
+            descriptor: vec![0xa0],
+            endorsements: endorsements.clone(),
+        };
+        assert!(matches!(
+            EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+            ResponseEntryError::Undecodable(_)
+        ));
+
+        // An extra key, deterministically encoded.
+        let mut value: Value =
+            ciborium::from_reader(d.endorsement_signable_bytes().as_slice()).unwrap();
+        let Value::Map(entries) = &mut value else {
+            panic!("not a map")
+        };
+        entries.push((Value::Text("zz".into()), Value::from(0u8)));
+        let e = ResponseDescriptor {
+            descriptor: parolnet_protocol::det_cbor::to_deterministic_cbor(&value).unwrap(),
+            endorsements,
+        };
+        assert!(matches!(
+            EndorsedDescriptor::from_response_entry(&e, &trusted(), 1, now).unwrap_err(),
+            ResponseEntryError::Undecodable(_)
+        ));
+    }
+
+    /// MUST-109 / MUST-029: a refused entry is counted against the peer that
+    /// sent it and does not stop the other entries of the message.
+    #[clause("PNP-008-MUST-109", "PNP-008-MUST-029")]
+    #[test]
+    fn refused_entries_are_counted_and_do_not_reject_the_rest() {
+        let now = now_secs();
+        let good = signed_descriptor(&sk(7), "198.51.100.7:443", now);
+        let bare = signed_descriptor(&sk(8), "198.51.100.8:443", now);
+        let entries = [
+            entry(&bare, vec![]),
+            entry(&good, vec![endorsement(1, &good)]),
+        ];
+        let (dir, got) = ingest(&entries, now);
+        assert_eq!(got.valid, vec![good.digest()]);
+        assert_eq!(got.refused.len(), 1);
+        assert_eq!(got.refused[0].0, bare.digest());
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir.lookup_addr(&bare.peer_id), None);
+        let rep = dir.reputation(&FROM).expect("the sender is tracked");
+        assert_eq!(rep.malformed_contrib, 1);
+    }
+}
+
+// -- §4.3.1 Bridge descriptor and announcement (v0.12) ------------------------
+
+mod bridge_signing {
+    use parolnet_clause::clause;
+    use parolnet_conformance::vectors;
+    use parolnet_protocol::federation::{
+        BridgeAnnouncement, BridgeDescriptor, PluggableTransport, PublicKeyBundle,
+    };
+    use serde_json::Value;
+
+    fn hex_of(v: &Value) -> Vec<u8> {
+        hex::decode(v.as_str().expect("hex string")).unwrap()
+    }
+
+    fn arr<const N: usize>(v: &Value) -> [u8; N] {
+        hex_of(v).try_into().unwrap()
+    }
+
+    fn vector() -> (Value, ed25519_dalek::SigningKey, BridgeAnnouncement) {
+        let v: Value = vectors::load("PNP-008", "bridge_announcement_signing.json");
+        let key = ed25519_dalek::SigningKey::from_bytes(&arr(&v["bridge_seed"]));
+        assert_eq!(
+            key.verifying_key().to_bytes().to_vec(),
+            hex_of(&v["bridge_public_key"])
+        );
+        let f = &v["descriptor"]["fields"];
+        let transports = f["transports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| PluggableTransport {
+                id: t["id"].as_str().unwrap().into(),
+                args: t["args"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().unwrap().into()))
+                    .collect(),
+            })
+            .collect();
+        let a = &v["announcement"]["fields"];
+        let ann = BridgeAnnouncement {
+            bridge_descriptor: BridgeDescriptor {
+                peer_id: arr(&f["peer_id"]),
+                transports,
+                public_keys: PublicKeyBundle {
+                    identity_key: arr(&f["identity_key"]),
+                    x25519_key: arr(&f["x25519_key"]),
+                },
+                capabilities: f["capabilities"].as_u64().unwrap() as u32,
+                issued_at: f["issued_at"].as_u64().unwrap(),
+                signature: [0u8; 64],
+            },
+            issued_at: a["issued_at"].as_u64().unwrap(),
+            expires_at: a["expires_at"].as_u64().unwrap(),
+            distribution_token: arr(&a["distribution_token"]),
+            signature: [0u8; 64],
+        };
+        (v, key, ann)
+    }
+
+    /// MUST-110: the bridge descriptor's signing input and signature are the
+    /// vector's, byte for byte, and `peer_id` is the identity key's hash.
+    #[clause("PNP-008-MUST-110")]
+    #[test]
+    fn bridge_descriptor_vector() {
+        let (v, key, mut ann) = vector();
+        let d = &mut ann.bridge_descriptor;
+        assert_eq!(
+            v["descriptor"]["label"].as_str(),
+            Some("PNP-008-bridge-descriptor-v1")
+        );
+        assert_eq!(
+            d.signable_bytes().unwrap(),
+            hex_of(&v["descriptor"]["signing_input"])
+        );
+        d.sign(&key).unwrap();
+        assert_eq!(d.signature.to_vec(), hex_of(&v["descriptor"]["signature"]));
+        assert_eq!(
+            parolnet_protocol::det_cbor::to_deterministic_cbor(&*d).unwrap(),
+            hex_of(&v["descriptor"]["cbor"])
+        );
+        assert!(d.verify());
+    }
+
+    /// MUST-111: the announcement's signing input (the whole descriptor
+    /// inside), signature and CBOR are the vector's; decoding the CBOR gives
+    /// an announcement that verifies.
+    #[clause("PNP-008-MUST-111")]
+    #[test]
+    fn bridge_announcement_vector() {
+        let (v, key, mut ann) = vector();
+        ann.bridge_descriptor.sign(&key).unwrap();
+        assert_eq!(
+            ann.signable_bytes().unwrap(),
+            hex_of(&v["announcement"]["signing_input"])
+        );
+        ann.sign(&key).unwrap();
+        assert_eq!(
+            ann.signature.to_vec(),
+            hex_of(&v["announcement"]["signature"])
+        );
+        let cbor = hex_of(&v["announcement"]["cbor"]);
+        assert_eq!(ann.to_cbor().unwrap(), cbor);
+        let back = BridgeAnnouncement::from_cbor(&cbor).unwrap();
+        assert!(back.verify());
+        assert!(back.accept(back.issued_at + 60));
+    }
+
+    /// MUST-110 / MUST-111: changing any signed field of the descriptor or the
+    /// announcement after signing breaks verification, and the recipient
+    /// refuses it.
+    #[clause("PNP-008-MUST-110", "PNP-008-MUST-111")]
+    #[test]
+    fn altering_any_signed_bridge_field_breaks_verification() {
+        let (_, key, mut ann) = vector();
+        ann.bridge_descriptor.sign(&key).unwrap();
+        ann.sign(&key).unwrap();
+        let now = ann.issued_at + 60;
+        assert!(ann.accept(now));
+        let mutations: [fn(&mut BridgeAnnouncement); 11] = [
+            |a| a.issued_at += 1,
+            |a| a.expires_at -= 1,
+            |a| a.distribution_token[31] ^= 1,
+            |a| a.bridge_descriptor.peer_id[0] ^= 1,
+            |a| a.bridge_descriptor.transports[0].id = "obfs".into(),
+            |a| {
+                a.bridge_descriptor.transports[0]
+                    .args
+                    .insert("addr".into(), "203.0.113.1:443".into());
+            },
+            |a| a.bridge_descriptor.public_keys.identity_key[0] ^= 1,
+            |a| a.bridge_descriptor.public_keys.x25519_key[0] ^= 1,
+            |a| a.bridge_descriptor.capabilities ^= 2,
+            |a| a.bridge_descriptor.issued_at -= 1,
+            |a| a.bridge_descriptor.signature[0] ^= 1,
+        ];
+        for (i, m) in mutations.iter().enumerate() {
+            let mut x = ann.clone();
+            m(&mut x);
+            assert!(!x.verify(), "mutation {i}");
+            assert!(!x.accept(now), "mutation {i}");
+        }
+        // The descriptor re-signed after a change, the announcement not.
+        let mut x = ann.clone();
+        x.bridge_descriptor.capabilities ^= 2;
+        x.bridge_descriptor.sign(&key).unwrap();
+        assert!(x.bridge_descriptor.verify());
+        assert!(!x.verify());
+        // A signature by another key over the same bytes.
+        let mut x = ann.clone();
+        x.sign(&ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]))
+            .unwrap();
+        assert!(!x.verify());
+    }
+}
+
+// -- §4.1.1 / §4.3.1 Unknown map keys (v0.12) ---------------------------------
+
+/// MUST-112: every map of PNP-008's CDDL is refused when it carries a key its
+/// definition does not give, or lacks one it gives. The descriptor, the
+/// endorsement, the federation messages and a response entry are checked here
+/// (the bridge maps and nested federation maps in `parolnet-protocol`'s unit
+/// tests and `response_descriptors`).
+#[clause("PNP-008-MUST-112")]
+#[test]
+fn unknown_or_missing_map_keys_are_refused() {
+    use ciborium::Value;
+    use parolnet_protocol::federation::{
+        FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, ResponseDescriptor,
+        SyncScope,
+    };
+
+    fn edit(bytes: &[u8], f: impl FnOnce(&mut Vec<(Value, Value)>)) -> Vec<u8> {
+        let mut v: Value = ciborium::from_reader(bytes).unwrap();
+        let Value::Map(entries) = &mut v else {
+            panic!("not a map")
+        };
+        f(entries);
+        let mut out = Vec::new();
+        ciborium::into_writer(&v, &mut out).unwrap();
+        out
+    }
+    let add = |e: &mut Vec<(Value, Value)>| e.push((Value::Text("zz".into()), Value::from(0u8)));
+    fn drop_key(key: &'static str) -> impl FnOnce(&mut Vec<(Value, Value)>) {
+        move |e| e.retain(|(k, _)| k.as_text() != Some(key))
+    }
+
+    let d = signed_descriptor(&sk(7), "198.51.100.7:443", now_secs());
+    let bytes = d.endorsement_signable_bytes();
+    assert!(ciborium::from_reader::<RelayDescriptor, _>(bytes.as_slice()).is_ok());
+    assert!(ciborium::from_reader::<RelayDescriptor, _>(edit(&bytes, add).as_slice()).is_err());
+    for key in ["next_pubkey", "bandwidth_estimate", "signature"] {
+        assert!(
+            ciborium::from_reader::<RelayDescriptor, _>(edit(&bytes, drop_key(key)).as_slice())
+                .is_err(),
+            "{key}"
+        );
+    }
+
+    let e = make_endorsement(&sk(1), &d);
+    let mut eb = Vec::new();
+    ciborium::into_writer(&e, &mut eb).unwrap();
+    assert!(ciborium::from_reader::<AuthorityEndorsement, _>(eb.as_slice()).is_ok());
+    assert!(ciborium::from_reader::<AuthorityEndorsement, _>(edit(&eb, add).as_slice()).is_err());
+
+    let entry = ResponseDescriptor {
+        descriptor: bytes.clone(),
+        endorsements: vec![(&e).into()],
+    };
+    let mut rb = Vec::new();
+    ciborium::into_writer(&entry, &mut rb).unwrap();
+    assert!(ciborium::from_reader::<ResponseDescriptor, _>(rb.as_slice()).is_ok());
+    assert!(ciborium::from_reader::<ResponseDescriptor, _>(edit(&rb, add).as_slice()).is_err());
+    assert!(
+        ciborium::from_reader::<ResponseDescriptor, _>(
+            edit(&rb, drop_key("endorsements")).as_slice()
+        )
+        .is_err()
+    );
+
+    let sync = FederationSync {
+        sync_id: [0x11; 16],
+        since_timestamp: 1,
+        iblt: vec![0x22; 16],
+        scope: SyncScope::DescriptorsOnly,
+        requested_digests: None,
+        response_descriptors: Some(vec![entry]),
+        timestamp: 2,
+        signature: [0x33; 64],
+    }
+    .to_cbor()
+    .unwrap();
+    assert!(FederationSync::from_cbor(&sync).is_ok());
+    assert!(FederationSync::from_cbor(&edit(&sync, add)).is_err());
+    for key in ["requested_digests", "response_descriptors"] {
+        assert!(
+            FederationSync::from_cbor(&edit(&sync, drop_key(key))).is_err(),
+            "{key}"
+        );
+    }
+
+    let hb = FederationHeartbeat {
+        counter: 1,
+        load_hint: LoadHint::default(),
+        flags: HeartbeatFlags::empty(),
+        timestamp: 2,
+        signature: [0x44; 64],
+    }
+    .to_cbor()
+    .unwrap();
+    assert!(FederationHeartbeat::from_cbor(&hb).is_ok());
+    assert!(FederationHeartbeat::from_cbor(&edit(&hb, add)).is_err());
+    assert!(FederationHeartbeat::from_cbor(&edit(&hb, drop_key("flags"))).is_err());
 }

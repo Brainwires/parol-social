@@ -32,8 +32,11 @@ pub const MAX_DESCRIPTOR_AGE_SECS: u64 = 86400;
 /// Descriptor refresh interval (6 hours).
 pub const DESCRIPTOR_REFRESH_SECS: u64 = 21600;
 
-/// A signed relay descriptor (PNP-004 Section 5.6).
+/// A signed relay descriptor (PNP-004 Section 5.6; PNP-008 §3
+/// `relay-descriptor`). Decoding refuses a map with an unknown or a missing key
+/// (PNP-008-MUST-112).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayDescriptor {
     /// The byte fields are CBOR byte strings (PNP-008 §3, v0.9): the PeerId (its own serde)
     /// and the two keys.
@@ -50,8 +53,9 @@ pub struct RelayDescriptor {
     pub signature: [u8; 64],
     /// Estimated bandwidth in bytes/sec for weighted relay selection.
     pub bandwidth_estimate: u64,
-    /// Optional next public key for future key rotation.
-    #[serde(default, with = "serde_bytes")]
+    /// Optional next public key for future key rotation. The key is always
+    /// present on the wire, null when there is none (PNP-008-MUST-112).
+    #[serde(with = "serde_bytes")]
     pub next_pubkey: Option<[u8; 32]>,
 }
 
@@ -96,34 +100,15 @@ fn unix_now() -> u64 {
 }
 
 impl RelayDescriptor {
-    /// Produce the bytes to sign (all fields except signature).
+    /// The bytes the relay signs (PNP-008-MUST-001): the label
+    /// `PNP-008-relay-descriptor-v1`, then the deterministic CBOR of this
+    /// descriptor's map without its `signature` entry.
     pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(&self.peer_id.0);
-        buf.extend_from_slice(&self.identity_key);
-        buf.extend_from_slice(&self.x25519_key);
-        match self.addr {
-            std::net::SocketAddr::V4(a) => {
-                buf.push(4);
-                buf.extend_from_slice(&a.ip().octets());
-            }
-            std::net::SocketAddr::V6(a) => {
-                buf.push(6);
-                buf.extend_from_slice(&a.ip().octets());
-            }
-        }
-        buf.extend_from_slice(&self.addr.port().to_be_bytes());
-        buf.push(self.bandwidth_class);
-        buf.extend_from_slice(&self.uptime_secs.to_be_bytes());
-        buf.extend_from_slice(&self.timestamp.to_be_bytes());
-        buf.extend_from_slice(&self.bandwidth_estimate.to_be_bytes());
-        if let Some(ref next_key) = self.next_pubkey {
-            buf.push(1);
-            buf.extend_from_slice(next_key);
-        } else {
-            buf.push(0);
-        }
-        buf
+        parolnet_protocol::federation::signing_input(
+            parolnet_protocol::federation::RELAY_DESCRIPTOR_SIGNING_LABEL,
+            self,
+        )
+        .expect("a relay descriptor always encodes as CBOR")
     }
 
     /// The bytes an authority signs to endorse this descriptor
@@ -199,6 +184,18 @@ impl Default for RelayHealth {
             score: 1.0,
         }
     }
+}
+
+/// What [`RelayDirectory::ingest_response_descriptors`] did with a
+/// `FederationSync`'s `response_descriptors` (PNP-008-MUST-109).
+#[derive(Clone, Debug, Default)]
+pub struct ResponseIngest {
+    /// Digests (PNP-008-MUST-106) of the entries that passed validation.
+    pub valid: Vec<[u8; 32]>,
+    /// How many of those were stored (newer than what was held).
+    pub stored: usize,
+    /// Digests of the entries refused, and why.
+    pub refused: Vec<([u8; 32], crate::authority::ResponseEntryError)>,
 }
 
 /// Local cache of relay descriptors.
@@ -573,6 +570,69 @@ impl RelayDirectory {
         }
         self.insert_if_newer(desc.descriptor);
         Ok(())
+    }
+
+    /// Take in the `response_descriptors` of a `FederationSync` from the
+    /// federation peer `from` (PNP-008-MUST-109), against the compiled-in
+    /// authorities ([`trust_roots::AUTHORITY_PUBKEYS`],
+    /// [`trust_roots::AUTHORITY_THRESHOLD`]).
+    pub fn ingest_response_descriptors(
+        &mut self,
+        from: &PeerId,
+        entries: &[parolnet_protocol::federation::ResponseDescriptor],
+        now: u64,
+    ) -> ResponseIngest {
+        self.ingest_response_descriptors_with(
+            from,
+            entries,
+            trust_roots::AUTHORITY_PUBKEYS,
+            trust_roots::AUTHORITY_THRESHOLD,
+            now,
+        )
+    }
+
+    /// [`Self::ingest_response_descriptors`] against the given authorities.
+    ///
+    /// Every entry goes through PNP-008-MUST-027 with the endorsements it
+    /// carries ([`EndorsedDescriptor::from_response_entry`]). One that fails is
+    /// dropped, not stored (PNP-008-MUST-028), and counted against `from`
+    /// (PNP-008-MUST-029, a `DescriptorSignatureInvalid` observation); it does
+    /// not stop the others. One that passes is stored unless a descriptor at
+    /// least as recent is held (PNP-008-MUST-030).
+    pub fn ingest_response_descriptors_with(
+        &mut self,
+        from: &PeerId,
+        entries: &[parolnet_protocol::federation::ResponseDescriptor],
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now: u64,
+    ) -> ResponseIngest {
+        let mut out = ResponseIngest::default();
+        for entry in entries {
+            match EndorsedDescriptor::from_response_entry(entry, authority_pubkeys, threshold, now)
+            {
+                Ok(endorsed) => {
+                    self.record_reputation_event(
+                        from,
+                        ObservationEvent::DescriptorSignatureValid,
+                        now,
+                    );
+                    out.valid.push(entry.digest());
+                    if self.insert_if_newer(endorsed.descriptor) {
+                        out.stored += 1;
+                    }
+                }
+                Err(e) => {
+                    self.record_reputation_event(
+                        from,
+                        ObservationEvent::DescriptorSignatureInvalid,
+                        now,
+                    );
+                    out.refused.push((entry.digest(), e));
+                }
+            }
+        }
+        out
     }
 
     /// Insert a validated descriptor unless one with the same PeerId and an equal or
