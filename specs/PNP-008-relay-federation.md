@@ -1,11 +1,12 @@
 # PNP-008: Relay Federation & Network Resilience
 
-**Version:** 0.10
+**Version:** 0.11
 **Status:** CANDIDATE
 **Last-Updated:** 2026-12-07
 
 ## Changelog
 
+- **v0.11 (2026-12-07):** The federation messages' digest, encoding and signatures are defined, and the signature covers `timestamp`. (1) §4.1.1 defines the descriptor digest that `requested_digests` and the IBLT carry, which no revision defined: `SHA-256("PNP-008-descriptor-digest-v1" || descriptor_cbor)` over the descriptor's deterministic CBOR (the bytes MUST-002 endorses), new `PNP-008-MUST-106`. (2) New §4.1.2 gives the signing input of both messages: a label, then the deterministic CBOR of the message's map without `signature`. `PNP-008-MUST-007` is restated on it (same clause ID) and new `PNP-008-MUST-107` does the same for `FederationHeartbeat`, whose signature no clause covered. The structs of §4.1 and §4.2 listed `signature` before `timestamp` while MUST-007 said the signature covers "all preceding fields", which left `timestamp`, the replay bound of MUST-008, unsigned by its letter; `timestamp` now comes first and the signature covers every field but itself. The reference implementation signed a domain-separated SHA-256 over a hand-made concatenation of the fields, not their CBOR. (3) `PNP-008-MUST-078` is restated (same clause ID): the frame is `len_be32 || type || cbor_bytes`, with the payload type code as one byte ahead of the CBOR (PNP-005 §5.7's type prefix) and `cbor_bytes` deterministic. It said the first byte of the CBOR doubled as the type discriminator, which a CBOR map's header cannot be; the reference implementation wrote ciborium's externally tagged enum (`{"Sync": {...}}`) with keys in field order. `PNP-008-MUST-080`'s check now reads that byte. Known-answer vectors: `specs/vectors/PNP-008/federation_message_signing.json`. **Wire-incompatible** for every federation frame and signature; nothing was deployed that relies on them.
 - **v0.10 (2026-12-07):** `FederationSync.requested_digests` gets a wire encoding. §4.1 wrote it `Option<Vec<Digest>>` and defined neither `Digest` nor its CBOR form; the reference implementation wrote each digest as a CBOR array of 32 integers. New §4.1.1 "Encoding" gives the `FederationSync` and `FederationHeartbeat` maps in CDDL (RFC 8610) and adds `PNP-008-MUST-103` through `PNP-008-MUST-105`: every byte field of the two messages is a CBOR byte string of the stated length (103); `requested_digests` is null or an array of at most 500 distinct `bstr .size 32` (104); a receiver rejects the whole message when any of that is broken, answers none of its digests and closes the link (105). A known-answer vector is in §4.1.1 and `specs/vectors/PNP-008/federation_sync_requested_digests.json`. `sync_id`, `iblt`, `response_descriptors` and `signature` were already written as byte strings; what changes for them is that a receiver no longer accepts them as arrays of integers. **Wire-incompatible** for a `FederationSync` that carries `requested_digests`; nothing was deployed that relies on it.
 - **v0.9 (2026-12-05):** No clause changes. The note on `PNP-008-MUST-002` (§3) now says which fields of the descriptor's CBOR data model are byte strings: `peer_id`, `identity_key`, `x25519_key` and `next_pubkey` are `bstr32` (null when there is no next key), `signature` `bstr64`, as an endorsement's `authority_pubkey` and a signed directory's are. Implementations before this revision (the reference relay and client) wrote `peer_id`, the two keys, `next_pubkey` and `authority_pubkey` as CBOR arrays of 32 integers, so the bytes they signed for MUST-001 and MUST-002 differ from v0.9's: their descriptors, endorsements and directories do not verify under v0.9, and the reverse. The socket address stays serde's standard form (`{"V4": [[a, b, c, d], port]}`). **Wire-incompatible** for descriptors, endorsements and signed directories; nothing was deployed that relies on them.
 - **v0.8 (2026-11-21):** Presence and lookup are no longer public. §10.5 – §10.7 answered `GET /peers/presence` and `GET /peers/lookup` to anyone, which made every relay an oracle for "is this PeerId online right now". Added §10.8 "Who May Ask" with `PNP-008-MUST-099` through `PNP-008-MUST-102`: a signaling-only relay serves neither endpoint; a relay-profile relay answers only requests signed with Ed25519 for that relay (label, kind, time, target, the relay's name), `/peers/presence` only to federation peers its operator configured and `/peers/lookup` only to those and to peers registered on it. `PNP-008-MUST-063` and `PNP-008-MUST-069` are restated accordingly (same clause IDs). **Wire-incompatible** for callers of the two endpoints, which now send an `Authorization` header. Separately, §3 gains a note on `PNP-008-MUST-002` (clause text unchanged): the reference implementation now does what the clause says. An endorsement is an authority's signature over the deterministic CBOR encoding of the descriptor it endorses, the relay's signature included, where it used to be a signature over `SHA-256(peer_id || endorsed_at || expires_at)`; the `AuthorityEndorsement` structure loses its `relay_peer_id`, `endorsed_at` and `expires_at` fields. **Wire-incompatible** for endorsements: those made before do not verify.
@@ -85,14 +86,14 @@ struct FederationSync {
     scope: SyncScope,                        // DescriptorsOnly | DescriptorsAndGossipIds
     requested_digests: Option<Vec<Digest>>,  // explicit fetch list after IBLT decode (§4.1.1)
     response_descriptors: Option<Vec<RelayDescriptor>>,
-    signature: [u8; 64],                     // Ed25519 by sender's relay key
     timestamp: u64,
+    signature: [u8; 64],                     // Ed25519 by sender's relay key over every other field (§4.1.2)
 }
 ```
 
 **PNP-008-MUST-006**: `sync_id` MUST be a cryptographically random 128-bit value; receivers MUST reject duplicate `sync_id` seen within the last 5 minutes.
 
-**PNP-008-MUST-007**: `signature` MUST cover all preceding fields in deterministic CBOR encoding. A receiver MUST verify the signature against the federation peer's relay descriptor public key before processing.
+**PNP-008-MUST-007**: `signature` MUST be the Ed25519 signature, by the sender's relay identity key, over `sync_signing_input` (§4.1.2), which covers every field of the `FederationSync` except `signature` itself, `timestamp` included. A receiver MUST verify the signature against the federation peer's relay descriptor public key before processing.
 
 **PNP-008-MUST-008**: `timestamp` MUST be within ±300 seconds of the receiver's clock; messages outside this window MUST be rejected as replayed.
 
@@ -100,7 +101,7 @@ struct FederationSync {
 
 #### 4.1.1 Encoding
 
-The structs of §4.1 and §4.2 are written as CBOR maps keyed by their field names as text strings, in the deterministic encoding MUST-078 requires. In CDDL (RFC 8610):
+The structs of §4.1 and §4.2 are written as CBOR maps keyed by their field names as text strings, in the deterministic encoding MUST-078 requires. In CDDL (RFC 8610; the order of the keys below is not their order on the wire, which the deterministic encoding sorts):
 
 ```cddl
 FederationSync = {
@@ -125,7 +126,15 @@ FederationHeartbeat = {
 }
 ```
 
-A `Digest` is a 32-byte descriptor digest, an entry of the set the IBLT summarizes.
+A `Digest` (`descriptor-digest`) is the digest of one relay descriptor, an entry of the set the IBLT summarizes:
+
+```
+descriptor_digest = SHA-256( "PNP-008-descriptor-digest-v1" || descriptor_cbor )     (label: 28 ASCII bytes)
+```
+
+`descriptor_cbor` is the descriptor's deterministic CBOR as the note on MUST-002 (§3) gives it: the relay's own `signature` included, no endorsement. It is the byte string an authority endorses (MUST-002), the tie-break of MUST-030 compares and a `response_descriptors` entry carries, so a receiver pairs an entry with the digest it requested by hashing the entry. The label keeps descriptor digests apart from the other SHA-256 values a relay keeps in 32-byte tables (PeerIds, gossip message ids), as PNP-014 §3.1 does for device ids.
+
+**PNP-008-MUST-106**: A descriptor digest, in `requested_digests`, as an IBLT key (MUST-023) and wherever else this specification names one, MUST be `descriptor_digest` above. A receiver MUST compute the digest of a `response_descriptors` entry over the entry's bytes as received.
 
 **PNP-008-MUST-103**: Every byte field of a `FederationSync` (`sync_id`, `iblt`, each entry of `requested_digests` and of `response_descriptors`, `signature`) and of a `FederationHeartbeat` (`signature`) MUST be a CBOR byte string (major type 2), never an array of integers, of the length the CDDL above gives where it gives one. A receiver MUST reject a message in which one is of another type or another length.
 
@@ -144,6 +153,19 @@ Known-answer vector (`specs/vectors/PNP-008/federation_sync_requested_digests.js
 
 An absent fetch list is the key followed by `f6` (null), an empty one the key followed by `80`. The encoding before v0.10 wrote each digest as `98 20` followed by 32 integers, an array this vector does not accept.
 
+#### 4.1.2 Signing Input
+
+Both federation messages are signed by the sender's relay identity key over a signing input made of an ASCII label and the deterministic CBOR (MUST-078) of the message's map of §4.1.1 with its `"signature"` entry removed:
+
+```
+sync_signing_input      = "PNP-008-federation-sync-v1"      || det_cbor(FederationSync map without "signature")       (label: 26 ASCII bytes)
+heartbeat_signing_input = "PNP-008-federation-heartbeat-v1" || det_cbor(FederationHeartbeat map without "signature")  (label: 31 ASCII bytes)
+```
+
+The map without `signature` holds the other seven entries of a `FederationSync` and the other four of a `FederationHeartbeat`, `timestamp` among them, so the signature covers every field but itself. Ed25519 signs these bytes directly, with no hash in between. A receiver rebuilds the input from the fields it decoded, not from the bytes it received. The label is a domain-separation tag, as the labels of PNP-001 §10.7's register message and PNP-002 §8.3's identity rotation are: the relay identity key also signs descriptors (MUST-001) and presence entries (MUST-064), and the labels keep the two messages' inputs apart from those and from each other.
+
+Known-answer vector (`specs/vectors/PNP-008/federation_message_signing.json`): a `FederationSync` and a `FederationHeartbeat` with their signing inputs, signatures, deterministic CBOR and frames (MUST-078), and a descriptor with its deterministic CBOR and digest (MUST-106).
+
 ### 4.2 FederationHeartbeat (0x07)
 
 ```
@@ -151,10 +173,12 @@ struct FederationHeartbeat {
     counter: u64,                  // monotonically increasing per sender
     load_hint: LoadHint,           // { circuits: u32, bandwidth_bps: u64 }
     flags: HeartbeatFlags,         // BRIDGE_CAPABLE, ACCEPTING_CIRCUITS, READ_ONLY
-    signature: [u8; 64],
     timestamp: u64,
+    signature: [u8; 64],           // Ed25519 by sender's relay key over every other field (§4.1.2)
 }
 ```
+
+**PNP-008-MUST-107**: `signature` MUST be the Ed25519 signature, by the sender's relay identity key, over `heartbeat_signing_input` (§4.1.2), which covers every field of the `FederationHeartbeat` except `signature` itself, `timestamp` included. A receiver MUST verify the signature against the federation peer's relay descriptor public key before acting on the heartbeat (MUST-010, MUST-011).
 
 **PNP-008-MUST-010**: `counter` MUST strictly increase within a single federation link; a receiver MUST drop heartbeats with non-increasing `counter` and MUST treat repeated violations as a peer protocol fault per §7.
 
@@ -248,11 +272,13 @@ Federation links run inside the TLS camouflage tunnel established by MUST-018. I
 
 **PNP-008-MUST-077**: Federation links MUST be carried over WebSocket Secure (WSS) at path `/federation/v1`. The TLS layer MUST use the camouflage profile from PNP-006 §2; the WebSocket sub-protocol header MUST be absent so probe traffic sees a generic-looking WSS upgrade. Path version bumps (e.g. `/federation/v2`) indicate breaking wire changes.
 
-**PNP-008-MUST-078**: Each federation message MUST be sent as a single binary WebSocket frame whose payload is `len_be32 || cbor_bytes`, where `len_be32` is the big-endian 32-bit length of `cbor_bytes` and `cbor_bytes` is the deterministic CBOR encoding of one `FederationSync` (0x06) or `FederationHeartbeat` (0x07) struct from §4. The first byte of `cbor_bytes` therefore doubles as the payload type discriminator visible inside the CBOR structure.
+**PNP-008-MUST-078**: Each federation message MUST be sent as a single binary WebSocket frame whose payload is `len_be32 || type || cbor_bytes`, where `type` is one byte, the message's payload type code from §4 (`0x06` for a `FederationSync`, `0x07` for a `FederationHeartbeat`); `cbor_bytes` is the deterministic CBOR encoding of that message's map (§4.1.1) in the sense of RFC 8949 §4.2.1 (map entries sorted by the bytewise order of their encoded keys, definite lengths, integers and lengths in their shortest form), with no further CBOR structure around it; and `len_be32` is the big-endian 32-bit length of `type || cbor_bytes`.
+
+The `type` byte is the payload type discriminator, read before any CBOR is parsed (MUST-080); it is the type prefix PNP-005 §5.7 puts on its sync messages. Revisions before v0.11 said the first byte of `cbor_bytes` doubled as the discriminator, which the header byte of a CBOR map cannot do. The frames of the vector of §4.1.2 are examples.
 
 **PNP-008-MUST-079**: Receivers MUST reject any frame whose declared length exceeds `2 * 1024 * 1024` bytes (2 MiB) and MUST close the transport immediately on such a frame. 2 MiB fits an IBLT at tier L (≈ 136 KiB) plus up to ~500 descriptors and leaves margin for CBOR overhead; legitimate federation traffic never approaches this bound.
 
-**PNP-008-MUST-080**: Receivers MUST close the transport immediately if a frame decodes to an unknown payload type code. Federation links do NOT have the forward-compatibility property of the PNP-005 gossip mesh — a peer sending an unrecognised type is either buggy or adversarial.
+**PNP-008-MUST-080**: Receivers MUST close the transport immediately if a frame's `type` byte (MUST-078) is an unknown payload type code, that is, neither `0x06` nor `0x07`. Federation links do NOT have the forward-compatibility property of the PNP-005 gossip mesh — a peer sending an unrecognised type is either buggy or adversarial.
 
 **PNP-008-MUST-081**: After the PNP-002 handshake completes, the initiating peer MUST send a `FederationSync` before any `FederationHeartbeat`. The responding peer MUST answer with a `FederationSync` of its own carrying its local IBLT before either side transitions out of SYNC. Only after both sides have exchanged a `FederationSync` does either transition to ACTIVE.
 
@@ -685,7 +711,7 @@ Registration is free (PNP-001 §10.7), so MUST-102 does not hide a peer's presen
 
 This specification declares:
 
-- **102 MUST** clauses (`PNP-008-MUST-001` through `PNP-008-MUST-102`)
+- **107 MUST** clauses (`PNP-008-MUST-001` through `PNP-008-MUST-107`)
 - **11 SHOULD** clauses (`PNP-008-SHOULD-001` through `PNP-008-SHOULD-011`)
 - **3 MAY** clauses (`PNP-008-MAY-001` through `PNP-008-MAY-003`)
 
