@@ -8,6 +8,7 @@ pub mod challenge;
 pub mod devices;
 pub mod frames;
 pub mod identity;
+pub mod outbound;
 pub mod peers_auth;
 pub mod policy;
 pub mod rate_limit;

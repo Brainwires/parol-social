@@ -1,12 +1,18 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.23
+### Version: 0.24
 ### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.24 (2026-12-07) — Relay resource bounds: the outbound queue, the client address, TURN credentials**
+
+- §10.6 (new **PNP-001-MUST-093**): a relay's per-socket outbound queue is bounded (256 frames in the reference relay); a frame offered to a full queue is dropped, a socket that has had 32 frames dropped in a row is closed with code 1008, and close and error frames are never queued behind data. The reference relay used an unbounded queue, so a registered client that held its socket open without reading made the relay buffer every frame sent to it until memory ran out (security review M-3).
+- §10.6 (**PNP-001-MUST-075**, same clause ID, one sentence added): behind a trusted proxy the client address is the proxy's single-valued header when it sets one, else the rightmost `X-Forwarded-For` entry that is not a trusted proxy; an entry a client put there itself is never taken. The reference relay took the leftmost entry (security review M-2). IPv6 clients are keyed on their /64 for every per-address limit.
+- §10.5 (new **PNP-001-MUST-092**): a relay-profile relay issues TURN credentials only to a request authenticated with the `PNP-Ed25519` scheme of PNP-008 §10.8.1 (request kind `0x03`) by a peer registered on it at that moment, rate-limited per client address, with a lifetime of at most one hour; to any other request it answers STUN URIs only, as a signaling-only relay does. The reference relay handed 24-hour credentials to anyone (security review M-1).
 
 **v0.23 (2026-12-07) — Padding inside the AEAD: a relay learns the bucket, not the length**
 
@@ -784,6 +790,8 @@ These bounds apply to every relay, whatever its profile. They close paths by whi
 **Store-and-forward (relay profile).** The per-recipient bounds of PNP-005 §5.4 (256 messages, 4 MB) are not sufficient on their own because the recipient PeerId is never checked to exist. The relay MUST refuse to buffer a frame larger than the per-recipient size cap, MUST cap the number of recipients with buffered messages (4096 in the reference relay) and MUST cap the total bytes buffered across all recipients (64 MB in the reference relay); a refused frame is answered with an `error` frame, not `queued`. **PNP-001-MUST-077** Under PNP-014 §8.5 the per-recipient bounds are per account: all queued frames for all devices of a PeerId share one budget (see PNP-014).
 
 **Issuance and onion state (relay profile).** The relay MUST cap the BlindedElements accepted in one `POST /tokens/issue` request (1024) and MUST rate-limit issuance requests per client network address (10 per minute), answering the excess with HTTP 429; it MUST cap the onion circuits one socket may hold (64). **PNP-001-MUST-078**
+
+**Outbound queue.** The relay MUST bound the frames it holds for one client socket that has not yet written them (256 frames in the reference relay). A frame offered to a full queue MUST be dropped rather than held (a `message`, `gossip` or `presence` frame has no delivery guarantee on this path; a `message` dropped here is not queued for store-and-forward either, the recipient being online), a socket that has had 32 frames dropped in a row without draining any MUST be closed (close code 1008), and close and `error` frames MUST NOT wait behind queued data. **PNP-001-MUST-093** A client that holds its socket open but does not read it (a suspended page, or a party that registers a second identity only to have others send to it) otherwise makes the relay buffer without bound.
 
 | Parameter | Value |
 |-----------|-------|

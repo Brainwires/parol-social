@@ -4,6 +4,7 @@ use parolnet_relay_server::challenge::{
 };
 use parolnet_relay_server::devices::{DeviceSlot, Registry, RegistryError, RevocationStore};
 use parolnet_relay_server::frames::{IncomingMessage, OutgoingMessage};
+use parolnet_relay_server::outbound::{Outbound, SendError};
 use parolnet_relay_server::peers_auth::{FederationPeers, PeersAuthError, authenticate, may_ask};
 use parolnet_relay_server::policy::{
     BinaryAdmission, Budget, FrameBudget, IpSlots, MAX_CIRCUITS_PER_CONN, MAX_REGISTER_ATTEMPTS,
@@ -49,20 +50,23 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 use tracing::info;
 
 /// One registered client socket: where frames for it go, and how another task closes it
 /// (a revocation, PNP-014-MUST-062).
 #[derive(Clone)]
 struct Socket {
-    tx: mpsc::UnboundedSender<Message>,
+    /// The bounded outbound queue (PNP-001-MUST-093).
+    tx: Outbound,
     kill: Arc<tokio::sync::Notify>,
     /// Unique per socket; also the socket's key in the [`WatchRegistry`].
     conn: u64,
 }
 
 impl Socket {
+    /// Queue a frame for this socket; dropped when the client does not read
+    /// (`Outbound::send`), closed by the socket's own task after a run of drops.
     fn send_text(&self, text: &str) {
         let _ = self.tx.send(Message::Text(text.to_owned().into()));
     }
@@ -2121,7 +2125,7 @@ type CircuitTable = Arc<std::sync::Mutex<HashMap<u32, CircuitState>>>;
 /// EXTEND beyond that are ignored.
 fn handle_relay_cell(
     cell: parolnet_relay::RelayCell,
-    tx: &mpsc::UnboundedSender<Message>,
+    tx: &Outbound,
     circuit_table: &CircuitTable,
 ) -> Option<(String, String)> {
     use parolnet_relay::CellType;
@@ -2332,12 +2336,15 @@ struct WsCtx {
     relay_pubkey: [u8; 32],
 }
 
-fn send_json(tx: &mpsc::UnboundedSender<Message>, msg: &OutgoingMessage) {
+fn send_json(tx: &Outbound, msg: &OutgoingMessage) {
     let _ = tx.send(Message::Text(msg.to_json().into()));
 }
 
-fn send_error(tx: &mpsc::UnboundedSender<Message>, code: &str, message: &str) {
-    send_json(tx, &OutgoingMessage::error(code, message));
+/// An `error` frame: on the control lane, never behind queued data.
+fn send_error(tx: &Outbound, code: &str, message: &str) {
+    let _ = tx.control(Message::Text(
+        OutgoingMessage::error(code, message).to_json().into(),
+    ));
 }
 
 /// The `presence` frame for `peer_id` as it stands in `reg`: `online:true` with the
@@ -2447,7 +2454,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     } = ctx;
 
     let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    // Bounded (PNP-001-MUST-093): a client that does not read gets frames dropped and,
+    // after a run of drops, its socket closed, instead of the relay buffering without end.
+    let (tx, mut rx) = Outbound::channel();
     let me = Socket {
         tx: tx.clone(),
         kill: Arc::new(tokio::sync::Notify::new()),
@@ -2501,7 +2510,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     const CLIENT_IDLE_CLOSE_SECS: u64 = 60;
 
     let close = |code: u16, reason: &str| {
-        let _ = tx.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+        let _ = tx.control(Message::Close(Some(axum::extract::ws::CloseFrame {
             code,
             reason: reason.to_string().into(),
         })));
@@ -2529,6 +2538,13 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 close(CLOSE_POLICY, "device revoked");
                 break;
             }
+            // The client holds the socket open but does not read it: its queue overflowed
+            // OUTBOUND_DROPS_BEFORE_CLOSE frames in a row (PNP-001-MUST-093).
+            _ = tx.overflowed() => {
+                tracing::info!("closing client WS that does not read (outbound queue overflow)");
+                close(CLOSE_POLICY, "outbound queue overflow");
+                break;
+            }
             _ = tokio::time::sleep_until(register_deadline), if my_peer_id.is_none() => {
                 tracing::debug!("closing WS that did not register in time");
                 close(CLOSE_POLICY, "register timeout");
@@ -2546,7 +2562,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     break;
                 }
                 // Send a ping through the channel to the send task
-                if tx.send(Message::Ping(vec![].into())).is_err() {
+                if tx.send(Message::Ping(vec![].into())) == Err(SendError::Closed) {
                     break; // send task died, connection is dead
                 }
                 continue;
