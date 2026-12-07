@@ -28,7 +28,7 @@ fn policy(pairs: &[(&str, &str)]) -> RelayPolicy {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    RelayPolicy::from_lookup(|k| map.get(k).cloned())
+    RelayPolicy::from_lookup(|k| map.get(k).cloned()).unwrap()
 }
 
 fn signaling() -> RelayPolicy {
@@ -82,9 +82,17 @@ fn signaling_only_accepts_only_signaling_frames() {
     }
     assert_eq!(p.admit_binary(true), BinaryAdmission::Close);
     assert_eq!(p.admit_binary(false), BinaryAdmission::Close);
-    // STUN only: TURN URIs never reach the served list.
-    let p = policy(&[("STUN_URIS", "stun:a:3478,turn:b:3478,turns:c:5349")]);
-    assert_eq!(p.stun_uris, vec!["stun:a:3478".to_string()]);
+    // STUN only: a TURN URI in STUN_URIS is a configuration error, never served.
+    let map: HashMap<String, String> = HashMap::from([(
+        "STUN_URIS".to_string(),
+        "stun:a:3478,turn:b:3478".to_string(),
+    )]);
+    assert!(RelayPolicy::from_lookup(|k| map.get(k).cloned()).is_err());
+    let p = policy(&[("STUN_URIS", "stun:a:3478,stuns:c:5349")]);
+    assert_eq!(
+        p.stun_uris,
+        vec!["stun:a:3478".to_string(), "stuns:c:5349".to_string()]
+    );
 }
 
 /// MUST-071 (v0.17): a signaling-only relay serves none of the relay-profile
@@ -241,11 +249,13 @@ fn connection_and_registration_bounds() {
     assert_eq!(SIGNALING_MAX_WS_MESSAGE_BYTES, 32768);
     assert_eq!(relay().max_ws_message_bytes, RELAY_MAX_WS_MESSAGE_BYTES);
     assert_eq!(RELAY_MAX_WS_MESSAGE_BYTES, 131072);
-    assert_eq!(p.conn_per_minute_per_ip, 20);
-    assert_eq!(p.max_conns_per_ip, 8);
+    // PNP-001 v0.24: sized for a shared address (carrier-grade NAT, an office; IPv6 is keyed
+    // on the /64), the per-account and per-socket budgets being the abuse control.
+    assert_eq!(p.conn_per_minute_per_ip, 120);
+    assert_eq!(p.max_conns_per_ip, 128);
     assert_eq!(p.max_conns_global, 5000);
     assert_eq!(p.register_timeout, Duration::from_secs(10));
-    assert_eq!(p.max_peers_per_ip, 3);
+    assert_eq!(p.max_peers_per_ip, 64);
     assert_eq!(MAX_REGISTER_ATTEMPTS, 4);
 
     // Unregistered sockets: only register / ping, in both profiles, and no

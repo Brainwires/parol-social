@@ -107,6 +107,11 @@ COPY server/nginx-security-headers.conf /etc/nginx/snippets/parolnet-security-he
 # Abuse log directory and the (possibly empty) fail2ban ban list directory
 # that the nginx configs include; see ops/fail2ban.md.
 RUN mkdir -p /var/log/nginx/parolnet /etc/nginx/banned
+# File descriptors: the relay caps sockets at 5000 (RELAY_MAX_CONNS) and the stock
+# worker_connections (1024) would refuse accepts long before that (production-readiness S2).
+# docker-compose.yml raises the container's nofile limit to match.
+RUN sed -i 's/worker_connections  *[0-9]*;/worker_connections  8192;/' /etc/nginx/nginx.conf \
+ && sed -i '1i worker_rlimit_nofile 65536;' /etc/nginx/nginx.conf
 
 # Static files: the landing pages, and the web app's export (web/out only).
 COPY server/index.html server/index.css server/index.js server/install.html server/install.css \
@@ -132,6 +137,12 @@ COPY server/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 EXPOSE 80
+
+# The relay behind nginx: a relay that is gone makes /health a 502 and the container
+# unhealthy (B2). The entrypoint also exits when either process dies, which is what makes
+# `restart: unless-stopped` restart it; this is the visible state.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- http://127.0.0.1/health >/dev/null || exit 1
 
 # RELAY_PUBLIC_NAMES (comma-separated host or host:port, no port = 443) is the name clients dial
 # this relay under. A client signs its registration for the name it dialed and the relay refuses

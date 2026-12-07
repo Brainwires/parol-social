@@ -80,6 +80,8 @@ static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// WebSocket close code: policy violation (RFC 6455 §7.4.1).
 const CLOSE_POLICY: u16 = 1008;
+/// WebSocket close code: going away (RFC 6455 §7.4.1), sent on shutdown.
+const CLOSE_GOING_AWAY: u16 = 1001;
 /// WebSocket close code: unsupported data (binary frames on a
 /// signaling-only relay).
 const CLOSE_UNSUPPORTED: u16 = 1003;
@@ -1354,22 +1356,44 @@ async fn main() {
         )
         .init();
 
+    let version = relay_version();
+    info!("ParolNet relay {version} starting");
+
     // `RELAY_PORT=0` lets the OS pick a free port. The socket is bound here, before
-    // anything else reads `port`, so everything below sees the port actually bound.
-    let requested_port: u16 = std::env::var("RELAY_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(9000);
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", requested_port))
-        .await
-        .unwrap();
+    // anything else reads `port`, so everything below sees the port actually bound. A value
+    // that is not a port refuses to start (production-readiness S6), as does a port in use.
+    let requested_port: u16 = match std::env::var("RELAY_PORT") {
+        Err(_) => 9000,
+        Ok(p) => match p.trim().parse() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("RELAY_PORT={p:?} is not a port number (0 to 65535; 0 picks a free one)");
+                std::process::exit(2);
+            }
+        },
+    };
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", requested_port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen on port {requested_port}: {e}");
+            std::process::exit(2);
+        }
+    };
     let bound = listener.local_addr().unwrap();
     let port = bound.port();
 
     // Operating profile. Signaling-only is the default; the relay profile
     // (mailbox, tokens, onion cells, gossip, TURN credentials, federation)
-    // needs SIGNALING_ONLY=0.
-    let policy = Arc::new(RelayPolicy::from_env());
+    // needs SIGNALING_ONLY=0. A malformed limit or STUN URI refuses to start.
+    let policy = match RelayPolicy::from_env() {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            eprintln!("configuration error: {e}");
+            std::process::exit(2);
+        }
+    };
+    info!("Effective limits: {}", policy.summary());
+    warn_about_unresolvable_stun_hosts(&policy.stun_uris).await;
     if policy.signaling_only {
         info!(
             "Relay profile: signaling-only (no message relay, mailbox, tokens, onion, gossip, TURN or federation; set SIGNALING_ONLY=0 for the relay profile)"
@@ -1429,11 +1453,23 @@ async fn main() {
         .ok()
         .filter(|s| !s.is_empty());
     let trusted_proxies: Arc<HashSet<IpAddr>> = {
-        let ips: HashSet<IpAddr> = std::env::var("TRUSTED_PROXY_IPS")
+        let mut ips: HashSet<IpAddr> = HashSet::new();
+        for entry in std::env::var("TRUSTED_PROXY_IPS")
             .unwrap_or_default()
             .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match entry.parse::<IpAddr>() {
+                Ok(ip) => {
+                    ips.insert(ip);
+                }
+                Err(_) => {
+                    eprintln!("TRUSTED_PROXY_IPS: {entry:?} is not an IP address");
+                    std::process::exit(2);
+                }
+            }
+        }
         if !ips.is_empty() {
             info!(
                 "Configured {} trusted proxy IPs (X-Real-IP, else the rightmost untrusted X-Forwarded-For entry)",
@@ -1737,7 +1773,10 @@ async fn main() {
         );
     }
 
+    // Flipped to `true` on SIGTERM: every socket task closes its client (S4).
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let ws_ctx = WsCtx {
+        shutdown: shutdown_rx,
         policy: policy.clone(),
         peers: peers.clone(),
         store: store.clone(),
@@ -1790,7 +1829,17 @@ async fn main() {
                 }
             }),
         )
-        .route("/health", get(|| async { "OK" }))
+        .route(
+            "/health",
+            get(|| async {
+                // Reached through nginx by the image's HEALTHCHECK: a relay that is gone makes
+                // the container unhealthy. The version says what is running (S12).
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "version": relay_version(),
+                }))
+            }),
+        )
         .route(
             "/turn-credentials",
             get({
@@ -2040,7 +2089,114 @@ async fn main() {
     }
 
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, app).await.unwrap();
+    // Graceful shutdown (production-readiness S4): on SIGTERM / SIGINT stop accepting, tell
+    // every client socket to close with 1001 (going away) so clients reconnect at once, and
+    // return when the connections are gone.
+    let shutdown_signal = async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal: closing client sockets (1001 going away)");
+        let _ = shutdown_tx.send(true);
+    };
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal)
+        .await
+    {
+        tracing::error!(error = %e, "server error");
+    }
+    info!("ParolNet relay stopped");
+}
+
+/// The version in the startup banner and `/health`: the crate version, and the build
+/// commit when the image was built with one (`PAROLNET_BUILD_COMMIT`, production-readiness
+/// S12).
+fn relay_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match std::env::var("PAROLNET_BUILD_COMMIT") {
+        Ok(commit) if !commit.trim().is_empty() => format!("{version} ({})", commit.trim()),
+        _ => version.to_string(),
+    }
+}
+
+/// SIGTERM (what `docker stop` sends) or SIGINT.
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+/// The host and port of a `stun:` / `stuns:` URI (RFC 7064): `stun:host[:port]`, an IPv6
+/// host in brackets. Default ports 3478 and 5349.
+fn stun_host_port(uri: &str) -> Option<(String, u16)> {
+    let lower = uri.to_ascii_lowercase();
+    let (rest, default_port) = if lower.starts_with("stuns:") {
+        (&uri[6..], 5349u16)
+    } else if lower.starts_with("stun:") {
+        (&uri[5..], 3478u16)
+    } else {
+        return None;
+    };
+    let rest = rest.split(['?', '/']).next().unwrap_or(rest);
+    if let Some(v6) = rest.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None => default_port,
+        };
+        return Some((host.to_string(), port));
+    }
+    match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Some((host.to_string(), port.parse().ok()?)),
+        _ if !rest.is_empty() => Some((rest.to_string(), default_port)),
+        _ => None,
+    }
+}
+
+/// Warn at startup about a STUN host that does not resolve (production-readiness B1 / S6):
+/// clients would get no server-reflexive candidates and two peers behind NAT could not
+/// connect. A warning, not an error: DNS may be late at boot.
+async fn warn_about_unresolvable_stun_hosts(stun_uris: &[String]) {
+    for uri in stun_uris {
+        let Some((host, port)) = stun_host_port(uri) else {
+            tracing::warn!(uri, "STUN_URIS entry is not a stun:host[:port] URI");
+            continue;
+        };
+        if host.parse::<IpAddr>().is_ok() {
+            continue;
+        }
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await;
+        match lookup.map(|r| r.map(|addrs| addrs.count())) {
+            Ok(Ok(n)) if n > 0 => {}
+            Ok(Ok(_)) => tracing::warn!(
+                uri,
+                "STUN host {host} has no address: clients behind NAT will get no server-reflexive candidates"
+            ),
+            Ok(Err(e)) => tracing::warn!(
+                uri,
+                error = %e,
+                "STUN host {host} does not resolve: clients behind NAT will get no server-reflexive candidates"
+            ),
+            Err(_) => tracing::warn!(uri, "resolving STUN host {host} timed out"),
+        }
+    }
 }
 
 /// Forward a gossip message to up to `fanout` random connected peers,
@@ -2321,6 +2477,8 @@ fn handle_relay_cell(
 /// Shared state handed to every client WebSocket task.
 #[derive(Clone)]
 struct WsCtx {
+    /// `true` once the relay is shutting down (S4): the socket closes with 1001.
+    shutdown: tokio::sync::watch::Receiver<bool>,
     policy: Arc<RelayPolicy>,
     peers: PeerMap,
     /// Store-and-forward mailbox. `None` on a signaling-only relay: no user
@@ -2446,6 +2604,7 @@ fn unix_now() -> u64 {
 
 async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_slot: SlotGuard) {
     let WsCtx {
+        mut shutdown,
         policy,
         peers,
         store,
@@ -2545,6 +2704,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
             // Another socket revoked the device this one registered as (PNP-014-MUST-062).
             _ = me.kill.notified() => {
                 close(CLOSE_POLICY, "device revoked");
+                break;
+            }
+            // The relay is shutting down (SIGTERM): 1001 going away, so the client reconnects
+            // at once rather than waiting out a dead socket.
+            _ = shutdown.changed() => {
+                close(CLOSE_GOING_AWAY, "relay shutting down");
                 break;
             }
             // The client holds the socket open but does not read it: its queue overflowed
@@ -3339,6 +3504,43 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stun_uris_give_their_host_and_port() {
+        use super::stun_host_port;
+        assert_eq!(
+            stun_host_port("stun:biscuits.brainwires.net:3478"),
+            Some(("biscuits.brainwires.net".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stun:a.example"),
+            Some(("a.example".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stuns:a.example"),
+            Some(("a.example".into(), 5349))
+        );
+        assert_eq!(
+            stun_host_port("STUN:a.example:19302"),
+            Some(("a.example".into(), 19302))
+        );
+        assert_eq!(
+            stun_host_port("stun:[2001:db8::1]:3478"),
+            Some(("2001:db8::1".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stun:[2001:db8::1]"),
+            Some(("2001:db8::1".into(), 3478))
+        );
+        assert_eq!(stun_host_port("turn:a.example:3478"), None);
+        assert_eq!(stun_host_port("stun:a.example:notaport"), None);
+        assert_eq!(stun_host_port("stun:"), None);
+    }
+
+    #[test]
+    fn the_version_string_names_the_crate_version() {
+        assert!(super::relay_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
     /// The provider `main` installs for the server's outbound TLS offers the hybrid
     /// post-quantum group X25519MLKEM768 first.
     #[test]
