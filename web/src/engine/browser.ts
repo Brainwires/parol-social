@@ -5,6 +5,7 @@ import type {
   Fetch,
   InstanceLock,
   Logger,
+  MediaConstraints,
   MediaDevices,
   PeerConfig,
   PeerConnection,
@@ -66,13 +67,24 @@ export const consoleLogger: Logger = {
   warn: (...args) => g.console.warn(...args),
 };
 
-/** Capture through `navigator.mediaDevices`, with small video (the old PWA's 320×240). */
+/**
+ * Capture through `navigator.mediaDevices`, with small video (the old PWA's 320×240). A camera
+ * that cannot give that size (`OverconstrainedError`) is asked again without one.
+ */
 export const browserMedia: MediaDevices = {
-  getUserMedia: (constraints) =>
-    g.navigator.mediaDevices.getUserMedia({
-      audio: constraints.audio,
-      video: constraints.video === true ? { width: 320, height: 240 } : constraints.video,
-    }),
+  async getUserMedia(constraints) {
+    const capture = (video: MediaConstraints["video"]) =>
+      g.navigator.mediaDevices.getUserMedia({ audio: constraints.audio, video });
+    const sized = constraints.video === true ? { width: 320, height: 240 } : constraints.video;
+    try {
+      return await capture(sized);
+    } catch (error) {
+      if (sized === false || (error as { name?: string })?.name !== "OverconstrainedError") {
+        throw error;
+      }
+      return await capture(true);
+    }
+  },
 };
 
 /**

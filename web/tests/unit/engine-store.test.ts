@@ -258,6 +258,7 @@ function call(kind: "Outgoing" | "Incoming" | "Connecting" | "Active", peerId = 
     state: { kind },
     muted: false,
     cameraOff: false,
+    cameraUnavailable: null,
   };
 }
 
