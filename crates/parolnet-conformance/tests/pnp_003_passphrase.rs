@@ -359,9 +359,10 @@ fn nothing_sent_during_a_passphrase_bootstrap_contains_the_passphrase() {
         // A word that is also one of the message's own CBOR map keys (`proof` is a
         // BootstrapHandshake field, PNP-003 section 3.3) is a constant of the format, not the
         // passphrase: it is found in every message whatever the passphrase, so it says nothing.
+        // The same holds for a word inside a field name (`bundle` in `prekey_bundle`).
         let keys = cbor_text_keys(message);
         for word in phrase.split(' ').filter(|w| w.len() >= 5) {
-            if keys.iter().any(|k| k == word) {
+            if keys.iter().any(|k| k.contains(word)) {
                 continue;
             }
             assert!(
