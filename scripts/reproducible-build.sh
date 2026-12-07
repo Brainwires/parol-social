@@ -82,6 +82,11 @@ if [ "${1:-}" = "--verify" ]; then
                     hb=$(objcopy -O binary --only-section="$sec" "$b" /dev/stdout 2>/dev/null | sha256sum | cut -c1-12)
                     [ "$ha" != "$hb" ] && echo "    section $sec differs ($ha / $hb)"
                 done
+                # Symbols (demangled) whose size differs, or that only one build has: names the
+                # functions or statics that come out differently.
+                diff <(nm -S -C --defined-only "$a" 2>/dev/null | awk '{ $1=""; print }' | sort) \
+                     <(nm -S -C --defined-only "$b" 2>/dev/null | awk '{ $1=""; print }' | sort) |
+                    grep '^[<>]' | head -60
                 # Strings only one build has: paths, hash-seeded names, embedded times.
                 diff <(strings -n 8 "$a" | sort -u) <(strings -n 8 "$b" | sort -u) | grep '^[<>]' | head -40
             fi
