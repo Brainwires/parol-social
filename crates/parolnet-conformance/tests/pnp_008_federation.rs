@@ -3372,3 +3372,73 @@ fn unknown_or_missing_map_keys_are_refused() {
     assert!(FederationHeartbeat::from_cbor(&edit(&hb, add)).is_err());
     assert!(FederationHeartbeat::from_cbor(&edit(&hb, drop_key("flags"))).is_err());
 }
+
+// -- §4.1.1 response entries: deterministic bytes or nothing (testing audit P1.2) ----------
+
+/// MUST-109 / MUST-103: a `response_descriptors` entry whose `descriptor` bytes are not the
+/// deterministic CBOR of the descriptor they decode to is refused, however valid the
+/// descriptor and its endorsement are. Three non-canonical encodings of one valid descriptor:
+/// the map in declaration order (what a plain serializer writes), the map with an indefinite
+/// length, and a non-minimal integer; the canonical bytes themselves are accepted.
+#[clause("PNP-008-MUST-109", "PNP-008-MUST-103", "PNP-008-MUST-002")]
+#[test]
+fn a_response_entry_in_non_canonical_cbor_is_refused() {
+    use parolnet_protocol::federation::ResponseDescriptor;
+    use parolnet_relay::authority::ResponseEntryError;
+    let authority = sk(1);
+    let relay = sk(7);
+    let now = now_secs();
+    let d = signed_descriptor(&relay, "203.0.113.7:443", now);
+    let endorsement = make_endorsement(&authority, &d);
+    let trusted = [authority.verifying_key().to_bytes()];
+    let canonical = d.endorsement_signable_bytes();
+    let entry = |bytes: Vec<u8>| ResponseDescriptor {
+        descriptor: bytes,
+        endorsements: vec![(&endorsement).into()],
+    };
+    EndorsedDescriptor::from_response_entry(&entry(canonical.clone()), &trusted, 1, now)
+        .expect("the canonical bytes are accepted");
+
+    // (a) Declaration order: a plain ciborium serialization of the same descriptor.
+    let mut declared = Vec::new();
+    ciborium::into_writer(&d, &mut declared).unwrap();
+    assert_ne!(
+        declared, canonical,
+        "the declaration order is not the canonical one"
+    );
+    let back: RelayDescriptor = ciborium::from_reader(&declared[..]).unwrap();
+    assert_eq!(
+        back.endorsement_signable_bytes(),
+        canonical,
+        "the same descriptor"
+    );
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(declared), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
+    // (b) The canonical map with an indefinite length (0xbf ... 0xff).
+    assert_eq!(canonical[0], 0xaa, "ten keys");
+    let mut indefinite = canonical.clone();
+    indefinite[0] = 0xbf;
+    indefinite.push(0xff);
+    let back: RelayDescriptor = ciborium::from_reader(&indefinite[..]).unwrap();
+    assert_eq!(back.endorsement_signable_bytes(), canonical);
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(indefinite), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
+    // (c) A non-minimal integer: bandwidth_class 1 written as 0x18 0x01.
+    let key = b"\x6fbandwidth_class\x01";
+    let at = canonical
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("bandwidth_class 1 in the canonical bytes");
+    let mut non_minimal = canonical.clone();
+    non_minimal.splice(at + key.len() - 1..at + key.len(), [0x18, 0x01]);
+    let back: RelayDescriptor = ciborium::from_reader(&non_minimal[..]).unwrap();
+    assert_eq!(back.endorsement_signable_bytes(), canonical);
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(non_minimal), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
+}
