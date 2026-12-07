@@ -91,8 +91,13 @@ export const CONNECT_TIMEOUT_MS = 45_000;
 /** The non-initiator waits this long (plus up to 2 s) for the initiator's offer. */
 export const OFFER_FALLBACK_MS = 10_000;
 export const OFFER_FALLBACK_JITTER_MS = 2_000;
-/** A disconnected ICE connection gets this long to recover. */
-export const DISCONNECT_GRACE_MS = 5_000;
+/**
+ * A disconnected ICE connection gets this long to recover: the consent timeout of RFC 7675
+ * section 5.1. `disconnected` is transient (a few missed consent checks: a phone's radio
+ * asleep, a Wi-Fi / cell handover, a tab in the background for a moment); `failed` and
+ * `closed` end the connection at once. Longer than the native core's 5 s (web only).
+ */
+export const DISCONNECT_GRACE_MS = 30_000;
 export const RETRY_BASE_MS = 5_000;
 export const RETRY_MAX_MS = 5 * 60_000;
 export const RETRY_MAX_ATTEMPTS = 8;
@@ -210,6 +215,8 @@ interface Conn {
   /** The peer has our end of candidates: in the description, or as `rtc_ice`. */
   endSent: boolean;
   timers: unknown[];
+  /** The connection is `disconnected`: the timer that ends it unless it comes back. */
+  lost: unknown;
 }
 
 interface PeerState {
@@ -2355,6 +2362,7 @@ export class Engine {
       lateIce: 0,
       endSent: false,
       timers: [],
+      lost: null,
     };
     st.conn = conn;
 
@@ -2363,12 +2371,27 @@ export class Engine {
       void this.internal(() => {
         if (!this.live(peer, conn)) return;
         if (state === "disconnected") {
-          this.connTimer(peer, conn, DISCONNECT_GRACE_MS, () => {
+          // Once per loss: a second `disconnected` keeps the first deadline.
+          if (conn.lost !== null) return;
+          this.p.log.info(
+            `[WebRTC] path to ${shortId(peer)} lost; waiting up to ${
+              DISCONNECT_GRACE_MS / 1000
+            } s for it`,
+          );
+          conn.lost = this.after(DISCONNECT_GRACE_MS, () => {
+            if (!this.live(peer, conn)) return;
+            conn.lost = null;
             const now = conn.pc.connectionState;
-            if (now === "disconnected" || now === "failed") {
+            if (now !== "connected") {
               this.connFailed(peer, conn, "Timeout", `${now} for ${DISCONNECT_GRACE_MS / 1000} s`);
             }
           });
+          conn.timers.push(conn.lost);
+        } else if (state === "connected") {
+          if (conn.lost === null) return;
+          this.cancel(conn.lost);
+          conn.lost = null;
+          this.p.log.info(`[WebRTC] path to ${shortId(peer)} is back`);
         } else if (state === "failed") {
           this.connFailed(peer, conn, "IceFailed");
         } else if (state === "closed") {
