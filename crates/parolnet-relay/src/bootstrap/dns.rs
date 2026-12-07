@@ -55,27 +55,41 @@ impl DnsChannel {
     /// bytes. Does NOT verify the bundle — that's the caller's job via
     /// [`BootstrapBundle::verify_and_validate`].
     pub async fn fetch(domain: &str) -> Result<BootstrapBundle, ChannelError> {
-        use hickory_resolver::TokioAsyncResolver;
+        use hickory_resolver::Resolver;
+        use hickory_resolver::config::{GOOGLE, ResolverConfig};
+        use hickory_resolver::net::runtime::TokioRuntimeProvider;
+        use hickory_resolver::proto::rr::RData;
         let name = fqdn(domain);
-        let resolver = TokioAsyncResolver::tokio(Default::default(), Default::default());
+        // Google's public resolvers over UDP and TCP: the same servers as hickory 0.24's
+        // `ResolverConfig::default()`, which this used before 0.26 removed that default.
+        let resolver = Resolver::builder_with_config(
+            ResolverConfig::udp_and_tcp(&GOOGLE),
+            TokioRuntimeProvider::default(),
+        )
+        .build()
+        .map_err(|e| ChannelError::Transport(format!("dns: {e}")))?;
 
         let fut = resolver.txt_lookup(name);
         let txt = tokio::time::timeout(Duration::from_secs(CHANNEL_ATTEMPT_TIMEOUT_SECS), fut)
             .await
             .map_err(|_| ChannelError::Timeout(CHANNEL_ATTEMPT_TIMEOUT_SECS))?
-            .map_err(|e| match e.kind() {
-                hickory_resolver::error::ResolveErrorKind::NoRecordsFound { .. } => {
+            .map_err(|e| {
+                if e.is_no_records_found() {
                     ChannelError::NotFound
+                } else {
+                    ChannelError::Transport(format!("dns: {e}"))
                 }
-                _ => ChannelError::Transport(format!("dns: {e}")),
             })?;
 
         // hickory gives us TXT records each as a set of character-strings.
         // Per MUST-044 we concatenate all segments in lex order across the
         // whole TXT record set.
         let mut segs: Vec<String> = Vec::new();
-        for record in txt.iter() {
-            for bytes in record.iter() {
+        for record in txt.answers() {
+            let RData::TXT(txt) = &record.data else {
+                continue;
+            };
+            for bytes in txt.txt_data.iter() {
                 if let Ok(s) = std::str::from_utf8(bytes) {
                     segs.push(s.to_owned());
                 }
