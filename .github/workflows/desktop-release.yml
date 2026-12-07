@@ -43,7 +43,7 @@ jobs:
     env:
       VCPKGRS_TRIPLET: ${{ matrix.triplet }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: System packages (Linux)
         if: runner.os == 'Linux'
@@ -104,7 +104,7 @@ jobs:
     env:
       HAS_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v7
         with:
           path: dist
