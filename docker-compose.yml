@@ -23,7 +23,7 @@ services:
       - RELAY_PUBLIC_NAMES=${RELAY_PUBLIC_NAMES:-parol.social}
       # STUN only (answered by the host's STUN server on UDP 3478; Cloudflare's
       # tunnel does not carry UDP, so clients reach it directly).
-      - STUN_URIS=stun:biscuits.parol.social:3478
+      - STUN_URIS=stun:biscuits.brainwires.net:3478
       # nginx forwards the client address (CF-Connecting-IP) to the relay.
       - TRUSTED_PROXY_IPS=127.0.0.1
       - PAROLNET_ANALYTICS=0

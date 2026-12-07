@@ -94,7 +94,7 @@ PEER_RELAY_URLS=https://biscuits-two.parol.social
 
 Secondary's `.env`:
 ```
-PEER_RELAY_URLS=https://biscuits.parol.social
+PEER_RELAY_URLS=https://biscuits.brainwires.net
 ```
 
 Restart both. Check logs for a `relay_directory_sync` line indicating a
@@ -200,7 +200,7 @@ explicitly on every relay in production.
 
 ```
 # Primary's .env
-RELAY_PUBLIC_URL=https://biscuits.parol.social
+RELAY_PUBLIC_URL=https://biscuits.brainwires.net
 
 # Secondary's .env
 RELAY_PUBLIC_URL=https://biscuits-two.parol.social
