@@ -17,8 +17,17 @@ echo "=== ParolNet Reproducible Build ==="
 echo "Project: $PROJECT_DIR"
 echo ""
 
+# Removes a directory the export container filled. Its files belong to the container's user
+# (root), which the invoking user may not be able to delete; then a container deletes them.
+clean_dir() {
+    rm -rf "$1" 2>/dev/null && return 0
+    docker run --rm -v "$(dirname "$1"):/parent" debian:bookworm-slim \
+        rm -rf "/parent/$(basename "$1")"
+    rm -rf "$1"
+}
+
 # Clean dist directory
-rm -rf "$DIST_DIR"
+clean_dir "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
 # Build Docker image
@@ -43,7 +52,7 @@ if [ "${1:-}" = "--verify" ]; then
     echo "Building again to verify reproducibility..."
 
     VERIFY_DIR="$PROJECT_DIR/dist-verify"
-    rm -rf "$VERIFY_DIR"
+    clean_dir "$VERIFY_DIR"
     mkdir -p "$VERIFY_DIR"
 
     # Rebuild
@@ -121,7 +130,7 @@ if [ "${1:-}" = "--verify" ]; then
     fi
 
     # Clean up verification artifacts
-    rm -rf "$VERIFY_DIR"
+    clean_dir "$VERIFY_DIR"
     docker rmi "${IMAGE_NAME}-verify" 2>/dev/null || true
 fi
 

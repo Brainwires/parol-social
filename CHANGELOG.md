@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed — The release relay binary is reproducible again (`Dockerfile.release`, `scripts/reproducible-build.sh`)
 - `Dockerfile.release` built the relay with `cargo build --bin parolnet-relay`, which resolves features across the whole workspace: parolnet-cli's `native-tls` reached the relay's reqwest and linked a vendored OpenSSL (vendored through parolnet-store's SQLCipher), whose `libcrypto` embeds its build time (`built on: ...` in `cversion.o`). No two relay builds were identical; the check only noticed once it built twice. Both release binaries are now built with `-p` (as the `Dockerfile` already builds the relay), so the relay links no OpenSSL; two Linux builds of it are byte-identical.
+- The check's cleanup deletes the second build's output through a container when the runner user cannot (the export container writes it as root), which failed the job after a passing comparison.
 - The check's diagnostics work on Ubuntu: no gawk-only `strtonum` (Ubuntu's awk is mawk) or GNU `stat -c`, section offsets read by field position, each differing offset named with its section, and `nm` only on a binary that keeps a symbol table.
 
 ### Added — Rustdoc: every public item of `parolnet-crypto`, `parolnet-transfer`, `parolnet-rtc` and `parolnet-store` is documented, and the four crates set `#![warn(missing_docs)]` (documentation audit PN-M6)
