@@ -37,6 +37,7 @@ mod sig_bytes {
 /// outside the signed bytes could be rewritten by whoever passes the
 /// endorsement on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityEndorsement {
     /// Authority's Ed25519 public key (`bstr32`, PNP-008 §3).
     #[serde(with = "serde_bytes")]
@@ -68,6 +69,24 @@ pub struct SignedDirectory {
     /// Ed25519 signature over SHA-256(CBOR(descriptors || timestamp)).
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
+}
+
+impl From<parolnet_protocol::federation::Endorsement> for AuthorityEndorsement {
+    fn from(e: parolnet_protocol::federation::Endorsement) -> Self {
+        Self {
+            authority_pubkey: e.authority_pubkey,
+            signature: e.signature,
+        }
+    }
+}
+
+impl From<&AuthorityEndorsement> for parolnet_protocol::federation::Endorsement {
+    fn from(e: &AuthorityEndorsement) -> Self {
+        Self {
+            authority_pubkey: e.authority_pubkey,
+            signature: e.signature,
+        }
+    }
 }
 
 impl AuthorityEndorsement {
@@ -115,7 +134,16 @@ impl EndorsedDescriptor {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        self.verify_threshold_at(authority_pubkeys, threshold, now_secs)
+    }
 
+    /// [`Self::verify_threshold`] as of `now_secs` (Unix seconds).
+    pub fn verify_threshold_at(
+        &self,
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now_secs: u64,
+    ) -> Result<bool, RelayError> {
         if now_secs.saturating_sub(self.descriptor.timestamp) >= MAX_ENDORSED_DESCRIPTOR_AGE_SECS {
             return Ok(false);
         }
@@ -141,6 +169,62 @@ impl EndorsedDescriptor {
         }
 
         Ok(valid_authorities.len() >= threshold)
+    }
+}
+
+/// Why a `FederationSync.response_descriptors` entry was refused
+/// (PNP-008-MUST-109). Each is a failed validation in the sense of
+/// PNP-008-MUST-028 and PNP-008-MUST-029.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResponseEntryError {
+    /// `descriptor` is not a relay descriptor (bad CBOR, a wrong field type,
+    /// an unknown or a missing key: PNP-008-MUST-112).
+    #[error("response descriptor does not decode: {0}")]
+    Undecodable(String),
+    /// `descriptor` decodes, but its bytes are not the deterministic CBOR of
+    /// what they decode to.
+    #[error("response descriptor is not in deterministic CBOR")]
+    NotDeterministic,
+    /// PNP-008-MUST-027 failed: the relay's signature, the endorsements
+    /// carried with it, or the descriptor's age.
+    #[error("response descriptor failed PNP-008-MUST-027 validation")]
+    Invalid,
+}
+
+impl EndorsedDescriptor {
+    /// This descriptor and its endorsements as a `response_descriptors` entry
+    /// (PNP-008-MUST-108).
+    pub fn to_response_entry(&self) -> parolnet_protocol::federation::ResponseDescriptor {
+        parolnet_protocol::federation::ResponseDescriptor {
+            descriptor: self.descriptor.endorsement_signable_bytes(),
+            endorsements: self.endorsements.iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Validate a received `response_descriptors` entry (PNP-008-MUST-109):
+    /// decode its descriptor, require that the bytes are the descriptor's
+    /// deterministic CBOR, then run PNP-008-MUST-027 (the relay's signature,
+    /// at least `threshold` distinct trusted authorities among the entry's
+    /// endorsements, the age) as of `now_secs`.
+    pub fn from_response_entry(
+        entry: &parolnet_protocol::federation::ResponseDescriptor,
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now_secs: u64,
+    ) -> Result<Self, ResponseEntryError> {
+        let descriptor: RelayDescriptor = ciborium::from_reader(entry.descriptor.as_slice())
+            .map_err(|e| ResponseEntryError::Undecodable(e.to_string()))?;
+        if descriptor.endorsement_signable_bytes() != entry.descriptor {
+            return Err(ResponseEntryError::NotDeterministic);
+        }
+        let endorsed = Self {
+            descriptor,
+            endorsements: entry.endorsements.iter().cloned().map(Into::into).collect(),
+        };
+        match endorsed.verify_threshold_at(authority_pubkeys, threshold, now_secs) {
+            Ok(true) => Ok(endorsed),
+            _ => Err(ResponseEntryError::Invalid),
+        }
     }
 }
 
