@@ -168,7 +168,12 @@ proptest! {
     #[test]
     fn link_code_round_trips(
         dk in any::<[u8; 32]>(), ls in any::<[u8; 32]>(), now in 0u64..(1u64 << 40), net in 1u8..=3,
-        relay in proptest::option::of("[a-z0-9.-]{1,40}:[0-9]{1,5}"),
+        // Only canonical relay names (`RelayName`: dot-separated non-empty labels of
+        // a-z 0-9 - _, a port 1..=65535 without leading zeros); others are refused.
+        relay in proptest::option::of(
+            ("[a-z0-9_-]{1,15}(\\.[a-z0-9_-]{1,15}){0,3}", 1u16..=65535)
+                .prop_map(|(host, port)| format!("{host}:{port}")),
+        ),
     ) {
         let payload = LinkPayload::new(dk, parolnet_crypto::link::LinkSeed(ls), relay, now, net);
         let text = encode_link_code(&payload).unwrap();
