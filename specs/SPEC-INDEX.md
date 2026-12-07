@@ -18,10 +18,10 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-008 | Relay Federation & Network Resilience | 0.13 | CANDIDATE | 112 | 11 | 3 | 126 | M 112/112 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 82/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
-| PNP-011 | 1:1 Calls | 0.6 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
+| PNP-011 | 1:1 Calls | 0.7 | CANDIDATE | 38 | 9 | 1 | 48 | M 38/38 · S 9/9 · MAY 1/1 |
 | PNP-014 | Multi-Device Accounts | 0.7 | DRAFT | 114 | 13 | 4 | 131 | M 94/114 · S 6/13 · MAY 2/4 |
 | PNP-015 | Post-Quantum Ratchet | 0.6 | DRAFT | 24 | 1 | 2 | 27 | M 24/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **779** | **130** | **39** | **948** | **M 738/779 · S 112/130 · MAY 13/39** |
+| **Totals** | — | — | — | **780** | **131** | **39** | **950** | **M 739/780 · S 113/131 · MAY 13/39** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -74,3 +74,4 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-12-07** — PNP-008 v0.11: the descriptor digest is `SHA-256("PNP-008-descriptor-digest-v1" || descriptor_cbor)` (§4.1.1, new MUST-106); new §4.1.2 signing input (label || deterministic CBOR of the map without `signature`, so `timestamp` is signed), MUST-007 restated on it and new MUST-107 for `FederationHeartbeat`; MUST-078 restated: frames are `len_be32 || type || cbor_bytes` with deterministic CBOR, MUST-080 reads the type byte. Vector `specs/vectors/PNP-008/federation_message_signing.json`. 107 MUST.
 - **2026-12-07** — PNP-014 v0.6 from the calls implementation (phase 4c): MUST-113 (a `reject` from one ringing device before an answer ends the call and the caller hangs up on the others; the caller's `hangup` before an answer goes to every device; after an answer only the answering device's end counts), MUST-114 (a call id held as answered elsewhere is neither rung for nor answered when its offer comes late); SHOULD-007 counts a verified data connection with the sibling as hearing from it. 114 MUST.
 - **2026-12-07** — PNP-007 v0.5: the clauses of §4, §5, §6 and §8 (calls, superseded by PNP-011) and of §7 (files, superseded by PNP-010 in v0.4 but left unmarked) carry `[DEPRECATED]` after their ids, so the table counts 9 MUST, 2 SHOULD for PNP-007 instead of 90 / 13 / 3 (95 clauses retired; ids unchanged). The changelog is now in date order.
+- **2026-12-07** — PNP-011 v0.7: the `pq-dtls` call feature (§3.3, MUST-038: listed by a peer whose call connection's DTLS 1.3 offers and accepts both RFC 10024 hybrids) and the callee's requirement of a hybrid key exchange when the caller lists it (§5.2, SHOULD-009; `rtci` 0.6.9's `with_require_post_quantum_key_exchange`). 38 MUST, 9 SHOULD.

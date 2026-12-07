@@ -223,6 +223,14 @@ pub struct AppConfig {
     /// one that knows neither (the PWA, the web app today): a network change waits for the
     /// connection to fail and rebuilds it, and a call stays as it was set up.
     pub renegotiation: bool,
+    /// Require a post-quantum key exchange of a call's DTLS when the caller listed `pq-dtls`
+    /// (PNP-011 section 5.2: another native client; on by default): the callee's connection
+    /// offers and accepts the hybrid groups of RFC 10024 alone, DTLS 1.3 only, so the call
+    /// fails rather than key classically. A caller cannot know before its offer, and a call
+    /// with a peer that does not list the feature (the web app, the PWA) keeps the classical
+    /// fallback. Off: such a call is keyed as the engine negotiates (still the hybrid between
+    /// two native clients, with no refusal of a downgrade).
+    pub require_pq_calls: bool,
     /// What to do with a contact's device whose pre-key bundle carries no post-quantum keys
     /// (PNP-002 §11.7, MUST-060): `Required` (the default) establishes no session with it
     /// and reports it ([`AppEvent::NoPostQuantumKey`]); `Allowed` establishes a classical
@@ -258,6 +266,7 @@ impl AppConfig {
             downloads_dir: None,
             max_accept_size: transfer::DEFAULT_MAX_ACCEPT_SIZE,
             renegotiation: true,
+            require_pq_calls: true,
             pq_policy: PqPolicy::Required,
             pq_schedule: PqSchedule::DEFAULT,
             prekey_rotation: Duration::from_secs(parolnet_core::device::SPK_ROTATION_SECS),

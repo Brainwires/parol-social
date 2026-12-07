@@ -22,14 +22,16 @@ in the engine (ParolNet keeps its own 300 ms limit in `parolnet-rtc` for now), a
 `RTCRtpSender::send_codec` gives the codec an encoding is sent with, with the remote description's
 parameters.
 
-ParolNet is now on rtci 0.6.8 (`Cargo.lock`). The rows below have not been re-audited against
-0.6.4 to 0.6.8. What those releases added at the boundary with the application: the
+ParolNet is now on rtci 0.6.9 (`Cargo.lock`). The rows below have not been re-audited against
+0.6.4 to 0.6.9. What those releases added at the boundary with the application: the
 post-quantum DTLS 1.3 key exchange (`X25519MLKEM768` first by default in 0.6.5;
 `SettingEngineBuilder::with_prefer_post_quantum_1024`, which ParolNet turns on in
 `parolnet-rtc`, in 0.6.7), the negotiated group as a statistic (`RTCStatsReport::tls_group`,
 0.6.6; neither client shows it yet), and in 0.6.8 the NACK generator's repeat interval
 (`NackGeneratorBuilder::with_repeat_interval`, engine defaults kept by ParolNet) and
-`MockRuntime::deterministic` (used by `parolnet-simnet`'s seeded calls).
+`MockRuntime::deterministic` (used by `parolnet-simnet`'s seeded calls), and in 0.6.9
+`SettingEngineBuilder::with_require_post_quantum_key_exchange` (ParolNet's callee turns it on
+when the caller lists `pq-dtls`, PNP-011 section 5.2: `RtcConfig::require_post_quantum`).
 
 ## How the rows were chosen
 

@@ -1,12 +1,17 @@
 # PNP-011: ParolNet 1:1 Calls
 
 ### Status: CANDIDATE
-### Version: 0.6
-### Date: 2026-12-05
+### Version: 0.7
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.7 (2026-12-07) — The `pq-dtls` feature: a post-quantum key exchange required between native clients (sections 3.3, 5.2)**
+
+- Section 3.3: a second feature name, `pq-dtls`, listed by a peer whose call connection's DTLS 1.3 offers and accepts both hybrid groups of RFC 10024. New clause **PNP-011-MUST-038**.
+- Section 5.2: a callee that lists `pq-dtls` and receives an `offer` listing it requires a hybrid key exchange of the call connection (DTLS 1.3, the two hybrids alone), so that a handshake that would key classically fails instead. New clause **PNP-011-SHOULD-009**. The native clients do this from `rtci` 0.6.9 (`with_require_post_quantum_key_exchange`), on by default. The web app lists neither name and its calls are as before; a peer of an earlier revision ignores the name (PNP-011-MUST-005) and is not required of.
 
 **v0.6 (2026-12-05) — Post-quantum note: SecP384r1MLKEM1024 between native clients (section 5.2)**
 
@@ -92,15 +97,18 @@ A receiver MUST ignore a signal whose `action` it does not know, and MUST ignore
 
 ### 3.3 Features
 
-`features` is an array of strings naming what the sender implements beyond the signals `offer`, `answer`, `ice`, `reject` and `hangup`. This version defines one name:
+`features` is an array of strings naming what the sender implements beyond the signals `offer`, `answer`, `ice`, `reject` and `hangup`. This version defines two names:
 
 | Name | Meaning |
 |---|---|
 | `renegotiate` | The sender accepts `reoffer` and answers it with `reanswer` (section 7). |
+| `pq-dtls` | The sender's call connection speaks DTLS 1.3 and offers and accepts the hybrid groups `SecP384r1MLKEM1024` and `X25519MLKEM768` of RFC 10024 (section 5.2). |
 
 A receiver MUST treat a `features` member that is not an array as an empty list, MUST skip entries that are not strings, and MUST keep names it does not know out of its decisions without failing the signal. **PNP-011-MUST-005**
 
 An implementation that accepts `reoffer` MUST list `renegotiate` in every `offer` and `answer` it sends. An implementation that does not MUST NOT list it; with nothing to list it omits `features`, and its signals are then exactly the base signals of sections 4 to 6. **PNP-011-MUST-006**
+
+An implementation whose call connection speaks DTLS 1.3 and offers and accepts both hybrid groups of section 5.2 MUST list `pq-dtls` in every `offer` and `answer` it sends; one whose call connection does not MUST NOT list it. **PNP-011-MUST-038** The native clients list it whatever their settings; a browser's WebRTC DTLS is 1.2, so the web app does not.
 
 A `reoffer` or `reanswer` without a string `sdp` MUST be ignored. **PNP-011-MUST-007**
 
@@ -153,7 +161,9 @@ The call connection is keyed by DTLS-SRTP (RFC 5763, RFC 5764). Every descriptio
 
 Each side verifies the certificate the other presents in the DTLS handshake against the fingerprint in the description it received. Because that description arrived inside the end-to-end session, a party between the peers that cannot forge envelopes of the session cannot substitute a certificate: there is no CHANNEL_BINDING step for a call connection.
 
-**Post-quantum keying.** The SRTP keys are derived by DTLS from its key exchange. With a hybrid group of RFC 10024 the exchange resists an attacker who records the call and later breaks the elliptic curve: `X25519MLKEM768` (§4.1 to §4.3: a 1216-byte client share of ML-KEM-768 encapsulation key and X25519 point, a 1120-byte server share of ciphertext and point, the shared secret `ss_mlkem || ss_x25519`) or `SecP384r1MLKEM1024` (code point 0x11ED: a 1665-byte client share of uncompressed P-384 point and ML-KEM-1024 encapsulation key, a 1665-byte server share of point and ciphertext, the shared secret `ss_ecdhe || ss_mlkem`, the ECDH part first, ML-KEM at the parameter set of PNP-002 v0.12 and PNP-015 v0.4). The engine the native clients use, `rtci`, offers both in DTLS 1.3 on both of its crypto backends; ParolNet pins release 0.6.7 (crates.io, tag `v0.6.7`) and turns on its `with_prefer_post_quantum_1024` setting, without changing the engine's DTLS versions or provider: as DTLS client the engine lists `SecP384r1MLKEM1024` first with a key share and `X25519MLKEM768` second with a share, and as DTLS server it takes the first of the client's groups it has a share for. So between two ParolNet native clients the DTLS handshake is DTLS 1.3 with `SecP384r1MLKEM1024`, and therefore the media is post-quantum (checked by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange`, which reads the engine's reported `tlsGroup` and the ServerHello's key share); with a browser peer that has only `X25519MLKEM768` the handshake uses that group with no HelloRetryRequest, also post-quantum; with a peer whose DTLS stack offers neither (a browser that has not enabled them for WebRTC) the handshake falls back to a classical curve and the call is classical. A client is expected to show which of the two keyed the call, as it shows whether the session is post-quantum (PNP-002-SHOULD-015); the engine reports the group (`tlsGroup`), and this specification does not forbid the classical fallback: refusing it would make calls with such peers impossible, and the signals that set the call up are protected by the session either way. Media is not padded and the call's transport is not an envelope, so nothing of PNP-002 §11 or PNP-015 applies to it directly; PNP-012 / PNP-013 (MLS and SFrame, not built) will key group media from MLS, whose post-quantum variant is separate work.
+**Post-quantum keying.** The SRTP keys are derived by DTLS from its key exchange. With a hybrid group of RFC 10024 the exchange resists an attacker who records the call and later breaks the elliptic curve: `X25519MLKEM768` (§4.1 to §4.3: a 1216-byte client share of ML-KEM-768 encapsulation key and X25519 point, a 1120-byte server share of ciphertext and point, the shared secret `ss_mlkem || ss_x25519`) or `SecP384r1MLKEM1024` (code point 0x11ED: a 1665-byte client share of uncompressed P-384 point and ML-KEM-1024 encapsulation key, a 1665-byte server share of point and ciphertext, the shared secret `ss_ecdhe || ss_mlkem`, the ECDH part first, ML-KEM at the parameter set of PNP-002 v0.12 and PNP-015 v0.4). The engine the native clients use, `rtci`, offers both in DTLS 1.3 on both of its crypto backends; ParolNet pins release 0.6.9 (crates.io, tag `v0.6.9`) and turns on its `with_prefer_post_quantum_1024` setting, without changing the engine's DTLS versions or provider: as DTLS client the engine lists `SecP384r1MLKEM1024` first with a key share and `X25519MLKEM768` second with a share, and as DTLS server it takes the first of the client's groups it has a share for. So between two ParolNet native clients the DTLS handshake is DTLS 1.3 with `SecP384r1MLKEM1024`, and therefore the media is post-quantum (checked by `parolnet-simnet`'s `the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange`, which reads the engine's reported `tlsGroup` and the ServerHello's key share); with a browser peer that has only `X25519MLKEM768` the handshake uses that group with no HelloRetryRequest, also post-quantum; with a peer whose DTLS stack offers neither (a browser that has not enabled them for WebRTC) the handshake falls back to a classical curve and the call is classical. A client is expected to show which of the two keyed the call, as it shows whether the session is post-quantum (PNP-002-SHOULD-015); the engine reports the group (`tlsGroup`), and this specification does not forbid the classical fallback: refusing it would make calls with such peers impossible, and the signals that set the call up are protected by the session either way. Media is not padded and the call's transport is not an envelope, so nothing of PNP-002 §11 or PNP-015 applies to it directly; PNP-012 / PNP-013 (MLS and SFrame, not built) will key group media from MLS, whose post-quantum variant is separate work.
+
+**Requiring the hybrid between native clients.** The classical fallback is for peers whose DTLS lacks the hybrids. A callee that lists `pq-dtls` and receives an `offer` that lists it SHOULD require a hybrid key exchange of the call connection: DTLS 1.3 only, with `SecP384r1MLKEM1024` and `X25519MLKEM768` the only groups it offers (a key share for each, in the order above) and accepts, so that a handshake that would key with a classical curve, or fall back to DTLS 1.2, fails, and the call ends as failed (section 6). **PNP-011-SHOULD-009** One side's requirement settles the association whichever DTLS role it takes: as DTLS client it offers nothing else and refuses a ServerHello that selects anything else, as DTLS server it refuses a ClientHello without the hybrids (`insufficient_security`, RFC 8446 section 6.2). A caller cannot know before it makes its offer whether the callee lists `pq-dtls`, so it offers as above and relies on the callee's requirement. With a peer that does not list `pq-dtls` (the web app, a peer of an earlier revision) nothing is required and the fallback above stands. The native clients require it by default (`AppConfig::require_pq_calls`, `RtcConfig::require_post_quantum`; `rtci`'s `with_require_post_quantum_key_exchange`), and between two of them it changes nothing but the refusal: the call is keyed with `SecP384r1MLKEM1024` as before (checked by `parolnet-simnet`'s `a_callee_that_requires_the_hybrid_still_keys_with_secp384r1mlkem1024`).
 
 Media is not padded (PNP-006 covers envelopes; the security invariant "messages are padded" excludes call media): an observer of the path sees packet sizes and timing of an SRTP stream.
 
@@ -296,7 +306,7 @@ The measurements come from the peer's RTCP receiver reports (loss of what was se
 - **What the path sees.** The two peers see each other's candidate addresses; a call is only possible with a paired contact whose data connection exists, so no address is shown that the data connection did not show already. With "relay only" selected, peers and the path see the user's TURN server instead (PNP-001 section 10.5). An observer of the path sees an SRTP flow: its endpoints, timing and sizes, and so that a call takes place and roughly what kind.
 - **Renegotiation.** `reoffer` and `reanswer` are authenticated like every call signal. A renegotiation cannot replace the DTLS session (section 7.3), so it cannot be used to move a call to keys the peers did not set up.
 - **Restart of the data connection.** Its signaling is not authenticated; section 8.2 states what that allows and why it is no more than connection setup allows. A peer applies it only under the fingerprints its channel binding verified.
-- **Feature names.** `features` is information from the peer about itself. A peer that lists a feature it does not implement only harms its own call: the other side's `reoffer` goes unanswered and is taken back after 10 seconds (section 7.4).
+- **Feature names.** `features` is information from the peer about itself. A peer that lists a feature it does not implement only harms its own call: the other side's `reoffer` goes unanswered and is taken back after 10 seconds (section 7.4), and a callee that requires a hybrid key exchange of a caller listing `pq-dtls` without the hybrids fails the call (section 5.2). The list travels inside the end-to-end session, so a party on the path cannot remove `pq-dtls` to make a callee accept a classical key exchange.
 - **Resource bounds.** A call identifier is at most 64 characters, pending candidates are bounded (section 4.4), a peer holds one call, and a description is bounded by the envelope size (PNP-001 section 3.6).
 
 ## 12. Relation to Other Specifications

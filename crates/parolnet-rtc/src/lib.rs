@@ -365,6 +365,14 @@ pub struct RtcConfig {
     /// (RFC 5764 section 4.4, RFC 8842; PNP-011 section 7.6). Tests set a short one to run
     /// re-keying in a call.
     pub srtp_key_lifetime: Option<rtci::srtp::keying::KeyLifetime>,
+    /// Require a hybrid post-quantum key exchange of the connection's DTLS (RFC 10024:
+    /// `SecP384r1MLKEM1024` or `X25519MLKEM768`): DTLS 1.3 only with the two hybrids alone, so
+    /// a handshake that would key with a classical curve, or fall back to DTLS 1.2, fails and
+    /// the connection with it (`SettingEngineBuilder::with_require_post_quantum_key_exchange`).
+    /// Off by default: every browser is DTLS 1.2 today and such a peer could not connect. For
+    /// a peer known to have the hybrids: a call's callee whose caller listed `pq-dtls`
+    /// (PNP-011 section 5.2).
+    pub require_post_quantum: bool,
 }
 
 impl Default for RtcConfig {
@@ -391,6 +399,7 @@ impl Default for RtcConfig {
             loopback_for_tests: false,
             quality_interval: None,
             srtp_key_lifetime: None,
+            require_post_quantum: false,
         }
     }
 }
@@ -1230,7 +1239,10 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         // of the client's groups it has a share for, so a browser client still gets
         // X25519MLKEM768. The ClientHello grows to three datagrams at the default MTU.
         // PNP-011 section 5.2.
-        .with_prefer_post_quantum_1024(true);
+        .with_prefer_post_quantum_1024(true)
+        // Only when the peer is known to have the hybrids (a callee whose caller listed
+        // `pq-dtls`): the two hybrids alone, DTLS 1.3 only, no classical fallback.
+        .with_require_post_quantum_key_exchange(config.require_post_quantum);
     if let Some(role) = config.answering_dtls_role {
         settings = settings.with_answering_dtls_role(role);
     }

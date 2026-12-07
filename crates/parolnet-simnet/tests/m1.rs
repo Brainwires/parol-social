@@ -226,9 +226,30 @@ const SECP384R1MLKEM1024: u16 = 0x11ed;
 /// three datagrams at the default MTU.
 #[test]
 fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
-    parolnet_simnet::run(async {
-        let (call, connected) = call_on(LinkProfile::default(), CallConfig::default()).await;
-        figure("dtls", "-", "connected", connected);
+    hybrid_call("dtls", CallConfig::default());
+}
+
+/// The callee requires a hybrid key exchange, as the app configures the callee of a caller
+/// that lists `pq-dtls` (PNP-011 section 5.2, SHOULD-009): DTLS 1.3 and the two hybrids
+/// alone on its side. Between two ParolNet peers nothing else changes: SecP384r1MLKEM1024,
+/// no HelloRetryRequest, a three-datagram ClientHello.
+#[test]
+fn a_callee_that_requires_the_hybrid_still_keys_with_secp384r1mlkem1024() {
+    hybrid_call(
+        "dtls-required",
+        CallConfig {
+            require_post_quantum: [false, true],
+            ..Default::default()
+        },
+    );
+}
+
+/// A call under `config` is DTLS 1.3 keyed with SecP384r1MLKEM1024 on both peers (see
+/// [`the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange`]).
+fn hybrid_call(name: &'static str, config: CallConfig) {
+    parolnet_simnet::run(async move {
+        let (call, connected) = call_on(LinkProfile::default(), config).await;
+        figure(name, "-", "connected", connected);
         call.run_for(secs(1)).await;
         let mut server_hellos = 0;
         let mut client_hellos = 0;
@@ -242,15 +263,15 @@ fn the_call_negotiates_dtls_1_3_with_the_hybrid_key_exchange() {
                 })
                 .expect("a transport");
             let group = report.tls_group(&transport.stats.id);
-            figure("dtls", who, "tls_version", &transport.tls_version);
-            figure("dtls", who, "tls_group", group);
-            figure("dtls", who, "dtls_cipher", &transport.dtls_cipher);
-            figure("dtls", who, "srtp_cipher", &transport.srtp_cipher);
+            figure(name, who, "tls_version", &transport.tls_version);
+            figure(name, who, "tls_group", group);
+            figure(name, who, "dtls_cipher", &transport.dtls_cipher);
+            figure(name, who, "srtp_cipher", &transport.srtp_cipher);
             assert_eq!(transport.tls_version, "FEFC", "{who}: DTLS 1.3");
             assert_eq!(group, Some("SecP384r1MLKEM1024"), "{who}: tlsGroup");
             assert!(!transport.srtp_cipher.is_empty(), "{who}: DTLS-SRTP");
             let link = peer.host.stats();
-            figure("dtls", who, "link", link);
+            figure(name, who, "link", link);
             assert_eq!(link.sent_dtls_hello_retry_requests, 0, "{who}: {link:?}");
             if link.sent_dtls_server_hellos > 0 {
                 server_hellos += 1;

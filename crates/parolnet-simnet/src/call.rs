@@ -100,6 +100,10 @@ pub struct CallConfig {
     /// Packets an SRTP master key protects before the connection re-keys, per side
     /// (`[caller, callee]`; `None`: the profile's, which a call never reaches).
     pub srtp_key_lifetime: [Option<parolnet_rtc::rtci::srtp::keying::KeyLifetime>; 2],
+    /// Require a hybrid post-quantum key exchange of the DTLS, per side (`[caller, callee]`;
+    /// the app requires it on the callee of a caller that lists `pq-dtls`, PNP-011 section
+    /// 5.2).
+    pub require_post_quantum: [bool; 2],
 }
 
 impl Default for CallConfig {
@@ -113,6 +117,7 @@ impl Default for CallConfig {
             video_source: VideoSourceKind::Model,
             addresses: [vec!["10.0.0.1"], vec!["10.0.0.2"]],
             srtp_key_lifetime: [None, None],
+            require_post_quantum: [false, false],
         }
     }
 }
@@ -601,6 +606,7 @@ async fn spawn_peer(
         mdns: false,
         quality_interval: Some(Duration::from_secs(1)),
         srtp_key_lifetime: config.srtp_key_lifetime[index],
+        require_post_quantum: config.require_post_quantum[index],
         ..Default::default()
     };
     let (handle, events) = parolnet_rtc::spawn(rtc_config).await.expect("spawn");

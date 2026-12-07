@@ -11,9 +11,10 @@
 use std::time::Duration;
 
 use parolnet_app::call::{
-    self, CallQuality, CallSignal, FEATURE_RENEGOTIATE, OfferDecision, ReofferDecision,
-    VideoChange, Weakness, connection_config, local_features, new_call_id, on_offer, on_reoffer,
-    renegotiates, video_bitrate_for, video_change, weaknesses,
+    self, CallQuality, CallSignal, FEATURE_PQ_DTLS, FEATURE_RENEGOTIATE, OfferDecision,
+    ReofferDecision, VideoChange, Weakness, connection_config, local_features, new_call_id,
+    on_offer, on_reoffer, renegotiates, requires_post_quantum, video_bitrate_for, video_change,
+    weaknesses,
 };
 use parolnet_app::wire::{
     self, DcFrame, FEATURE_ICE_RESTART, RestartExpiry, RestartOffer, msg_type, on_restart_expiry,
@@ -27,6 +28,7 @@ use parolnet_rtc::monitor::ChangeDetector;
 use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::peer_connection::transport::RTCIceCandidateInit;
+use parolnet_rtc::rtci::statistics::report::RTCStatsReportEntry;
 use parolnet_rtc::rtci_stream_driver::runtime::LocalInterface;
 use parolnet_rtc::{
     ConnectionQuality, MediaKind, RtcConfig, RtcEvent, RtcHandle, ice_ufrag, media_directions,
@@ -179,7 +181,7 @@ fn features_are_a_list_of_strings_and_anything_else_is_no_feature() {
 #[test]
 fn renegotiate_is_listed_by_those_who_accept_reoffers_and_only_by_them() {
     assert_eq!(FEATURE_RENEGOTIATE, "renegotiate");
-    assert_eq!(local_features(true), ["renegotiate"]);
+    assert_eq!(local_features(true), ["renegotiate", "pq-dtls"]);
     for (answer, video) in [(false, true), (true, false)] {
         let make = |features: Vec<String>| {
             let (call_id, sdp) = ("ab".to_owned(), "v=0".to_owned());
@@ -201,10 +203,12 @@ fn renegotiate_is_listed_by_those_who_accept_reoffers_and_only_by_them() {
             serde_json::from_str::<Value>(&signal.to_json()).unwrap()
         };
         let listed = make(local_features(true));
-        assert_eq!(listed["features"], json!(["renegotiate"]));
-        // A peer that does not renegotiate lists nothing, and its signal is the PWA's.
-        assert!(local_features(false).is_empty());
-        let plain = make(local_features(false));
+        assert_eq!(listed["features"], json!(["renegotiate", "pq-dtls"]));
+        // A peer that does not renegotiate does not list it (a native client still lists
+        // `pq-dtls`, PNP-011-MUST-038).
+        assert_eq!(local_features(false), ["pq-dtls"]);
+        // With nothing to list the signal is the PWA's.
+        let plain = make(Vec::new());
         assert_eq!(
             plain,
             json!({
@@ -215,6 +219,89 @@ fn renegotiate_is_listed_by_those_who_accept_reoffers_and_only_by_them() {
             })
         );
     }
+}
+
+#[clause("PNP-011-MUST-038")]
+#[test]
+fn pq_dtls_is_listed_in_every_offer_and_answer_of_a_native_client() {
+    assert_eq!(FEATURE_PQ_DTLS, "pq-dtls");
+    // The call connection's DTLS has the hybrids whatever the settings say
+    // (`with_prefer_post_quantum_1024` in `parolnet-rtc`), so the name is always listed.
+    for renegotiation in [true, false] {
+        assert!(local_features(renegotiation).contains(&FEATURE_PQ_DTLS.to_owned()));
+        for answer in [false, true] {
+            let (call_id, sdp, features) = (
+                "ab".to_owned(),
+                "v=0".to_owned(),
+                local_features(renegotiation),
+            );
+            let signal = if answer {
+                CallSignal::Answer {
+                    call_id,
+                    video: false,
+                    sdp,
+                    features,
+                }
+            } else {
+                CallSignal::Offer {
+                    call_id,
+                    video: false,
+                    sdp,
+                    features,
+                }
+            };
+            let body: Value = serde_json::from_str(&signal.to_json()).unwrap();
+            let listed = body["features"].as_array().expect("a list");
+            assert!(listed.contains(&json!("pq-dtls")), "{body}");
+            assert_eq!(CallSignal::parse(signal.to_json().as_bytes()), Some(signal));
+        }
+    }
+}
+
+#[clause("PNP-011-SHOULD-009")]
+#[tokio::test]
+async fn a_callee_requires_the_hybrid_of_a_caller_that_lists_pq_dtls() {
+    let listed = local_features(false);
+    // Required only with our setting on and the caller's `pq-dtls`; the PWA lists nothing.
+    assert!(requires_post_quantum(true, &listed));
+    assert!(requires_post_quantum(true, &["pq-dtls".to_owned()]));
+    assert!(!requires_post_quantum(false, &listed), "the setting is off");
+    assert!(!requires_post_quantum(true, &[]), "the PWA's offer");
+    assert!(!requires_post_quantum(true, &["renegotiate".to_owned()]));
+    assert!(!requires_post_quantum(true, &["PQ-DTLS".to_owned()]));
+    assert!(parolnet_app::AppConfig::new("/nonexistent", "ws://127.0.0.1:1/ws").require_pq_calls);
+    assert!(!RtcConfig::default().require_post_quantum);
+
+    // Two native connections, the callee requiring the hybrid as the core configures it:
+    // the call connects and is keyed with SecP384r1MLKEM1024 in DTLS 1.3.
+    let mut pair = Pair {
+        a: Peer::new(connection_config(false, false, RtcConfig::default())).await,
+        b: Peer::new(RtcConfig {
+            require_post_quantum: true,
+            ..connection_config(false, true, RtcConfig::default())
+        })
+        .await,
+        signal: true,
+        strip_end_of_candidates: false,
+    };
+    pair.connect().await;
+    for (who, peer) in [("caller", &pair.a), ("callee", &pair.b)] {
+        let (report, _) = peer.handle.stats().await.expect("stats");
+        let transport = report
+            .iter()
+            .find_map(|entry| match entry {
+                RTCStatsReportEntry::Transport(t) => Some(t),
+                _ => None,
+            })
+            .expect("a transport");
+        assert_eq!(transport.tls_version, "FEFC", "{who}: DTLS 1.3");
+        assert_eq!(
+            report.tls_group(&transport.stats.id),
+            Some("SecP384r1MLKEM1024"),
+            "{who}: tlsGroup"
+        );
+    }
+    pair.close().await;
 }
 
 #[clause("PNP-011-MUST-007")]

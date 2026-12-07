@@ -724,14 +724,30 @@ pub(crate) async fn pump_frames(mut rx: mpsc::UnboundedReceiver<OutFrame>, tx: F
 /// with `reanswer` (PNP-011 section 7).
 pub const FEATURE_RENEGOTIATE: &str = "renegotiate";
 
-/// The features this implementation lists (none when renegotiation is switched off,
-/// [`crate::AppConfig::renegotiation`]).
+/// The feature a peer lists in its `offer` / `answer` when its call connection's DTLS 1.3
+/// offers and accepts the hybrid groups of RFC 10024 (PNP-011 section 5.2): every native
+/// client, whose engine has them; never a browser, whose WebRTC DTLS is 1.2.
+pub const FEATURE_PQ_DTLS: &str = "pq-dtls";
+
+/// The features this implementation lists: [`FEATURE_RENEGOTIATE`] unless renegotiation is
+/// switched off ([`crate::AppConfig::renegotiation`]), and always [`FEATURE_PQ_DTLS`] (the
+/// call connection's DTLS has the hybrids whatever the settings say).
 pub fn local_features(renegotiation: bool) -> Vec<String> {
+    let mut features = Vec::new();
     if renegotiation {
-        vec![FEATURE_RENEGOTIATE.to_owned()]
-    } else {
-        Vec::new()
+        features.push(FEATURE_RENEGOTIATE.to_owned());
     }
+    features.push(FEATURE_PQ_DTLS.to_owned());
+    features
+}
+
+/// Whether a callee's call connection requires a hybrid post-quantum key exchange
+/// (PNP-011 section 5.2; [`parolnet_rtc::RtcConfig::require_post_quantum`]): we require it
+/// where we can ([`crate::AppConfig::require_pq_calls`], `ours`) and the caller listed
+/// [`FEATURE_PQ_DTLS`] in its `offer`. A caller cannot know before it makes its offer, and a
+/// peer that does not list it (the web app, the PWA) keeps the classical fallback.
+pub fn requires_post_quantum(ours: bool, peer_features: &[String]) -> bool {
+    ours && peer_features.iter().any(|f| f == FEATURE_PQ_DTLS)
 }
 
 /// A call signal: the JSON body of a `CALL_SIGNAL` (0x0B) envelope, as `pwa/src/ui-chat.js`
@@ -1063,7 +1079,7 @@ mod tests {
             features: local_features(true),
         };
         let json: Value = serde_json::from_str(&offer.to_json()).unwrap();
-        assert_eq!(json["features"], json!(["renegotiate"]));
+        assert_eq!(json["features"], json!(["renegotiate", "pq-dtls"]));
         assert_eq!(json["action"], "offer");
         assert_eq!(CallSignal::parse(offer.to_json().as_bytes()), Some(offer));
         // Unknown features are kept (a newer peer), malformed ones are no features.
