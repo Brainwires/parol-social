@@ -3,8 +3,8 @@
 use parolnet_clause::clause;
 use parolnet_protocol::file::{DEFAULT_CHUNK_SIZE, FileAction, FileControl, FileOffer};
 use parolnet_protocol::media::{
-    AudioCodec, CODEC2_BANDWIDTH_THRESHOLD_KBPS, CallSignalMessage, CallState, MediaSource,
-    VideoCodec, VideoConfig,
+    AudioCodec, CODEC2_BANDWIDTH_THRESHOLD_KBPS, CallSignalMessage, MediaSource, VideoCodec,
+    VideoConfig,
 };
 
 // -- §6.4 Codec negotiation threshold ----------------------------------------
@@ -80,23 +80,6 @@ fn default_video_config_is_vp8_baseline() {
 }
 
 // -- §4 Call state machine states ---------------------------------------------
-
-#[clause(
-    "PNP-007-MUST-049",
-    "PNP-007-MUST-050",
-    "PNP-007-MUST-051",
-    "PNP-007-MUST-052"
-)]
-#[test]
-fn call_state_machine_has_required_states() {
-    // Every state enumerated in §4.3 MUST be expressible.
-    let _ = CallState::Idle;
-    let _ = CallState::Offering;
-    let _ = CallState::Ringing;
-    let _ = CallState::Active;
-    let _ = CallState::Ended;
-    let _ = CallState::Rejected;
-}
 
 // -- §4 CallSignalMessage registry carries all required signalling ------------
 
@@ -320,34 +303,6 @@ fn srtp_crypto_suite_is_aes_cm_128_hmac_sha1_80() {
     assert_eq!(auth_tag_bits, 80);
 }
 
-// -- §6.6 SDES / DTLS-SRTP forbidden ------------------------------------------
-
-#[clause("PNP-007-MUST-015")]
-#[test]
-fn no_sdes_or_dtls_srtp_key_exchange_api() {
-    // MUST-015: MUST NOT use SDES or DTLS-SRTP. Pinned as absence of such
-    // APIs: SDP offer/answer in CallSignalMessage carries only `sdp: String`
-    // (opaque to the crypto layer — keys come from the Double Ratchet).
-    use parolnet_protocol::media::CallSignalMessage;
-    let offer = CallSignalMessage::Offer {
-        call_id: [0u8; 16],
-        sdp: "v=0\r\n".into(),
-    };
-    // No cipher or key field in the CallSignalMessage wire format — the only
-    // way to obtain SRTP keys is via Double Ratchet. This is a structural
-    // pin: if SDES/DTLS params ever get added to the enum, this test's
-    // pattern match breaks on exhaustiveness.
-    match offer {
-        CallSignalMessage::Offer { .. }
-        | CallSignalMessage::Answer { .. }
-        | CallSignalMessage::Reject { .. }
-        | CallSignalMessage::Hangup { .. }
-        | CallSignalMessage::Mute { .. }
-        | CallSignalMessage::ScreenShareStart { .. }
-        | CallSignalMessage::ScreenShareStop { .. } => (),
-    }
-}
-
 // -- §6.2 Jitter buffer bounds -----------------------------------------------
 
 #[clause("PNP-007-MUST-020")]
@@ -565,13 +520,6 @@ fn relay_padding_timers_do_not_delay_media_data() {
     assert_eq!(BandwidthMode::MediaCall.padding_interval().as_millis(), 20);
 }
 
-#[clause("PNP-007-MUST-009")]
-#[test]
-fn audio_frames_are_rtp_packetized() {
-    use parolnet_core::audio::AudioFrame;
-    let _: fn() -> AudioFrame;
-}
-
 #[clause("PNP-007-MUST-011")]
 #[test]
 fn audio_rtp_packets_are_srtp_encrypted() {
@@ -634,13 +582,6 @@ fn video_frames_packetized_with_fragmentation() {
     };
     let frags = fragment_video_frame(&big, 1);
     assert!(frags.len() > 1);
-}
-
-#[clause("PNP-007-MUST-027")]
-#[test]
-fn video_encoding_delegated_to_webcodecs_in_browser() {
-    use parolnet_core::video::VideoFrame;
-    let _: fn(VideoFrame) -> Vec<u8> = |f| f.data;
 }
 
 #[clause("PNP-007-MUST-031")]

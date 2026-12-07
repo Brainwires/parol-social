@@ -785,22 +785,74 @@ fn removing_a_member_rotates_chain_and_signing_key() {
 
 // -- §7.3 Adding members ------------------------------------------------------
 
+/// MUST-034 to MUST-036: the admin issues an `add_member` operation (version + 1, the new
+/// member on the list), the existing member hands the new one its current distribution, the
+/// new member joins and distributes its own; after the two distributions each decrypts the
+/// other's group text, and before them neither can.
 #[clause("PNP-009-MUST-034", "PNP-009-MUST-035", "PNP-009-MUST-036")]
 #[test]
 fn adding_member_triggers_two_way_sender_key_distribution() {
-    // Architectural — GroupManager adds members via GroupOperation and the
-    // sender key distribution handshake. Pin via op type + distribution
-    // transport: both sides MUST exchange sender keys.
+    use parolnet_core::group::GroupManager;
     use parolnet_protocol::group::GroupOpType;
-    let _add = GroupOpType::AddMember {
-        peer_id: PeerId([9u8; 32]),
+    let admin = PeerId([1u8; 32]);
+    let newcomer = PeerId([2u8; 32]);
+    let existing = GroupManager::new();
+    let (gid, _admin_dist) = existing.create_group("g".into(), admin, 1000).unwrap();
+    let before = existing.get_members(&gid).unwrap();
+    assert_eq!(before.len(), 1);
+
+    // MUST-034: the add_member operation.
+    let op = existing.add_member(&gid, &admin, newcomer, 1001).unwrap();
+    assert!(matches!(op.op, GroupOpType::AddMember { peer_id } if peer_id == newcomer));
+    assert_eq!(op.version, 2);
+    let members = existing.get_members(&gid).unwrap();
+    assert!(members.iter().any(|m| m.peer_id == newcomer));
+
+    // MUST-035: the existing member's current distribution goes to the new member, who
+    // joins on the metadata it received; MUST-036: the new member's own distribution comes
+    // back. (Each travels in the pairwise session; the sessions are not modelled here.)
+    let joined = GroupManager::new();
+    let metadata = parolnet_protocol::group::GroupMetadataPayload {
+        group_id: gid,
+        version: op.version,
+        name: "g".into(),
+        members: members.clone(),
+        created_by: admin,
+        created_at: 1000,
+        max_members: parolnet_protocol::group::MAX_GROUP_MEMBERS,
     };
-    // Existing + new member both perform create_distribution().
-    use parolnet_crypto::sender_key::SenderKeyState;
-    let existing = SenderKeyState::new();
-    let new = SenderKeyState::new();
-    let _dist_e = existing.create_distribution([1u8; 32]);
-    let _dist_n = new.create_distribution([2u8; 32]);
+    let newcomer_dist = joined.join_group(gid, metadata, newcomer).unwrap();
+    let admin_dist = existing.get_our_distribution(&gid).unwrap();
+    // Before the distributions: neither side decrypts the other.
+    let (from_admin, msg_a) = existing.encrypt_group_text(&gid, b"from admin").unwrap();
+    assert_eq!(from_admin, admin);
+    assert!(joined.decrypt_group_text(&gid, &admin, &msg_a).is_err());
+    let (from_new, msg_n) = joined.encrypt_group_text(&gid, b"from newcomer").unwrap();
+    assert_eq!(from_new, newcomer);
+    assert!(
+        existing
+            .decrypt_group_text(&gid, &newcomer, &msg_n)
+            .is_err()
+    );
+    // After them: both ways.
+    joined
+        .process_sender_key_distribution(&gid, admin, &admin_dist)
+        .unwrap();
+    existing
+        .process_sender_key_distribution(&gid, newcomer, &newcomer_dist)
+        .unwrap();
+    let (_, msg_a2) = existing.encrypt_group_text(&gid, b"from admin").unwrap();
+    assert_eq!(
+        joined.decrypt_group_text(&gid, &admin, &msg_a2).unwrap(),
+        b"from admin"
+    );
+    let (_, msg_n2) = joined.encrypt_group_text(&gid, b"from newcomer").unwrap();
+    assert_eq!(
+        existing
+            .decrypt_group_text(&gid, &newcomer, &msg_n2)
+            .unwrap(),
+        b"from newcomer"
+    );
 }
 
 // -- §8.1 Group message encryption path ---------------------------------------
@@ -924,12 +976,40 @@ fn chain_key_advances_after_decrypt() {
 
 // -- §9 Group calls: pairwise signalling, screen share ------------------------
 
-#[clause("PNP-009-MUST-053")]
+/// The group call state machine on a join: a `Join` from a peer adds it to the call, a
+/// second `Join` from the same peer is refused, and a `Join` to a call that does not exist
+/// is refused. (MUST-053, that the join is sent pairwise to every participant, is a sending
+/// rule of a client; no default client has group calls, so the clause carries no test.)
 #[test]
-fn group_call_join_goes_pairwise_to_each_participant() {
-    use parolnet_protocol::group::GroupCallSignalType;
-    // Join is a pairwise signal — SDP offer/answer per-peer.
-    let _ = GroupCallSignalType::Join { sdp: "v=0".into() };
+fn group_call_join_adds_the_participant_once() {
+    use parolnet_core::group_call::{GroupCallAction, GroupCallManager};
+    use parolnet_protocol::group::{GroupCallSignal, GroupCallSignalType, GroupId};
+    let gid = GroupId([7u8; 32]);
+    let a = PeerId([1u8; 32]);
+    let b = PeerId([2u8; 32]);
+    let mgr = GroupCallManager::new();
+    let call_id = mgr.start_call(gid, a).unwrap();
+    let join = GroupCallSignal {
+        group_id: gid,
+        call_id,
+        signal: GroupCallSignalType::Join { sdp: "v=0".into() },
+    };
+    assert_eq!(
+        mgr.handle_signal(&join, b).unwrap(),
+        GroupCallAction::ParticipantJoined {
+            call_id,
+            peer_id: b
+        }
+    );
+    let mut participants = mgr.get_participants(&call_id).unwrap();
+    participants.sort_by_key(|p| p.0);
+    assert_eq!(participants, [a, b]);
+    assert!(mgr.handle_signal(&join, b).is_err(), "joined once");
+    let elsewhere = GroupCallSignal {
+        call_id: [9u8; 16],
+        ..join.clone()
+    };
+    assert!(mgr.handle_signal(&elsewhere, b).is_err());
 }
 
 #[clause(
@@ -995,14 +1075,50 @@ fn rotated_key_material_zeroized_immediately() {
     _asserts_zeroize::<SenderKeyState>();
 }
 
+/// MUST-074: the panic wipe clears the group state (every group with its sender key
+/// chains and metadata, every group call) and the storage directory it is given: after it,
+/// no group is known, our distribution cannot be made, a message of the wiped group does not
+/// decrypt, and the files are gone.
 #[clause("PNP-009-MUST-074")]
 #[test]
 fn panic_wipe_clears_group_state() {
-    // panic_wipe handler is defined in parolnet-core::panic. Pin via module
-    // existence + function signature.
-    use parolnet_core::panic as panic_mod;
-    // The module exports an execute_panic_wipe function; presence pinned by compile.
-    let _ = &panic_mod::execute_panic_wipe;
+    use parolnet_core::group::GroupManager;
+    use parolnet_core::group_call::GroupCallManager;
+    use parolnet_core::panic::execute_panic_wipe;
+    let us = PeerId([1u8; 32]);
+    let groups = GroupManager::new();
+    let (gid, _) = groups.create_group("g".into(), us, 1000).unwrap();
+    let (_, msg) = groups.encrypt_group_text(&gid, b"before").unwrap();
+    let calls = GroupCallManager::new();
+    calls.start_call(gid, us).unwrap();
+    assert_eq!(groups.group_count(), 1);
+    assert_eq!(calls.active_call_count(), 1);
+    // Something on disk that stands for the group store.
+    let dir = std::env::temp_dir().join(format!(
+        "parolnet-panic-wipe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("groups")).unwrap();
+    std::fs::write(dir.join("groups").join("state.cbor"), [0x5a; 4096]).unwrap();
+    std::fs::write(dir.join("sender_keys.bin"), [0x5b; 64]).unwrap();
+
+    groups.wipe_all();
+    calls.wipe_all();
+    execute_panic_wipe(Some(&dir)).unwrap();
+
+    assert_eq!(groups.group_count(), 0);
+    assert!(!groups.has_group(&gid));
+    assert!(groups.get_our_distribution(&gid).is_err());
+    assert!(groups.decrypt_group_text(&gid, &us, &msg).is_err());
+    assert!(groups.get_members(&gid).is_err());
+    assert_eq!(calls.active_call_count(), 0);
+    assert!(!dir.exists(), "the storage directory is gone");
+    // A wipe of nothing is fine too.
+    execute_panic_wipe(Some(&dir)).unwrap();
 }
 
 // -- §11.10 Size limits enforced ----------------------------------------------

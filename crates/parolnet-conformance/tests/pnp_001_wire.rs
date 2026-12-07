@@ -1065,12 +1065,33 @@ fn onion_routing_available_for_destination_privacy() {
     let _ = onion_encrypt(b"test", &keys, &[0u32]).unwrap();
 }
 
+/// SHOULD-010: constant-rate shaping is available to the transport: the standard shaper of
+/// PNP-006 offers a dummy-traffic interval in every bandwidth mode, the same interval each
+/// time it is asked (a constant rate, not a function of what is sent), and shapes a batch of
+/// messages into one send per message, in order, each with a delay.
 #[clause("PNP-001-SHOULD-010")]
 #[test]
 fn constant_rate_traffic_shaping_available() {
-    // PNP-006 BandwidthMode constants provide constant-rate shaping.
-    use parolnet_transport::noise::BandwidthMode;
-    let _ = BandwidthMode::Normal;
+    use parolnet_transport::noise::{BandwidthMode, StandardShaper};
+    use parolnet_transport::traits::TrafficShaper;
+    for mode in [
+        BandwidthMode::Low,
+        BandwidthMode::Normal,
+        BandwidthMode::High,
+    ] {
+        let shaper = StandardShaper { mode };
+        let interval = shaper
+            .dummy_traffic_interval()
+            .expect("a constant-rate padding interval");
+        assert!(interval > std::time::Duration::ZERO);
+        assert_eq!(shaper.dummy_traffic_interval(), Some(interval));
+        assert_eq!(interval, mode.padding_interval());
+        let shaped = shaper.shape(vec![b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]);
+        assert_eq!(
+            shaped.iter().map(|(_, m)| m.as_slice()).collect::<Vec<_>>(),
+            [&b"a"[..], &b"bb"[..], &b"ccc"[..]]
+        );
+    }
 }
 
 #[clause("PNP-001-SHOULD-011")]
