@@ -446,6 +446,8 @@ One way to use a chain step twice remains, and no counter rule removes it: sendi
 
 8. **Deniability**: The handshake does not produce a non-repudiable transcript. The X3DH shared secret can be computed by either party, so neither can prove to a third party that the other participated. The SPK signature proves that Bob published a pre-key bundle, but does not prove that a specific session was established. Implementations MUST NOT add signatures or MACs over the handshake transcript that would break deniability. **PNP-002-MUST-035**
 
+9. **Low-order points**: An X25519 output of all zeros means the peer's point was of low order (RFC 7748 §6.1): the "shared" secret then depends on nothing of ours. No attack on X3DH or the Double Ratchet follows (the AEAD under the derived key still has to verify, and the peer only learns a key it chose), but the reference implementation refuses such an output wherever it computes one (the four DH values of §5.1, every ratchet step of §5.5) and treats the message as failed, leaving the session unchanged (MUST-041); this is the standard contributory-behaviour check and costs nothing (security review I-4).
+
 ## 7. Privacy Considerations
 
 1. **Identity Key Exposure**: The HandshakeInit message contains Alice's identity public key (`ik_a`) in the cleartext header of the handshake payload. To mitigate this, `ik_a` SHOULD be placed inside the encrypted portion of the envelope payload when possible (i.e., when both peers have an existing session or a shared secret from PNP-003). **PNP-002-SHOULD-008**
@@ -633,7 +635,7 @@ The `HandshakeInit` of §3.2 gains four fields after `aead_algo`:
 
 ### 11.4 The shared secret
 
-Alice has Bob's post-quantum bundle, verified (§11.2). She chooses the PQ pre-key `PQPK_b`: a one-time key from `pqopks` if the bundle has one, else the last-resort key `pqspk` [PQXDH §3.3]. She computes DH1 to DH4 as §5.1 says, and
+Alice has Bob's post-quantum bundle, verified (§11.2). She chooses the PQ pre-key `PQPK_b`: a one-time key from `pqopks` if the bundle has one, else the last-resort key `pqspk` [PQXDH §3.3]. Which one-time key she takes when the bundle offers several (here and for the classical OPK of §5.1) is her choice; the reference implementation takes one at random, so that two initiators holding the same bundle snapshot (an `identity` frame sent to both, a bundle published through a relay) rarely name the same key and fail at the responder as a second use (security review I-5). She computes DH1 to DH4 as §5.1 says, and
 
 ```
 (CT, SS) = ML-KEM-1024.Encaps(PQPK_b)             -- FIPS 203 Algorithm 20, fresh randomness

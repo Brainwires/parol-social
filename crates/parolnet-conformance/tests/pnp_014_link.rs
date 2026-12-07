@@ -409,6 +409,13 @@ fn a_forged_proof_aborts_the_attempt() {
     );
     assert_eq!(run.new.state(), NewDeviceState::Aborted);
     assert!(run.new.code().is_err(), "the code is gone with the attempt");
+    // The nonce of a LINK_INIT whose proof failed is not recorded (security review L-10):
+    // the proof is checked first, so a corrupted copy delivered ahead of the genuine frame
+    // does not make the genuine one a replay.
+    assert!(
+        run.nonces_new.check_and_record(&init.nonce, NOW),
+        "the forged frame's nonce was not recorded"
+    );
 
     // And on the linker's side, a LINK_RESP whose proof fails.
     let mut run = scanned();

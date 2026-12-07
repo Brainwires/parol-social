@@ -25,7 +25,7 @@ use crate::mlkem::{
     KEM_ID, KemSharedSecret, ML_KEM_1024_EK_LEN, MlKemCiphertext, MlKemDecapsulationKey,
     check_kem_id,
 };
-use crate::x3dh::{initiator_dh_ikm, responder_dh_ikm};
+use crate::x3dh::{initiator_dh_ikm, pick_one_time_prekey, responder_dh_ikm};
 use crate::{
     CryptoError, DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle, IdentityKeyPair,
     MlKemEncapsulationKey, OneTimePreKey, PreKeyBundle, SharedSecret, X3dhHeader,
@@ -185,9 +185,22 @@ pub struct PqPreKeys {
 }
 
 impl PqPreKeys {
-    /// The pre-key an initiator encapsulates to (PNP-002 §11.4): the first one-time key if
-    /// there is one, else the last-resort key.
+    /// The pre-key an initiator encapsulates to (PNP-002 §11.4): a one-time key if there is
+    /// one, chosen at random among those the bundle offers (security review I-5: two
+    /// initiators holding the same bundle snapshot would otherwise both name the first), else
+    /// the last-resort key.
     pub fn choose(&self) -> (PqPreKeyRef, &MlKemEncapsulationKey) {
+        use rand::Rng as _;
+        if self.pqopks.is_empty() {
+            return (PqPreKeyRef::LastResort(self.pqspk_id), &self.pqspk);
+        }
+        let opk = &self.pqopks[rand::rngs::OsRng.gen_range(0..self.pqopks.len())];
+        (PqPreKeyRef::OneTime(opk.id), &opk.key)
+    }
+
+    /// [`Self::choose`] with the first one-time key: the choice the specification's vectors
+    /// were made with.
+    pub fn choose_first(&self) -> (PqPreKeyRef, &MlKemEncapsulationKey) {
         match self.pqopks.first() {
             Some(opk) => (PqPreKeyRef::OneTime(opk.id), &opk.key),
             None => (PqPreKeyRef::LastResort(self.pqspk_id), &self.pqspk),
@@ -703,7 +716,8 @@ fn pqxdh_secret(
 /// The initiator's PQXDH computation once the bundle has been verified: DH1 to DH4 as X3DH,
 /// `(CT, SS) = Encaps(PQPK_b)` on the chosen pre-key (after the FIPS 203 §7.2 check,
 /// MUST-054), and `SK` (MUST-053). `encapsulate` is Algorithm 20 in production and the
-/// deterministic Algorithm 17 for the vectors.
+/// deterministic Algorithm 17 for the vectors; `pq_choice` picks the PQ pre-key
+/// ([`PqPreKeys::choose`] in production, [`PqPreKeys::choose_first`] for the vectors).
 #[allow(clippy::too_many_arguments)]
 fn initiate_pq_core(
     our_key: &ed25519_dalek::SigningKey,
@@ -712,13 +726,14 @@ fn initiate_pq_core(
     signed_prekey_id: u32,
     one_time_prekey: Option<&OneTimePreKey>,
     pq: &PqPreKeys,
+    pq_choice: for<'a> fn(&'a PqPreKeys) -> (PqPreKeyRef, &'a MlKemEncapsulationKey),
     ek_a: StaticSecret,
     encapsulate: impl FnOnce(
         &MlKemEncapsulationKey,
     ) -> Result<(MlKemCiphertext, KemSharedSecret), CryptoError>,
 ) -> Result<(SharedSecret, PqxdhHeader), CryptoError> {
     check_kem_id(pq.kem_id, "bundle kem_id")?;
-    let (which, pqpk) = pq.choose();
+    let (which, pqpk) = pq_choice(pq);
     let (ct, ss) = encapsulate(pqpk)?;
     let (dh_ikm, x3dh) = initiator_dh_ikm(
         our_key,
@@ -776,8 +791,9 @@ impl PqxdhKeyAgreement {
             &bob_ik,
             &bundle.signed_prekey,
             bundle.signed_prekey_id,
-            bundle.one_time_prekeys.first(),
+            pick_one_time_prekey(&bundle.one_time_prekeys),
             &bundle.pq,
+            PqPreKeys::choose,
             StaticSecret::random_from_rng(OsRng),
             MlKemEncapsulationKey::encapsulate,
         )
@@ -800,6 +816,7 @@ impl PqxdhKeyAgreement {
             bundle.signed_prekey_id,
             bundle.one_time_prekeys.first(),
             &bundle.pq,
+            PqPreKeys::choose_first,
             StaticSecret::from(ek_a_secret),
             |ek| ek.encapsulate_with_m(&m),
         )
@@ -848,8 +865,9 @@ impl DevicePqxdhKeyAgreement {
             &their_dk,
             &bundle.signed_prekey,
             bundle.signed_prekey_id,
-            bundle.one_time_prekeys.first(),
+            pick_one_time_prekey(&bundle.one_time_prekeys),
             &bundle.pq,
+            PqPreKeys::choose,
             StaticSecret::random_from_rng(OsRng),
             MlKemEncapsulationKey::encapsulate,
         )
@@ -872,6 +890,7 @@ impl DevicePqxdhKeyAgreement {
             bundle.signed_prekey_id,
             bundle.one_time_prekeys.first(),
             &bundle.pq,
+            PqPreKeys::choose_first,
             StaticSecret::from(ek_a_secret),
             |ek| ek.encapsulate_with_m(&m),
         )
@@ -1156,5 +1175,34 @@ mod tests {
                 .initiate(&bundle, &impostor.public_key_bytes())
                 .is_err()
         );
+    }
+
+    /// Security review I-5: several one-time PQ pre-keys on offer, not always the first.
+    #[test]
+    fn the_one_time_pq_prekey_is_chosen_at_random() {
+        let ik = IdentityKeyPair::generate();
+        let pqspk = PqSignedPreKey::generate(1);
+        let pq = PqPreKeys {
+            kem_id: KEM_ID,
+            pqspk: pqspk.public.clone(),
+            pqspk_id: 1,
+            pqopks: (10..14u32)
+                .map(|id| PqOneTimePreKeyPair::generate(id, &ik).published())
+                .collect(),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            match pq.choose().0 {
+                PqPreKeyRef::OneTime(id) => seen.insert(id),
+                PqPreKeyRef::LastResort(_) => panic!("a one-time key was on offer"),
+            };
+        }
+        assert!(seen.len() > 1, "always the same key: {seen:?}");
+        assert_eq!(pq.choose_first().0, PqPreKeyRef::OneTime(10));
+        let none = PqPreKeys {
+            pqopks: vec![],
+            ..pq
+        };
+        assert_eq!(none.choose().0, PqPreKeyRef::LastResort(1));
     }
 }
