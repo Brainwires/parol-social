@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy notice · ParolNet</title>
+  <meta name="description" content="What parol.social and its operator see and keep.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F3F5F4" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0F181D" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/pwa/icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/index.css">
+  <link rel="stylesheet" href="/privacy.css">
+</head>
+<!-- The same text as PRIVACY.md in the repository: change both together. -->
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="page intro">
+    <h1>Privacy notice</h1>
+    <p class="lead">What parol.social and its operator see, and what they keep.</p>
+    <p class="support">7 December 2026. This covers parol.social: this page, the web app under /pwa/ and the signaling relay behind them. Anyone can run this software; a relay at another address is run by someone else, who may log differently.</p>
+  </header>
+
+  <main id="main" class="page privacy">
+    <section aria-labelledby="short-title">
+      <h2 id="short-title">In short</h2>
+      <ul class="facts">
+        <li>There are no accounts: no phone number, email address or user name. Your identity is a key that lives only on your devices.</li>
+        <li>Your messages, files and calls never pass through parol.social. They go directly between your device and your contact's, end-to-end encrypted (or through a TURN server that one of you runs yourselves).</li>
+        <li>parol.social helps two devices find each other. To do that it, and Cloudflare in front of it, see the information below.</li>
+        <li>There is no analytics, no tracking, no advertising and no error reporting, and these pages load nothing from any other site.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="seen-title">
+      <h2 id="seen-title">What is seen, and what is kept</h2>
+
+      <h3>Cloudflare, the secure (TLS) edge of parol.social</h3>
+      <p><b>Sees:</b> Cloudflare ends the encrypted HTTPS and WebSocket connections and passes them to the server through a tunnel, so it sees everything the server sees below: your IP address, every request, and every signaling message on the relay connection in readable form. Those messages hold your PeerId (a hash of your public key), your device ids and public keys, which PeerIds you are setting up a connection with and when, and the connection offers and answers, which contain the IP addresses and ports your device can be reached at and the fingerprints of its certificate.</p>
+      <p><b>Keeps:</b> what Cloudflare keeps is governed by Cloudflare's own privacy policy, not by this notice.</p>
+
+      <h3>The relay (the signaling server)</h3>
+      <p><b>Sees:</b> the same signaling messages, and your IP address as Cloudflare reports it. It uses them to register your device, tell your contacts' devices that you are online and pass connection offers, answers and candidates between two devices.</p>
+      <p><b>Keeps:</b> who is connected, in memory only, while you are connected. It writes nothing about you to disk. Its log records that <em>a</em> device registered or disconnected and how many are online, never which one.</p>
+
+      <h3>The access log, for abuse control</h3>
+      <p><b>Sees:</b> every HTTP request.</p>
+      <p><b>Keeps:</b> one line per request: your IP address, the time, the method and path (never the query string), the protocol, the response status and size, the response time and your browser's user agent. Rotated daily and <b>kept 14 days</b>, then deleted. fail2ban reads it and blocks an address that floods the server for an hour.</p>
+
+      <h3>The container log</h3>
+      <p><b>Keeps:</b> the relay's and the web server's own messages: startup lines, "Peer registered (N online)" and "Peer disconnected" with their times, warnings and errors. They name no PeerId, and the web server's error messages name the tunnel's address, not yours. Kept until rotated out (three files of 50 MB).</p>
+
+      <h3>The STUN server, biscuits.brainwires.net</h3>
+      <p><b>Sees:</b> when your app asks it, the public IP address and port your request came from, which it reports back so that your device can tell a contact where to reach it. It relays nothing.</p>
+      <p><b>Keeps:</b> its logging is not set up by ParolNet's deployment files; ask the operator if you need to know.</p>
+
+      <h3>TURN</h3>
+      <p>parol.social runs no TURN server and relays no calls, messages or files.</p>
+
+      <p>Nothing else is collected. The service sets no cookies (Cloudflare may set its own, under its policy). The web app keeps your identity, contacts and messages in your browser's storage on your device, and the desktop app keeps them in an encrypted database on your device; neither is ever sent to the server.</p>
+    </section>
+
+    <section aria-labelledby="contacts-title">
+      <h2 id="contacts-title">What your contacts see</h2>
+      <p>A contact you connect to sees your IP address, because the connection is direct, unless you set up your own TURN server with relay-only on (Settings, "Relay through my own TURN server"). parol.social neither sees nor keeps this; it is here because it is the largest thing others learn about you.</p>
+    </section>
+
+    <section aria-labelledby="why-title">
+      <h2 id="why-title">Why</h2>
+      <p>The access log exists only to stop abuse, such as floods and scans. The container log exists to run the service: to see that it is up and how loaded it is. Nothing is used for anything else, sold or shared, except as the law requires.</p>
+    </section>
+
+    <section aria-labelledby="yours-title">
+      <h2 id="yours-title">Your data</h2>
+      <p>There is no account to look up. The only record that can be tied to you is your IP address in the 14-day access log and in Cloudflare's systems. To ask about it, or to have it removed sooner, open an issue at <a href="https://github.com/Brainwires/parol-social/issues">github.com/Brainwires/parol-social/issues</a> without personal details, and the operator will reply with a private way to continue.</p>
+    </section>
+  </main>
+
+  <footer class="page">
+    <p><a href="/">ParolNet</a> · <a href="https://github.com/Brainwires/parol-social/blob/master/PRIVACY.md">This notice in the source</a></p>
+  </footer>
+</body>
+</html>

@@ -301,6 +301,7 @@
   "settings.about": "정보",
   "settings.version": "버전",
   "settings.licences": "라이선스",
+  "settings.privacy": "개인정보 처리 안내",
   "settings.about.body": "ParolNet은 메시지와 통화를 종단 간 암호화하여 기기 사이에서 직접 보냅니다. 메시지는 이 기기에 남아 있다가 상대방이 온라인이 될 때까지 여기에서 대기합니다. ParolNet은 열려 있는 동안에만 전화를 울리고 메시지를 받습니다.",
   "safety.label": "안전 번호",
   "code.label": "텍스트로 된 내 코드",

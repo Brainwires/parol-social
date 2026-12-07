@@ -301,6 +301,7 @@
   "settings.about": "このアプリについて",
   "settings.version": "バージョン",
   "settings.licences": "ライセンス",
+  "settings.privacy": "プライバシーに関するお知らせ",
   "settings.about.body": "ParolNetは、メッセージと通話を端末間で直接、エンドツーエンドで暗号化して送ります。メッセージはこの端末に保存され、相手がオンラインになるまでここで待機します。ParolNetは開いている間だけ着信し、受信します。",
   "safety.label": "安全番号",
   "code.label": "テキストで表示したあなたのコード",

@@ -301,6 +301,7 @@
   "settings.about": "Über",
   "settings.version": "Version",
   "settings.licences": "Lizenzen",
+  "settings.privacy": "Datenschutzhinweis",
   "settings.about.body": "ParolNet sendet Nachrichten und Anrufe direkt zwischen Geräten, Ende-zu-Ende-verschlüsselt. Nachrichten bleiben auf diesem Gerät und warten hier, bis die andere Person online ist. ParolNet klingelt und empfängt nur, solange es geöffnet ist.",
   "safety.label": "Sicherheitsnummer",
   "code.label": "Dein Code als Text",

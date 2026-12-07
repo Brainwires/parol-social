@@ -39,8 +39,13 @@ expect_security_headers() {
   expect_header Referrer-Policy no-referrer
 }
 
-# The landing page.
+# The landing page, and the privacy notice it links to.
 expect_status / 200 && expect_security_headers
+grep -q 'href="/privacy.html"' "$TMP/b" || fail "/ does not link the privacy notice"
+expect_status /privacy.html 200 && {
+  expect_security_headers
+  grep -q '<h1>Privacy notice</h1>' "$TMP/b" || fail "/privacy.html is not the privacy notice"
+}
 
 # The web app's shell: CSP, revalidated on every use.
 expect_status /pwa/ 200 && {

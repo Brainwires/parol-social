@@ -5,6 +5,7 @@ Static HTML landing pages for the ParolNet web app (`web/`, served at `/pwa/`): 
 ## Files
 
 - **`index.html`** (+ `index.css`, `index.js`) — The front page: one line on what ParolNet is, the "Open ParolNet" button, install steps per platform (`index.js` puts the steps for the visitor's device first; without it all of them show), the facts to know before relying on it, and the licence and source link.
+- **`privacy.html`** (+ `privacy.css`, and `index.css`) — The privacy notice: what parol.social, Cloudflare in front of it and the STUN server see, and what the operator keeps (the 14-day abuse log, the container log). The same text as `PRIVACY.md` at the repository root; change both together. Linked from the front page and from the web app's Settings, About.
 - **`install.html`** (+ `install.css`, and `index.css`) — Kept so old links keep working: says the install steps are on the front page and links to `/` and `/pwa/`.
 - **`nginx.conf`** — Nginx configuration (signaling-only profile): the web app under `/pwa/` with its cache rules, WASM and manifest MIME types, the service worker, gzip, and the relay endpoints.
 - **`nginx.relay.conf`** — The same for the relay profile (`SIGNALING_ONLY=0`); the entrypoint installs it in place of `nginx.conf`.

@@ -167,6 +167,7 @@ RUN sed -i 's/worker_connections  *[0-9]*;/worker_connections  8192;/' /etc/ngin
 
 # Static files: the landing pages, and the web app's export (web/out only).
 COPY server/index.html server/index.css server/index.js server/install.html server/install.css \
+     server/privacy.html server/privacy.css \
      /usr/share/nginx/html/
 COPY --from=web /src/web/out/ /usr/share/nginx/html/pwa/
 

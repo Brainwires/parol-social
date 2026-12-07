@@ -25,7 +25,8 @@ linking a device and calls on several devices, without the device-management int
 groups, SFrame and the SFU are not built. Nothing is audited yet (a third-party audit is planned
 before 1.0). Read
 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [THREAT_MODEL.md](THREAT_MODEL.md) before
-relying on it.
+relying on it. What the public service at parol.social (and Cloudflare in front of it) sees and
+keeps is in [PRIVACY.md](PRIVACY.md).
 
 ---
 
