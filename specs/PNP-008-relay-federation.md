@@ -1,11 +1,12 @@
 # PNP-008: Relay Federation & Network Resilience
 
-**Version:** 0.9
+**Version:** 0.10
 **Status:** CANDIDATE
-**Last-Updated:** 2026-12-05
+**Last-Updated:** 2026-12-07
 
 ## Changelog
 
+- **v0.10 (2026-12-07):** `FederationSync.requested_digests` gets a wire encoding. §4.1 wrote it `Option<Vec<Digest>>` and defined neither `Digest` nor its CBOR form; the reference implementation wrote each digest as a CBOR array of 32 integers. New §4.1.1 "Encoding" gives the `FederationSync` and `FederationHeartbeat` maps in CDDL (RFC 8610) and adds `PNP-008-MUST-103` through `PNP-008-MUST-105`: every byte field of the two messages is a CBOR byte string of the stated length (103); `requested_digests` is null or an array of at most 500 distinct `bstr .size 32` (104); a receiver rejects the whole message when any of that is broken, answers none of its digests and closes the link (105). A known-answer vector is in §4.1.1 and `specs/vectors/PNP-008/federation_sync_requested_digests.json`. `sync_id`, `iblt`, `response_descriptors` and `signature` were already written as byte strings; what changes for them is that a receiver no longer accepts them as arrays of integers. **Wire-incompatible** for a `FederationSync` that carries `requested_digests`; nothing was deployed that relies on it.
 - **v0.9 (2026-12-05):** No clause changes. The note on `PNP-008-MUST-002` (§3) now says which fields of the descriptor's CBOR data model are byte strings: `peer_id`, `identity_key`, `x25519_key` and `next_pubkey` are `bstr32` (null when there is no next key), `signature` `bstr64`, as an endorsement's `authority_pubkey` and a signed directory's are. Implementations before this revision (the reference relay and client) wrote `peer_id`, the two keys, `next_pubkey` and `authority_pubkey` as CBOR arrays of 32 integers, so the bytes they signed for MUST-001 and MUST-002 differ from v0.9's: their descriptors, endorsements and directories do not verify under v0.9, and the reverse. The socket address stays serde's standard form (`{"V4": [[a, b, c, d], port]}`). **Wire-incompatible** for descriptors, endorsements and signed directories; nothing was deployed that relies on them.
 - **v0.8 (2026-11-21):** Presence and lookup are no longer public. §10.5 – §10.7 answered `GET /peers/presence` and `GET /peers/lookup` to anyone, which made every relay an oracle for "is this PeerId online right now". Added §10.8 "Who May Ask" with `PNP-008-MUST-099` through `PNP-008-MUST-102`: a signaling-only relay serves neither endpoint; a relay-profile relay answers only requests signed with Ed25519 for that relay (label, kind, time, target, the relay's name), `/peers/presence` only to federation peers its operator configured and `/peers/lookup` only to those and to peers registered on it. `PNP-008-MUST-063` and `PNP-008-MUST-069` are restated accordingly (same clause IDs). **Wire-incompatible** for callers of the two endpoints, which now send an `Authorization` header. Separately, §3 gains a note on `PNP-008-MUST-002` (clause text unchanged): the reference implementation now does what the clause says. An endorsement is an authority's signature over the deterministic CBOR encoding of the descriptor it endorses, the relay's signature included, where it used to be a signature over `SHA-256(peer_id || endorsed_at || expires_at)`; the `AuthorityEndorsement` structure loses its `relay_peer_id`, `endorsed_at` and `expires_at` fields. **Wire-incompatible** for endorsements: those made before do not verify.
 - **v0.7 (2026-04-18):** Locked the §9.2 Pluggable Transport contract so bridge relays can ship obfuscated wire protocols without each implementation re-inventing the trait boundary. Added `PNP-008-MUST-091` through `PNP-008-MUST-098` covering: bidirectional reliable stream invariant (091), session-to-transport affinity (092), transport registry identifiers (093), domain-fronting SNI/Host split (094), obfuscation randomness + length distribution (095/096), mandatory `direct_tls` baseline (097), and per-session uniform transport selection (098). The registry codifies `domain_front`, `obfs`, `direct_tls` as the v1 identifiers; new transports extend the registry in later spec versions.
@@ -82,7 +83,7 @@ struct FederationSync {
     since_timestamp: u64,                    // only descriptors with ts >= this
     iblt: Iblt,                              // set of descriptor digests held locally
     scope: SyncScope,                        // DescriptorsOnly | DescriptorsAndGossipIds
-    requested_digests: Option<Vec<Digest>>,  // explicit fetch list after IBLT decode
+    requested_digests: Option<Vec<Digest>>,  // explicit fetch list after IBLT decode (§4.1.1)
     response_descriptors: Option<Vec<RelayDescriptor>>,
     signature: [u8; 64],                     // Ed25519 by sender's relay key
     timestamp: u64,
@@ -96,6 +97,52 @@ struct FederationSync {
 **PNP-008-MUST-008**: `timestamp` MUST be within ±300 seconds of the receiver's clock; messages outside this window MUST be rejected as replayed.
 
 **PNP-008-MUST-009**: When `requested_digests` is present, the receiver MUST either populate `response_descriptors` with matching descriptors (for known entries) or omit unknown entries; it MUST NOT fabricate descriptors.
+
+#### 4.1.1 Encoding
+
+The structs of §4.1 and §4.2 are written as CBOR maps keyed by their field names as text strings, in the deterministic encoding MUST-078 requires. In CDDL (RFC 8610):
+
+```cddl
+FederationSync = {
+  "sync_id":              bstr .size 16,
+  "since_timestamp":      uint,
+  "iblt":                 bstr,
+  "scope":                "DescriptorsOnly" / "DescriptorsAndGossipIds",
+  "requested_digests":    [* descriptor-digest] / null,  ; at most 500, no two equal
+  "response_descriptors": [* bstr] / null,               ; each a descriptor's deterministic CBOR
+  "timestamp":            uint,
+  "signature":            bstr .size 64,
+}
+
+descriptor-digest = bstr .size 32
+
+FederationHeartbeat = {
+  "counter":   uint,
+  "load_hint": { "circuits": uint, "bandwidth_bps": uint },
+  "flags":     uint,
+  "timestamp": uint,
+  "signature": bstr .size 64,
+}
+```
+
+A `Digest` is a 32-byte descriptor digest, an entry of the set the IBLT summarizes.
+
+**PNP-008-MUST-103**: Every byte field of a `FederationSync` (`sync_id`, `iblt`, each entry of `requested_digests` and of `response_descriptors`, `signature`) and of a `FederationHeartbeat` (`signature`) MUST be a CBOR byte string (major type 2), never an array of integers, of the length the CDDL above gives where it gives one. A receiver MUST reject a message in which one is of another type or another length.
+
+**PNP-008-MUST-104**: `requested_digests` MUST be either null (no fetch request) or a definite-length CBOR array of at most 500 entries, each a `descriptor-digest` (a byte string of exactly 32 bytes), no two of them equal. An empty array is valid; it is what MUST-024's upgraded-tier `FederationSync` carries. 500 is tier L's intended |Δ| (§6.2) and the number of descriptors MUST-079's frame cap is sized for: a relay that needs more sends further `FederationSync` messages.
+
+**PNP-008-MUST-105**: A receiver MUST reject the whole `FederationSync` when its `requested_digests` breaks MUST-103 or MUST-104: an entry that is not a byte string or not 32 bytes long, more than 500 entries, or the same digest twice. It MUST NOT answer any digest of a rejected message (no partial answer and no truncation to the first 500) and MUST close the federation link. A message that breaks MUST-103 in another field is rejected the same way.
+
+Known-answer vector (`specs/vectors/PNP-008/federation_sync_requested_digests.json`). With the two digests `01` × 32 and `02` × 32, the `requested_digests` entry of the map (the key, then the value) is these 87 bytes:
+
+```
+71 72 65 71 75 65 73 74 65 64 5f 64 69 67 65 73 74 73  ; text(17) "requested_digests"
+82                                                ; array(2)
+   58 20 0101010101010101010101010101010101010101010101010101010101010101
+   58 20 0202020202020202020202020202020202020202020202020202020202020202
+```
+
+An absent fetch list is the key followed by `f6` (null), an empty one the key followed by `80`. The encoding before v0.10 wrote each digest as `98 20` followed by 32 integers, an array this vector does not accept.
 
 ### 4.2 FederationHeartbeat (0x07)
 

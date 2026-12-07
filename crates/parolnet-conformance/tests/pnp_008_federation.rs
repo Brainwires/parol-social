@@ -1492,6 +1492,126 @@ fn non_federation_transport_drops_federation_payload_types() {
     assert_ne!(FEDERATION_SYNC, FEDERATION_HEARTBEAT);
 }
 
+// -- §4.1.1 requested_digests encoding -----------------------------------------
+
+mod requested_digests_encoding {
+    use parolnet_clause::clause;
+    use parolnet_conformance::vectors;
+    use parolnet_protocol::federation::{
+        DESCRIPTOR_DIGEST_LEN, FederationSync, MAX_REQUESTED_DIGESTS, SyncScope,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        max_entries: usize,
+        digest_len: usize,
+        entry: String,
+        cases: Vec<Case>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        value: String,
+        accept: bool,
+        digests: Option<Vec<String>>,
+    }
+
+    const KEY: &[u8] = b"\x71requested_digests";
+
+    fn sync(requested_digests: Option<Vec<[u8; 32]>>) -> FederationSync {
+        FederationSync {
+            sync_id: [0x11; 16],
+            since_timestamp: 1_700_000_000,
+            iblt: vec![0x22; 16],
+            scope: SyncScope::DescriptorsOnly,
+            requested_digests,
+            response_descriptors: None,
+            timestamp: 1_700_000_100,
+            signature: [0x33; 64],
+        }
+    }
+
+    /// A whole `FederationSync` whose `requested_digests` value is `value` (raw CBOR).
+    fn with_value(value: &[u8]) -> Vec<u8> {
+        let bytes = sync(None).to_cbor().unwrap();
+        let mut null = KEY.to_vec();
+        null.push(0xf6);
+        let at = bytes
+            .windows(null.len())
+            .position(|w| w == null)
+            .expect("requested_digests: null");
+        let mut out = bytes[..at + KEY.len()].to_vec();
+        out.extend_from_slice(value);
+        out.extend_from_slice(&bytes[at + null.len()..]);
+        out
+    }
+
+    fn digests(hexes: &[String]) -> Vec<[u8; 32]> {
+        hexes
+            .iter()
+            .map(|h| hex::decode(h).unwrap().try_into().unwrap())
+            .collect()
+    }
+
+    #[clause("PNP-008-MUST-103", "PNP-008-MUST-104", "PNP-008-MUST-105")]
+    #[test]
+    fn requested_digests_vector() {
+        let v: Vector = vectors::load("PNP-008", "federation_sync_requested_digests.json");
+        assert_eq!(v.max_entries, MAX_REQUESTED_DIGESTS);
+        assert_eq!(v.digest_len, DESCRIPTOR_DIGEST_LEN);
+
+        // The §4.1.1 known answer, as the encoder writes it.
+        let kat = sync(Some(vec![[1u8; 32], [2u8; 32]])).to_cbor().unwrap();
+        let entry = hex::decode(&v.entry).unwrap();
+        assert!(
+            kat.windows(entry.len()).any(|w| w == entry),
+            "the encoding does not contain the vector's entry: {}",
+            hex::encode(&kat)
+        );
+
+        for case in &v.cases {
+            let decoded =
+                FederationSync::from_cbor(&with_value(&hex::decode(&case.value).unwrap()));
+            assert_eq!(decoded.is_ok(), case.accept, "{}", case.name);
+            if let Ok(fs) = decoded {
+                assert_eq!(
+                    fs.requested_digests,
+                    case.digests.as_deref().map(digests),
+                    "{}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[clause("PNP-008-MUST-104", "PNP-008-MUST-105")]
+    #[test]
+    fn requested_digests_over_limit_is_refused_whole() {
+        let distinct = |i: usize| {
+            let mut d = [0u8; 32];
+            d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            d
+        };
+        let list = |n: usize| {
+            let mut raw = vec![0x99];
+            raw.extend_from_slice(&(n as u16).to_be_bytes());
+            for i in 0..n {
+                raw.extend_from_slice(&[0x58, 0x20]);
+                raw.extend_from_slice(&distinct(i));
+            }
+            raw
+        };
+        // 500 is taken, 501 refused (not cut to 500), on both sides.
+        let at = FederationSync::from_cbor(&with_value(&list(MAX_REQUESTED_DIGESTS))).unwrap();
+        assert_eq!(at.requested_digests.unwrap().len(), MAX_REQUESTED_DIGESTS);
+        assert!(FederationSync::from_cbor(&with_value(&list(MAX_REQUESTED_DIGESTS + 1))).is_err());
+        let over = sync(Some((0..=MAX_REQUESTED_DIGESTS).map(distinct).collect()));
+        assert!(over.to_cbor().is_err());
+        let dup = sync(Some(vec![[5u8; 32], [5u8; 32]]));
+        assert!(dup.to_cbor().is_err());
+    }
+}
+
 // -- §4.2 FederationSync response rules ---------------------------------------
 
 #[clause("PNP-008-MUST-009")]
