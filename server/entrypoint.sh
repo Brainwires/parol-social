@@ -26,6 +26,17 @@ esac
 cp "$_nginx_conf" /etc/nginx/conf.d/default.conf 2>/dev/null \
     || echo "nginx config in /etc/nginx/conf.d left as mounted"
 
+# The abuse log (ops/fail2ban.md: the host's fail2ban reads it, logrotate keeps 14 days) is
+# written to /var/log/nginx/parolnet, a host directory in docker-compose.yml. With the root
+# filesystem read-only (S1) and nothing mounted there, nginx would refuse to start; a run
+# without the mount (a plain `docker run`, a smoke test) gets the log on stdout instead and
+# is told so. Production keeps the file: the mount is writable.
+_abuse_dir=/var/log/nginx/parolnet
+if [ ! -w "$_abuse_dir" ] && [ -w /etc/nginx/conf.d/default.conf ]; then
+    sed -i "s#$_abuse_dir/access.log#/dev/stdout#" /etc/nginx/conf.d/default.conf
+    echo "NOTE: $_abuse_dir is not writable; the abuse log goes to stdout (mount a writable directory there, owned by uid 101, to keep it for fail2ban)"
+fi
+
 # The container runs as the unprivileged user (uid 101, production-readiness S1): the relay
 # needs /data writable for its identity key. Say so plainly instead of failing later with a
 # permission error from the relay.

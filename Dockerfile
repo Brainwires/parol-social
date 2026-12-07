@@ -100,11 +100,14 @@ RUN cd web && denext task build
 # SIGNALING_ONLY=0, TURN_SECRET and TURN_URIS (see ops/turn.md).
 #
 # Non-root, read-only (production-readiness S1): the unprivileged nginx image runs as its
-# `nginx` user (uid 101) and listens on 8080; its pid file and temp paths are under /tmp. The
-# relay runs as the same user. docker-compose.yml mounts the root filesystem read-only with a
-# tmpfs on /tmp and on /etc/nginx/conf.d (the entrypoint writes the active nginx config
-# there), so the only writable places are those, the /data volume and the abuse log mount,
-# which the host owns to uid 101.
+# `nginx` user (uid 101) and listens on 8080. The relay runs as the same user. Everything
+# written at runtime: nginx's pid file and client/proxy/fastcgi/uwsgi/scgi temp directories
+# (under /tmp, the image's nginx.conf), the active nginx config (/etc/nginx/conf.d, written by
+# the entrypoint), the abuse log (/var/log/nginx/parolnet/access.log; on stdout when that
+# directory is not writable), and the relay's /data (relay.key, relay-authority.cbor). nginx's
+# error log is the image's symlink to stderr. docker-compose.yml and CI mount the root
+# filesystem read-only with tmpfs on /tmp, /etc/nginx/conf.d and (CI) the log directory;
+# production's log directory and /data are host directories owned by uid 101.
 FROM nginxinc/nginx-unprivileged:alpine
 USER root
 

@@ -134,14 +134,17 @@ A Dockerfile is included at the repository root. It builds the relay server and 
 
 ```bash
 docker build -t parolnet-relay .
-mkdir -p relay-data && sudo chown 101:101 relay-data
+mkdir -p relay-data abuse-log && sudo chown 101:101 relay-data abuse-log
 docker run -d -p 9000:8080 --cap-drop ALL --read-only \
   --tmpfs /tmp:mode=1777,size=64m \
   --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
+  -v "$PWD/abuse-log:/var/log/nginx/parolnet" \
   -v "$PWD/relay-data:/data" \
   -e RELAY_PUBLIC_NAMES=relay.example.com \
   parolnet-relay
 ```
+
+Those are the only places the container writes: `/tmp` (nginx's pid and temp files), `/etc/nginx/conf.d` (the active nginx config), `/var/log/nginx/parolnet` (the abuse log that [ops/fail2ban.md](ops/fail2ban.md) reads; without a writable directory there the log goes to the container's stdout and the entrypoint says so) and `/data`.
 
 ### Environment Variables
 
