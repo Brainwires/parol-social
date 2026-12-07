@@ -721,6 +721,8 @@ fn resolve_peer_relay_identity(
 /// per request without bound, which made the token gate no abuse control
 /// at all.
 type IssueLimiter = Arc<RateLimiter<IpAddr>>;
+/// `GET /turn-credentials` requests per client address (PNP-001-MUST-092).
+type TurnRateLimiter = Arc<RateLimiter<IpAddr>>;
 
 /// CBOR shape of an inbound `POST /tokens/issue` request body.
 #[derive(Deserialize)]
@@ -917,91 +919,86 @@ fn stun_only_response(policy: &RelayPolicy) -> axum::response::Response {
         .into_response()
 }
 
-/// Generate time-limited TURN credentials using HMAC-SHA1 (RFC 7635-adjacent).
-/// Relay profile only. Requires `TURN_SECRET` env var. Returns 404 if TURN
-/// is not configured.
-async fn handle_turn_credentials(policy: Arc<RelayPolicy>) -> axum::response::Response {
+/// `GET /turn-credentials` (PNP-001-MUST-070, MUST-092; `parolnet_relay_server::turn`).
+/// Signaling-only: STUN URIs. Relay profile: TURN credentials to a request signed
+/// (`PNP-Ed25519`, kind 0x03) by a peer registered here now, rate-limited per address, an
+/// hour long; STUN URIs only to a request without credentials; 401 / 403 / 429 otherwise.
+async fn handle_turn_credentials(
+    policy: Arc<RelayPolicy>,
+    access: PeersAccess,
+    rl: TurnRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use parolnet_relay_server::turn::{self, TurnAnswer};
     if policy.signaling_only {
         return stun_only_response(&policy);
     }
-    let secret = match std::env::var("TURN_SECRET") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "TURN not configured"})),
-            )
-                .into_response();
-        }
+    let authentication = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|_| access.authenticate(&headers, PeersRequest::TurnCredentials));
+    let registered = match &authentication {
+        Some(Ok(key)) => access.is_registered_peer(key).await,
+        _ => false,
     };
-
-    let ttl: u64 = 86400; // 24 hours
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let expiry = now + ttl;
-
-    // Generate a random component for the username
-    let random_id: u64 = rand::random();
-    let username = format!("{expiry}:{random_id:016x}");
-
-    // HMAC-SHA1(secret, username) — standard TURN REST API pattern
-    use hmac::{Hmac, KeyInit, Mac};
-    use sha1::Sha1;
-    type HmacSha1 = Hmac<Sha1>;
-
-    let mut mac = HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(username.as_bytes());
-    let result = mac.finalize();
-    let credential = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        result.into_bytes(),
+    let rate_limited = rl.is_limited(&client_ip);
+    let explicit = std::env::var("TURN_URIS").ok();
+    let domain = std::env::var("TURN_DOMAIN").ok();
+    let external_ip = std::env::var("TURN_EXTERNAL_IP").ok();
+    let uris = turn::turn_uris(
+        explicit.as_deref(),
+        domain.as_deref(),
+        external_ip.as_deref(),
     );
-
-    // TURN URIs: explicit env var, or auto-generate from TURN_DOMAIN/TURN_EXTERNAL_IP
-    let uris: Vec<String> = {
-        let explicit = std::env::var("TURN_URIS").unwrap_or_default();
-        if !explicit.trim().is_empty() {
-            explicit
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            let host = std::env::var("TURN_DOMAIN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("TURN_EXTERNAL_IP")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_default();
-            if host.is_empty() {
-                vec![]
-            } else {
-                vec![
-                    format!("stun:{host}:3478"),
-                    format!("turn:{host}:3478"),
-                    format!("turn:{host}:3478?transport=tcp"),
-                    format!("turns:{host}:5349"),
-                ]
-            }
+    match turn::turn_answer(false, rate_limited, authentication, |_| registered) {
+        TurnAnswer::StunOnly => {
+            // No credentials offered: what a signaling-only relay would say, the STUN URIs
+            // of STUN_URIS and of the TURN set.
+            let mut stun = policy.stun_uris.clone();
+            stun.extend(turn::stun_only(&uris));
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "username": "",
+                    "credential": "",
+                    "ttl": turn::credential_ttl_secs(),
+                    "uris": stun,
+                    "profile": policy.profile(),
+                })),
+            )
+                .into_response()
         }
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "username": username,
-            "credential": credential,
-            "ttl": ttl,
-            "uris": uris,
-            "profile": policy.profile(),
-        })),
-    )
-        .into_response()
+        TurnAnswer::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response(),
+        TurnAnswer::Unauthorized(e) => peers_auth_refusal(e),
+        TurnAnswer::NotRegistered => {
+            (StatusCode::FORBIDDEN, "not registered on this relay").into_response()
+        }
+        TurnAnswer::Credentials => {
+            let Some(secret) = std::env::var("TURN_SECRET").ok().filter(|s| !s.is_empty()) else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "TURN not configured"})),
+                )
+                    .into_response();
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let (username, credential, ttl) = turn::mint_credentials(&secret, now, rand::random());
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "username": username,
+                    "credential": credential,
+                    "ttl": ttl,
+                    "uris": uris,
+                    "profile": policy.profile(),
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Background task: periodically pull `/directory` from peer relays, merge,
@@ -1711,6 +1708,10 @@ async fn main() {
     // PNP-008-MUST-066). A 1-second window of 10 events is the policy.
     let lookup_rate_limiter: LookupRateLimiter =
         Arc::new(RateLimiter::new(LOOKUP_RATE_LIMIT, LOOKUP_RATE_WINDOW_SECS));
+    let turn_rate_limiter: TurnRateLimiter = Arc::new(RateLimiter::new(
+        parolnet_relay_server::policy::TURN_CREDENTIALS_PER_MINUTE_PER_IP,
+        60,
+    ));
     {
         let rl = lookup_rate_limiter.clone();
         tokio::spawn(async move {
@@ -1753,6 +1754,13 @@ async fn main() {
         relay_pubkey: pubkey_bytes,
     };
 
+    // Who may ask what over HTTP with a `PNP-Ed25519` signature (PNP-008 §10.8; TURN
+    // credentials, PNP-001-MUST-092).
+    let peers_access = PeersAccess {
+        names: relay_names.clone(),
+        federation_peers: federation_peers.clone(),
+        peers: peers.clone(),
+    };
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route(
@@ -1787,9 +1795,18 @@ async fn main() {
             "/turn-credentials",
             get({
                 let policy = policy.clone();
-                move || {
+                let access = peers_access.clone();
+                let rl = turn_rate_limiter.clone();
+                let tp = trusted_proxies.clone();
+                move |headers: axum::http::HeaderMap,
+                      connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>| {
                     let policy = policy.clone();
-                    async move { handle_turn_credentials(policy).await }
+                    let access = access.clone();
+                    let rl = rl.clone();
+                    let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                    async move {
+                        handle_turn_credentials(policy, access, rl, client_ip, headers).await
+                    }
                 }
             }),
         )
@@ -1821,11 +1838,6 @@ async fn main() {
     // an offer). A relay-profile relay answers signed requests only
     // (PNP-008 §10.8).
     if policy.serves_endpoint(PEERS_PRESENCE_PATH) && policy.serves_endpoint(PEERS_LOOKUP_PATH) {
-        let peers_access = PeersAccess {
-            names: relay_names.clone(),
-            federation_peers: federation_peers.clone(),
-            peers: peers.clone(),
-        };
         app = app
             .route(
                 PEERS_PRESENCE_PATH,

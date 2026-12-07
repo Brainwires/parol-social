@@ -67,6 +67,9 @@ pub fn may_ask(request: PeersRequest, is_federation_peer: bool, is_registered_pe
     match request {
         PeersRequest::Presence => is_federation_peer,
         PeersRequest::Lookup(_) => is_federation_peer || is_registered_peer,
+        // PNP-001-MUST-092: TURN credentials go to a peer registered here, nobody else (a
+        // federation peer is a relay, not a caller).
+        PeersRequest::TurnCredentials => is_registered_peer,
     }
 }
 

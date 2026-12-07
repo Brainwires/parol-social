@@ -15,4 +15,5 @@ pub mod policy;
 pub mod rate_limit;
 pub mod storage;
 pub mod telemetry;
+pub mod turn;
 pub mod ws_conn;

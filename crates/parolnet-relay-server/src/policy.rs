@@ -71,6 +71,11 @@ pub const MAX_CIRCUITS_PER_CONN: usize = 64;
 pub const TOKEN_ISSUE_PER_MINUTE_PER_IP: u32 = 10;
 /// Blinded elements accepted in one `/tokens/issue` request.
 pub const MAX_TOKENS_PER_ISSUE: usize = 1024;
+/// `GET /turn-credentials` requests per client IP per minute (PNP-001-MUST-092).
+pub const TURN_CREDENTIALS_PER_MINUTE_PER_IP: u32 = 10;
+/// Lifetime of a TURN credential a relay-profile relay issues (PNP-001-MUST-092: at most an
+/// hour; a call setup needs minutes, and coturn takes fresh credentials mid-session).
+pub const TURN_CREDENTIAL_TTL_SECS: u64 = 3600;
 
 /// Frame types a signaling-only relay accepts on the client WebSocket.
 pub const SIGNALING_FRAME_TYPES: &[&str] = &[

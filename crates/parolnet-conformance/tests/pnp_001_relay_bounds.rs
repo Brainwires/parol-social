@@ -96,3 +96,88 @@ fn the_client_address_comes_from_the_trusted_proxy_not_the_client() {
         limiter_key(ip("2001:db8:a:c::1"))
     );
 }
+
+// -- §10.5 — TURN credentials only to a registered peer that signs for them ---------------
+
+#[clause("PNP-001-MUST-092", "PNP-008-MUST-100")]
+#[test]
+fn turn_credentials_go_to_registered_signers_only_and_last_an_hour() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use parolnet_protocol::relay_auth::{PeersAuthorization, PeersRequest, RelayName};
+    use parolnet_relay_server::challenge::RelayNames;
+    use parolnet_relay_server::peers_auth::{PeersAuthError, authenticate, may_ask};
+    use parolnet_relay_server::policy::{
+        TURN_CREDENTIAL_TTL_SECS, TURN_CREDENTIALS_PER_MINUTE_PER_IP,
+    };
+    use parolnet_relay_server::turn::{TurnAnswer, credential_ttl_secs, turn_answer};
+
+    const NOW: u64 = 1_800_000_000;
+    let names = RelayNames::from_config(Some("relay.example")).unwrap();
+    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = sk.verifying_key().to_bytes();
+    let header = |request: PeersRequest, ts: u64, relay: &str| {
+        PeersAuthorization::sign(request, key, ts, RelayName::parse(relay).unwrap(), |m| {
+            sk.sign(m).to_bytes()
+        })
+        .to_header()
+    };
+    let registered = |k: &[u8; 32]| *k == key;
+
+    // Signaling-only: STUN whatever the request carries.
+    assert_eq!(
+        turn_answer(true, false, None, registered),
+        TurnAnswer::StunOnly
+    );
+    // Relay profile, no Authorization header: STUN URIs only, like a signaling-only relay.
+    assert_eq!(
+        turn_answer(false, false, None, registered),
+        TurnAnswer::StunOnly
+    );
+    // A header signed for this relay, kind 0x03, fresh, by a registered peer: credentials.
+    let good = header(PeersRequest::TurnCredentials, NOW, "relay.example");
+    let auth = authenticate(Some(&good), PeersRequest::TurnCredentials, &names, NOW);
+    assert_eq!(auth, Ok(key));
+    assert!(may_ask(PeersRequest::TurnCredentials, false, true));
+    assert_eq!(
+        turn_answer(false, false, Some(auth), registered),
+        TurnAnswer::Credentials
+    );
+    // The same key, not registered here: 403. A federation peer's key alone: no.
+    assert_eq!(
+        turn_answer(false, false, Some(Ok(key)), |_| false),
+        TurnAnswer::NotRegistered
+    );
+    assert!(!may_ask(PeersRequest::TurnCredentials, true, false));
+    // Signed for another relay name, for another kind, or a minute ago: 401.
+    for (bad, why) in [
+        (
+            header(PeersRequest::TurnCredentials, NOW, "other.example"),
+            PeersAuthError::WrongRelay,
+        ),
+        (
+            header(PeersRequest::Presence, NOW, "relay.example"),
+            PeersAuthError::BadSignature,
+        ),
+        (
+            header(PeersRequest::TurnCredentials, NOW - 61, "relay.example"),
+            PeersAuthError::Stale,
+        ),
+        ("Basic dXNlcjpwYXNz".to_string(), PeersAuthError::Missing),
+    ] {
+        let auth = authenticate(Some(&bad), PeersRequest::TurnCredentials, &names, NOW);
+        assert_eq!(auth, Err(why), "{bad}");
+        assert_eq!(
+            turn_answer(false, false, Some(auth), registered),
+            TurnAnswer::Unauthorized(why)
+        );
+    }
+    // Over the per-address rate: 429, credentials or not.
+    assert_eq!(TURN_CREDENTIALS_PER_MINUTE_PER_IP, 10);
+    assert_eq!(
+        turn_answer(false, true, Some(Ok(key)), registered),
+        TurnAnswer::RateLimited
+    );
+    // An hour, not a day.
+    assert_eq!(credential_ttl_secs(), 3600);
+    const { assert!(TURN_CREDENTIAL_TTL_SECS <= 3600) };
+}

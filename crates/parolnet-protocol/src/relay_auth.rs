@@ -306,15 +306,19 @@ pub enum PeersRequest {
     Presence,
     /// `GET /peers/lookup?id=<peer>`.
     Lookup(PeerId),
+    /// `GET /turn-credentials` on a relay-profile relay (PNP-001 §10.5, MUST-092): TURN
+    /// credentials are issued only to a registered peer that signs for them.
+    TurnCredentials,
 }
 
-/// The bytes signed for an authenticated `/peers/*` request (PNP-008 §10.8):
+/// The bytes signed for an authenticated request of the `PNP-Ed25519` scheme (PNP-008
+/// §10.8.1; PNP-001 §10.5 for kind `0x03`):
 ///
 /// ```text
 /// label      24  "PNP-008-peers-request-v1"
-/// kind        1  0x01 presence, 0x02 lookup
+/// kind        1  0x01 presence, 0x02 lookup, 0x03 turn-credentials
 /// timestamp   8  Unix seconds, big-endian
-/// target     32  the PeerId looked up; 32 zero bytes for presence
+/// target     32  the PeerId looked up; 32 zero bytes otherwise
 /// name_len    2  big-endian length of name
 /// name        n  the canonical relay name the requester dialed
 /// ```
@@ -331,6 +335,11 @@ pub fn peers_request_signable(request: PeersRequest, timestamp: u64, relay: &Rel
             buf.push(0x02);
             buf.extend_from_slice(&timestamp.to_be_bytes());
             buf.extend_from_slice(&target.0);
+        }
+        PeersRequest::TurnCredentials => {
+            buf.push(0x03);
+            buf.extend_from_slice(&timestamp.to_be_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
         }
     }
     push_name(&mut buf, relay);
@@ -438,6 +447,35 @@ mod tests {
 
     fn name(s: &str) -> RelayName {
         RelayName::parse(s).unwrap()
+    }
+
+    /// Kind 0x03 (PNP-001 §10.5, MUST-092): its own byte, zero target, and a signature for
+    /// it verifies for no other kind.
+    #[test]
+    fn turn_credentials_is_request_kind_three() {
+        let relay = name("relay.example:443");
+        let bytes = peers_request_signable(PeersRequest::TurnCredentials, 7, &relay);
+        assert_eq!(&bytes[..24], PEERS_REQUEST_LABEL);
+        assert_eq!(bytes[24], 0x03);
+        assert_eq!(&bytes[25..33], &7u64.to_be_bytes());
+        assert_eq!(&bytes[33..65], &[0u8; 32]);
+        assert_eq!(
+            peers_request_signable(PeersRequest::Presence, 7, &relay)[24],
+            0x01
+        );
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        let auth = PeersAuthorization::sign(
+            PeersRequest::TurnCredentials,
+            sk.verifying_key().to_bytes(),
+            7,
+            relay.clone(),
+            |m| sk.sign(m).to_bytes(),
+        );
+        assert!(auth.verify(PeersRequest::TurnCredentials));
+        assert!(!auth.verify(PeersRequest::Presence));
+        assert!(!auth.verify(PeersRequest::Lookup(PeerId([0u8; 32]))));
+        let parsed = PeersAuthorization::parse_header(&auth.to_header()).unwrap();
+        assert_eq!(parsed, auth);
     }
 
     #[test]
