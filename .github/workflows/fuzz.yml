@@ -1,0 +1,114 @@
+name: Fuzz
+
+# The cargo-fuzz targets in fuzz/ (testing audit P1.1): the decoders that take peer- or
+# relay-controlled bytes. Only when a decoder, the targets or the vectors they are seeded from
+# change, and never on a schedule: CI compute is the bottleneck.
+#   pull request  build every target, run each for 30 s
+#   push (master) the same, 120 s each
+#   dispatch      chosen targets (default all) for a chosen time (default 600 s each)
+on:
+  pull_request:
+    paths:
+      - "crates/parolnet-crypto/**"
+      - "crates/parolnet-protocol/**"
+      - "crates/parolnet-transfer/**"
+      - "crates/parolnet-relay/**"
+      - "crates/parolnet-core/src/bootstrap/**"
+      - "crates/parolnet-app/src/wire.rs"
+      - "crates/parolnet-app/src/call.rs"
+      - "specs/vectors/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  push:
+    branches: [master]
+    # The same list as pull_request (no YAML anchors: keep the two in step).
+    paths:
+      - "crates/parolnet-crypto/**"
+      - "crates/parolnet-protocol/**"
+      - "crates/parolnet-transfer/**"
+      - "crates/parolnet-relay/**"
+      - "crates/parolnet-core/src/bootstrap/**"
+      - "crates/parolnet-app/src/wire.rs"
+      - "crates/parolnet-app/src/call.rs"
+      - "specs/vectors/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "600"
+      targets:
+        description: "Space-separated targets (empty: all)"
+        default: ""
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # A pinned nightly (cargo-fuzz needs -Z sanitizer flags): a floating nightly can break the
+  # sanitizer build for reasons unrelated to any change here. Bump it deliberately, after
+  # `cargo +<new> fuzz build` works. The repository's rust-toolchain.toml pins stable; this
+  # variable overrides it for every cargo and rustc call in the job.
+  RUSTUP_TOOLCHAIN: nightly-2026-08-21
+
+jobs:
+  fuzz:
+    name: Fuzz (build all, run each)
+    # runners-first: the self-hosted pools serve only push / dispatch runs of allowlisted refs (ops/runners/allowlist.json) and this runs on pull_request too, like ci.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-21
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Seeds match the spec vectors
+        run: python3 fuzz/seeds.py --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          shared-key: fuzz
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Corpus (grown by earlier runs)
+        uses: actions/cache@v6
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Build every target
+        working-directory: fuzz
+        run: cargo fuzz build
+      - name: Run
+        working-directory: fuzz
+        env:
+          SECONDS_EACH: ${{ github.event_name == 'workflow_dispatch' && inputs.seconds || (github.event_name == 'push' && '120' || '30') }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          targets="${TARGETS:-$(cargo fuzz list)}"
+          failed=""
+          for t in $targets; do
+            echo "::group::$t (${SECONDS_EACH}s)"
+            mkdir -p "corpus/$t"
+            if ! cargo fuzz run "$t" "corpus/$t" "seeds/$t" -- \
+                -max_total_time="$SECONDS_EACH" -rss_limit_mb=2048 -max_len=16384 -print_final_stats=1; then
+              failed="$failed $t"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::crashed:$failed (inputs in the fuzz-artifacts upload; reproduce with cargo +nightly fuzz run <target> <file>)"
+            exit 1
+          fi
+      - name: Crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

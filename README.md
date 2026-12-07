@@ -134,6 +134,7 @@ cargo check --workspace                 # the library, relay and CLI crates
 cargo test --workspace
 wasm-pack build crates/parolnet-wasm    # the wasm core (web/ builds it with `denext task build-wasm`)
 cargo deny check licenses sources bans  # the licence gate (no GPL / AGPL)
+cd fuzz && cargo +nightly fuzz build    # fuzz targets for the untrusted decoders (fuzz/README.md)
 ```
 
 The desktop app is its own Cargo workspace (it needs a newer toolchain and system libraries):
