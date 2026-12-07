@@ -1255,4 +1255,166 @@ mod tests {
         }
         assert!(dir.select_by_reputation(&[]).is_none());
     }
+
+    // -- PNP-008-MUST-030, MUST-009, MUST-108: conflicts, endorsements, answers --
+
+    fn endorsed_at(relay_seed: u8, addr: &str, ts: u64, authorities: &[u8]) -> EndorsedDescriptor {
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[relay_seed; 32]);
+        let d = make_signed_descriptor(&relay, addr.parse().unwrap(), ts);
+        EndorsedDescriptor {
+            endorsements: authorities
+                .iter()
+                .map(|a| {
+                    AuthorityEndorsement::sign(
+                        &d,
+                        &ed25519_dalek::SigningKey::from_bytes(&[*a; 32]),
+                    )
+                })
+                .collect(),
+            descriptor: d,
+        }
+    }
+
+    #[test]
+    fn insert_resolved_applies_the_must_030_rules() {
+        let mut dir = RelayDirectory::new();
+        let older = endorsed_at(7, "10.0.0.1:443", 1000, &[1]);
+        let newer = endorsed_at(7, "10.0.0.2:443", 2000, &[1]);
+        assert_eq!(dir.insert_resolved(older.clone()), Resolution::New);
+        // Older than held: discarded, the held one and its endorsements stay.
+        assert_eq!(dir.insert_resolved(newer.clone()), Resolution::Replaced);
+        assert_eq!(dir.insert_resolved(older.clone()), Resolution::Discarded);
+        assert_eq!(
+            dir.lookup_addr(&newer.descriptor.peer_id),
+            Some(newer.descriptor.addr)
+        );
+        assert_eq!(
+            dir.endorsed(&newer.descriptor.peer_id)
+                .unwrap()
+                .endorsements,
+            newer.endorsements
+        );
+
+        // Equal timestamps: the smaller descriptor_cbor is retained whichever arrived first.
+        let x = endorsed_at(8, "10.0.0.1:443", 3000, &[1]);
+        let y = endorsed_at(8, "10.0.0.9:443", 3000, &[1]);
+        let (small, large) = if x.descriptor.descriptor_cbor() < y.descriptor.descriptor_cbor() {
+            (x, y)
+        } else {
+            (y, x)
+        };
+        let mut first_small = RelayDirectory::new();
+        assert_eq!(first_small.insert_resolved(small.clone()), Resolution::New);
+        assert_eq!(
+            first_small.insert_resolved(large.clone()),
+            Resolution::Discarded
+        );
+        assert_eq!(
+            first_small.lookup_addr(&small.descriptor.peer_id),
+            Some(small.descriptor.addr)
+        );
+        let mut first_large = RelayDirectory::new();
+        assert_eq!(first_large.insert_resolved(large.clone()), Resolution::New);
+        assert_eq!(
+            first_large.insert_resolved(small.clone()),
+            Resolution::Replaced
+        );
+        assert_eq!(
+            first_large.lookup_addr(&small.descriptor.peer_id),
+            Some(small.descriptor.addr)
+        );
+        // The replaced descriptor's endorsements went with it.
+        assert_eq!(
+            first_large
+                .endorsed(&small.descriptor.peer_id)
+                .unwrap()
+                .endorsements,
+            small.endorsements
+        );
+
+        // The same descriptor again, with another authority's endorsement: merged, not stored.
+        let again = endorsed_at(8, &small.descriptor.addr.to_string(), 3000, &[2]);
+        assert_eq!(
+            again.descriptor.descriptor_cbor(),
+            small.descriptor.descriptor_cbor()
+        );
+        assert_eq!(first_large.insert_resolved(again.clone()), Resolution::Same);
+        let held = first_large
+            .endorsed(&small.descriptor.peer_id)
+            .unwrap()
+            .endorsements;
+        assert_eq!(held.len(), 2);
+        assert!(held.contains(&small.endorsements[0]) && held.contains(&again.endorsements[0]));
+        // And once more with the same authority: nothing added.
+        assert_eq!(first_large.insert_resolved(again), Resolution::Same);
+        assert_eq!(
+            first_large
+                .endorsed(&small.descriptor.peer_id)
+                .unwrap()
+                .endorsements
+                .len(),
+            2
+        );
+
+        // A gossip (unendorsed) insert of a newer descriptor drops the endorsements.
+        let gossip = endorsed_at(8, "10.0.0.3:443", 4000, &[]);
+        assert!(first_large.handle_gossip_descriptor(gossip.descriptor.clone(), 4001));
+        assert!(
+            first_large
+                .endorsed(&small.descriptor.peer_id)
+                .unwrap()
+                .endorsements
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn response_entries_answer_only_held_endorsed_descriptors() {
+        let a1 = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes();
+        let a2 = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+            .verifying_key()
+            .to_bytes();
+        let now = 5000;
+        let mut dir = RelayDirectory::new();
+        let endorsed = endorsed_at(7, "10.0.0.1:443", now, &[1]);
+        let two = endorsed_at(8, "10.1.0.1:443", now, &[1, 2]);
+        let unendorsed = endorsed_at(9, "10.2.0.1:443", now, &[]);
+        let foreign = endorsed_at(10, "10.3.0.1:443", now, &[3]);
+        for e in [&endorsed, &two, &unendorsed, &foreign] {
+            assert!(dir.insert_resolved(e.clone()).stored());
+        }
+        assert_eq!(dir.digests().len(), 4);
+        let asked = [
+            endorsed.descriptor.digest(),
+            two.descriptor.digest(),
+            unendorsed.descriptor.digest(),
+            foreign.descriptor.digest(),
+            [0xEE; 32],
+        ];
+        // Threshold 1 under {a1, a2}: the two endorsed by a1; nothing for the unknown
+        // digest (MUST-009), the unendorsed or the foreign one (MUST-108).
+        let got = dir.response_entries(&asked, &[a1, a2], 1, now);
+        let digests: Vec<[u8; 32]> = got.iter().map(|e| e.digest()).collect();
+        assert_eq!(
+            digests,
+            vec![endorsed.descriptor.digest(), two.descriptor.digest()]
+        );
+        assert_eq!(got[0].endorsements.len(), 1);
+        assert_eq!(got[1].endorsements.len(), 2);
+        // Threshold 2: only the one two authorities endorse.
+        let got = dir.response_entries(&asked, &[a1, a2], 2, now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].digest(), two.descriptor.digest());
+        // Stale (seven days): nothing.
+        assert!(
+            dir.response_entries(&asked, &[a1, a2], 1, now + 8 * 86400)
+                .is_empty()
+        );
+        // Pruning drops the endorsements with the descriptors.
+        dir.prune_stale(now + 2 * 86400);
+        assert_eq!(dir.len(), 0);
+        assert!(dir.endorsed(&two.descriptor.peer_id).is_none());
+    }
 }

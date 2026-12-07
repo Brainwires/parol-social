@@ -1194,21 +1194,29 @@ async fn relay_directory_sync(
 
 /// WSS `/federation/v1` — accepts inbound federation links (PNP-008 §5.5).
 ///
-/// Enforces MUST-077/078/079/080 on the wire: WSS path, `len_be32 || cbor`
-/// framing, 2 MiB cap, unknown-type close (4002). Peer-identity admission
-/// (MUST-018: PNP-002 handshake inside PNP-006 TLS camouflage) is not yet
-/// wired — the handler currently accepts the upgrade and runs the frame
-/// decode loop without admitting any peer into
-/// [`FederationManager`](parolnet_relay::federation::FederationManager). Dedup
-/// (MUST-083) and reputation accounting therefore do NOT fire on this path
-/// until the handshake commit lands; unit tests on `FederationLink::admit_inbound`
-/// continue to exercise that code path directly.
+/// Every binary frame goes to the shared
+/// [`FederationEndpoint`](parolnet_relay_server::federation::FederationEndpoint),
+/// which authenticates it by its signature under a configured federation
+/// peer's key (`FEDERATION_PEER_KEYS`; MUST-007, MUST-107, MUST-113), runs
+/// the replay, window, dedup and rate checks (MUST-006, MUST-008, MUST-083,
+/// MUST-022), ingests returned descriptors with their endorsements
+/// (MUST-109) and answers with this relay's `FederationSync` (MUST-081,
+/// MUST-009, MUST-108). The endpoint's answer is what is sent; its close
+/// decision is sent as the WebSocket close frame (MUST-084). PNP-002's
+/// handshake inside the camouflage (MUST-018) is not wired yet; the module's
+/// docs say what stands in for it.
 ///
 /// No admission-by-header: a header-claimed peer_id has no cryptographic
 /// proof, and admitting on it would let any prober dedup-kick a legitimate
 /// peer's link (claim their id, get kicked, repeat).
-async fn handle_federation_link(mut socket: WebSocket, peer_addr: std::net::SocketAddr) {
+async fn handle_federation_link(
+    mut socket: WebSocket,
+    peer_addr: std::net::SocketAddr,
+    endpoint: Arc<Mutex<parolnet_relay_server::federation::FederationEndpoint>>,
+    directory: Arc<Mutex<RelayDirectory>>,
+) {
     tracing::debug!("federation link upgrade accepted from {peer_addr}");
+    let link = endpoint.lock().await.open_link();
 
     while let Some(msg) = socket.recv().await {
         let data = match msg {
@@ -1216,30 +1224,42 @@ async fn handle_federation_link(mut socket: WebSocket, peer_addr: std::net::Sock
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => continue,
         };
-        match parolnet_relay::federation_codec::decode_frame(&data) {
-            Ok(_frame) => {
-                // Frame ingestion into FederationManager lands alongside the
-                // PNP-002 handshake wiring (MUST-018): verify Ed25519 sig on
-                // the first FederationSync, extract peer_id from the signed
-                // descriptor, THEN admit through FederationManager.
-            }
-            Err(err) => {
-                let code = err.close_code();
-                let reason = match code {
-                    CLOSE_OVERSIZE => "frame exceeds 2 MiB cap".into(),
-                    CLOSE_UNKNOWN_TYPE => "unknown federation payload type".into(),
-                    _ => "federation codec error".into(),
-                };
-                let _ = socket
-                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                        code,
-                        reason,
-                    })))
-                    .await;
+        let handled = {
+            let mut dir = directory.lock().await;
+            endpoint
+                .lock()
+                .await
+                .handle_frame(link, &mut dir, &data, unix_now())
+        };
+        if let Some(peer) = handled.peer {
+            tracing::debug!(
+                peer = %hex::encode(peer.0),
+                replies = handled.replies.len(),
+                dropped = ?handled.dropped,
+                "federation frame"
+            );
+        }
+        for reply in handled.replies {
+            if socket.send(Message::Binary(reply.into())).await.is_err() {
                 break;
             }
         }
+        if let Some((code, reason)) = handled.close {
+            let reason = match code {
+                CLOSE_OVERSIZE => "frame exceeds 2 MiB cap",
+                CLOSE_UNKNOWN_TYPE => "unknown federation payload type",
+                _ => reason,
+            };
+            let _ = socket
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await;
+            break;
+        }
     }
+    endpoint.lock().await.link_closed(link, unix_now());
 }
 
 /// GET /peers — returns JSON list of currently connected peer IDs.
@@ -1648,6 +1668,17 @@ async fn main() {
         PeerId(Sha256::digest(pubkey_bytes).into())
     };
     info!("Relay PeerId: {}", hex::encode(our_peer_id.0));
+    // The federation receiver (PNP-008 §4 to §6): the configured peers'
+    // keys authenticate inbound links, the compiled-in authorities judge the
+    // descriptors they return.
+    let federation_endpoint = Arc::new(Mutex::new(
+        parolnet_relay_server::federation::FederationEndpoint::new(
+            relay_signing_key.clone(),
+            federation_peers.keys().to_vec(),
+            parolnet_relay::trust_roots::AUTHORITY_PUBKEYS.to_vec(),
+            parolnet_relay::trust_roots::AUTHORITY_THRESHOLD,
+        ),
+    ));
 
     // H12 Phase 2 presence authority. Clones the signing key bytes into a
     // zeroizing wrapper so the long-lived relay identity can be re-used here
@@ -1938,11 +1969,15 @@ async fn main() {
             .route(
                 FEDERATION_LINK_PATH,
                 get({
+                    let endpoint = federation_endpoint.clone();
+                    let directory = directory.clone();
                     move |ws: WebSocketUpgrade,
                           connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>| async move {
                         let peer_addr = connect_info.0;
-                        ws.on_upgrade(move |socket| handle_federation_link(socket, peer_addr))
-                            .into_response()
+                        ws.on_upgrade(move |socket| {
+                            handle_federation_link(socket, peer_addr, endpoint, directory)
+                        })
+                        .into_response()
                     }
                 }),
             )
@@ -2085,6 +2120,11 @@ async fn main() {
     {
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "PAROLNET_RELAY_PUBLIC_KEY={}",
+            hex::encode(pubkey_bytes)
+        );
         let _ = writeln!(out, "PAROLNET_RELAY_LISTENING={bound}");
         let _ = out.flush();
     }

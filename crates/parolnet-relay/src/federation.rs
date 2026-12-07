@@ -443,6 +443,24 @@ impl FederationManager {
         Ok(Vec::new())
     }
 
+    /// The peer's federation link closed, by either side (PNP-008-MUST-084:
+    /// any close moves the peer to `IDLE` and starts the MUST-020 backoff
+    /// clock). A peer in `INIT`, `IDLE` or `BANNED` stays where it is;
+    /// `failures` is unchanged (a close is not a failed connection attempt;
+    /// `tick` counts the silent ones).
+    pub fn on_link_closed(&mut self, peer_id: &PeerId, now: u64) -> Result<(), ManagerError> {
+        let peer = self.peer_mut(peer_id)?;
+        if matches!(
+            peer.state,
+            PeerState::Handshake | PeerState::Sync | PeerState::Active
+        ) {
+            peer.active_since = None;
+            peer.state = PeerState::Idle;
+            peer.last_transition = now;
+        }
+        Ok(())
+    }
+
     /// Handshake failed — peer falls to `IDLE`. Observations: none (the
     /// transport closed before any federation-layer signal).
     pub fn on_handshake_failed(
@@ -509,6 +527,22 @@ impl FederationManager {
         }
         peer.heartbeat_seen(counter, now);
         Ok(vec![ObservationEvent::HeartbeatOnTime])
+    }
+
+    /// Charge one `FederationSync` initiation by `peer_id` against its
+    /// MUST-022 budget (10 per hour). `Ok(true)` when permitted.
+    pub fn charge_sync_init(&mut self, peer_id: &PeerId, now: u64) -> Result<bool, ManagerError> {
+        Ok(self.peer_mut(peer_id)?.charge_sync_init(now))
+    }
+
+    /// Charge one descriptor delivery to `peer_id` against its MUST-022
+    /// budget (100 per minute). `Ok(true)` when permitted.
+    pub fn charge_descriptor_delivery(
+        &mut self,
+        peer_id: &PeerId,
+        now: u64,
+    ) -> Result<bool, ManagerError> {
+        Ok(self.peer_mut(peer_id)?.charge_descriptor_delivery(now))
     }
 
     /// Report that a descriptor signature failed verification. The caller
