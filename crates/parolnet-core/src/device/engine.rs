@@ -1894,6 +1894,40 @@ impl DeviceEngine {
         Ok((list, actions))
     }
 
+    /// Issue the next list with a device that is being linked (PNP-014 §6.5, MUST-041): as
+    /// [`Self::add_device`], but the list is only accepted here, not pushed: the linker pushes
+    /// it when the new device's `Done` arrives, or 10 minutes after the grant if it does not
+    /// (PNP-014-MUST-045, [`Self::push_own_list`]). Refused at 8 devices (MUST-046), without
+    /// the account key, while the own lists are forked, and for a device already listed (a
+    /// device key is never used twice, MUST-002).
+    pub fn add_linked_device(
+        &mut self,
+        sessions: &SessionManager,
+        entry: DeviceEntry,
+        now_secs: u64,
+    ) -> Result<(DeviceList, Vec<Action>), CoreError> {
+        let ak = self.own.account_key().ok_or(CoreError::NotLinkCapable)?;
+        if self.own_lists.is_forked() {
+            return Err(CoreError::SessionError(
+                "the account's lists are forked: merge first".into(),
+            ));
+        }
+        let newest = self.own_lists.held().ok_or(CoreError::NoDeviceList)?;
+        if newest.names(&entry.id) {
+            return Err(CoreError::SessionError(
+                "the device is already on the list".into(),
+            ));
+        }
+        let list = newest
+            .adding(ak, now_secs, entry)
+            .map_err(CoreError::DeviceList)?;
+        let version = list.version;
+        let mut actions = Vec::new();
+        self.on_own_list(sessions, None, list.clone(), now_secs, &mut actions)?;
+        actions.push(Action::Event(DeviceEvent::OwnListIssued { version }));
+        Ok((list, actions))
+    }
+
     /// Remove device `id` (PNP-014 §7.1, MUST-047): issue the list without it, push it, send
     /// `Unlink` to the device if a session with it exists, and drop its session and queue.
     /// Refused for this device itself and for the last link-capable device

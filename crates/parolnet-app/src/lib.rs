@@ -90,6 +90,7 @@ pub use parolnet_core::bootstrap::qr_text_for_copying as pairing_code_text;
 pub use parolnet_crypto::SessionKind;
 pub use parolnet_crypto::pq_ratchet::PqSchedule;
 pub use parolnet_crypto::pqxdh::PqPolicy;
+pub use parolnet_protocol::device::link_code_for_copying;
 pub use parolnet_protocol::shaping::BandwidthMode;
 pub use parolnet_rtc::{CandidateKind, ConnectionQuality, MediaKind};
 pub use reconnect::ReconnectConfig;
@@ -101,6 +102,10 @@ pub use transfer::{CancelReason, TransferInfo, TransferState};
 /// bucket in either envelope form, with a PNP-015 key or ciphertext moved to a carrier when
 /// one is due (PNP-015 §5.7). Longer texts are refused at [`AppHandle::send_text`].
 pub const MAX_TEXT_BYTES: usize = 15_000;
+
+/// The one sentence the link-a-device screen of a linking device shows (PNP-014-MUST-030).
+pub const LINK_DEVICE_WARNING: &str =
+    "The device you link will read this account's messages: link only a device you hold.";
 
 /// Errors surfaced to the client.
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +156,10 @@ pub enum AppError {
     /// this account that can link.
     #[error("messages to {0} go from a device of this account that can link")]
     ReadOnlyViaSibling(String),
+    /// Linking a device (PNP-014 §6) was refused or failed: the code, the account's room for
+    /// another device, a link already under way, or this device's own state.
+    #[error("device link: {0}")]
+    Link(String),
     #[error("the app core has stopped")]
     Stopped,
 }
@@ -417,6 +426,37 @@ pub enum AppEvent {
         peer_id: String,
         reason: String,
     },
+    /// A device link reached SAS_PENDING (PNP-014 §6.4): show this string, as digits and as
+    /// emoji, and ask the user whether the other device shows the same
+    /// ([`AppHandle::confirm_link_sas`], [`AppHandle::cancel_link`]). Both screens must be
+    /// confirmed (PNP-014-MUST-038); 10 minutes without that end the attempt.
+    LinkSas {
+        /// The 6-digit SAS.
+        digits: String,
+        /// The same value as five emoji.
+        emoji: String,
+    },
+    /// The device link failed or was cancelled: nothing of it is kept. On a new device the
+    /// code is gone; [`AppHandle::start_device_link`] makes a new one.
+    LinkFailed {
+        reason: String,
+    },
+    /// This device was linked: it is now a device of the account `peer_id` (its PeerId
+    /// changed to the account's; [`Snapshot::peer_id`] follows), with the contacts the
+    /// linker sent. `link_capable`: it holds the account key.
+    DeviceLinked {
+        peer_id: String,
+        device_id: String,
+        link_capable: bool,
+    },
+    /// The device this device linked is on the account's list, which went to the contacts
+    /// and the other devices (PNP-014-MUST-045). `confirmed` is false when the new device did
+    /// not say it was installed within 10 minutes (the user is told: it is on the list all
+    /// the same).
+    LinkComplete {
+        device_id: String,
+        confirmed: bool,
+    },
     /// The contact's app is a single-device client (PNP-014 §9.7) and this device does not
     /// hold the account key, which such a pairing needs: tell the user to pair from a device
     /// of the account that can link (a link-capable one). [`AppEvent::PairingFailed`] follows.
@@ -662,6 +702,10 @@ pub(crate) enum Command {
     CancelTransfer(String, oneshot::Sender<Result<TransferInfo, AppError>>),
     Transfers(Option<String>, oneshot::Sender<Vec<TransferInfo>>),
     RotateAccount(oneshot::Sender<Result<String, AppError>>),
+    StartDeviceLink(oneshot::Sender<Result<String, AppError>>),
+    LinkDevice(String, oneshot::Sender<Result<(), AppError>>),
+    ConfirmLinkSas(Option<String>, bool, oneshot::Sender<Result<(), AppError>>),
+    CancelLink(String),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -947,6 +991,48 @@ impl AppHandle {
     /// follows.
     pub async fn rotate_account(&self) -> Result<String, AppError> {
         self.ask(Command::RotateAccount).await?
+    }
+
+    /// Start being linked to an account as a new device (PNP-014 §6.1, §6.2): a new device
+    /// key and link secret, a registration under the provisional PeerId, and the link code
+    /// to show (as a QR code and as text; [`link_code_for_copying`] gives the text to copy).
+    /// The code is good for 30 minutes and works once. Refused while this device's own
+    /// account has a contact or another device (§6.6: linking discards it) or another link is
+    /// under way. [`AppEvent::LinkSas`] follows when a linker answers;
+    /// [`AppEvent::DeviceLinked`] when the grant is installed.
+    pub async fn start_device_link(&self) -> Result<String, AppError> {
+        self.ask(Command::StartDeviceLink).await?
+    }
+
+    /// Link a new device to this account from its link code (PNP-014 §6.1), scanned or
+    /// pasted: only a link-capable device can. The screen that asks for the code shows
+    /// [`LINK_DEVICE_WARNING`] (PNP-014-MUST-030). A contact code is refused, as is a code
+    /// older (or newer) than 30 minutes and one for an account that has 8 devices.
+    /// [`AppEvent::LinkSas`] follows once the new device answers.
+    pub async fn link_device(&self, code: &str) -> Result<(), AppError> {
+        let code = code.to_owned();
+        self.ask(|tx| Command::LinkDevice(code, tx)).await?
+    }
+
+    /// The user compared the link SAS of [`AppEvent::LinkSas`] and it matches. On the
+    /// linking device, `label` (at most 64 bytes, shown to contacts) and `link_capable`
+    /// (whether the new device gets the account key; the default is no) are the user's
+    /// answers for the new device (PNP-014-MUST-041); the new device ignores them.
+    pub async fn confirm_link_sas(
+        &self,
+        label: Option<String>,
+        link_capable: bool,
+    ) -> Result<(), AppError> {
+        self.ask(|tx| Command::ConfirmLinkSas(label, link_capable, tx))
+            .await?
+    }
+
+    /// The link SAS does not match, or the user stopped: abort the link and erase its
+    /// secrets (PNP-014-MUST-040). On a new device the code stops working.
+    pub fn cancel_link(&self) {
+        let _ = self.tx.send(engine::Input::Command(Command::CancelLink(
+            "cancelled on this device".into(),
+        )));
     }
 
     /// Close every connection, save state and stop the core.

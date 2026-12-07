@@ -116,7 +116,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | [PNP-009](specs/PNP-009-group-communication.md) | Group Communication | Sender keys: replaced by MLS (PNP-012) in M2 |
 | [PNP-010](specs/PNP-010-file-transfer.md) | File Transfer | Sealed records on a data channel of their own, resume |
 | [PNP-011](specs/PNP-011-calls.md) | 1:1 Calls | Signals inside the session, DTLS-SRTP, Opus and VP8 |
-| [PNP-014](specs/PNP-014-multi-device.md) | Multi-Device Accounts | Draft (M2): the identity key is the account key, each device has its own key, a signed device list, a session per pair of devices |
+| [PNP-014](specs/PNP-014-multi-device.md) | Multi-Device Accounts | Draft (M2): the identity key is the account key, each device has its own key, a signed device list, a session per pair of devices; a new device is linked by a code it shows and a SAS compared on both screens (native clients: `parolnet-core::device::link`, `parolnet-app`) |
 | [PNP-015](specs/PNP-015-post-quantum-ratchet.md) | Post-Quantum Ratchet | Draft: a sparse ML-KEM-1024 ratchet beside the Double Ratchet in every post-quantum session; hybrid message keys, an epoch per round trip |
 
 ## Building

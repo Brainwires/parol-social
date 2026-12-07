@@ -615,7 +615,11 @@ impl ChatView {
             | AppEvent::OwnDevicesForked { .. }
             | AppEvent::OwnDeviceRemoved
             | AppEvent::AccountRotated { .. }
-            | AppEvent::ContactRotated { .. } => {}
+            | AppEvent::ContactRotated { .. }
+            | AppEvent::LinkSas { .. }
+            | AppEvent::LinkFailed { .. }
+            | AppEvent::DeviceLinked { .. }
+            | AppEvent::LinkComplete { .. } => {}
         }
         cx.notify();
     }

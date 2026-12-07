@@ -15,7 +15,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
 use parolnet_protocol::device::device_register_signable;
-use parolnet_protocol::relay_auth::{REGISTER_NONCE_LEN, RelayName};
+use parolnet_protocol::relay_auth::{REGISTER_NONCE_LEN, RelayName, register_signable};
 
 use crate::wire::{CertJson, ClientFrame, ServerFrame};
 
@@ -25,18 +25,27 @@ use crate::wire::{CertJson, ClientFrame, ServerFrame};
 pub type Signer = Arc<dyn Fn(&[u8]) -> [u8; 64] + Send + Sync>;
 
 /// Who this device is to the relay (PNP-014-MUST-053): the account, the device, its key and
-/// its certificate.
+/// its certificate; or, for a device being linked (PNP-014-MUST-031), the provisional PeerId
+/// `SHA-256(dk)` alone, registered by PNP-001 §10.7 as it stands (no device id, no
+/// certificate).
 #[derive(Clone)]
 pub struct Registration {
-    /// The account's PeerId (hex).
+    /// The account's PeerId (hex), or the provisional PeerId.
     pub peer_id: String,
-    /// This device's id (hex).
-    pub device_id: String,
     /// This device's Ed25519 public key (hex).
     pub device_key_hex: String,
+    /// The device's id and certificate; `None` for a provisional registration.
+    pub device: Option<DeviceRegistration>,
+    pub signer: Signer,
+}
+
+/// The device part of a registration (PNP-014 §8.1).
+#[derive(Clone)]
+pub struct DeviceRegistration {
+    /// This device's id (hex).
+    pub device_id: String,
     /// The device's certificate.
     pub cert: CertJson,
-    pub signer: Signer,
 }
 
 /// What the signaling task reports to the core.
@@ -332,13 +341,17 @@ async fn serve(
     registered: &mut bool,
 ) -> Result<bool, String> {
     let reg = &target.registration;
-    let (peer_id, device_id) = (&reg.peer_id, &reg.device_id);
+    let peer_id = &reg.peer_id;
+    let device_id = reg.device.as_ref().map(|d| d.device_id.clone());
     let peer_id_bytes = decode_id(peer_id).ok_or("the PeerId is not 32 bytes of hex")?;
-    let device_id_bytes = decode_id(device_id).ok_or("the device id is not 32 bytes of hex")?;
+    let device_id_bytes = match &device_id {
+        Some(d) => Some(decode_id(d).ok_or("the device id is not 32 bytes of hex")?),
+        None => None,
+    };
     let send = |frame: &ClientFrame| Message::Text(frame.to_json().into());
     ws.send(send(&ClientFrame::Register {
         peer_id: peer_id.to_owned(),
-        device_id: Some(device_id.to_owned()),
+        device_id: device_id.clone(),
         pubkey: None,
         signature: None,
         nonce: None,
@@ -384,22 +397,28 @@ async fn serve(
                             continue;
                         };
                         // PNP-014-MUST-053: the device key's signature over the device
-                        // register message, built for the relay that was dialed.
-                        let sig = (reg.signer)(&device_register_signable(
-                            &peer_id_bytes,
-                            &device_id_bytes,
-                            &nonce_bytes,
-                            relay_name,
-                            None,
-                        ));
+                        // register message, built for the relay that was dialed; for a
+                        // provisional registration (MUST-031) the register message of
+                        // PNP-001 §10.7.
+                        let signable = match &device_id_bytes {
+                            Some(d) => device_register_signable(
+                                &peer_id_bytes,
+                                d,
+                                &nonce_bytes,
+                                relay_name,
+                                None,
+                            ),
+                            None => register_signable(&nonce_bytes, relay_name, None),
+                        };
+                        let sig = (reg.signer)(&signable);
                         ws.send(send(&ClientFrame::Register {
                             peer_id: peer_id.to_owned(),
-                            device_id: Some(device_id.to_owned()),
+                            device_id: device_id.clone(),
                             pubkey: Some(reg.device_key_hex.clone()),
                             signature: Some(hex::encode(sig)),
                             nonce: Some(nonce),
                             relay: Some(relay_name.as_str().to_owned()),
-                            cert: Some(reg.cert.clone()),
+                            cert: reg.device.as_ref().map(|d| d.cert.clone()),
                         }))
                         .await
                         .map_err(|e| format!("send: {e}"))?;
@@ -470,13 +489,15 @@ mod tests {
     fn dummy_registration(signer: Signer) -> Registration {
         Registration {
             peer_id: "00".repeat(32),
-            device_id: "11".repeat(32),
             device_key_hex: "22".repeat(32),
-            cert: CertJson {
-                ak: "33".repeat(32),
-                created: 0,
-                sig: "44".repeat(64),
-            },
+            device: Some(DeviceRegistration {
+                device_id: "11".repeat(32),
+                cert: CertJson {
+                    ak: "33".repeat(32),
+                    created: 0,
+                    sig: "44".repeat(64),
+                },
+            }),
             signer,
         }
     }
@@ -782,9 +803,14 @@ mod tests {
                 trust_anchors: Vec::new(),
                 registration: Registration {
                     peer_id: hex::encode(peer_id),
-                    device_id: hex::encode(dev_id),
                     device_key_hex: hex::encode(public.to_bytes()),
-                    cert: dummy_registration(Arc::new(|_| [0u8; 64])).cert,
+                    device: Some(DeviceRegistration {
+                        device_id: hex::encode(dev_id),
+                        cert: dummy_registration(Arc::new(|_| [0u8; 64]))
+                            .device
+                            .expect("a device registration")
+                            .cert,
+                    }),
                     signer,
                 },
             },
