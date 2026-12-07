@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use parolnet_core::device::{
     Action, DeviceEngine, DeviceEvent, Outbound, OutboundKind, OwnDevice, Persist, ReceivedKind,
-    StoredDevice, complete, initiate, initiator_device, respond,
+    StoredDevice, complete, init_is_post_quantum, initiate, initiator_device, respond,
 };
 use parolnet_core::envelope::seal_for_key;
 use parolnet_core::identity_rotation::PayloadJson;
@@ -1181,6 +1181,9 @@ impl Engine {
                 }));
                 conn.stashed_list = Some(list);
                 self.on_contact_known(route);
+                if post_quantum {
+                    self.mark_pq_seen(&route.peer);
+                }
                 // PNP-014-SHOULD-013: a sibling whose bundle is of the other kind than the
                 // newest list says gets a new list from a link-capable device (MUST-111).
                 if route.peer == self.me
@@ -1221,13 +1224,43 @@ impl Engine {
         lists.held()?.entry(&d).map(|e| e.pq)
     }
 
+    /// Whether a classical bundle from the device at `route` is refused whatever the
+    /// policy (`initiate`'s `listed_pq`): the device's list entry says `pq`
+    /// (PNP-002-MUST-061), or a post-quantum bundle or session of the account's was seen
+    /// once (`Contact::pq_seen`, security review L-8).
+    fn pq_pinned(&self, route: &Route) -> Option<bool> {
+        let seen =
+            route.peer != self.me && self.state.contact(&route.peer).is_some_and(|c| c.pq_seen);
+        pq_pin(self.listed_pq(route), seen)
+    }
+
+    /// A post-quantum bundle or session of `peer`'s was seen: remember it on the contact
+    /// (security review L-8), once.
+    pub(super) fn mark_pq_seen(&mut self, peer: &str) {
+        if peer == self.me {
+            return;
+        }
+        let Some(contact) = self.state.contacts.iter_mut().find(|c| c.peer_id == peer) else {
+            return;
+        };
+        if contact.pq_seen {
+            return;
+        }
+        contact.pq_seen = true;
+        let contact = contact.clone();
+        tracing::info!(peer = %crate::short_id(peer), "post-quantum keys seen: classical bundles refused from now on");
+        self.emit(AppEvent::ContactUpdated(contact));
+        self.save();
+    }
+
     /// A session with `key` was established: record and show its kind
     /// (PNP-002-MUST-060, SHOULD-015).
     pub(super) fn note_session_kind(&mut self, key: &SessionKey, kind: SessionKind) {
         let peer = hex::encode(key.peer_id.0);
         match kind {
             SessionKind::PostQuantum => {
-                tracing::info!(peer = %crate::short_id(&peer), "post-quantum session established")
+                tracing::info!(peer = %crate::short_id(&peer), "post-quantum session established");
+                self.mark_pq_seen(&peer);
             }
             SessionKind::Classical => {
                 tracing::warn!(peer = %crate::short_id(&peer), "classical session established (no post-quantum key)");
@@ -1388,7 +1421,10 @@ impl Engine {
             self.client.sessions().remove_session_keyed(&key);
             self.persist_sessions();
         }
-        let listed_pq = self.listed_pq(route);
+        if bundle.is_post_quantum() {
+            self.mark_pq_seen(&route.peer);
+        }
+        let listed_pq = self.pq_pinned(route);
         match initiate(
             self.devices.own(),
             key,
@@ -1454,6 +1490,28 @@ impl Engine {
         }
         if self.pairings.contains_key(&route.peer) {
             return; // the pairing makes the session
+        }
+        // PNP-014-MUST-103: a HandshakeInit before the peer's identity frame on this
+        // channel, or while a session with the device exists, is ignored; the one
+        // exception is a post-quantum init while the session held is classical
+        // (PNP-002-SHOULD-014: that session is closed and a post-quantum one made).
+        let identified = self
+            .peers
+            .get(route)
+            .and_then(|p| p.conn.as_ref())
+            .is_some_and(|c| c.peer_device.is_some());
+        if !identified {
+            tracing::debug!(peer = %route, "HandshakeInit before the identity frame; ignored");
+            return;
+        }
+        if self.client.sessions().has_session_keyed(&key) {
+            let classical =
+                self.client.sessions().session_kind(&key) == Some(SessionKind::Classical);
+            let post_quantum_init = init_is_post_quantum(payload).unwrap_or(false);
+            if !(classical && post_quantum_init) {
+                tracing::debug!(peer = %route, "HandshakeInit while a session exists; ignored");
+                return;
+            }
         }
         let Ok((_, device)) = initiator_device(payload) else {
             return;
@@ -1676,5 +1734,42 @@ impl Engine {
         if let Some(contact) = self.state.contact(new).cloned() {
             self.emit(AppEvent::ContactUpdated(contact));
         }
+    }
+}
+
+/// What `initiate` is told about a device's post-quantum standing: the list's `pq` flag
+/// when it is set, else `Some(true)` when a post-quantum bundle or session of the account's
+/// was seen once (security review L-8), else the list's answer (`None` when unlisted).
+pub(super) fn pq_pin(listed: Option<bool>, seen: bool) -> Option<bool> {
+    match (listed, seen) {
+        (Some(true), _) | (_, true) => Some(true),
+        (other, false) => other,
+    }
+}
+
+#[cfg(test)]
+mod pq_pin_tests {
+    use super::pq_pin;
+    use parolnet_crypto::CryptoError;
+    use parolnet_crypto::pqxdh::{PqPolicy, initiator_session_kind};
+
+    /// Security review L-8: once a post-quantum bundle of a peer was seen, a classical
+    /// bundle of theirs is refused under `allowed` as it is for a listed `pq` device
+    /// (PNP-002-MUST-061), whether or not the device is on a list.
+    #[test]
+    fn a_peer_seen_post_quantum_refuses_classical_bundles_afterwards() {
+        assert_eq!(pq_pin(None, false), None);
+        assert_eq!(pq_pin(Some(false), false), Some(false));
+        assert_eq!(pq_pin(Some(true), false), Some(true));
+        assert_eq!(pq_pin(None, true), Some(true));
+        assert_eq!(pq_pin(Some(false), true), Some(true));
+        // An unlisted peer under `allowed`: classical accepted before, refused after.
+        assert!(initiator_session_kind(false, PqPolicy::Allowed, pq_pin(None, false)).is_ok());
+        assert!(matches!(
+            initiator_session_kind(false, PqPolicy::Allowed, pq_pin(None, true)),
+            Err(CryptoError::DeviceListedPostQuantum)
+        ));
+        // A post-quantum bundle is taken either way.
+        assert!(initiator_session_kind(true, PqPolicy::Allowed, pq_pin(None, true)).is_ok());
     }
 }

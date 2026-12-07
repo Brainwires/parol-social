@@ -185,9 +185,10 @@ fn the_scanner_starts_with_a_bootstrap_handshake() {
 
 #[clause("PNP-003-MUST-021")]
 #[test]
-fn the_proof_is_hmac_sha256_of_ik_ek_nonce_under_bs() {
-    // Known answer, computed independently (Python hmac): BS from the PNP-003-MUST-012
-    // vector, ik = (10 .. 1f) x 2, ek = e2 x 32, nonce = 10 .. 1f.
+fn the_proof_is_hmac_sha256_of_ik_ek_nonce_sas_under_bs() {
+    // Known answers, computed independently (Python hmac): BS from the PNP-003-MUST-012
+    // vector, ik = (10 .. 1f) x 2, ek = e2 x 32, nonce = 10 .. 1f, then the sas byte
+    // (v0.7: 0x00 not requested, 0x01 requested).
     let bs: [u8; 32] =
         hex::decode("71109e3bddb3be261768a8e18dd94d1c1ed740ec48406e614b18566b476eb2d6")
             .unwrap()
@@ -196,24 +197,55 @@ fn the_proof_is_hmac_sha256_of_ik_ek_nonce_under_bs() {
     let ik: [u8; 32] = std::array::from_fn(|i| 0x10 + (i % 16) as u8);
     let nonce: [u8; 16] = std::array::from_fn(|i| 0x10 + i as u8);
     assert_eq!(
-        hex::encode(compute_bootstrap_proof(&bs, &ik, &[0xE2; 32], &nonce).unwrap()),
-        "236a0c31eb220e5145f764125374c44b15f483b8501903531480076a223a50cd"
+        hex::encode(compute_bootstrap_proof(&bs, &ik, &[0xE2; 32], &nonce, false).unwrap()),
+        "9062ff19a02d7d307445ef10337a69a5a641a21e7cc84be0d8e61b35e081c700"
+    );
+    assert_eq!(
+        hex::encode(compute_bootstrap_proof(&bs, &ik, &[0xE2; 32], &nonce, true).unwrap()),
+        "d4635772f49332ee9c29d9af5b098dc786f785eeab231dccac18e81af096dcdd"
     );
 
-    // And that is what both messages of a real exchange carry, over their own fields.
-    let mut pair = Pair::new();
-    let (_bob, init) = pair.initiate(false);
-    let (_alice, out) = pair.respond(&init, false).unwrap();
-    let resp = sends(&out).remove(0);
-    for (bytes, sender) in [(&init, &pair.bob), (&resp, &pair.alice)] {
-        let msg: BootstrapHandshake = from_cbor(bytes);
-        assert_eq!(msg.ik, sender.public_key_bytes());
-        assert_eq!(
-            msg.proof,
-            hmac_sha256(&pair.bs, &[&msg.ik, &msg.ek, &msg.nonce])
-        );
+    // And that is what both messages of a real exchange carry, over their own fields,
+    // whether or not the sender asked for the SAS.
+    for (bob_sas, alice_sas) in [(false, false), (true, false), (false, true)] {
+        let mut pair = Pair::new();
+        let (_bob, init) = pair.initiate(bob_sas);
+        let (_alice, out) = pair.respond(&init, alice_sas).unwrap();
+        let resp = sends(&out).remove(0);
+        for (bytes, sender, sas) in [(&init, &pair.bob, bob_sas), (&resp, &pair.alice, alice_sas)] {
+            let msg: BootstrapHandshake = from_cbor(bytes);
+            assert_eq!(msg.ik, sender.public_key_bytes());
+            assert_eq!(msg.sas, sas);
+            assert_eq!(
+                msg.proof,
+                hmac_sha256(&pair.bs, &[&msg.ik, &msg.ek, &msg.nonce, &[u8::from(sas)]])
+            );
+        }
+        assert_eq!(message_type(&resp), Some(BOOTSTRAP_RESP));
     }
-    assert_eq!(message_type(&resp), Some(BOOTSTRAP_RESP));
+}
+
+/// PNP-003 v0.7 (security review L-9): the `sas` request flag is under the proof. A party
+/// on the path that clears it, or sets it, makes the proof fail, so neither peer can be
+/// talked out of (or into) the verification the other asked for.
+#[clause("PNP-003-MUST-021", "PNP-003-MUST-022")]
+#[test]
+fn a_changed_sas_request_flag_fails_the_proof() {
+    for (sent, on_the_path) in [(true, false), (false, true)] {
+        let mut pair = Pair::new();
+        let (_bob, init) = pair.initiate(sent);
+        let mut changed: BootstrapHandshake = from_cbor(&init);
+        assert_eq!(changed.sas, sent);
+        changed.sas = on_the_path;
+        let refused = pair.respond(&to_cbor(&changed), false);
+        assert!(
+            matches!(refused, Err(PairingError::ProofFailed)),
+            "sas {sent} -> {on_the_path}: {:?}",
+            refused.err()
+        );
+        // Untouched, the same message is accepted.
+        assert!(pair.respond(&init, false).is_ok());
+    }
 }
 
 // -- §5.4 step 3 -------------------------------------------------------------------

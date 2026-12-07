@@ -32,7 +32,8 @@ pub use engine::{
     LIST_REQUEST_INTERVAL_SECS, Outbound, OutboundKind, Persist, Received, ReceivedKind, Rotation,
 };
 pub use handshake::{
-    PendingDeviceHandshake, complete, initiate, initiate_with_key, initiator_device, respond,
+    PendingDeviceHandshake, complete, init_is_post_quantum, initiate, initiate_with_key,
+    initiator_device, respond,
 };
 pub use hold::{HOLD_PER_CONTACT, HOLD_SECS, HOLD_TOTAL, HeldEnvelopes};
 pub use link::{

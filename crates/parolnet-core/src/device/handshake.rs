@@ -122,6 +122,17 @@ impl PendingDeviceHandshake {
 
 /// The device a `HandshakeInit` comes from: its device key and id, read before anything is
 /// computed so that the engine can check the device against the account's list (§5.5).
+/// Whether `init` is a post-quantum `HandshakeInit` (PNP-002 §11.3: it carries the
+/// KEM fields), without verifying anything; for PNP-014-MUST-103's one exception (a
+/// post-quantum init replaces a classical session).
+pub fn init_is_post_quantum(init: &[u8]) -> Result<bool, CoreError> {
+    let msg: HandshakeInit = from_cbor(init)?;
+    if msg.msg_type != HANDSHAKE_INIT {
+        return Err(CoreError::SessionError("not a HandshakeInit".into()));
+    }
+    Ok(msg.pq().map_err(CoreError::Protocol)?.is_some())
+}
+
 pub fn initiator_device(init: &[u8]) -> Result<([u8; 32], DeviceId), CoreError> {
     let msg: HandshakeInit = from_cbor(init)?;
     if msg.msg_type != HANDSHAKE_INIT {

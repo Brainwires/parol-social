@@ -350,8 +350,9 @@ fn one_link_per_peer_and_the_initiation_budget() {
         PeerState::Idle,
         "MUST-084"
     );
-    // Initiations 3 to 10 pass; the eleventh in the hour is refused with 4001.
-    for i in 3..=10u64 {
+    // The second link never charged the budget (it was refused before). Initiations 2
+    // to 10 pass; the eleventh in the hour is refused with 4001.
+    for i in 2..=10u64 {
         let la = a.open_link();
         let lb = b.open_link();
         let h = b.handle_frame(

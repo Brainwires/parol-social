@@ -68,11 +68,34 @@ impl Default for ReplayCache {
 /// Standard CBOR codec using ciborium.
 pub struct CborCodec;
 
+/// Length of a fragment identifier (PNP-001 §3.9, 128 bits).
+pub const FRAGMENT_ID_LEN: usize = 16;
+
+/// The additional authenticated data a fragment envelope binds beyond the
+/// ratchet header (PNP-001-MUST-057): the encoded cleartext header
+/// ([`encode_header`]), then `fragment_id` and `fragment_seq` as four
+/// big-endian bytes. The session puts its ratchet header in front, so the AEAD
+/// of a fragment is over `ratchet_header_bytes || CBOR(cleartext_header) ||
+/// fragment_id || fragment_seq_be`: a fragment moved to another position, or
+/// into another message, fails to authenticate.
+pub fn fragment_extra_aad(
+    header_bytes: &[u8],
+    fragment_id: &[u8; FRAGMENT_ID_LEN],
+    fragment_seq: u32,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(header_bytes.len() + FRAGMENT_ID_LEN + 4);
+    aad.extend_from_slice(header_bytes);
+    aad.extend_from_slice(fragment_id);
+    aad.extend_from_slice(&fragment_seq.to_be_bytes());
+    aad
+}
+
 /// Serialize a cleartext header to CBOR bytes (PNP-001 §3.2, MUST-002).
 ///
 /// These bytes are also used as AEAD additional-authenticated-data by the
 /// envelope helpers to bind the cleartext header into the session AEAD tag
-/// (PNP-001-MUST-007).
+/// (PNP-001-MUST-007); a fragment's are extended by [`fragment_extra_aad`]
+/// (MUST-057).
 pub fn encode_header(header: &CleartextHeader) -> Result<Vec<u8>, ProtocolError> {
     let mut buf = Vec::new();
     ciborium::into_writer(header, &mut buf)
