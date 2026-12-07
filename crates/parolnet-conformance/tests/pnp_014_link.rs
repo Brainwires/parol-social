@@ -97,9 +97,12 @@ impl Run {
         (resp, sas_new, sas_linker)
     }
 
-    /// Both users confirm; returns the new device's HandshakeInit.
+    /// Both users confirm (reaching SAS_PENDING first unless a test already did); returns
+    /// the new device's HandshakeInit.
     fn confirmed(&mut self) -> Vec<u8> {
-        self.reach_sas();
+        if self.new.state() == NewDeviceState::Showing {
+            self.reach_sas();
+        }
         let mut from_new = sends(self.new.confirm_sas(NOW, NOW_MS).unwrap());
         let from_linker = sends(self.linker.confirm_sas(NOW_MS).unwrap());
         assert_eq!(from_new.len(), 1, "the new device's LINK_SAS_CONFIRM");
