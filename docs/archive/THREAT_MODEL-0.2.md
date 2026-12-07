@@ -11,7 +11,7 @@
 
 This threat model describes the intended ParolNet protocol architecture. It includes mitigations specified in PNP-001 through PNP-009, some of which are not fully wired into the current PWA/relay application path.
 
-For the current code snapshot, see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). In particular, the current browser chat path uses encrypted payloads over a direct WebSocket relay and optional WebRTC data channels. It does not yet provide production 3-hop onion routing, HTTP/2 cell framing, or constant-rate cover traffic end to end.
+For the current code snapshot, see [IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md). In particular, the current browser chat path uses encrypted payloads over a direct WebSocket relay and optional WebRTC data channels. It does not yet provide production 3-hop onion routing, HTTP/2 cell framing, or constant-rate cover traffic end to end.
 
 ---
 
