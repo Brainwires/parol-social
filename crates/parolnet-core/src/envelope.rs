@@ -200,9 +200,11 @@ pub fn encrypt_into_device_envelope(
     //    reaches no bucket is refused here, with the session untouched (PNP-002-MUST-048,
     //    PNP-001 §3.9). A session that cannot send has no next header; `encrypt_at` reports
     //    why.
-    let next = session.next_header(now_secs).ok_or_else(|| {
-        CoreError::SessionError("session cannot send: no next ratchet header".into())
-    })?;
+    // A session without a next header reports the error `encrypt_at` would (a chain at its
+    // limit as `SendChainExhausted`, PNP-002-MUST-045), the session untouched.
+    let next = session
+        .next_header(now_secs)
+        .ok_or_else(|| CoreError::Crypto(session.cannot_send(now_secs)))?;
     let base_len = measure_envelope(
         dest_peer_id,
         dest_device_id,

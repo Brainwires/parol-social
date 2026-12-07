@@ -443,6 +443,12 @@ impl PqRatchetSession {
         self.dr.next_send_header(Some(pq))
     }
 
+    /// The Double Ratchet under the epoch state (read-only: its counters and whether it can
+    /// send).
+    pub fn double_ratchet(&self) -> &DoubleRatchetSession {
+        &self.dr
+    }
+
     /// Messages held while they wait for an epoch key.
     pub fn held_count(&self) -> usize {
         self.held.len()

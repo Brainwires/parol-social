@@ -172,6 +172,20 @@ impl DoubleRatchetSession {
     /// The header the next [`RatchetSession::encrypt`] would put on its message, with `pq` as
     /// its post-quantum elements, or `None` when this session cannot send now. Changes
     /// nothing; for measuring a message before it is encrypted (PNP-015 §5.7).
+    /// The error [`RatchetSession::encrypt`] returns while [`Self::next_send_header`] is
+    /// `None`: the chain at its limit (PNP-002-MUST-045) or a session that cannot send yet.
+    pub fn send_refusal(&self) -> CryptoError {
+        if self.send_n >= MAX_CHAIN_LENGTH {
+            CryptoError::SendChainExhausted {
+                limit: MAX_CHAIN_LENGTH,
+            }
+        } else {
+            CryptoError::RatchetError {
+                reason: "session cannot send: no sending chain".into(),
+            }
+        }
+    }
+
     pub fn next_send_header(&self, pq: Option<PqHeader>) -> Option<RatchetHeader> {
         if !self.can_send() || self.send_n >= MAX_CHAIN_LENGTH {
             return None;

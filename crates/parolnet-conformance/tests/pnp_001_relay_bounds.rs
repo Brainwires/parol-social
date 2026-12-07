@@ -134,7 +134,9 @@ fn turn_credentials_go_to_registered_signers_only_and_last_an_hour() {
         TurnAnswer::StunOnly
     );
     // A header signed for this relay, kind 0x03, fresh, by a registered peer: credentials.
-    let good = header(PeersRequest::TurnCredentials, NOW, "relay.example");
+    // `RelayName::parse` takes the canonical `host:port` (PNP-001 §10.7); the configured name
+    // "relay.example" is relay.example:443.
+    let good = header(PeersRequest::TurnCredentials, NOW, "relay.example:443");
     let auth = authenticate(Some(&good), PeersRequest::TurnCredentials, &names, NOW);
     assert_eq!(auth, Ok(key));
     assert!(may_ask(PeersRequest::TurnCredentials, false, true));
@@ -151,15 +153,15 @@ fn turn_credentials_go_to_registered_signers_only_and_last_an_hour() {
     // Signed for another relay name, for another kind, or a minute ago: 401.
     for (bad, why) in [
         (
-            header(PeersRequest::TurnCredentials, NOW, "other.example"),
+            header(PeersRequest::TurnCredentials, NOW, "other.example:443"),
             PeersAuthError::WrongRelay,
         ),
         (
-            header(PeersRequest::Presence, NOW, "relay.example"),
+            header(PeersRequest::Presence, NOW, "relay.example:443"),
             PeersAuthError::BadSignature,
         ),
         (
-            header(PeersRequest::TurnCredentials, NOW - 61, "relay.example"),
+            header(PeersRequest::TurnCredentials, NOW - 61, "relay.example:443"),
             PeersAuthError::Stale,
         ),
         ("Basic dXNlcjpwYXNz".to_string(), PeersAuthError::Missing),

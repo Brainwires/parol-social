@@ -657,7 +657,9 @@ async fn relay_endpoints_are_absent_and_turn_is_never_minted() {
     let relay = Relay::start(&[
         ("TURN_SECRET", "would-be-secret"),
         ("TURN_DOMAIN", "turn.example"),
-        ("STUN_URIS", "stun:stun.example:3478,turn:turn.example:3478"),
+        // A `turn:` entry here is a configuration error since production-readiness S6 (the
+        // relay refuses to start); the served list is STUN_URIS as given.
+        ("STUN_URIS", "stun:stun.example:3478"),
     ])
     .await;
     let (_a, _) = registered_peer(&relay).await;

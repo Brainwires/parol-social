@@ -124,6 +124,11 @@ pub trait EnvelopeSession {
     /// (PNP-002-MUST-048).
     fn next_header(&self, now_secs: u64) -> Option<RatchetHeader>;
 
+    /// Why [`Self::next_header`] is `None`: the error [`Self::encrypt_at`] would return,
+    /// without touching the session (a chain at its limit, PNP-002-MUST-045, is reported as
+    /// `SendChainExhausted`; a closed session as `SessionClosed`).
+    fn cannot_send(&self, now_secs: u64) -> CryptoError;
+
     /// When the next [`Self::encrypt_at`] at `now_secs` would carry a PNP-015 key or
     /// ciphertext: the ratchet header it would produce with them and without them (PNP-015
     /// §5.7, the carrier rule measures both). `None` when it would carry neither, and always
@@ -136,6 +141,10 @@ pub trait EnvelopeSession {
 impl EnvelopeSession for DoubleRatchetSession {
     fn next_header(&self, _now_secs: u64) -> Option<RatchetHeader> {
         self.next_send_header(None)
+    }
+
+    fn cannot_send(&self, _now_secs: u64) -> CryptoError {
+        self.send_refusal()
     }
 
     fn encrypt_at(
@@ -171,6 +180,14 @@ impl EnvelopeSession for PqRatchetSession {
     fn next_header(&self, now_secs: u64) -> Option<RatchetHeader> {
         // With the elements as `encrypt` will put them in (`elements_due`).
         self.preview_header(now_secs, true)
+    }
+
+    fn cannot_send(&self, _now_secs: u64) -> CryptoError {
+        if self.is_closed() {
+            CryptoError::SessionClosed
+        } else {
+            self.double_ratchet().send_refusal()
+        }
     }
 
     fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
@@ -350,6 +367,13 @@ impl EnvelopeSession for Ratchet {
         match self {
             Ratchet::Classical(s) => s.next_header(now_secs),
             Ratchet::PostQuantum(s) => s.next_header(now_secs),
+        }
+    }
+
+    fn cannot_send(&self, now_secs: u64) -> CryptoError {
+        match self {
+            Ratchet::Classical(s) => s.cannot_send(now_secs),
+            Ratchet::PostQuantum(s) => s.cannot_send(now_secs),
         }
     }
 

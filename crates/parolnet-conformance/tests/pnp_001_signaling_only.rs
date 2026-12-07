@@ -272,11 +272,13 @@ fn connection_and_registration_bounds() {
         BinaryAdmission::Refuse("not_registered")
     );
 
-    // Concurrent slots per address and in total, released on drop.
-    let slots = IpSlots::new(p.max_conns_per_ip, 10);
+    // Concurrent slots per address (128, PNP-001 v0.24) and in total, released on drop.
+    let slots = IpSlots::new(p.max_conns_per_ip, p.max_conns_per_ip + 2);
     let ip: IpAddr = "192.0.2.1".parse().unwrap();
-    let held: Vec<_> = (0..8).map(|_| slots.try_acquire(ip).unwrap()).collect();
-    assert!(slots.try_acquire(ip).is_none());
+    let held: Vec<_> = (0..p.max_conns_per_ip)
+        .map(|_| slots.try_acquire(ip).unwrap())
+        .collect();
+    assert!(slots.try_acquire(ip).is_none(), "per-address cap");
     let other: IpAddr = "192.0.2.2".parse().unwrap();
     let _o1 = slots.try_acquire(other).unwrap();
     let _o2 = slots.try_acquire(other).unwrap();
