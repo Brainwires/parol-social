@@ -12,10 +12,18 @@
 //! crate. To keep the layering acyclic, `FederationSync::response_descriptors`
 //! carries each descriptor as a CBOR byte blob (`serde_bytes::ByteBuf`); the
 //! receiver decodes each blob with `ciborium` before validating. The blobs are
-//! included in `signable_bytes` verbatim so two valid encodings of the same
+//! included in the signing input verbatim so two valid encodings of the same
 //! descriptor are never treated as equivalent under the outer signature
 //! (deterministic-CBOR invariance is the descriptor's own responsibility per
 //! PNP-008-MUST-001).
+//!
+//! ## Encoding and signatures (PNP-008 §4.1.1, §4.1.2)
+//!
+//! `to_cbor` writes the deterministic CBOR of RFC 8949 §4.2.1
+//! ([`crate::det_cbor`]). A message's signature is Ed25519 over its signing
+//! input: an ASCII label, then the deterministic CBOR of the message's map
+//! without the `signature` entry, so every other field, `timestamp` included,
+//! is covered (PNP-008-MUST-007, MUST-107).
 //!
 //! All values here are spec-normative constants, not implementation choices.
 
@@ -23,6 +31,44 @@ use crate::ProtocolError;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Label that begins a `FederationSync`'s signing input (PNP-008 §4.1.2,
+/// PNP-008-MUST-007).
+pub const FEDERATION_SYNC_SIGNING_LABEL: &[u8] = b"PNP-008-federation-sync-v1";
+
+/// Label that begins a `FederationHeartbeat`'s signing input (PNP-008 §4.1.2,
+/// PNP-008-MUST-107).
+pub const FEDERATION_HEARTBEAT_SIGNING_LABEL: &[u8] = b"PNP-008-federation-heartbeat-v1";
+
+/// Label of the descriptor digest (PNP-008 §4.1.1, PNP-008-MUST-106).
+pub const DESCRIPTOR_DIGEST_LABEL: &[u8] = b"PNP-008-descriptor-digest-v1";
+
+/// The digest of a relay descriptor, as `requested_digests` and the IBLT carry
+/// it (PNP-008-MUST-106): `SHA-256(DESCRIPTOR_DIGEST_LABEL || descriptor_cbor)`,
+/// where `descriptor_cbor` is the descriptor's deterministic CBOR, the relay's
+/// own signature included and no endorsement (the bytes PNP-008-MUST-002
+/// endorses and a `response_descriptors` entry carries).
+pub fn descriptor_digest(descriptor_cbor: &[u8]) -> [u8; DESCRIPTOR_DIGEST_LEN] {
+    let mut h = Sha256::new();
+    h.update(DESCRIPTOR_DIGEST_LABEL);
+    h.update(descriptor_cbor);
+    h.finalize().into()
+}
+
+/// `label || det_cbor(message without its "signature" entry)` (PNP-008 §4.1.2).
+fn signing_input<T: Serialize>(label: &[u8], message: &T) -> Result<Vec<u8>, ProtocolError> {
+    let mut value = ciborium::Value::serialized(message)
+        .map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
+    let ciborium::Value::Map(entries) = &mut value else {
+        return Err(ProtocolError::CborEncode(
+            "a federation message is not a CBOR map".into(),
+        ));
+    };
+    entries.retain(|(k, _)| k.as_text() != Some("signature"));
+    let mut out = label.to_vec();
+    out.extend_from_slice(&crate::det_cbor::to_deterministic_cbor(&value)?);
+    Ok(out)
+}
 
 /// Federation payload types (PNP-008 §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +222,8 @@ pub struct FederationSync {
     /// Emission timestamp (Unix seconds). Must satisfy PNP-008-MUST-008.
     pub timestamp: u64,
     /// Ed25519 signature by the sender's relay identity key over
-    /// [`Self::signable_bytes`]. PNP-008-MUST-007.
+    /// [`Self::signable_bytes`], which covers every other field.
+    /// PNP-008-MUST-007.
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
@@ -192,7 +239,9 @@ pub struct FederationHeartbeat {
     pub flags: HeartbeatFlags,
     /// Emission timestamp (Unix seconds). Must satisfy PNP-008-MUST-008.
     pub timestamp: u64,
-    /// Ed25519 signature by the sender's relay identity key.
+    /// Ed25519 signature by the sender's relay identity key over
+    /// [`Self::signable_bytes`], which covers every other field.
+    /// PNP-008-MUST-107.
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
@@ -390,46 +439,19 @@ mod sig64 {
 }
 
 impl FederationSync {
-    /// Bytes signed by the sender (all fields except `signature`).
-    ///
-    /// Domain-separated by the `PNP-008-FederationSync-v1` label so a
-    /// signature over these bytes cannot be confused with any other
-    /// construction (handshakes, heartbeats, descriptors).
-    pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(b"PNP-008-FederationSync-v1");
-        hasher.update(self.sync_id);
-        hasher.update(self.since_timestamp.to_be_bytes());
-        hasher.update((self.iblt.len() as u32).to_be_bytes());
-        hasher.update(&self.iblt);
-        hasher.update([self.scope as u8]);
-        if let Some(ref req) = self.requested_digests {
-            hasher.update([1u8]);
-            hasher.update((req.len() as u32).to_be_bytes());
-            for d in req {
-                hasher.update(d);
-            }
-        } else {
-            hasher.update([0u8]);
-        }
-        if let Some(ref resp) = self.response_descriptors {
-            hasher.update([1u8]);
-            hasher.update((resp.len() as u32).to_be_bytes());
-            for blob in resp {
-                hasher.update((blob.len() as u32).to_be_bytes());
-                hasher.update(blob.as_ref());
-            }
-        } else {
-            hasher.update([0u8]);
-        }
-        hasher.update(self.timestamp.to_be_bytes());
-        hasher.finalize().to_vec()
+    /// The signing input (PNP-008 §4.1.2): [`FEDERATION_SYNC_SIGNING_LABEL`],
+    /// then the deterministic CBOR of this message's map without its
+    /// `signature` entry. Every other field, `timestamp` included, is covered
+    /// (PNP-008-MUST-007). Fails when the message cannot be encoded (a
+    /// `requested_digests` that breaks PNP-008-MUST-104).
+    pub fn signable_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        signing_input(FEDERATION_SYNC_SIGNING_LABEL, self)
     }
 
     /// Sign this payload in place with `signing_key`.
-    pub fn sign(&mut self, signing_key: &SigningKey) {
-        let sig = signing_key.sign(&self.signable_bytes());
-        self.signature = sig.to_bytes();
+    pub fn sign(&mut self, signing_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.signature = signing_key.sign(&self.signable_bytes()?).to_bytes();
+        Ok(())
     }
 
     /// Verify the signature against `public_key`.
@@ -437,7 +459,7 @@ impl FederationSync {
         let vk = VerifyingKey::from_bytes(public_key)
             .map_err(|e| ProtocolError::CborDecode(format!("bad pubkey: {e}")))?;
         let sig = Signature::from_bytes(&self.signature);
-        Ok(vk.verify(&self.signable_bytes(), &sig).is_ok())
+        Ok(vk.verify(&self.signable_bytes()?, &sig).is_ok())
     }
 
     /// PNP-008-MUST-008: within ±`FEDERATION_MAX_CLOCK_SKEW_SECS` of `now`.
@@ -446,12 +468,9 @@ impl FederationSync {
         self.timestamp.abs_diff(now) <= skew
     }
 
-    /// CBOR encode.
+    /// Deterministic CBOR encode (RFC 8949 §4.2.1; PNP-008-MUST-078).
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut buf = Vec::new();
-        ciborium::into_writer(self, &mut buf)
-            .map_err(|e| ProtocolError::CborEncode(format!("{e}")))?;
-        Ok(buf)
+        crate::det_cbor::to_deterministic_cbor(self)
     }
 
     /// CBOR decode.
@@ -461,28 +480,23 @@ impl FederationSync {
 }
 
 impl FederationHeartbeat {
-    /// Bytes signed by the sender (all fields except `signature`).
-    pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(b"PNP-008-FederationHeartbeat-v1");
-        hasher.update(self.counter.to_be_bytes());
-        hasher.update(self.load_hint.circuits.to_be_bytes());
-        hasher.update(self.load_hint.bandwidth_bps.to_be_bytes());
-        hasher.update(self.flags.0.to_be_bytes());
-        hasher.update(self.timestamp.to_be_bytes());
-        hasher.finalize().to_vec()
+    /// The signing input (PNP-008 §4.1.2):
+    /// [`FEDERATION_HEARTBEAT_SIGNING_LABEL`], then the deterministic CBOR of
+    /// this message's map without its `signature` entry (PNP-008-MUST-107).
+    pub fn signable_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        signing_input(FEDERATION_HEARTBEAT_SIGNING_LABEL, self)
     }
 
-    pub fn sign(&mut self, signing_key: &SigningKey) {
-        let sig = signing_key.sign(&self.signable_bytes());
-        self.signature = sig.to_bytes();
+    pub fn sign(&mut self, signing_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.signature = signing_key.sign(&self.signable_bytes()?).to_bytes();
+        Ok(())
     }
 
     pub fn verify(&self, public_key: &[u8; 32]) -> Result<bool, ProtocolError> {
         let vk = VerifyingKey::from_bytes(public_key)
             .map_err(|e| ProtocolError::CborDecode(format!("bad pubkey: {e}")))?;
         let sig = Signature::from_bytes(&self.signature);
-        Ok(vk.verify(&self.signable_bytes(), &sig).is_ok())
+        Ok(vk.verify(&self.signable_bytes()?, &sig).is_ok())
     }
 
     pub fn timestamp_fresh(&self, now: u64) -> bool {
@@ -490,11 +504,9 @@ impl FederationHeartbeat {
         self.timestamp.abs_diff(now) <= skew
     }
 
+    /// Deterministic CBOR encode (RFC 8949 §4.2.1; PNP-008-MUST-078).
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut buf = Vec::new();
-        ciborium::into_writer(self, &mut buf)
-            .map_err(|e| ProtocolError::CborEncode(format!("{e}")))?;
-        Ok(buf)
+        crate::det_cbor::to_deterministic_cbor(self)
     }
 
     pub fn from_cbor(data: &[u8]) -> Result<Self, ProtocolError> {
@@ -581,19 +593,188 @@ mod tests {
     #[test]
     fn federation_sync_signable_is_deterministic() {
         let s = sample_sync();
-        assert_eq!(s.signable_bytes(), s.signable_bytes());
+        assert_eq!(s.signable_bytes().unwrap(), s.signable_bytes().unwrap());
+    }
+
+    /// §4.1.2: the label, then the deterministic CBOR of the map without
+    /// `signature`; the signature itself is not in it, every other field is.
+    #[test]
+    fn signing_input_is_label_then_message_without_signature() {
+        let mut s = sample_sync();
+        s.signature = [0x5A; 64];
+        let input = s.signable_bytes().unwrap();
+        assert!(input.starts_with(FEDERATION_SYNC_SIGNING_LABEL));
+        let body = &input[FEDERATION_SYNC_SIGNING_LABEL.len()..];
+        let ciborium::Value::Map(entries) = ciborium::from_reader(body).unwrap() else {
+            panic!("not a map")
+        };
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+        assert_eq!(
+            keys,
+            [
+                "iblt",
+                "scope",
+                "sync_id",
+                "timestamp",
+                "since_timestamp",
+                "requested_digests",
+                "response_descriptors",
+            ]
+        );
+        // The message's own encoding minus the signature entry, byte for byte.
+        let mut full: ciborium::Value = ciborium::from_reader(&s.to_cbor().unwrap()[..]).unwrap();
+        let ciborium::Value::Map(e) = &mut full else {
+            panic!("not a map")
+        };
+        e.retain(|(k, _)| k.as_text() != Some("signature"));
+        let mut expect = Vec::new();
+        ciborium::into_writer(&full, &mut expect).unwrap();
+        assert_eq!(body, expect.as_slice());
+
+        // Changing the signature does not change the input.
+        s.signature = [0xA5; 64];
+        assert_eq!(s.signable_bytes().unwrap(), input);
+
+        let h = sample_heartbeat();
+        let hin = h.signable_bytes().unwrap();
+        assert!(hin.starts_with(FEDERATION_HEARTBEAT_SIGNING_LABEL));
+        let ciborium::Value::Map(entries) =
+            ciborium::from_reader(&hin[FEDERATION_HEARTBEAT_SIGNING_LABEL.len()..]).unwrap()
+        else {
+            panic!("not a map")
+        };
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+        assert_eq!(keys, ["flags", "counter", "load_hint", "timestamp"]);
+    }
+
+    /// MUST-007 / MUST-107: `timestamp` is signed. A message whose timestamp
+    /// is moved after signing does not verify.
+    #[test]
+    fn altering_timestamp_breaks_the_signature() {
+        let signer = sk(5);
+        let pubkey = signer.verifying_key().to_bytes();
+        let mut s = sample_sync();
+        s.sign(&signer).unwrap();
+        assert!(s.verify(&pubkey).unwrap());
+        let mut moved = s.clone();
+        moved.timestamp += 1;
+        assert!(!moved.verify(&pubkey).unwrap());
+
+        let mut h = sample_heartbeat();
+        h.sign(&signer).unwrap();
+        assert!(h.verify(&pubkey).unwrap());
+        let mut moved = h.clone();
+        moved.timestamp += 1;
+        assert!(!moved.verify(&pubkey).unwrap());
     }
 
     #[test]
-    fn federation_sync_signable_domain_separated() {
-        // Bytes MUST include the domain-separation label so no cross-protocol
-        // replay can occur. We can't read the internal hasher output, but we
-        // can check that changing the label in a copy changes the digest —
-        // done implicitly by changing one field and observing divergence.
-        let s1 = sample_sync();
-        let mut s2 = s1.clone();
-        s2.timestamp += 1;
-        assert_ne!(s1.signable_bytes(), s2.signable_bytes());
+    fn every_field_is_signed() {
+        let signer = sk(6);
+        let pubkey = signer.verifying_key().to_bytes();
+        let mut s = sample_sync();
+        s.sign(&signer).unwrap();
+        let sync_mutations: [fn(&mut FederationSync); 8] = [
+            |m| m.sync_id[0] ^= 1,
+            |m| m.since_timestamp += 1,
+            |m| m.iblt.push(0),
+            |m| m.scope = SyncScope::DescriptorsAndGossipIds,
+            |m| m.requested_digests = None,
+            |m| m.requested_digests = Some(vec![[1u8; 32]]),
+            |m| m.response_descriptors = Some(vec![]),
+            |m| m.timestamp ^= 1,
+        ];
+        for (i, f) in sync_mutations.iter().enumerate() {
+            let mut m = s.clone();
+            f(&mut m);
+            assert!(!m.verify(&pubkey).unwrap(), "sync mutation {i}");
+        }
+        let mut h = sample_heartbeat();
+        h.sign(&signer).unwrap();
+        let hb_mutations: [fn(&mut FederationHeartbeat); 5] = [
+            |m| m.counter += 1,
+            |m| m.load_hint.circuits += 1,
+            |m| m.load_hint.bandwidth_bps += 1,
+            |m| m.flags = HeartbeatFlags::READ_ONLY,
+            |m| m.timestamp ^= 1,
+        ];
+        for (i, f) in hb_mutations.iter().enumerate() {
+            let mut m = h.clone();
+            f(&mut m);
+            assert!(!m.verify(&pubkey).unwrap(), "heartbeat mutation {i}");
+        }
+    }
+
+    /// The encoded keys of a map, in the order they appear.
+    fn encoded_keys(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let ciborium::Value::Map(entries) = ciborium::from_reader(bytes).unwrap() else {
+            panic!("not a map")
+        };
+        entries
+            .iter()
+            .map(|(k, _)| {
+                let mut b = Vec::new();
+                ciborium::into_writer(k, &mut b).unwrap();
+                b
+            })
+            .collect()
+    }
+
+    /// MUST-078: the encoder writes deterministic CBOR. Keys are in bytewise
+    /// order of their encodings, and decoding then encoding again gives the
+    /// same bytes.
+    #[test]
+    fn encoding_is_deterministic_and_reencodes_identically() {
+        let signer = sk(8);
+        let mut s = sample_sync();
+        s.response_descriptors = Some(vec![serde_bytes::ByteBuf::from(vec![7u8; 40])]);
+        s.sign(&signer).unwrap();
+        let bytes = s.to_cbor().unwrap();
+        let keys = encoded_keys(&bytes);
+        assert_eq!(keys.len(), 8);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:02x?}");
+        let again = FederationSync::from_cbor(&bytes)
+            .unwrap()
+            .to_cbor()
+            .unwrap();
+        assert_eq!(again, bytes);
+
+        let mut h = sample_heartbeat();
+        h.sign(&signer).unwrap();
+        let bytes = h.to_cbor().unwrap();
+        let keys = encoded_keys(&bytes);
+        assert_eq!(keys.len(), 5);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:02x?}");
+        let ciborium::Value::Map(entries) = ciborium::from_reader(&bytes[..]).unwrap() else {
+            panic!("not a map")
+        };
+        let load_hint = &entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("load_hint"))
+            .unwrap()
+            .1;
+        let mut lh = Vec::new();
+        ciborium::into_writer(load_hint, &mut lh).unwrap();
+        let inner = encoded_keys(&lh);
+        assert!(inner.windows(2).all(|w| w[0] < w[1]), "{inner:02x?}");
+        let again = FederationHeartbeat::from_cbor(&bytes)
+            .unwrap()
+            .to_cbor()
+            .unwrap();
+        assert_eq!(again, bytes);
+    }
+
+    #[test]
+    fn descriptor_digest_is_labelled_sha256() {
+        let blob = [0x42u8; 50];
+        let mut h = Sha256::new();
+        h.update(b"PNP-008-descriptor-digest-v1");
+        h.update(blob);
+        let expect: [u8; 32] = h.finalize().into();
+        assert_eq!(descriptor_digest(&blob), expect);
+        // Not the bare hash: the label separates it from other 32-byte hashes.
+        let bare: [u8; 32] = Sha256::digest(blob).into();
+        assert_ne!(descriptor_digest(&blob), bare);
     }
 
     #[test]
@@ -601,7 +782,7 @@ mod tests {
         let signer = sk(1);
         let pubkey = signer.verifying_key().to_bytes();
         let mut s = sample_sync();
-        s.sign(&signer);
+        s.sign(&signer).unwrap();
         assert!(s.verify(&pubkey).unwrap());
 
         // Tamper with sync_id → signature MUST fail.
@@ -616,7 +797,7 @@ mod tests {
         let pubkey = signer.verifying_key().to_bytes();
         let mut s = sample_sync();
         s.response_descriptors = Some(vec![serde_bytes::ByteBuf::from(vec![7u8; 120])]);
-        s.sign(&signer);
+        s.sign(&signer).unwrap();
         let bytes = s.to_cbor().unwrap();
         let back = FederationSync::from_cbor(&bytes).unwrap();
         assert_eq!(back.sync_id, s.sync_id);
@@ -655,7 +836,7 @@ mod tests {
         let signer = sk(3);
         let pubkey = signer.verifying_key().to_bytes();
         let mut h = sample_heartbeat();
-        h.sign(&signer);
+        h.sign(&signer).unwrap();
         assert!(h.verify(&pubkey).unwrap());
 
         // Change the counter → signature must not re-verify.
@@ -668,7 +849,7 @@ mod tests {
     fn heartbeat_cbor_roundtrip() {
         let signer = sk(4);
         let mut h = sample_heartbeat();
-        h.sign(&signer);
+        h.sign(&signer).unwrap();
         let bytes = h.to_cbor().unwrap();
         let back = FederationHeartbeat::from_cbor(&bytes).unwrap();
         assert_eq!(back.counter, h.counter);

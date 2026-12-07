@@ -1,20 +1,21 @@
 //! Federation-link on-wire codec (PNP-008 §5.5 + §5.6).
 //!
 //! Each federation message is a single WebSocket binary frame whose payload is
-//! `len_be32 || cbor_bytes`, where `len_be32` is the big-endian 32-bit length of
-//! `cbor_bytes` and `cbor_bytes` is the deterministic-CBOR encoding of one
-//! [`FederationSync`] or [`FederationHeartbeat`] struct (PNP-008 §4).
+//! `len_be32 || type || cbor_bytes`: `type` is the message's one-byte payload
+//! type code (`0x06` [`FederationSync`], `0x07` [`FederationHeartbeat`]),
+//! `cbor_bytes` the message's deterministic CBOR (PNP-008 §4.1.1), and
+//! `len_be32` the big-endian 32-bit length of `type || cbor_bytes`. The type
+//! byte is the type-prefix PNP-005 §5.7 gives its sync messages.
 //!
 //! Clauses pinned here:
 //! - **PNP-008-MUST-077** — WSS path `/federation/v1` ([`FEDERATION_LINK_PATH`]).
-//! - **PNP-008-MUST-078** — `len_be32 || cbor` framing ([`encode_frame`]).
+//! - **PNP-008-MUST-078** — `len_be32 || type || cbor` framing ([`encode_frame`]).
 //! - **PNP-008-MUST-079** — 2 MiB hard cap ([`MAX_FRAME_BYTES`]).
 //! - **PNP-008-MUST-080** — unknown payload type ⇒ close 4002
 //!   ([`CodecError::UnknownType`], [`CLOSE_UNKNOWN_TYPE`]).
 //! - **PNP-008-MUST-084** — close-code registry ([`CLOSE_*`] constants).
 
 use parolnet_protocol::federation::{FederationHeartbeat, FederationPayloadType, FederationSync};
-use serde::{Deserialize, Serialize};
 
 /// WSS path that terminates inbound federation links (PNP-008-MUST-077).
 pub const FEDERATION_LINK_PATH: &str = "/federation/v1";
@@ -25,6 +26,9 @@ pub const FEDERATION_SUBPROTOCOL: &str = "parolnet.federation.v1";
 
 /// 4-byte big-endian length prefix (PNP-008-MUST-078).
 pub const FRAME_LEN_PREFIX_BYTES: usize = 4;
+
+/// One payload type byte after the length prefix (PNP-008-MUST-078).
+pub const FRAME_TYPE_BYTES: usize = 1;
 
 /// Hard cap on a single decoded frame (PNP-008-MUST-079).
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -37,7 +41,7 @@ pub const CLOSE_UNKNOWN_TYPE: u16 = 4002;
 pub const CLOSE_OVERSIZE: u16 = 4003;
 
 /// A single decoded federation-link frame.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub enum FederationFrame {
     Sync(FederationSync),
     Heartbeat(FederationHeartbeat),
@@ -84,17 +88,21 @@ impl CodecError {
 
 /// Encode a federation frame for transmission.
 ///
-/// Output is `len_be32 || cbor_bytes` suitable for a single WebSocket binary
-/// frame (PNP-008-MUST-078).
+/// Output is `len_be32 || type || cbor_bytes` suitable for a single WebSocket
+/// binary frame (PNP-008-MUST-078); `cbor_bytes` is deterministic CBOR.
 pub fn encode_frame(frame: &FederationFrame) -> Result<Vec<u8>, CodecError> {
-    let mut cbor = Vec::with_capacity(256);
-    ciborium::into_writer(frame, &mut cbor).map_err(|e| CodecError::Cbor(e.to_string()))?;
-    if cbor.len() > MAX_FRAME_BYTES {
-        return Err(CodecError::Oversize { size: cbor.len() });
+    let cbor = match frame {
+        FederationFrame::Sync(s) => s.to_cbor(),
+        FederationFrame::Heartbeat(h) => h.to_cbor(),
     }
-    let len_be = (cbor.len() as u32).to_be_bytes();
-    let mut out = Vec::with_capacity(FRAME_LEN_PREFIX_BYTES + cbor.len());
-    out.extend_from_slice(&len_be);
+    .map_err(|e| CodecError::Cbor(e.to_string()))?;
+    let body_len = FRAME_TYPE_BYTES + cbor.len();
+    if body_len > MAX_FRAME_BYTES {
+        return Err(CodecError::Oversize { size: body_len });
+    }
+    let mut out = Vec::with_capacity(FRAME_LEN_PREFIX_BYTES + body_len);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.push(frame.payload_type() as u8);
     out.extend_from_slice(&cbor);
     Ok(out)
 }
@@ -102,7 +110,7 @@ pub fn encode_frame(frame: &FederationFrame) -> Result<Vec<u8>, CodecError> {
 /// Decode a federation frame from the raw WebSocket binary payload.
 ///
 /// Enforces MUST-078 (prefix matches body), MUST-079 (2 MiB cap), and
-/// MUST-080 (unknown type rejection before CBOR parse).
+/// MUST-080 (an unknown type byte is refused before any CBOR is parsed).
 pub fn decode_frame(bytes: &[u8]) -> Result<FederationFrame, CodecError> {
     if bytes.len() < FRAME_LEN_PREFIX_BYTES {
         return Err(CodecError::TooShort);
@@ -118,33 +126,26 @@ pub fn decode_frame(bytes: &[u8]) -> Result<FederationFrame, CodecError> {
             remainder: body.len(),
         });
     }
-    if body.is_empty() {
+    let Some((&type_byte, cbor)) = body.split_first() else {
         return Err(CodecError::EmptyBody);
+    };
+    // MUST-080: only 0x06 and 0x07 travel on a federation link; anything else
+    // (0x08 BridgeAnnouncement included) closes it with 4002.
+    let cbor_err = |e: parolnet_protocol::ProtocolError| CodecError::Cbor(e.to_string());
+    match FederationPayloadType::from_u8(type_byte) {
+        Some(FederationPayloadType::FederationSync) => FederationSync::from_cbor(cbor)
+            .map(FederationFrame::Sync)
+            .map_err(cbor_err),
+        Some(FederationPayloadType::FederationHeartbeat) => FederationHeartbeat::from_cbor(cbor)
+            .map(FederationFrame::Heartbeat)
+            .map_err(cbor_err),
+        _ => Err(CodecError::UnknownType { byte: type_byte }),
     }
-    // MUST-080: reject unknown payload types before CBOR parsing. The first
-    // byte of every well-formed body is the enum variant tag emitted by
-    // `FederationFrame` (ciborium serializes enums as text-tag maps; we
-    // actually need to peek at the CBOR structure). Ciborium emits enum
-    // variants as a one-element map `{ "Sync": ... }` — so we parse, then
-    // check the payload-type discriminator via the decoded frame.
-    let frame: FederationFrame =
-        ciborium::from_reader(body).map_err(|e| CodecError::Cbor(e.to_string()))?;
-    // Defense in depth: if a future variant sneaks in, `FederationPayloadType`
-    // will reject it at this check.
-    let t = frame.payload_type();
-    if !matches!(
-        t,
-        FederationPayloadType::FederationSync | FederationPayloadType::FederationHeartbeat
-    ) {
-        return Err(CodecError::UnknownType { byte: t as u8 });
-    }
-    Ok(frame)
 }
 
-/// Peek at a raw unknown-type byte without parsing. Used by proactive rejection
-/// of malformed frames that carry a bogus type code as the first body byte.
-/// Returns `Some(code)` only when the frame shape is well-formed enough to
-/// attribute a type byte to it.
+/// The payload type byte of a raw frame, without parsing its CBOR (the byte
+/// after the length prefix, PNP-008-MUST-078). `None` when the frame has no
+/// body.
 pub fn peek_raw_type_byte(bytes: &[u8]) -> Option<u8> {
     if bytes.len() <= FRAME_LEN_PREFIX_BYTES {
         return None;
@@ -235,6 +236,43 @@ mod tests {
         assert!(matches!(
             decode_frame(&bytes).unwrap_err(),
             CodecError::EmptyBody
+        ));
+    }
+
+    #[test]
+    fn type_byte_follows_the_prefix() {
+        let bytes = encode_frame(&FederationFrame::Heartbeat(sample_heartbeat())).unwrap();
+        assert_eq!(peek_raw_type_byte(&bytes), Some(0x07));
+        let cbor = sample_heartbeat().to_cbor().unwrap();
+        assert_eq!(
+            &bytes[FRAME_LEN_PREFIX_BYTES + FRAME_TYPE_BYTES..],
+            &cbor[..]
+        );
+    }
+
+    #[test]
+    fn unknown_type_byte_rejected_with_4002() {
+        let good = encode_frame(&FederationFrame::Heartbeat(sample_heartbeat())).unwrap();
+        for byte in [0x00u8, 0x05, 0x08, 0x09, 0xA5, 0xFF] {
+            let mut bytes = good.clone();
+            bytes[FRAME_LEN_PREFIX_BYTES] = byte;
+            let err = decode_frame(&bytes).unwrap_err();
+            assert!(
+                matches!(err, CodecError::UnknownType { byte: b } if b == byte),
+                "0x{byte:02x}"
+            );
+            assert_eq!(err.close_code(), CLOSE_UNKNOWN_TYPE);
+        }
+    }
+
+    #[test]
+    fn type_byte_must_match_the_body() {
+        // A heartbeat body under the Sync type byte is not a FederationSync.
+        let mut bytes = encode_frame(&FederationFrame::Heartbeat(sample_heartbeat())).unwrap();
+        bytes[FRAME_LEN_PREFIX_BYTES] = 0x06;
+        assert!(matches!(
+            decode_frame(&bytes).unwrap_err(),
+            CodecError::Cbor(_)
         ));
     }
 

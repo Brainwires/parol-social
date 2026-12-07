@@ -135,6 +135,14 @@ impl RelayDescriptor {
             .expect("a relay descriptor always encodes as CBOR")
     }
 
+    /// The descriptor digest that `FederationSync.requested_digests` and the
+    /// federation IBLT carry (PNP-008-MUST-106):
+    /// `SHA-256("PNP-008-descriptor-digest-v1" || det_cbor)` over the same
+    /// bytes [`Self::endorsement_signable_bytes`] gives.
+    pub fn digest(&self) -> [u8; 32] {
+        parolnet_protocol::federation::descriptor_digest(&self.endorsement_signable_bytes())
+    }
+
     /// Whether this descriptor is its relay's own statement (PNP-008-MUST-027 item 1):
     /// `peer_id` is the hash of `identity_key`, and `signature` is that key's over
     /// [`Self::signable_bytes`]. Without the first half a descriptor signed with any key
