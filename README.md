@@ -146,6 +146,14 @@ brew install libvpx                     # macOS; apt install libvpx-dev (+ X11/W
 cd apps/desktop && cargo run --release  # see apps/desktop/README.md
 ```
 
+Desktop releases: a `v*` tag runs the Desktop release workflow, which builds Linux (`.tar.gz`,
+`.deb`), macOS (`.dmg`) and Windows (`.zip`) packages and puts them, with `SHA256SUMS` and a
+minisign signature per file, in a draft GitHub release; the macOS DMGs are then signed with
+Developer ID and notarized by hand on a Mac before the draft is published. Signing needs keys the
+maintainer sets up once. There is no updater, no signed update manifest and no reproducible
+desktop build yet, and Windows builds are unsigned. See
+[apps/desktop/release/README.md](apps/desktop/release/README.md).
+
 ### Relay server and web app (deployment)
 
 The relay image builds everything from source: the relay binary, the wasm core and the web
