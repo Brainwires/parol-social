@@ -15,8 +15,8 @@ use parolnet_app::{AppEvent, DeliveryState};
 use parolnet_clause::clause;
 use parolnet_core::bootstrap::pairing::{
     BOOTSTRAP_INIT, BootstrapHandshake, BootstrapKey, HANDSHAKE_INIT, HandshakeInit,
-    MSG_TYPE_HANDSHAKE, Pairing, PairingOutput, PairingState, SAS_CONFIRM, SasVerify, message_type,
-    sas_mac,
+    MSG_TYPE_HANDSHAKE, Pairing, PairingOutput, PairingState, Role, SAS_CONFIRM, SasVerify,
+    message_type, sas_mac,
 };
 use parolnet_core::bootstrap::{self, compute_sas, parse_qr_text};
 use parolnet_core::envelope::decrypt_from_envelope;
@@ -234,7 +234,7 @@ async fn the_presenting_client_answers_and_moves_to_pnp002() {
     assert!(app.handle.confirm_sas(&peer_id).await.is_err());
     let late = to_cbor(&SasVerify {
         msg_type: SAS_CONFIRM,
-        sas_mac: sas_mac(&peer.bs, "000000").to_vec(),
+        sas_mac: sas_mac(&peer.bs, Role::Initiator, "000000").to_vec(),
         nonce: vec![0; 16],
     });
     peer.send(MSG_TYPE_HANDSHAKE, &late);
@@ -598,9 +598,13 @@ async fn the_client_shows_the_sas_confirms_it_and_waits_for_the_peers_confirmati
     let verify = verify.unwrap();
     assert_eq!(message_type(&verify), Some(SAS_CONFIRM));
     let msg: SasVerify = from_cbor(&verify);
+    // The app showed the code: it is the responder, role byte 0x02 (PNP-003-MUST-053).
     assert_eq!(
         msg.sas_mac,
-        hmac_sha256(&peer.bs, &[digits.as_bytes(), b"confirm"])
+        hmac_sha256(
+            &peer.bs,
+            &[b"PNP-003-sas-confirm-v1", &[0x02], digits.as_bytes()]
+        )
     );
 
     // MUST-029: its own confirmation is not enough. Until ours has arrived and verified the
@@ -663,7 +667,7 @@ async fn a_sas_confirmation_that_does_not_verify_ends_the_pairing() {
     };
     let forged = to_cbor(&SasVerify {
         msg_type: SAS_CONFIRM,
-        sas_mac: sas_mac(&peer.bs, wrong).to_vec(),
+        sas_mac: sas_mac(&peer.bs, Role::Initiator, wrong).to_vec(),
         nonce: vec![7; 16],
     });
     peer.send(MSG_TYPE_HANDSHAKE, &forged);

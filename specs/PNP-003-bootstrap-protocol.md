@@ -1,12 +1,16 @@
 # PNP-003: ParolNet Bootstrap Protocol
 
 ### Status: CANDIDATE
-### Version: 0.5
-### Date: 2026-12-05
+### Version: 0.6
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.6 (2026-12-07) — The SAS confirmation names its sender's role**
+
+- §3.4, §5.5 step 6 (**PNP-003-MUST-029** restated, same clause ID; new **PNP-003-MUST-053**): `sas_mac` was `HMAC-SHA-256(session_key, sas_string || "confirm")`, the same bytes from both peers, so a party on the path could reflect each peer's own SAS_CONFIRM back to it and both would take the other as confirmed (security review M-5). It is now `HMAC-SHA-256(BS, "PNP-003-sas-confirm-v1" || role || sas_string)` with the sender's role byte (`0x01` the peer that scanned the code or entered the passphrase, the initiator; `0x02` the peer that showed it, the responder), and a receiver verifies it with the *peer's* role: its own confirmation reflected does not verify. The key is BS, the bootstrap secret of §5.1 / §5.2 (earlier revisions wrote `session_key` for the same value; no other key exists at that point). The SASVerify `nonce` is recorded against replay like the handshake nonces (§5.3). **Wire-incompatible** for SAS_CONFIRM; nothing deployed relies on it.
 
 **v0.5 (2026-12-05) — ML-KEM-1024 in the pairing bundle (PNP-002 v0.12)**
 
@@ -138,7 +142,10 @@ Under PNP-002 §11 `prekey_bundle` carries the post-quantum pre-keys (`pqspk`, `
 SASVerify = CBOR Map:
   {
     "type"       : uint8,       -- 0x12 (SAS_CONFIRM).
-    "sas_mac"    : bstr(32),    -- HMAC-SHA-256(session_key, sas_string || "confirm").
+    "sas_mac"    : bstr(32),    -- HMAC-SHA-256(BS, "PNP-003-sas-confirm-v1" || role || sas_string);
+                                -- role is one byte: 0x01 from the initiator (the peer
+                                -- that scanned or typed), 0x02 from the responder (the
+                                -- peer that showed the code). See §5.5 step 6.
     "nonce"      : bstr(16)     -- 128-bit random nonce.
   }
 ```
@@ -299,7 +306,7 @@ State transition table:
 3. Both peers MUST display the SAS to the user. **PNP-003-MUST-026** Users SHOULD compare the SAS over a voice channel or in person. **PNP-003-SHOULD-002**
 4. Implementations MUST also support an emoji-based SAS (for accessibility): the 5 bytes are split into 5 values (0-255), each mapped to one of 256 distinct emoji. **PNP-003-MUST-027**
 5. After the user confirms the SAS matches, the confirming peer MUST send a SASVerify message. **PNP-003-MUST-028**
-6. Both peers MUST receive the SASVerify message and verify the `sas_mac` before transitioning to CONTACT_ESTABLISHED. **PNP-003-MUST-029**
+6. Both peers MUST receive the SASVerify message and verify the `sas_mac` before transitioning to CONTACT_ESTABLISHED. **PNP-003-MUST-029** The MAC is `HMAC-SHA-256(BS, "PNP-003-sas-confirm-v1" || role || sas_string)`, keyed with the bootstrap secret of §5.1 / §5.2, where `role` is one byte naming the sender: `0x01` for the initiator (the peer that scanned the code or entered the passphrase) and `0x02` for the responder (the peer that showed it). A receiver MUST verify the MAC with the peer's role byte, never its own, so that its own confirmation reflected back to it does not verify and MUST be treated as a SAS mismatch (the pairing is aborted); and it MUST record the SASVerify `nonce` and refuse a repeated one as §5.3 refuses a repeated handshake nonce. **PNP-003-MUST-053** Without the role, the two confirmations are the same bytes and a party on the path can make each peer believe the other confirmed by returning its own message.
 
 ### 5.6 Local Network Discovery (mDNS)
 

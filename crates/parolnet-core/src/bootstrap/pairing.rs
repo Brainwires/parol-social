@@ -430,6 +430,25 @@ pub enum Role {
     Responder,
 }
 
+impl Role {
+    /// The role byte of the SAS confirmation MAC (PNP-003 §3.4): `0x01` initiator, `0x02`
+    /// responder.
+    pub fn byte(self) -> u8 {
+        match self {
+            Role::Initiator => 0x01,
+            Role::Responder => 0x02,
+        }
+    }
+
+    /// The other peer's role.
+    pub fn peer(self) -> Role {
+        match self {
+            Role::Initiator => Role::Responder,
+            Role::Responder => Role::Initiator,
+        }
+    }
+}
+
 /// Where a pairing stands (§4, then PNP-002 §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingState {
@@ -616,13 +635,19 @@ fn verify_proof(
     }
 }
 
-/// `HMAC-SHA-256(session_key, sas_string || "confirm")` (§3.4).
-pub fn sas_mac(session_key: &[u8; 32], sas_digits: &str) -> [u8; 32] {
+/// Domain-separation label of the SAS confirmation MAC (PNP-003 §3.4, v0.6).
+pub const SAS_CONFIRM_LABEL: &[u8] = b"PNP-003-sas-confirm-v1";
+
+/// `HMAC-SHA-256(BS, "PNP-003-sas-confirm-v1" || role || sas_string)` (§3.4, §5.5 step 6):
+/// the confirmation of the peer in `role`. A receiver verifies with the *peer's* role
+/// (PNP-003-MUST-053), so its own confirmation reflected back does not verify.
+pub fn sas_mac(bs: &[u8; 32], role: Role, sas_digits: &str) -> [u8; 32] {
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(session_key)
-        .expect("HMAC-SHA-256 takes a key of any length");
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(bs).expect("HMAC-SHA-256 takes a key of any length");
+    mac.update(SAS_CONFIRM_LABEL);
+    mac.update(&[role.byte()]);
     mac.update(sas_digits.as_bytes());
-    mac.update(b"confirm");
     mac.finalize().into_bytes().into()
 }
 
@@ -1276,9 +1301,14 @@ impl Pairing {
                 let (Some(bs), Some(sas)) = (&self.bs, &self.sas) else {
                     return Err(PairingError::WrongState);
                 };
-                arr::<16>(&msg.nonce)?;
-                if !bool::from(sas_mac(bs, &sas.digits).ct_eq(&msg.sas_mac)) {
+                let nonce: [u8; 16] = arr(&msg.nonce)?;
+                // PNP-003-MUST-053: the peer's role byte, never ours, so that our own
+                // confirmation reflected back to us does not verify.
+                if !bool::from(sas_mac(bs, self.role.peer(), &sas.digits).ct_eq(&msg.sas_mac)) {
                     return Err(PairingError::SasMismatch);
+                }
+                if !nonces.check_and_record(&nonce, now_ms / 1000) {
+                    return Err(PairingError::Replay);
                 }
                 self.peer_confirmed = true;
                 if self.local_confirmed {
@@ -1526,7 +1556,7 @@ impl Pairing {
         };
         let mut out = vec![PairingOutput::Send(to_cbor(&SasVerify {
             msg_type: SAS_CONFIRM,
-            sas_mac: sas_mac(bs, &sas.digits).to_vec(),
+            sas_mac: sas_mac(bs, self.role, &sas.digits).to_vec(),
             nonce: random::<16>().to_vec(),
         })?)];
         self.local_confirmed = true;
