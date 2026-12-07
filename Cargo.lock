@@ -3498,6 +3498,7 @@ dependencies = [
  "tracing-subscriber",
  "voprf",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

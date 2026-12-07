@@ -16,6 +16,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// Default on-disk location for the persisted relay identity.
 /// Matches the `VOLUME /data` directive in the production Dockerfile.
@@ -55,7 +56,9 @@ pub fn key_file_path() -> PathBuf {
 ///
 /// Errors are fatal for the relay process: invalid env hex, unreadable file,
 /// wrong file size, or filesystem I/O failure.
-pub fn load_or_generate_relay_identity(key_file: &Path) -> io::Result<([u8; 32], IdentitySource)> {
+pub fn load_or_generate_relay_identity(
+    key_file: &Path,
+) -> io::Result<(Zeroizing<[u8; 32]>, IdentitySource)> {
     // 1. Environment override — never touches disk.
     if let Ok(hex_key) = std::env::var(RELAY_SECRET_KEY_ENV) {
         let bytes = hex::decode(hex_key.trim()).map_err(|e| {
@@ -73,7 +76,7 @@ pub fn load_or_generate_relay_identity(key_file: &Path) -> io::Result<([u8; 32],
                 ),
             ));
         }
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&bytes);
         return Ok((arr, IdentitySource::EnvVar));
     }
@@ -91,15 +94,15 @@ pub fn load_or_generate_relay_identity(key_file: &Path) -> io::Result<([u8; 32],
                 ),
             ));
         }
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&bytes);
         return Ok((arr, IdentitySource::ExistingFile));
     }
 
     // 3. Generate fresh key + persist.
     use rand::RngCore;
-    let mut arr = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut arr);
+    let mut arr = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *arr);
 
     if let Some(parent) = key_file.parent()
         && !parent.as_os_str().is_empty()

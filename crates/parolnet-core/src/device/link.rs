@@ -1195,7 +1195,7 @@ impl Linker {
         let grant = DeviceLinkGrant {
             cert,
             list: list.clone(),
-            ak: entry.link.then(|| AccountKeySecret(secret)),
+            ak: entry.link.then(|| AccountKeySecret(*secret)),
             chunks: chunks.len() as u64,
         };
         secret.zeroize();

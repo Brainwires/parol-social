@@ -444,7 +444,7 @@ impl OwnDevice {
         ciborium::into_writer(&prekeys, &mut *bytes)
             .map_err(|e| CoreError::SessionError(format!("pre-keys: {e}")))?;
         Ok(StoredDevice {
-            device_secret: self.device.secret_bytes(),
+            device_secret: *self.device.secret_bytes(),
             account_public: self.account_public,
             certificate: encode_device_certificate(&self.cert).map_err(CoreError::Protocol)?,
             prekeys: bytes.to_vec(),

@@ -582,7 +582,7 @@ async fn a_single_device_store_becomes_the_first_device_and_keeps_its_legacy_con
             Op::PutSession(SessionRecord {
                 peer_id: legacy.peer_id.clone(),
                 device_id: None,
-                data: Zeroizing::new(app_session.export_bytes()),
+                data: app_session.export_bytes(),
             }),
         ])
         .unwrap();

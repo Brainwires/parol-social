@@ -222,7 +222,7 @@ pub fn export_secret_key() -> Result<String, JsError> {
         .client
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
-    Ok(hex::encode(client.export_identity_secret()))
+    Ok(hex::encode(*client.export_identity_secret()))
 }
 
 /// Create a new ParolNet instance with default config.
@@ -428,7 +428,7 @@ fn sign_with_identity(message: &[u8]) -> Result<[u8; 64], JsError> {
         .client
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
-    let secret = zeroize::Zeroizing::new(client.export_identity_secret());
+    let secret = client.export_identity_secret();
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);
     Ok(signing_key.sign(message).to_bytes())
 }
@@ -932,7 +932,7 @@ pub fn import_sessions(json_data: &str) -> Result<u32, JsError> {
 pub fn export_session(peer_id_hex: &str) -> Option<String> {
     let peer_id = parolnet_protocol::address::PeerId(try_decode_32(peer_id_hex).ok()?);
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = Zeroizing::new(state.client.as_ref()?.sessions().export_session(&peer_id)?);
+    let bytes = state.client.as_ref()?.sessions().export_session(&peer_id)?;
     Some(hex::encode(&*bytes))
 }
 
@@ -2539,7 +2539,14 @@ mod tests {
     }
 
     fn sorted_sessions() -> Vec<([u8; 32], Vec<u8>)> {
-        let mut all = state().client.as_ref().unwrap().export_sessions();
+        let mut all: Vec<_> = state()
+            .client
+            .as_ref()
+            .unwrap()
+            .export_sessions()
+            .into_iter()
+            .map(|(k, v)| (k, v.to_vec()))
+            .collect();
         all.sort();
         all
     }

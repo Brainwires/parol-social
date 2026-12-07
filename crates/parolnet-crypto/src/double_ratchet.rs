@@ -201,8 +201,8 @@ impl DoubleRatchetSession {
     ///
     /// The skipped keys are written oldest first: their order is the eviction order
     /// (PNP-002-MUST-044) and survives a round trip.
-    pub fn export_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(200);
+    pub fn export_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(200));
         out.push(0x01); // version
         out.extend_from_slice(&self.root_key);
 

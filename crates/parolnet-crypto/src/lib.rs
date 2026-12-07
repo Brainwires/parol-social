@@ -45,7 +45,7 @@ pub use mlkem::{KemSharedSecret, MlKemCiphertext, MlKemDecapsulationKey, MlKemEn
 pub use pq_ratchet::{PqHeader, PqRatchetSession};
 pub use pqxdh::{PqPreKeyBundle, PqPreKeys, PqxdhHeader, SessionKind};
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 // ── Core AEAD abstraction ──────────────────────────────────────────
 
@@ -243,10 +243,10 @@ impl IdentityKeyPair {
         Self { signing_key }
     }
 
-    /// Export the secret key bytes for persistence.
-    /// SECURITY: These bytes must be stored encrypted.
-    pub fn secret_bytes(&self) -> [u8; 32] {
-        self.signing_key.to_bytes()
+    /// Export the secret key bytes for persistence, in a buffer that erases itself when
+    /// dropped (review L-3). SECURITY: These bytes must be stored encrypted.
+    pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing_key.to_bytes())
     }
 
     /// Compute the PeerId: SHA-256 of the Ed25519 public key.

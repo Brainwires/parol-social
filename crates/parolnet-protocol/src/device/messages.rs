@@ -301,14 +301,23 @@ impl DeviceLinkMessage {
     /// caller encrypts it in the own-device session and zeroizes the buffer.
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
         match self {
-            Self::Grant(g) => to_cbor(&WireGrant {
-                v: BODY_VERSION,
-                t: "grant".into(),
-                cert: WireDeviceCertificate::from(&g.cert),
-                list: WireDeviceList::from(&g.list),
-                ak: g.ak.as_ref().map(|k| ByteBuf::from(k.0.to_vec())),
-                chunks: g.chunks,
-            }),
+            Self::Grant(g) => {
+                let mut w = WireGrant {
+                    v: BODY_VERSION,
+                    t: "grant".into(),
+                    cert: WireDeviceCertificate::from(&g.cert),
+                    list: WireDeviceList::from(&g.list),
+                    ak: g.ak.as_ref().map(|k| ByteBuf::from(k.0.to_vec())),
+                    chunks: g.chunks,
+                };
+                let out = to_cbor(&w);
+                // The wire copy of the account secret is erased here; the caller erases the
+                // encoded body once it is encrypted (review L-3).
+                if let Some(ak) = w.ak.as_mut() {
+                    ak.zeroize();
+                }
+                out
+            }
             Self::State { seq, kind, data } => {
                 if data.len() > MAX_STATE_DATA {
                     return Err(ProtocolError::MessageTooLarge {
@@ -340,13 +349,20 @@ impl DeviceLinkMessage {
                 t: "leave".into(),
                 device_id: ByteBuf::from(device_id.to_vec()),
             }),
-            Self::Recert { cert, list, ak } => to_cbor(&WireRecert {
-                v: BODY_VERSION,
-                t: "recert".into(),
-                cert: WireDeviceCertificate::from(cert),
-                list: WireDeviceList::from(list),
-                ak: ak.as_ref().map(|k| ByteBuf::from(k.0.to_vec())),
-            }),
+            Self::Recert { cert, list, ak } => {
+                let mut w = WireRecert {
+                    v: BODY_VERSION,
+                    t: "recert".into(),
+                    cert: WireDeviceCertificate::from(cert),
+                    list: WireDeviceList::from(list),
+                    ak: ak.as_ref().map(|k| ByteBuf::from(k.0.to_vec())),
+                };
+                let out = to_cbor(&w);
+                if let Some(ak) = w.ak.as_mut() {
+                    ak.zeroize();
+                }
+                out
+            }
         }
     }
 
@@ -407,9 +423,13 @@ impl DeviceLinkMessage {
                 })
             }
             "recert" => {
-                let w: WireRecert = from_cbor(bytes)?;
-                let ak = match w.ak {
-                    Some(k) => Some(AccountKeySecret(fixed::<32>(&k, "ak")?)),
+                let mut w: WireRecert = from_cbor(bytes)?;
+                let ak = match w.ak.take() {
+                    Some(mut buf) => {
+                        let key = fixed::<32>(&buf, "ak");
+                        buf.zeroize();
+                        Some(AccountKeySecret(key?))
+                    }
                     None => None,
                 };
                 Ok(Self::Recert {
@@ -1158,7 +1178,7 @@ mod tests {
         let with_key = DeviceLinkGrant {
             cert: cert.clone(),
             list: list.clone(),
-            ak: Some(AccountKeySecret(ak.secret_bytes())),
+            ak: Some(AccountKeySecret(*ak.secret_bytes())),
             chunks: 2,
         };
         assert_eq!(

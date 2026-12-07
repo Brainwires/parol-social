@@ -129,7 +129,7 @@ fn account(links: usize, plain: usize) -> Vec<Node> {
             )
             .unwrap();
         let secret = link.then(|| ak.secret_bytes());
-        owns.push(OwnDevice::from_grant(dk, cert, secret.as_ref()).unwrap());
+        owns.push(OwnDevice::from_grant(dk, cert, secret.as_deref()).unwrap());
     }
     owns.into_iter()
         .map(|own| Node {
@@ -1891,7 +1891,7 @@ fn a_recert_hands_the_new_account_key_to_link_capable_siblings_only() {
             list: rotation.new_list.clone(),
             ak: link.then(|| {
                 parolnet_protocol::device::AccountKeySecret(
-                    alice[0].engine.own().account_key().unwrap().secret_bytes(),
+                    *alice[0].engine.own().account_key().unwrap().secret_bytes(),
                 )
             }),
         }
@@ -1947,7 +1947,7 @@ fn a_single_device_store_becomes_an_account_whose_first_device_issues_version_on
         db.apply(&[Op::PutSession(SessionRecord {
             peer_id: hex::encode(carol.0),
             device_id: None,
-            data: Zeroizing::new(ratchet.export_bytes()),
+            data: ratchet.export_bytes(),
         })])
         .unwrap();
         assert!(db.own_device().unwrap().is_none(), "no device yet");

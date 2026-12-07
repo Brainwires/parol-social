@@ -74,7 +74,7 @@ fn read_counter(session: &DoubleRatchetSession, which: usize) -> u32 {
 
 /// The exported session with one counter replaced.
 fn exported_with(session: &DoubleRatchetSession, which: usize, value: u32) -> Vec<u8> {
-    let mut bytes = session.export_bytes();
+    let mut bytes = session.export_bytes().to_vec();
     let at = counters_at(&bytes) + which * 4;
     bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
     bytes

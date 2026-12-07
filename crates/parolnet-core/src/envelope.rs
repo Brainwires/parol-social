@@ -870,7 +870,11 @@ mod tests {
     }
 
     fn sorted_export(sessions: &SessionManager) -> Vec<([u8; 32], Vec<u8>)> {
-        let mut all = sessions.export_all();
+        let mut all: Vec<_> = sessions
+            .export_all()
+            .into_iter()
+            .map(|(k, v)| (k, v.to_vec()))
+            .collect();
         all.sort();
         all
     }

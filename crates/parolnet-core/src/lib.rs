@@ -44,6 +44,7 @@ use parolnet_crypto::{IdentityKeyPair, RatchetHeader, SharedSecret};
 use parolnet_protocol::address::PeerId;
 use session::SessionManager;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// The main ParolNet client handle.
 pub struct ParolNet {
@@ -108,7 +109,7 @@ impl ParolNet {
     }
 
     /// Export the identity secret key bytes for persistence.
-    pub fn export_identity_secret(&self) -> [u8; 32] {
+    pub fn export_identity_secret(&self) -> Zeroizing<[u8; 32]> {
         self.identity.secret_bytes()
     }
 
@@ -295,7 +296,7 @@ impl ParolNet {
     /// Export the state of every legacy (PeerId-keyed, PNP-014 §9.7) session for
     /// persistence. Sessions with the devices of PNP-014 accounts are exported by
     /// [`session::SessionManager::export_all_keyed`].
-    pub fn export_sessions(&self) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn export_sessions(&self) -> Vec<([u8; 32], Zeroizing<Vec<u8>>)> {
         self.sessions.export_all()
     }
 

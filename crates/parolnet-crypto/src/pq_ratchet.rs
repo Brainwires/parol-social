@@ -815,11 +815,11 @@ impl PqRatchetSession {
     /// || epoch_started(8) || schedule.messages(4) || schedule.age_secs(8) || ct_due(1)
     /// || 3 × (flag(1) [|| key(32)]) || dk_flag(1) [|| seed(64)] || ek_flag(1) [|| ek(1568)]
     /// || ct_flag(1) [|| ct(1568)] || dr_len(4) || dr_bytes`.
-    pub fn export_bytes(&self) -> Vec<u8> {
+    pub fn export_bytes(&self) -> Zeroizing<Vec<u8>> {
         let dr = self.dr.export_bytes();
-        let mut out = Vec::with_capacity(
+        let mut out = Zeroizing::new(Vec::with_capacity(
             64 + 3 * 33 + 65 + (1 + ML_KEM_1024_EK_LEN) + (1 + ML_KEM_1024_CT_LEN) + dr.len(),
-        );
+        ));
         out.push(EXPORT_VERSION);
         out.push(self.role.byte());
         out.extend_from_slice(&self.epoch.to_be_bytes());

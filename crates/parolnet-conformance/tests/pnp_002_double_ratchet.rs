@@ -134,7 +134,11 @@ fn envelope_of_another_session_leaves_every_session_as_it_was() {
         peers.push((PeerId([n; 32]), theirs));
     }
     let export = |sessions: &SessionManager| {
-        let mut all = sessions.export_all();
+        let mut all: Vec<_> = sessions
+            .export_all()
+            .into_iter()
+            .map(|(k, v)| (k, v.to_vec()))
+            .collect();
         all.sort();
         all
     };

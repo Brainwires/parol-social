@@ -15,6 +15,7 @@ name = "parolnet-relay"
 path = "src/main.rs"
 
 [dependencies]
+zeroize.workspace = true
 parolnet-mesh.workspace = true
 parolnet-protocol.workspace = true
 parolnet-transport.workspace = true
