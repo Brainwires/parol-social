@@ -69,6 +69,23 @@ if [ "${1:-}" = "--verify" ]; then
         echo ""
         echo "Build 2:"
         cat "$VERIFY_DIR/SHA256SUMS"
+        echo ""
+        echo "=== Where the differing files differ ==="
+        diff <(sort "$DIST_DIR/SHA256SUMS") <(sort "$VERIFY_DIR/SHA256SUMS") | sed -n 's/^< [0-9a-f]*  //p' |
+        while read -r f; do
+            a="$DIST_DIR/$f"; b="$VERIFY_DIR/$f"
+            echo "--- $f: $(cmp -l "$a" "$b" 2>/dev/null | wc -l) differing bytes, sizes $(stat -c %s "$a") / $(stat -c %s "$b")"
+            if readelf -h "$a" >/dev/null 2>&1; then
+                # Per-section hashes: which sections differ (.text, .rodata, .note.gnu.build-id, ...).
+                for sec in $(readelf -SW "$a" | sed -n 's/^ *\[ *[0-9]*\] \([^ ]*\).*/\1/p' | grep '^\.'); do
+                    ha=$(objcopy -O binary --only-section="$sec" "$a" /dev/stdout 2>/dev/null | sha256sum | cut -c1-12)
+                    hb=$(objcopy -O binary --only-section="$sec" "$b" /dev/stdout 2>/dev/null | sha256sum | cut -c1-12)
+                    [ "$ha" != "$hb" ] && echo "    section $sec differs ($ha / $hb)"
+                done
+                # Strings only one build has: paths, hash-seeded names, embedded times.
+                diff <(strings -n 8 "$a" | sort -u) <(strings -n 8 "$b" | sort -u) | grep '^[<>]' | head -40
+            fi
+        done
         exit 1
     fi
 
