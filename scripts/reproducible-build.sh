@@ -87,6 +87,15 @@ if [ "${1:-}" = "--verify" ]; then
                 diff <(nm -S -C --defined-only "$a" 2>/dev/null | awk '{ $1=""; print }' | sort) \
                      <(nm -S -C --defined-only "$b" 2>/dev/null | awk '{ $1=""; print }' | sort) |
                     grep '^[<>]' | head -60
+                # The bytes around the first differing offsets (outside the build id), both builds:
+                # a short value that differs shows here even when no symbol or long string does.
+                bid=$(readelf -SW "$a" | awk '$2==".note.gnu.build-id" {print strtonum("0x"$5)" "strtonum("0x"$6)}')
+                cmp -l "$a" "$b" 2>/dev/null | awk -v bid="$bid" 'BEGIN{split(bid,x," ")} {o=$1-1; if (o<x[1] || o>=x[1]+x[2]) print o}' |
+                    awk 'NR==1 || $1>last+64 {print; last=$1}' | head -6 | while read -r off; do
+                        echo "    offset $off:"
+                        xxd -s $((off - 48)) -l 112 "$a" | sed 's/^/      1 /'
+                        xxd -s $((off - 48)) -l 112 "$b" | sed 's/^/      2 /'
+                    done
                 # Strings only one build has: paths, hash-seeded names, embedded times.
                 diff <(strings -n 8 "$a" | sort -u) <(strings -n 8 "$b" | sort -u) | grep '^[<>]' | head -40
             fi
