@@ -452,6 +452,9 @@ struct Call {
     handle: Option<RtcHandle>,
     /// Incoming: the caller's offer until we accept.
     remote_offer: Option<String>,
+    /// Incoming: the call connection requires a post-quantum key exchange (the caller listed
+    /// `pq-dtls` and [`crate::AppConfig::require_pq_calls`] is on; PNP-011 section 5.2).
+    require_pq: bool,
     remote_set: bool,
     pending_ice: Vec<RTCIceCandidateInit>,
     /// Our frames, until the connection exists (then a pump task owns it).
@@ -3520,6 +3523,7 @@ impl Engine {
                 info,
                 handle: None,
                 remote_offer: None,
+                require_pq: false,
                 remote_set: false,
                 pending_ice: Vec::new(),
                 frames_rx: Some(frames_rx),
@@ -3714,7 +3718,11 @@ impl Engine {
         let polite = c.info.incoming;
         let frames_rx = c.frames_rx.take();
         let media_tx = c.media_tx.clone();
-        let config = crate::call::connection_config(video, polite, self.rtc_base());
+        let require_pq = c.require_pq;
+        let config = RtcConfig {
+            require_post_quantum: require_pq,
+            ..crate::call::connection_config(video, polite, self.rtc_base())
+        };
         let input = self.input.clone();
         let id = call_id.to_owned();
         tracing::info!(call = %call_id, initiator, video, "starting the call connection");
@@ -4127,6 +4135,8 @@ impl Engine {
                 if let Some(c) = self.calls.get_mut(&call_id) {
                     c.remote_offer = Some(sdp);
                     c.info.renegotiable = crate::call::renegotiates(ours, &features);
+                    c.require_pq =
+                        crate::call::requires_post_quantum(self.cfg.require_pq_calls, &features);
                 }
                 self.emit_call(&call_id);
             }
