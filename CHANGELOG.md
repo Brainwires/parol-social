@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ParolNet uses neither (`turns:` is refused, TURN runs over UDP), so behaviour is unchanged; the
   documents that name the pinned version say 0.6.10, and the duties and TURN guides note the TLS
   requirement for when `turns:` is accepted.
+
 ### Fixed — The release relay binary is reproducible again (`Dockerfile.release`, `scripts/reproducible-build.sh`)
 - `Dockerfile.release` built the relay with `cargo build --bin parolnet-relay`, which resolves features across the whole workspace: parolnet-cli's `native-tls` reached the relay's reqwest and linked a vendored OpenSSL (vendored through parolnet-store's SQLCipher), whose `libcrypto` embeds its build time (`built on: ...` in `cversion.o`). No two relay builds were identical; the check only noticed once it built twice. Both release binaries are now built with `-p` (as the `Dockerfile` already builds the relay), so the relay links no OpenSSL; two Linux builds of it are byte-identical.
 - The check's diagnostics work on Ubuntu: no gawk-only `strtonum` (Ubuntu's awk is mawk) or GNU `stat -c`, section offsets read by field position, each differing offset named with its section, and `nm` only on a binary that keeps a symbol table.
