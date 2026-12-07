@@ -10,7 +10,9 @@ use crate::{
 /// Which end of a transfer this device is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    /// This device sends the file.
     Sender,
+    /// This device receives the file.
     Receiver,
 }
 

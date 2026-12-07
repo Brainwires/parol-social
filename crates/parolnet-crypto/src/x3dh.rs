@@ -20,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// X3DH key agreement implementation.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct X3dhKeyAgreement {
+    /// This side's identity key pair.
     pub identity: IdentityKeyPair,
 }
 
@@ -290,6 +291,7 @@ impl KeyAgreement for X3dhKeyAgreement {
 /// pre-keys* instead of the bare identity key.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DeviceX3dhKeyAgreement {
+    /// This device's key pair.
     pub device: DeviceKeyPair,
 }
 

@@ -12,6 +12,7 @@ pub struct OfferLimiter {
 }
 
 impl OfferLimiter {
+    /// A full bucket ([`crate::OFFER_BURST`] offers) at `now_ms`.
     pub fn new(now_ms: u64) -> OfferLimiter {
         OfferLimiter {
             tokens: OFFER_BURST,

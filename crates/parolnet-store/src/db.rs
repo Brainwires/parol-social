@@ -206,6 +206,7 @@ impl Database {
         self.imported_legacy
     }
 
+    /// The schema version this database is at (see [`crate::SCHEMA_VERSION`]).
     pub fn schema_version(&self) -> Result<u32, StoreError> {
         schema::version(&self.conn)
     }
@@ -265,6 +266,7 @@ impl Database {
 
     // ── Reads ─────────────────────────────────────────────────────
 
+    /// Every contact.
     pub fn contacts(&self) -> Result<Vec<ContactRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT peer_id, name, identity_key, added_ms, sas_verified, pairing

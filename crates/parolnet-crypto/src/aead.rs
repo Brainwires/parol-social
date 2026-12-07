@@ -16,6 +16,7 @@ pub struct ChaCha20Poly1305Cipher {
 }
 
 impl ChaCha20Poly1305Cipher {
+    /// A cipher under a 32-byte key; any other length is [`CryptoError::InvalidKeyLength`].
     pub fn new(key: &[u8]) -> Result<Self, CryptoError> {
         if key.len() != 32 {
             return Err(CryptoError::InvalidKeyLength {
@@ -96,6 +97,7 @@ pub struct Aes256GcmCipher {
 }
 
 impl Aes256GcmCipher {
+    /// A cipher under a 32-byte key; any other length is [`CryptoError::InvalidKeyLength`].
     pub fn new(key: &[u8]) -> Result<Self, CryptoError> {
         if key.len() != 32 {
             return Err(CryptoError::InvalidKeyLength {

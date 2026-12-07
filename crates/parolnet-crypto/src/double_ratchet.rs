@@ -204,6 +204,8 @@ impl DoubleRatchetSession {
         }
     }
 
+    /// The header the next [`crate::RatchetSession::encrypt`] would send, with `pq` as its
+    /// post-quantum part, without advancing the chain; `None` when the session cannot send.
     pub fn next_send_header(&self, pq: Option<PqHeader>) -> Option<RatchetHeader> {
         if !self.can_send() || self.send_n >= MAX_CHAIN_LENGTH {
             return None;

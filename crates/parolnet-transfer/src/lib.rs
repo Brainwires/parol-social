@@ -20,6 +20,8 @@
 //! Key material ([`FileKey`], the per-attempt record keys) is wiped on drop and never shown
 //! by `Debug`. All cryptography is pure Rust.
 
+#![warn(missing_docs)]
+
 mod control;
 mod frame;
 mod limits;
@@ -71,6 +73,7 @@ pub const MAX_CONCURRENT_PER_CONNECTION: usize = 4;
 pub const MAX_PENDING_OFFERS_PER_PEER: usize = 16;
 /// Offers accepted from one contact in a burst; one more every [`OFFER_REFILL_MS`].
 pub const OFFER_BURST: u32 = 10;
+/// Milliseconds per offer token regained by [`OfferLimiter`] (PNP-010 §8).
 pub const OFFER_REFILL_MS: u64 = 6_000;
 /// The sender pauses above this many buffered bytes on the channel …
 pub const BUFFER_HIGH: usize = 4 << 20;

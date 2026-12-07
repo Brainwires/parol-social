@@ -150,7 +150,9 @@ impl PqHeader {
 /// epochs (epoch 0's key was its PQ pre-key), the initiator the odd ones (PNP-015 §2, §7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// The side that sent the `HandshakeInit`.
     Initiator,
+    /// The side whose bundle it used.
     Responder,
 }
 
@@ -205,10 +207,12 @@ impl PqSchedule {
         }
     }
 
+    /// Messages per epoch before this side starts the next one.
     pub fn messages(&self) -> u32 {
         self.messages
     }
 
+    /// Seconds per epoch before this side starts the next one.
     pub fn age_secs(&self) -> u64 {
         self.age_secs
     }
@@ -224,16 +228,22 @@ impl Default for PqSchedule {
 /// path, kept as it arrived.
 #[derive(Clone, Debug)]
 pub struct HeldMessage {
+    /// The message's ratchet header.
     pub header: RatchetHeader,
+    /// Its ciphertext.
     pub ciphertext: Vec<u8>,
+    /// The extra associated data it arrived with.
     pub extra_aad: Vec<u8>,
 }
 
 /// A held message that decrypted once its epoch key existed (PNP-015-MUST-019).
 #[derive(Debug)]
 pub struct Released {
+    /// The message's ratchet header.
     pub header: RatchetHeader,
+    /// The extra associated data it arrived with.
     pub extra_aad: Vec<u8>,
+    /// Its plaintext.
     pub plaintext: Vec<u8>,
 }
 
@@ -244,7 +254,9 @@ pub enum PqReceive {
     /// epoch this one completed (in the order held; those that did not authenticate are
     /// dropped), empty when none was.
     Plaintext {
+        /// This message's plaintext.
         plaintext: Vec<u8>,
+        /// Held messages this one released.
         released: Vec<Released>,
     },
     /// The message is under the next epoch and this side cannot derive its key yet; it is held

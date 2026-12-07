@@ -3,51 +3,94 @@ use thiserror::Error;
 /// Errors that can occur during cryptographic operations.
 #[derive(Debug, Error)]
 pub enum CryptoError {
+    /// The AEAD refused to encrypt (a plaintext too long for it).
     #[error("AEAD encryption failed")]
     EncryptionFailed,
 
+    /// The ciphertext or its tag did not authenticate.
     #[error("AEAD decryption failed: invalid ciphertext or authentication tag")]
     DecryptionFailed,
 
     #[error("invalid key length: expected {expected}, got {got}")]
-    InvalidKeyLength { expected: usize, got: usize },
+    /// A key of the wrong length.
+    InvalidKeyLength {
+        /// The length the algorithm takes.
+        expected: usize,
+        /// The length given.
+        got: usize,
+    },
 
     #[error("invalid nonce length: expected {expected}, got {got}")]
-    InvalidNonceLength { expected: usize, got: usize },
+    /// A nonce of the wrong length.
+    InvalidNonceLength {
+        /// The length the algorithm takes.
+        expected: usize,
+        /// The length given.
+        got: usize,
+    },
 
+    /// HKDF refused the requested output length.
     #[error("key derivation failed")]
     KdfFailed,
 
+    /// An Ed25519 signature did not verify.
     #[error("signature verification failed")]
     SignatureVerificationFailed,
 
+    /// A pre-key bundle that is malformed or whose signatures do not verify (PNP-002 §3).
     #[error("invalid pre-key bundle: {reason}")]
-    InvalidPreKeyBundle { reason: String },
+    InvalidPreKeyBundle {
+        /// What is wrong with it.
+        reason: String,
+    },
 
     /// An algorithm identifier (`alg`, `kem_id`; PNP-002 §12) this version does not define.
     /// Refused before any cryptographic operation (PNP-002-MUST-064).
     #[error("unknown algorithm identifier {id:#04x} in {what}")]
-    UnknownAlgorithm { what: &'static str, id: u8 },
+    UnknownAlgorithm {
+        /// The field that carried it.
+        what: &'static str,
+        /// The identifier.
+        id: u8,
+    },
 
     /// A device certificate (PNP-014 §3.2) did not verify, or is not from the account the
     /// verifier expected (PNP-014-MUST-004).
     #[error("invalid device certificate: {reason}")]
-    InvalidDeviceCertificate { reason: String },
+    InvalidDeviceCertificate {
+        /// What is wrong with it.
+        reason: String,
+    },
 
+    /// The handshake's key agreement failed: a low-order point, a missing pre-key, a bad
+    /// encapsulation (PNP-002 §6).
     #[error("X3DH key agreement failed: {reason}")]
-    KeyAgreementFailed { reason: String },
+    KeyAgreementFailed {
+        /// What failed.
+        reason: String,
+    },
 
+    /// The Double Ratchet refused a step (PNP-002 §5); the session is unchanged.
     #[error("Double Ratchet error: {reason}")]
-    RatchetError { reason: String },
+    RatchetError {
+        /// What failed.
+        reason: String,
+    },
 
+    /// A message for a chain this session does not have.
     #[error("message from unknown ratchet chain")]
     UnknownChain,
 
+    /// A message whose key was already used or skipped past the limit.
     #[error("message key exhausted or already used")]
     MessageKeyExhausted,
 
+    /// A group sender key operation failed (PNP-009).
     #[error("sender key error: {reason}")]
-    SenderKeyError { reason: String },
+    SenderKeyError {
+        /// What failed.
+        reason: String,
+    },
 
     /// The Double Ratchet sending chain has produced its last message
     /// (PNP-002-MUST-045). Nothing was encrypted and the session is unchanged. The chain is
@@ -56,19 +99,28 @@ pub enum CryptoError {
     #[error(
         "sending chain exhausted: {limit} messages sent without a new ratchet key from the peer"
     )]
-    SendChainExhausted { limit: u32 },
+    SendChainExhausted {
+        /// The chain's message limit.
+        limit: u32,
+    },
 
     /// The sender key chain has produced its last message (PNP-009-MUST-078). Nothing was
     /// encrypted and the state is unchanged: rotate the sender key and distribute the new one.
     #[error("sender key chain exhausted after {limit} messages: rotate the sender key")]
-    SenderKeyChainExhausted { limit: u32 },
+    SenderKeyChainExhausted {
+        /// The chain's message limit.
+        limit: u32,
+    },
 
     /// A counter received from a peer, or read from stored state, is past the limit its
     /// specification sets (PNP-002-MUST-046, PNP-009-MUST-079 / MUST-080). Nothing was changed.
     #[error("{counter} {value} is past the limit of {limit}")]
     CounterOutOfRange {
+        /// The counter's name.
         counter: &'static str,
+        /// Its value.
         value: u64,
+        /// The limit it is past.
         limit: u64,
     },
 
@@ -82,7 +134,10 @@ pub enum CryptoError {
     /// earlier, PNP-015 v0.3 and earlier). Refused, never reinterpreted: a 64-byte seed `d || z`
     /// is the same length for both parameter sets and would give an unrelated ML-KEM-1024 key.
     #[error("stored {what} was written for ML-KEM-768, which this build no longer uses")]
-    RetiredKemState { what: &'static str },
+    RetiredKemState {
+        /// What kind of stored state.
+        what: &'static str,
+    },
 
     /// The local policy `pq_policy` is `required` and the peer's bundle is classical
     /// (PNP-002-MUST-060): no session, and the user is told the contact's device offers no
@@ -104,13 +159,22 @@ pub enum CryptoError {
     /// side's epoch or more than `PQ_EPOCHS_KEPT` behind it (PNP-015-MUST-016, MUST-017).
     /// Nothing was changed.
     #[error("pq_epoch {epoch} is out of range at epoch {current}")]
-    PqEpochOutOfRange { epoch: u32, current: u32 },
+    PqEpochOutOfRange {
+        /// The header's epoch.
+        epoch: u32,
+        /// This side's epoch.
+        current: u32,
+    },
 
     /// The session was closed by an unrecoverable error (PNP-015-MUST-011) or by the layer
     /// above; its keys are erased and it neither encrypts nor decrypts.
     #[error("session closed")]
     SessionClosed,
 
+    /// A feature this build does not have.
     #[error("not implemented: {feature}")]
-    NotImplemented { feature: String },
+    NotImplemented {
+        /// Which.
+        feature: String,
+    },
 }

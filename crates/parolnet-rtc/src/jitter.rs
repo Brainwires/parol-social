@@ -46,6 +46,7 @@ pub struct AudioJitterBuffer {
 }
 
 impl AudioJitterBuffer {
+    /// An empty buffer for a stream at `clock_rate` Hz (48000 for Opus).
     pub fn new(clock_rate: u32) -> Self {
         AudioJitterBuffer {
             clock_rate: clock_rate.max(1),
