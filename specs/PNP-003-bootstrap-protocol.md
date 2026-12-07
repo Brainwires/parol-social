@@ -38,7 +38,7 @@
 
 ## Implementation Note
 
-This specification describes the bootstrap design target. The current code implements QR bootstrap helpers and WASM bindings, but local discovery is implemented as obfuscated UDP broadcast in `parolnet-mesh`, not as mDNS/BLE. Treat mDNS/BLE requirements below as design text until the spec and implementation are reconciled.
+Implemented by `parolnet-core::bootstrap` and both clients: pairing by QR code or pasted code with the SAS (the native client in `parolnet-app`, the web app through `parolnet-wasm`), over the internet relay (`net` = 0x01). Local discovery code exists in `parolnet-mesh` (obfuscated UDP broadcast, and mDNS for PNP-005 §5.9) but the default clients do not pair over a LAN; BLE has its identifiers and a transport type in `parolnet-transport::ble` and no platform implementation.
 
 ---
 

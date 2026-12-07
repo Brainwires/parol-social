@@ -28,7 +28,7 @@
 
 ## Implementation Note
 
-This document is a protocol design target. The `parolnet-relay` crate contains relay cell, onion encryption, and circuit-building primitives, but the current browser chat path does not yet route normal PWA messages through production 3-hop circuits.
+Implemented by `parolnet-relay` (cells, onion layers, the relay node and the onion service, the circuit builder and pool, descriptor publishing), with a real test per MUST and SHOULD clause; the relay server handles cells in the relay profile only, as a single-relay MVP (three hops simulated on one relay). Not used by the default clients: neither the desktop nor the web app routes anything through circuits.
 
 ## 1. Overview
 

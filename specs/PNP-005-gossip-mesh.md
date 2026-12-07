@@ -27,7 +27,7 @@
 
 ## Implementation Note
 
-This specification describes the gossip/mesh design target. Current code implements gossip envelopes, PoW, deduplication, store-forward primitives, and obfuscated UDP broadcast discovery. It does not currently implement mDNS `_parolnet._tcp.local.` discovery as written below. The spec is the authoritative target for conformance testing; the code is expected to converge toward the spec.
+Implemented by `parolnet-mesh` (validation and forwarding, PoW, deduplication, store-and-forward, sync, scoring, obfuscated UDP broadcast discovery and mDNS `_parolnet._tcp.local.` discovery, `mdns.rs`), with a real test per MUST and SHOULD clause; the relay server gossips in the relay profile only. Not used by the default clients.
 
 ---
 
