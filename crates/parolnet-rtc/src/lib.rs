@@ -508,7 +508,10 @@ pub enum RtcEvent {
     /// The congestion controller's estimate of what may be sent in total, in bits per second
     /// ([`RtcConfig::congestion`]): once when the connection is up and on every change.
     TargetBitrate { bps: u32 },
-    /// A digest of the statistics ([`RtcConfig::quality_interval`]).
+    /// A digest of the statistics: once right after the connection first reaches
+    /// `Connected` (so that a consumer learns the selected candidate pair, and with it whether
+    /// the path runs through a TURN server, without asking), then every
+    /// [`RtcConfig::quality_interval`] when one is set.
     Quality(ConnectionQuality),
     /// The peer's offer crossed ours and was dropped (we are not [`RtcConfig::polite`]):
     /// the peer answers ours instead.
@@ -1559,7 +1562,9 @@ impl Driver {
         while let Some(event) = self.driver.poll_event() {
             match event {
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                    if state == RTCPeerConnectionState::Connected && !self.ever_connected {
+                    let first_connect =
+                        state == RTCPeerConnectionState::Connected && !self.ever_connected;
+                    if first_connect {
                         self.ever_connected = true;
                         let now = self.now();
                         if let Some(cc) = self.congestion {
@@ -1571,6 +1576,12 @@ impl Driver {
                         self.next_quality = self.quality_interval.map(|every| now + every);
                     }
                     self.emit(RtcEvent::ConnectionState(state)).await;
+                    if first_connect {
+                        // The selected candidate pair is known now: one digest for the route.
+                        let now = self.now();
+                        let quality = self.digest(now);
+                        self.emit(RtcEvent::Quality(quality)).await;
+                    }
                     if matches!(
                         state,
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed

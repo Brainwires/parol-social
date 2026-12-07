@@ -51,7 +51,8 @@ import {
   EngineError,
   type PairingCode,
   type PairingFailure,
-  type PathState,
+  type PathRoute,
+  PathState,
   type PqPolicy,
   type RelayState,
   type SasCheck,
@@ -224,6 +225,8 @@ interface PeerState {
   attempt: number;
   failures: number;
   path: PathState;
+  /** How the `Direct` path runs, once the connection's stats said; null otherwise. */
+  route: PathRoute | null;
   fallbackArmed: boolean;
   retryArmed: boolean;
   offerWaiting: boolean;
@@ -239,6 +242,7 @@ function newPeerState(): PeerState {
     attempt: 0,
     failures: 0,
     path: "Unknown",
+    route: null,
     fallbackArmed: false,
     retryArmed: false,
     offerWaiting: false,
@@ -652,8 +656,54 @@ export class Engine {
     const st = this.peer(peer);
     if (st.path !== path) {
       st.path = path;
+      if (path !== "Direct") st.route = null;
       this.emit({ kind: "Path", peerId: peer, state: path });
     }
+  }
+
+  /**
+   * How a verified connection runs, from its selected candidate pair: a relay candidate on our
+   * side is the user's own TURN server, one on the contact's side is theirs. Unknown (no
+   * stats, no selected pair yet) is null.
+   */
+  private async routeOf(conn: Conn): Promise<PathRoute | null> {
+    if (!conn.pc.getStats) return null;
+    let report: Iterable<
+      { readonly type: string; readonly id: string; readonly [k: string]: unknown }
+    >;
+    try {
+      report = (await conn.pc.getStats()).values();
+    } catch {
+      return null;
+    }
+    const byId = new Map<string, { readonly [k: string]: unknown }>();
+    let pairId: unknown = null;
+    const pairs: { readonly [k: string]: unknown }[] = [];
+    for (const s of report) {
+      byId.set(s.id, s);
+      if (s.type === "transport" && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId;
+      if (s.type === "candidate-pair") pairs.push(s);
+    }
+    const pair = typeof pairId === "string"
+      ? byId.get(pairId)
+      : pairs.find((p) => p.selected === true || p.nominated === true);
+    if (!pair) return null;
+    const kind = (id: unknown) => typeof id === "string" ? byId.get(id)?.candidateType : undefined;
+    const local = kind(pair.localCandidateId);
+    const remote = kind(pair.remoteCandidateId);
+    if (local === undefined || remote === undefined) return null;
+    if (local === "relay") return "OwnTurn";
+    if (remote === "relay") return "PeerTurn";
+    return "Direct";
+  }
+
+  /** Learn the route of a path that just became `Direct` and tell the screens. */
+  private async learnRoute(peer: string, conn: Conn): Promise<void> {
+    const route = await this.routeOf(conn);
+    const st = this.peer(peer);
+    if (!this.live(peer, conn) || st.path !== "Direct" || st.route === route) return;
+    st.route = route;
+    this.emit({ kind: "Path", peerId: peer, state: "Direct", route: route ?? undefined });
   }
 
   private queuedFor(peer: string): number {
@@ -706,9 +756,11 @@ export class Engine {
   snapshot(): Snapshot {
     const contacts: ContactView[] = [...this.contacts.values()].map((c) => {
       const cs = this.contactState.get(c.peerId);
+      const st = this.peers.get(c.peerId);
       return Object.freeze({
         contact: toContact(c),
-        path: this.peers.get(c.peerId)?.path ?? "Unknown",
+        path: st?.path ?? "Unknown",
+        route: st?.path === "Direct" && st.route ? st.route : undefined,
         queued: this.queuedFor(c.peerId),
         unread: cs?.unread ?? 0,
         lastActivityMs: cs?.lastActivityMs ?? c.addedMs,
@@ -1949,6 +2001,7 @@ export class Engine {
   /** The contact's channel is verified and no pairing is in the way: content flows. */
   private async usable(peer: string, conn: Conn): Promise<void> {
     this.setPath(peer, "Direct");
+    void this.learnRoute(peer, conn);
     await this.flushQueue(peer);
     if (this.live(peer, conn)) await this.files.onVerified(peer);
   }
