@@ -3,6 +3,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   ANSWER_TIMEOUT_MS,
+  DISCONNECT_GRACE_MS,
   OFFER_FALLBACK_MS,
   OFFER_WINDOW_MS,
   RATE_LIMIT_BASE_MS,
@@ -504,5 +505,24 @@ Deno.test(
       "no description without a relay candidate left the device",
     );
     assert(a.notices().some((n) => n.includes("TURN server cannot be used")));
+  }),
+);
+
+Deno.test(
+  "connection: a verified line that stays disconnected ends as Timeout, and the log says which",
+  withWorld(async (w) => {
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+    // ICE loses the path without the channel closing (the contact's network went away).
+    a.pcs[0].connectionState = "disconnected";
+    a.pcs[0].onconnectionstatechange?.();
+    await w.advance(DISCONNECT_GRACE_MS - 1_000);
+    assertEquals(a.logs.filter((l) => l.includes("[WebRTC] connection to")), []);
+    await w.advance(1_100);
+    assertEquals(
+      a.logs.filter((l) => l.includes("[WebRTC] connection to")),
+      [`[WebRTC] connection to ${b.id.slice(0, 8)} ended (Timeout: disconnected for 5 s)`],
+    );
   }),
 );

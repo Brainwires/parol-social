@@ -2366,7 +2366,7 @@ export class Engine {
           this.connTimer(peer, conn, DISCONNECT_GRACE_MS, () => {
             const now = conn.pc.connectionState;
             if (now === "disconnected" || now === "failed") {
-              this.connFailed(peer, conn, "Timeout");
+              this.connFailed(peer, conn, "Timeout", `${now} for ${DISCONNECT_GRACE_MS / 1000} s`);
             }
           });
         } else if (state === "failed") {
@@ -2423,7 +2423,7 @@ export class Engine {
       );
     };
     this.connTimer(peer, conn, CONNECT_TIMEOUT_MS, () => {
-      if (!conn.open) this.connFailed(peer, conn, "Timeout");
+      if (!conn.open) this.connFailed(peer, conn, "Timeout", "the channel never opened");
     });
     this.negotiate(peer, conn, remoteOffer).catch(() =>
       this.internal(() => {
@@ -2525,7 +2525,7 @@ export class Engine {
     }
     if (conn.initiator) {
       this.connTimer(peer, conn, ANSWER_TIMEOUT_MS, () => {
-        if (!conn.remoteSet) this.connFailed(peer, conn, "Timeout");
+        if (!conn.remoteSet) this.connFailed(peer, conn, "Timeout", "no answer");
       });
     }
   }
@@ -2579,7 +2579,7 @@ export class Engine {
         this.p.log.info(
           `[WebRTC] no channel binding from ${shortId(peer)}; closing`,
         );
-        this.connFailed(peer, conn, "Timeout");
+        this.connFailed(peer, conn, "Timeout", "no channel binding");
       }
     });
     await this.flushPairing(peer);
@@ -2615,13 +2615,14 @@ export class Engine {
     }
   }
 
-  private connFailed(peer: string, conn: Conn, reason: FailReason): void {
+  /** `detail`: for the log only, which timer or state it was. */
+  private connFailed(peer: string, conn: Conn, reason: FailReason, detail?: string): void {
     if (!this.live(peer, conn)) return;
     this.peer(peer).conn = null;
     this.closeConn(conn);
     void this.internal(() => this.files.onConnGone(peer));
     this.p.log.info(
-      `[WebRTC] connection to ${shortId(peer)} ended (${reason})`,
+      `[WebRTC] connection to ${shortId(peer)} ended (${reason}${detail ? `: ${detail}` : ""})`,
     );
     // A pairing that was under way on it is over, and with it the reason to connect again.
     if (this.pairingConnGone(peer)) return;
