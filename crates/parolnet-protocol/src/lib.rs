@@ -51,12 +51,15 @@ pub trait ProtocolCodec: Send + Sync {
 
 /// Message padding strategy (PNP-001 Section 3.6).
 ///
-/// All messages MUST be padded to the next bucket size before encryption.
-/// This prevents message length from leaking content type or size.
+/// Every plaintext is framed and padded before encryption, inside the AEAD, so that the
+/// envelope lands exactly on a bucket and the ciphertext length tells a relay nothing but
+/// the bucket (PNP-001-MUST-090). [`padding::BucketPadding::pad_to`] frames to the length
+/// the envelope requires ([`padding::envelope_payload_length`]); `pad` here frames to the
+/// next bucket of [`BUCKET_SIZES`] on its own.
 pub trait PaddingStrategy: Send + Sync {
     /// Pad plaintext to the next bucket size.
     /// Returns an error if the plaintext exceeds the maximum bucket size.
     fn pad(&self, plaintext: &[u8]) -> Result<Vec<u8>, ProtocolError>;
-    /// Remove padding, returning the original plaintext.
+    /// Remove padding, returning the original plaintext (PNP-001-MUST-091).
     fn unpad(&self, padded: &[u8]) -> Result<Vec<u8>, ProtocolError>;
 }

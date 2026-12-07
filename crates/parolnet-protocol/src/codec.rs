@@ -109,9 +109,9 @@ pub fn decode_header(bytes: &[u8]) -> Result<CleartextHeader, ProtocolError> {
 impl ProtocolCodec for CborCodec {
     /// Serialize an `Envelope` to its CBOR byte sequence.
     ///
-    /// The caller is responsible for sizing `envelope.padding` such that the
-    /// resulting CBOR bytes land on a bucket boundary — see the envelope
-    /// helpers in `parolnet-core` for the iterative sizing procedure.
+    /// The caller is responsible for padding the plaintext (PNP-001 §3.6) such that the
+    /// resulting CBOR bytes land on a bucket boundary — see the envelope helpers in
+    /// `parolnet-core` and `parolnet_protocol::padding::envelope_payload_length`.
     fn encode(&self, envelope: &Envelope) -> Result<Vec<u8>, ProtocolError> {
         let mut buf = Vec::new();
         ciborium::into_writer(envelope, &mut buf)

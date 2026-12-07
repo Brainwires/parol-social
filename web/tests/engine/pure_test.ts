@@ -113,6 +113,7 @@ Deno.test("envelope: the bootstrap envelope carries the scanner's identity key a
   assertEquals(envelopeSourceHint(plain), null);
   assertEquals(envelopeSourceHint("00".repeat(256)), null);
   assertEquals(envelopeSourceHint("8487"), null);
+  assertEquals(envelopeSourceHint("8387"), null);
 
   // The presenter answers only the peer the envelope names, and only once.
   let wrongPeer = "";

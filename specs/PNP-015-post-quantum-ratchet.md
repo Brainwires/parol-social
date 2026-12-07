@@ -1,12 +1,16 @@
 # PNP-015: Post-Quantum Ratchet
 
 ### Status: DRAFT
-### Version: 0.5
-### Date: 2026-12-05
+### Version: 0.6
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.6 (2026-12-07) — The carrier rule under PNP-001 v0.23's padding**
+
+- Section 5.7: PNP-001 v0.23 moved the bucket padding inside the AEAD, so an envelope has no `padding` element and whether a bucket is reachable depends on the plaintext length as well as on the headers. `L0` and `L0'` are now measured with an empty `encrypted_payload` (PNP-001 §3.6 step 3), and the test is whether step 4 finds a bucket for M's plaintext from `L0`, and from `L0'`. The decision is unchanged in substance (same lengths, same buckets); no clause added or removed; the wire format follows PNP-001.
 
 **v0.5 (2026-12-05) — The carrier rule measures M where M is sent**
 
@@ -216,7 +220,7 @@ If E's message with `CT` is lost, H stays at `e`, holds whatever E sends next (u
 
 A key or a ciphertext adds 1573 bytes to the envelope that carries it (section 3.3). A content message whose envelope fits the largest bucket of PNP-001 §3.6 on its own may not fit it with them.
 
-**The carrier rule.** Let M be the next message the layer above asks a side to send, and suppose that rules 8, 11 and 13 put `pq_ek`, `pq_ct` or both in M's header. Let `L0` be the length of M's envelope with an empty `padding` (PNP-001 §3.6 step 3), computed with those elements in the header, and `L0'` the same without them and with M's `message_number` one more (M's number if it follows a carrier, which takes the next one). If no bucket can be reached from `L0` under PNP-001 §3.6 step 4 (MUST-011) and one can be reached from `L0'`, the side sends first an empty CONTROL message (PNP-001 §3.4, `0x03`; under PNP-014, to the same device and with the same `dlv` as M), padded like any message, which carries the due elements in its header, and then M, which carries neither. In every other case the elements go in M as rules 8, 11 and 13 say, and nothing is sent before M. The test depends only on the lengths, which the sender knows before it encrypts (the elements have fixed sizes, a fresh key included), so two implementations make the same choice for the same message. A message that reaches no bucket even without the elements is fragmented or refused as PNP-001 §3.9 says, and no carrier is sent for it. The decision and the size check are made before anything is encrypted: a message refused as too large leaves the session as it was, carrier included (PNP-002-MUST-048).
+**The carrier rule.** Let M be the next message the layer above asks a side to send, and suppose that rules 8, 11 and 13 put `pq_ek`, `pq_ct` or both in M's header. Let `L0` be the length of M's envelope with an empty `encrypted_payload` (PNP-001 §3.6 step 3), computed with those elements in the header, and `L0'` the same without them and with M's `message_number` one more (M's number if it follows a carrier, which takes the next one). If PNP-001 §3.6 step 4 (MUST-011) finds no bucket for M's plaintext from `L0` and finds one from `L0'`, the side sends first an empty CONTROL message (PNP-001 §3.4, `0x03`; under PNP-014, to the same device and with the same `dlv` as M), padded like any message, which carries the due elements in its header, and then M, which carries neither. In every other case the elements go in M as rules 8, 11 and 13 say, and nothing is sent before M. The test depends only on the lengths, which the sender knows before it encrypts (the elements have fixed sizes, a fresh key included), so two implementations make the same choice for the same message. A message that reaches no bucket even without the elements is fragmented or refused as PNP-001 §3.9 says, and no carrier is sent for it. The decision and the size check are made before anything is encrypted: a message refused as too large leaves the session as it was, carrier included (PNP-002-MUST-048).
 
 The carrier is an ordinary message of the session: it advances the Double Ratchet like any other, its `pq_epoch` is the sender's current epoch, and a receiver processes it as any empty CONTROL message (§5.3, §5.4 apply to its header). Since it is the first of the two, the peer sees the elements in the order rules 8, 11 and 13 intend; the content message that follows is the second message of its sending chain, so the chain-start repeat of `pending_ek` does not apply to it, and `pending_ct` was sent in the carrier, so (a) and (b) are spent.
 

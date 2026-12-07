@@ -1,12 +1,17 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.22
-### Date: 2026-12-05
+### Version: 0.23
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.23 (2026-12-07) — Padding inside the AEAD: a relay learns the bucket, not the length**
+
+- §3.1, §3.3, §3.6 (**PNP-001-MUST-010** to **PNP-001-MUST-013** restated, same clause IDs; new **PNP-001-MUST-090**, **PNP-001-MUST-091**): v0.3 to v0.22 carried the bucket padding as a fourth envelope element, a `bstr` beside the ciphertext. A relay (or anyone holding a frame) read the ciphertext's own length prefix and so the plaintext length to the byte, which is what the buckets exist to hide; THREAT_MODEL §5 promised sizes to the bucket. The envelope is now a three-element array `[cleartext_header, ratchet_header, encrypted_payload]`, and the padding is inside the plaintext: `uint32 length || plaintext || random bytes`, sized so that the ciphertext, and with it the serialized envelope, is exactly as long as the bucket requires. Outside the ciphertext an envelope holds only the headers the relay sees anyway, so the ciphertext length is a function of the bucket and of those headers (MUST-090). The receiver reads the length prefix after the AEAD verifies and discards an envelope whose prefix exceeds the plaintext (MUST-091). The padding is under the AEAD, so a relay can neither tell it from content nor alter it; the four unreachable distances of v0.20 keep their values (the ciphertext's `bstr` prefix now plays the role the padding's did). §3.3 no longer forbids a `pad` key in the plaintext map for the reason it gave (the map's padding was moved to the wire); the key stays unused. §7 item 4 states what a relay still learns: the bucket, the timing, and the cleartext `msg_type` of §3.4 (the type is relay-visible by design: RELAY_CONTROL is addressed to relays, §3.7's MAY-001 lets a decoy take any type code, and §3.9's MUST-062 inherits it from the cleartext header of the first fragment). **Wire-incompatible**; nothing deployed relies on the old form.
+- `vectors/PNP-001/padding_inside_aead.json` (new, written by `scripts/gen-pnp001-padding-vectors.py`): for a set of envelope base lengths and plaintext lengths, the bucket and the ciphertext length of §3.6 steps 4 and 5, the unreachable distances included. `bucket_boundaries.json` keeps describing the plain bucket padder (a 4-byte prefix plus the data to the next bucket), which group payloads and PNP-010 control bodies use as a size check.
 
 **v0.22 (2026-12-05) — Post-quantum sizes for ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4)**
 
@@ -164,22 +169,22 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ### 3.1 Envelope Structure
 
-Every envelope on the wire is a single definite-length CBOR array with four elements. The final serialized byte sequence is the envelope as it appears on the wire.
+Every envelope on the wire is a single definite-length CBOR array with three elements. The final serialized byte sequence is the envelope as it appears on the wire.
 
 ```
-Envelope = CBOR Array(4 items):
+Envelope = CBOR Array(3 items):
   [0] cleartext_header    : CBOR array (see §3.2)
   [1] ratchet_header      : CBOR array [ratchet_pub(32B), prev_chain_len, msg_number]
-  [2] encrypted_payload   : bstr   -- ciphertext including 16-byte AEAD tag (§3.5)
-  [3] padding             : bstr   -- wire-level random padding (§3.6)
+  [2] encrypted_payload   : bstr   -- ciphertext including 16-byte AEAD tag (§3.5);
+                                      the padding is inside it (§3.6)
 ```
 
 ```
-+-----------+-----------+---------------------+------------+
-| cleartext | ratchet   | encrypted_payload   |  padding   |
-| header    | header    | (ciphertext||tag)   | (bstr)     |
-+-----------+-----------+---------------------+------------+
-|<---------- total CBOR length == bucket size ------------>|
++-----------+-----------+--------------------------------------+
+| cleartext | ratchet   | encrypted_payload                    |
+| header    | header    | AEAD(len || plaintext || pad) || tag |
++-----------+-----------+--------------------------------------+
+|<---------- total CBOR length == bucket size ---------------->|
 ```
 
 The total envelope (the serialized CBOR array, including its own outer length prefixes) MUST equal exactly one of the bucket sizes: 256, 1024, 4096, or 16384 bytes. **PNP-001-MUST-001**
@@ -241,7 +246,7 @@ Plaintext (before encryption) = CBOR Map (keys in lexicographic order):
   }
 ```
 
-The plaintext CBOR map MUST NOT contain a `pad` field. Wire-level padding is carried as a sibling of `encrypted_payload` at the envelope level (see §3.1 and §3.6); it is NOT inside the AEAD ciphertext.
+The plaintext CBOR map carries no `pad` key: the padding is not a key of the map but the length-prefixed framing of §3.6 around the whole plaintext (the map, or the raw body of the single-device form of PNP-014 §9.7), inside the AEAD.
 
 PNP-014 §4.6 adds an OPTIONAL key `"dlv"` (uint), the version of the recipient account's device list the sender used; it sorts between `"chain"` and `"flags"` (see PNP-014).
 
@@ -328,17 +333,25 @@ All envelopes MUST be padded to the smallest bucket size that can accommodate th
 BUCKET_SIZES = [256, 1024, 4096, 16384]
 ```
 
-Padding is applied to the serialized envelope (wire level), NOT to the plaintext inside the AEAD. The `padding` field of the envelope absorbs whatever bytes are needed so that the final CBOR byte sequence is exactly one bucket size long. The padding bytes are cryptographically random — a relay MUST NOT be able to distinguish padding from any other `bstr` content on the wire.
+Padding is applied to the plaintext, inside the AEAD. The plaintext of §3.3 is framed as
+
+```
+padded = len(P) (4 bytes, uint32 big-endian) || P || R
+```
+
+where `P` is the plaintext (the §3.3 map, or the raw body of the single-device form of PNP-014 §9.7) and `R` is `pad_length` cryptographically random bytes, and `padded` is what the session AEAD encrypts. `pad_length` is chosen so that the ciphertext, and with it the serialized envelope, is exactly as long as the bucket requires. The envelope carries no padding element: outside `encrypted_payload` it holds only the cleartext header and the ratchet header, which a relay reads anyway, so the length of `encrypted_payload` is a function of the bucket and of those headers and tells a relay nothing about the length of `P` beyond the bucket. An envelope MUST NOT carry any element or field, outside the AEAD ciphertext, whose length or presence depends on the length of `P`. **PNP-001-MUST-090** The padding bytes are under the AEAD: a relay can neither distinguish them from content nor alter them.
 
 The padding procedure is:
 
 1. Serialize the cleartext header to CBOR bytes: `H`.
-2. Encrypt the plaintext map (per §3.3) under the session AEAD using `AAD = ratchet_header_bytes || H` (§3.3). Let the ciphertext (including the 16-byte tag) be `C`.
-3. Serialize the envelope `[cleartext_header, ratchet_header, C, bstr(0)]` (empty padding) to CBOR bytes and measure its length `L0`.
-4. Select the smallest bucket size `B` such that `B >= L0` and `B - L0` is not one of 24, 257, 65538, 65539: a `padding` of `n` bytes replaces the empty bstr (one byte) with `n` bytes and a length prefix of 1 (`n <= 23`), 2 (`n <= 255`), 3 (`n <= 65535`) or 5 bytes, so the envelope grows by every amount but those four, each of which falls where the prefix gains a byte, and a bucket exactly that far from `L0` cannot be reached by any padding and does not accommodate the envelope. If `L0` exceeds the largest bucket, or no bucket can be reached, the message MUST be fragmented. **PNP-001-MUST-011**
-5. Compute `pad_length` as the one value for which `L0 - 1 + cbor_bstr_header_size(pad_length) + pad_length = B` (it exists for every `B` step 4 allows) and fill `pad_length` cryptographically random bytes into the `padding` field. **PNP-001-MUST-012**
-6. Serialize the envelope; its length is `B` by construction. An implementation that instead sizes `padding` iteratively finds, for the four excluded distances, that the two candidate lengths miss `B` by one byte each way; that is why step 4 excludes them rather than iterate.
-7. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
+2. Determine the ratchet header `RH` the message will carry: the sender knows it before it encrypts (the Double Ratchet's next header, PNP-002 §5.7; in a post-quantum session with the PNP-015 elements that are due, whose lengths are fixed).
+3. Serialize the envelope `[cleartext_header, ratchet_header, bstr(0)]` (an empty `encrypted_payload`) to CBOR bytes and measure its length `L0`.
+4. Let `c_min = 4 + len(P) + 16` (the length prefix, the plaintext, the AEAD tag). Select the smallest bucket size `B` such that `B >= L0 - 1 + cbor_bstr_header_size(c_min) + c_min` and `B - L0` is not one of 24, 257, 65538, 65539: an `encrypted_payload` of `c` bytes replaces the empty bstr (one byte) with `c` bytes and a length prefix of 1 (`c <= 23`), 2 (`c <= 255`), 3 (`c <= 65535`) or 5 bytes, so the envelope grows by every amount but those four, each of which falls where the prefix gains a byte, and a bucket exactly that far from `L0` cannot be reached by any ciphertext length and does not accommodate the envelope. If no bucket qualifies, the message MUST be fragmented (§3.9). **PNP-001-MUST-011**
+5. Compute `c` as the one value for which `L0 - 1 + cbor_bstr_header_size(c) + c = B` (it exists for every `B` step 4 allows, and `c >= c_min` because `c + cbor_bstr_header_size(c)` grows with `c`), set `pad_length = c - 16 - 4 - len(P)`, and build `padded` with `pad_length` cryptographically random bytes. **PNP-001-MUST-012**
+6. Encrypt `padded` under the session AEAD with the AAD of §3.3; the ciphertext `C` (tag included) is `c` bytes long.
+7. Serialize the envelope `[cleartext_header, ratchet_header, C]`; its length is `B` by construction. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
+
+A receiver, once the AEAD has verified, reads the first 4 bytes of the plaintext as `len`, and MUST discard the envelope if `4 + len` exceeds the plaintext's length; otherwise `P` is the `len` bytes that follow the prefix, and the bytes after `P` MUST be ignored. **PNP-001-MUST-091** The check happens after authentication, so it tells the receiver about a malformed sender, never an attacker about the plaintext.
 
 Implementations MUST NOT leak the original message size through timing, error responses, or any other side channel. **PNP-001-MUST-014**
 
@@ -526,7 +539,7 @@ QR-code freshness (30 minutes) is defined in PNP-003 §5.1.6 and is unrelated to
 
 3. **Timestamp Coarsening**: Timestamps are coarsened to 5-minute buckets to prevent precise timing correlation. Implementations MUST NOT include sub-bucket timing information anywhere in the envelope. **PNP-001-MUST-046**
 
-4. **Traffic Analysis**: Fixed bucket sizes and decoy traffic reduce the effectiveness of traffic analysis. However, long-term observation of traffic patterns (volume, timing, source/destination pairs) can still reveal communication patterns. Implementations SHOULD use constant-rate traffic scheduling (PNP-006) where feasible. **PNP-001-SHOULD-012**
+4. **Traffic Analysis**: Fixed bucket sizes and decoy traffic reduce the effectiveness of traffic analysis. What a relay learns of an envelope is its bucket (§3.6), its timing, and its cleartext header (§3.2), `msg_type` included: the type is visible by design (RELAY_CONTROL is addressed to relays, MAY-001 lets a decoy carry any type code, MUST-062 inherits it from the first fragment's header), and a sender that wants its types hidden uses decoys under MAY-001. However, long-term observation of traffic patterns (volume, timing, source/destination pairs) can still reveal communication patterns. Implementations SHOULD use constant-rate traffic scheduling (PNP-006) where feasible. **PNP-001-SHOULD-012**
 
 5. **Message ID Linkability**: The `message_id` is random and does not link to sender identity. However, if the same message is observed at multiple points in the relay path, the `message_id` can be used to correlate them. Implementations MAY re-encrypt and assign a new `message_id` at each relay hop at the cost of losing deduplication capability. **PNP-001-MAY-005**
 

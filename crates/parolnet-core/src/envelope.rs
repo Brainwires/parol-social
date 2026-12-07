@@ -4,30 +4,31 @@
 //! `parolnet-protocol` (CBOR codec, bucket padding) into a single high-level
 //! API that hands the PWA / transport layer a fully wire-ready byte frame.
 //!
-//! ## Wire-level padding strategy
+//! ## Padding inside the AEAD (PNP-001 §3.6)
 //!
-//! This module uses strategy (b) from the H1 design note: the envelope's own
-//! `padding` field is sized so that the serialized CBOR envelope lands exactly
-//! on a bucket boundary.
+//! The plaintext is framed (`uint32 length || plaintext || random`) and padded *before*
+//! encryption so that the ciphertext makes the serialized CBOR envelope land exactly on a
+//! bucket; the envelope has no padding element (PNP-001-MUST-090), so a relay, which sees the
+//! two headers anyway, learns nothing from the ciphertext length but the bucket.
 //!
 //! Concretely, for each outgoing message:
 //!
 //! 1. Build the `CleartextHeader` (version 1, coarsened timestamp, random
 //!    message_id, TTL=7).
 //! 2. Serialize it via `codec::encode_header` — these bytes are passed to
-//!    `DoubleRatchetSession::encrypt_with_aad` as `extra_aad` so the AEAD
-//!    tag binds the header (PNP-001-MUST-007).
-//! 3. Encrypt the plaintext, producing a `RatchetHeader` + ciphertext.
-//! 4. Construct an `Envelope` with `padding = vec![]` and measure its CBOR
-//!    length.
-//! 5. Pick the smallest bucket B that fits. Compute the padding length so
-//!    that `len(serialized_envelope_with_padding) == B`. Because varying the
-//!    padding length also varies the CBOR size-prefix of the `padding` bstr,
-//!    we account for this analytically by iterating at most twice.
+//!    the session as `extra_aad` so the AEAD tag binds the header (PNP-001-MUST-007).
+//! 3. Ask the session for the ratchet header it will put on this message
+//!    (`EnvelopeSession::next_header`) and measure the envelope with an empty
+//!    `encrypted_payload`: `L0` of §3.6 step 3.
+//! 4. `envelope_payload_length(L0, len(plaintext))` gives the smallest bucket the envelope
+//!    can land on and the ciphertext length that lands it there (steps 4 and 5); a message
+//!    that reaches no bucket is refused here, with the session untouched.
+//! 5. Frame and pad the plaintext to `ciphertext length - 16` bytes, encrypt, serialize;
+//!    the length is the bucket by construction, and checked.
 //!
-//! Decode is the inverse: CBOR-decode the envelope, then pass the serialized
-//! cleartext header bytes (re-encoded from the decoded struct) to
-//! `DoubleRatchetSession::decrypt_with_aad` to verify the tag binding.
+//! Decode is the inverse: CBOR-decode the envelope, pass the re-encoded cleartext header
+//! bytes to the session as AAD, verify and decrypt, then read the frame back
+//! (PNP-001-MUST-091).
 //!
 //! ## Envelopes to a device (PNP-014 §4.6)
 //!
@@ -45,7 +46,8 @@ use parolnet_protocol::address::PeerId;
 use parolnet_protocol::codec::{CborCodec, decode_header, encode_header};
 use parolnet_protocol::envelope::{CleartextHeader, Envelope, PayloadContent};
 use parolnet_protocol::message::MessageFlags;
-use parolnet_protocol::{BUCKET_SIZES, ProtocolCodec};
+use parolnet_protocol::padding::{AEAD_TAG_SIZE, BucketPadding, envelope_payload_length};
+use parolnet_protocol::{BUCKET_SIZES, PaddingStrategy, ProtocolCodec};
 use rand::RngCore;
 
 use crate::session::{DeviceId, EnvelopeSession, RatchetReceipt, SessionKey};
@@ -191,56 +193,44 @@ pub fn encrypt_into_device_envelope(
     // 2. Serialize cleartext header for AAD binding.
     let header_bytes = encode_header(&cleartext_header)?;
 
-    // 2a. Measure before encrypting: a message that reaches no bucket is refused here, with
-    //     the session untouched (PNP-002-MUST-048, PNP-001 §3.9). The ratchet header the
-    //     session will produce is known in advance and the AEAD adds a fixed tag, so the
-    //     measured length is the one step 4 finds. A session that cannot send has no next
-    //     header; `encrypt_at` reports why.
-    if let Some(next) = session.next_header(now_secs) {
-        let measured = measure_envelope(
-            dest_peer_id,
-            dest_device_id,
-            msg_type,
-            plaintext.len(),
-            now_secs,
-            source_hint,
-            next,
-        )?;
-        if pick_bucket(measured).is_none() {
-            return Err(too_large(measured));
-        }
-    }
+    // 3. Measure before encrypting (PNP-001 §3.6 steps 3 to 5): the ratchet header the
+    //    session will produce is known in advance (a PNP-015 key or ciphertext has a fixed
+    //    length), so the envelope with an empty `encrypted_payload` is `L0`, and the bucket
+    //    and the ciphertext length follow from it and the plaintext length. A message that
+    //    reaches no bucket is refused here, with the session untouched (PNP-002-MUST-048,
+    //    PNP-001 §3.9). A session that cannot send has no next header; `encrypt_at` reports
+    //    why.
+    let next = session.next_header(now_secs).ok_or_else(|| {
+        CoreError::SessionError("session cannot send: no next ratchet header".into())
+    })?;
+    let base_len = measure_envelope(
+        dest_peer_id,
+        dest_device_id,
+        msg_type,
+        now_secs,
+        source_hint,
+        next,
+    )?;
+    let (bucket, ciphertext_len) =
+        envelope_payload_length(base_len, plaintext.len()).ok_or_else(|| too_large(base_len))?;
 
-    // 3. AEAD-encrypt with header bytes bound as extra AAD. In a post-quantum session the
+    // 4. Frame and pad the plaintext to the length the bucket requires (MUST-012), then
+    //    AEAD-encrypt with the header bytes bound as extra AAD. In a post-quantum session the
     //    ratchet header also carries the PNP-015 elements this session is due to send
     //    (PNP-015-MUST-022: those of this session and no other).
+    let padded = BucketPadding.pad_to(plaintext, ciphertext_len - AEAD_TAG_SIZE)?;
     let (ratchet_header, ciphertext) = session
-        .encrypt_at(plaintext, &header_bytes, now_secs)
+        .encrypt_at(&padded, &header_bytes, now_secs)
         .map_err(CoreError::Crypto)?;
 
-    // 4. Assemble envelope with zero padding and measure.
-    let mut envelope = Envelope {
+    // 5. Serialize once: the length is the bucket by construction (PNP-001-MUST-013); the
+    //    check is a guard against a session whose header differs from its preview, which
+    //    would otherwise put an envelope of a telling length on the wire.
+    let envelope = Envelope {
         cleartext_header,
         ratchet_header,
         encrypted_payload: ciphertext,
-        padding: Vec::new(),
     };
-
-    let zero_pad_bytes = CborCodec.encode(&envelope)?;
-    let base_len = zero_pad_bytes.len();
-
-    // 5. Pick the smallest bucket the padding can reach (PNP-001-MUST-010, MUST-011): the
-    //    `padding` bstr's length prefix grows by a byte at 24, 256 and 65536 bytes, so four
-    //    gaps above `base_len` cannot be hit exactly by any pad length (`pad_len_for`); such a
-    //    bucket does not accommodate the envelope and the next one is taken. Step 2a already
-    //    refused a message that reaches none; this is a guard against a measurement that
-    //    differs, not a path a send takes.
-    let (bucket, pad_len) = pick_bucket(base_len).ok_or_else(|| too_large(base_len))?;
-
-    // 6. Pad and serialize once: the length is exact by construction (PNP-001-MUST-013);
-    //    the check below is a guard against a codec change, not an iteration.
-    envelope.padding = vec![0u8; pad_len];
-    rand::thread_rng().fill_bytes(&mut envelope.padding);
     let bytes = CborCodec.encode(&envelope)?;
     if bytes.len() != bucket {
         return Err(CoreError::SessionError(format!(
@@ -284,15 +274,13 @@ fn too_large(size: usize) -> CoreError {
     })
 }
 
-/// The length of the envelope, with an empty `padding`, that a plaintext of `plaintext_len`
-/// bytes makes under `ratchet_header`: what step 4 of [`encrypt_into_device_envelope`]
-/// measures, found before anything is encrypted. The `message_id` is random but of fixed
-/// length, and the AEAD adds its 16-byte tag (ChaCha20-Poly1305, PNP-001 §3.3).
+/// The length of the envelope with an empty `encrypted_payload` under `ratchet_header`:
+/// `L0` of PNP-001 §3.6 step 3, found before anything is encrypted. The `message_id` is
+/// random but of fixed length.
 fn measure_envelope(
     dest_peer_id: &PeerId,
     dest_device_id: Option<DeviceId>,
     msg_type: u8,
-    plaintext_len: usize,
     now_secs: u64,
     source_hint: Option<PeerId>,
     ratchet_header: RatchetHeader,
@@ -307,20 +295,9 @@ fn measure_envelope(
             source_hint,
         ),
         ratchet_header,
-        encrypted_payload: vec![0u8; plaintext_len + 16],
-        padding: Vec::new(),
+        encrypted_payload: Vec::new(),
     };
     Ok(CborCodec.encode(&envelope)?.len())
-}
-
-/// The smallest bucket an envelope measured at `base_len` bytes with an empty `padding` can
-/// be padded to exactly, and the padding length (PNP-001 §3.6 steps 4 and 5, MUST-011); `None`
-/// when no bucket can be reached.
-fn pick_bucket(base_len: usize) -> Option<(usize, usize)> {
-    BUCKET_SIZES
-        .iter()
-        .filter(|&&b| b >= base_len)
-        .find_map(|&b| pad_len_for(b - base_len).map(|n| (b, n)))
 }
 
 /// `msg_type` of an empty CONTROL message (PNP-001 §3.4): the carrier of PNP-015 §5.7.
@@ -372,16 +349,16 @@ fn needs_carrier(
         Some(_) => encode_device_plaintext(body, dlv)?.len(),
         None => body.len(),
     };
-    let measure = |ratchet_header: RatchetHeader| {
-        measure_envelope(
+    let fits = |ratchet_header: RatchetHeader| -> Result<bool, CoreError> {
+        let base_len = measure_envelope(
             dest_peer_id,
             dest_device_id,
             msg_type,
-            plaintext_len,
             now_secs,
             source_hint,
             ratchet_header,
-        )
+        )?;
+        Ok(envelope_payload_length(base_len, plaintext_len).is_some())
     };
     // After the carrier the message goes one further along the chain: its `message_number`
     // is one more, which CBOR may write a byte longer (at 24, 256, 65536). Measured there, so
@@ -392,7 +369,7 @@ fn needs_carrier(
         Some(n) => n,
         None => return Ok(false),
     };
-    Ok(pick_bucket(measure(with)?).is_none() && pick_bucket(measure(without)?).is_some())
+    Ok(!fits(with)? && fits(without)?)
 }
 
 /// [`encrypt_into_device_envelope`] with the carrier rule of PNP-015 §5.7: when the message
@@ -450,26 +427,6 @@ pub fn seal_device_envelope(
         envelope,
         message_id,
     })
-}
-
-/// The `padding` length that makes an envelope measured at `base_len` bytes with an empty
-/// `padding` exactly `delta` bytes longer, or `None` when no length does.
-///
-/// `base_len` counts the empty bstr (one byte, `0x40`). A padding of `n` bytes replaces it
-/// with `n` plus a prefix of 1 byte (`n <= 23`), 2 (`n <= 255`), 3 (`n <= 65535`) or 5, so the
-/// envelope grows by `n + prefix(n) - 1`, which takes every value but 24, 257, 65538 and 65539:
-/// at each tier boundary the prefix gains a byte that the one-byte-longer padding would have
-/// filled. Those four deltas are unreachable (PNP-001 §3.6 step 4).
-fn pad_len_for(delta: usize) -> Option<usize> {
-    match delta {
-        0..=23 => Some(delta),
-        24 => None,
-        25..=256 => Some(delta - 1),
-        257 => None,
-        258..=65_537 => Some(delta - 2),
-        65_538 | 65_539 => None,
-        _ => Some(delta - 4),
-    }
 }
 
 /// What receiving one envelope gave ([`receive_envelope`]).
@@ -564,9 +521,11 @@ pub fn decrypt_from_envelope(
     }
 }
 
-/// The decrypted envelope: an envelope to a device carries the §3.3 map, every other one
-/// the raw body (see the module documentation).
-fn decoded(header: &CleartextHeader, plaintext: Vec<u8>) -> Result<DecryptedEnvelope, CoreError> {
+/// The decrypted envelope: the §3.6 frame is read back first (PNP-001-MUST-091), then an
+/// envelope to a device carries the §3.3 map, every other one the raw body (see the module
+/// documentation).
+fn decoded(header: &CleartextHeader, padded: Vec<u8>) -> Result<DecryptedEnvelope, CoreError> {
+    let plaintext = BucketPadding.unpad(&padded)?;
     let (plaintext, dlv) = match header.dest_device_id {
         Some(_) => decode_device_plaintext(&plaintext)?,
         None => (plaintext, None),
@@ -1121,33 +1080,24 @@ mod tests {
         assert_round_trip(&sessions, &scanner, &mut p.scanner);
     }
 
-    /// The length of `wire` with its padding emptied (`L0` of PNP-001 §3.6).
-    fn unpadded_len(wire: &[u8]) -> usize {
+    /// The length of `wire` with its `encrypted_payload` emptied (`L0` of PNP-001 §3.6 step
+    /// 3) and the ciphertext length.
+    fn skeleton_len(wire: &[u8]) -> (usize, usize) {
         let mut envelope: Envelope = CborCodec.decode(wire).unwrap();
-        envelope.padding.clear();
-        CborCodec.encode(&envelope).unwrap().len()
+        let ciphertext_len = envelope.encrypted_payload.len();
+        envelope.encrypted_payload.clear();
+        (CborCodec.encode(&envelope).unwrap().len(), ciphertext_len)
     }
 
-    /// PNP-001 §3.6 step 4: an envelope exactly 24 or 257 bytes below a bucket cannot be
-    /// padded to it (no pad length grows it by exactly that much) and takes the next bucket;
-    /// one byte more or less and the bucket is hit. Deterministic: fresh sessions, so the
-    /// ratchet header is the same for every try, and `L0` grows one byte per body byte here.
+    /// PNP-001 §3.6 steps 4 and 5: the ciphertext is exactly as long as the bucket requires
+    /// given the headers (MUST-090), so for a fixed header its length is the same for every
+    /// body that lands in the bucket, and a body one byte longer than the largest that fits
+    /// takes the next bucket. Deterministic: fresh sessions, so the ratchet header is the
+    /// same for every try.
     #[test]
-    fn an_envelope_a_gap_below_a_bucket_takes_the_next_bucket() {
-        assert_eq!(pad_len_for(0), Some(0));
-        assert_eq!(pad_len_for(23), Some(23));
-        assert_eq!(pad_len_for(24), None);
-        assert_eq!(pad_len_for(25), Some(24));
-        assert_eq!(pad_len_for(256), Some(255));
-        assert_eq!(pad_len_for(257), None);
-        assert_eq!(pad_len_for(258), Some(256));
-        assert_eq!(pad_len_for(65_537), Some(65_535));
-        assert_eq!(pad_len_for(65_538), None);
-        assert_eq!(pad_len_for(65_539), None);
-        assert_eq!(pad_len_for(65_540), Some(65_536));
-
+    fn the_ciphertext_length_is_a_function_of_the_bucket_and_the_headers() {
         let dest = pid(0x11);
-        let l0_of = |len: usize, device: Option<[u8; 32]>| {
+        let sizes = |len: usize, device: Option<[u8; 32]>| {
             let (mut a, _) = session_pair();
             let (wire, _) = encrypt_into_device_envelope(
                 &mut a,
@@ -1160,27 +1110,40 @@ mod tests {
                 Some(7),
             )
             .unwrap();
-            (unpadded_len(&wire), wire.len())
+            let (l0, c) = skeleton_len(&wire);
+            (l0, c, wire.len())
         };
-        for (bucket, gap, next) in [
-            (256usize, 24usize, 1024usize),
-            (1024, 24, 4096),
-            (1024, 257, 4096),
-        ] {
-            for device in [None, Some([0x22; 32])] {
-                // Find the body length whose unpadded envelope is `gap` below `bucket`.
-                let len = (0..1200)
-                    .find(|&len| l0_of(len, device).0 == bucket - gap)
-                    .unwrap_or_else(|| panic!("no body length gives L0 = {}", bucket - gap));
-                assert_eq!(
-                    l0_of(len, device).1,
-                    next,
-                    "L0 = {bucket} - {gap}: unreachable"
-                );
-                assert_eq!(l0_of(len - 1, device).1, bucket, "one byte less: reachable");
-                if gap == 24 {
-                    assert_eq!(l0_of(len + 1, device).1, bucket, "one byte more: reachable");
-                }
+        for device in [None, Some([0x22; 32])] {
+            let mut per_bucket: std::collections::BTreeMap<
+                usize,
+                std::collections::BTreeSet<usize>,
+            > = Default::default();
+            let mut l0s = std::collections::BTreeSet::new();
+            for len in 0..1_200 {
+                let (l0, c, bucket) = sizes(len, device);
+                l0s.insert(l0);
+                per_bucket.entry(bucket).or_default().insert(c);
+                // The plaintext of a device envelope is the §3.3 map around the body.
+                let plaintext_len = match device {
+                    Some(_) => encode_device_plaintext(&vec![0u8; len], Some(7))
+                        .unwrap()
+                        .len(),
+                    None => len,
+                };
+                let (expected_bucket, expected_c) =
+                    parolnet_protocol::padding::envelope_payload_length(l0, plaintext_len).unwrap();
+                assert_eq!((bucket, c), (expected_bucket, expected_c), "body {len}");
+            }
+            // One header shape here (the device map adds a few bytes but the skeleton does
+            // not depend on the body), so one skeleton length...
+            assert_eq!(l0s.len(), 1, "{l0s:?}");
+            // ...and exactly one ciphertext length per bucket.
+            assert_eq!(
+                per_bucket.keys().copied().collect::<Vec<_>>(),
+                [256, 1024, 4096]
+            );
+            for (bucket, lens) in &per_bucket {
+                assert_eq!(lens.len(), 1, "bucket {bucket}: {lens:?}");
             }
         }
     }
