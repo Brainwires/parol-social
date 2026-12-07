@@ -191,6 +191,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
             group_id: group,
             version: 1,
             op: GroupOpType::AddMember { peer_id: peer },
+            alg: parolnet_crypto::ED25519,
             admin_peer_id: peer,
             signature: vec![0x61; 64],
             timestamp: 0,
@@ -243,6 +244,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
             sender_peer_id: [0x71; 32],
             chain_key: [0x72; 32],
             chain_index: 0,
+            alg: parolnet_crypto::ED25519,
             signing_public_key: [0x73; 32],
         },
         &[
@@ -256,6 +258,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
         &SenderKeyMessage {
             chain_index: 0,
             ciphertext: vec![0x74; 50],
+            alg: parolnet_crypto::ED25519,
             signature: vec![0x75; 64],
         },
         &[(&["ciphertext"], 50), (&["signature"], 64)],

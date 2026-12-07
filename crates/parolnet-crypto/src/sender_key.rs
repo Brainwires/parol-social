@@ -10,6 +10,7 @@
 //! - Encrypted with ChaCha20-Poly1305 using keys derived via HKDF-SHA-256
 
 use crate::aead::ChaCha20Poly1305Cipher;
+use crate::alg::{ED25519, check_sig_alg};
 use crate::kdf::hkdf_sha256;
 use crate::{Aead, CryptoError};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -53,6 +54,9 @@ pub struct SenderKeyState {
     signing_key: Option<SigningKey>,
     /// Sender's public key bytes — always set, used for verification and nonce derivation.
     signing_public_key: [u8; 32],
+    /// The signing key's algorithm (PNP-002 §12, PNP-009-MUST-084): what the distribution
+    /// said, what every message of the chain has to say.
+    alg: u8,
     /// Monotonically increasing message counter.
     chain_index: u32,
     /// Skipped message keys for out-of-order delivery.
@@ -68,7 +72,10 @@ pub struct SenderKeyMessage {
     /// The encrypted message payload.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
-    /// Ed25519 signature over (chain_index || ciphertext). 64 bytes.
+    /// The signature's algorithm (PNP-002 §12, PNP-009-MUST-084): that of the sender's
+    /// distribution. Under the signature.
+    pub alg: u8,
+    /// Signature over (alg || chain_index || ciphertext) (PNP-009-MUST-010). 64 bytes.
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
@@ -84,7 +91,11 @@ pub struct SenderKeyDistribution {
     pub chain_key: [u8; 32],
     /// Current chain index.
     pub chain_index: u32,
-    /// Sender's Ed25519 public key.
+    /// The algorithm of `signing_public_key` (PNP-002 §12, PNP-009-MUST-084), before the
+    /// key it describes. Authenticated by the pairwise session that carries the
+    /// distribution (PNP-009-MUST-004).
+    pub alg: u8,
+    /// Sender's public key, of algorithm `alg`.
     #[serde(with = "serde_bytes")]
     pub signing_public_key: [u8; 32],
 }
@@ -109,15 +120,46 @@ impl SenderKeyState {
             chain_key,
             signing_key: Some(signing_key),
             signing_public_key,
+            alg: ED25519,
             chain_index: 0,
             skipped_keys: HashMap::new(),
         }
     }
 
+    /// A sender state from its secrets: `chain_key`, the Ed25519 signing key with the
+    /// 32-byte `signing_seed`, at `chain_index`. For tooling (the specification's vectors,
+    /// `cargo xtask spec-vectors`) and for a client that stores its own chain; a fresh
+    /// chain is [`Self::new`]. The caller owns the zeroization of its copies.
+    pub fn from_secrets(
+        chain_key: [u8; 32],
+        signing_seed: &[u8; 32],
+        chain_index: u32,
+    ) -> Result<Self, CryptoError> {
+        check_chain_index(chain_index)?;
+        let signing_key = SigningKey::from_bytes(signing_seed);
+        let signing_public_key = signing_key.verifying_key().to_bytes();
+        Ok(Self {
+            chain_key,
+            signing_key: Some(signing_key),
+            signing_public_key,
+            alg: ED25519,
+            chain_index,
+            skipped_keys: HashMap::new(),
+        })
+    }
+
+    /// The algorithm of this chain's signing key (PNP-002 §12).
+    pub fn alg(&self) -> u8 {
+        self.alg
+    }
+
     /// Create a receiver-only state from a distribution message.
     ///
-    /// The resulting state can decrypt and verify messages but cannot encrypt.
+    /// The resulting state can decrypt and verify messages but cannot encrypt. A
+    /// distribution whose `alg` this version does not know is refused before anything
+    /// else (PNP-009-MUST-084, [`CryptoError::UnknownAlgorithm`]).
     pub fn from_distribution(dist: &SenderKeyDistribution) -> Result<Self, CryptoError> {
+        check_sig_alg(dist.alg, "sender key alg")?;
         // A chain that starts at or past its limit can carry no message (PNP-009-MUST-080).
         check_chain_index(dist.chain_index)?;
 
@@ -132,6 +174,7 @@ impl SenderKeyState {
             chain_key: dist.chain_key,
             signing_key: None,
             signing_public_key: dist.signing_public_key,
+            alg: dist.alg,
             chain_index: dist.chain_index,
             skipped_keys: HashMap::new(),
         })
@@ -143,8 +186,19 @@ impl SenderKeyState {
             sender_peer_id,
             chain_key: self.chain_key,
             chain_index: self.chain_index,
+            alg: self.alg,
             signing_public_key: self.signing_public_key,
         }
+    }
+
+    /// The bytes a sender key message's signature is over (PNP-009-MUST-010):
+    /// `alg || chain_index.to_be_bytes() || ciphertext`.
+    pub fn message_signable(alg: u8, chain_index: u32, ciphertext: &[u8]) -> Vec<u8> {
+        let mut signed_data = Vec::with_capacity(5 + ciphertext.len());
+        signed_data.push(alg);
+        signed_data.extend_from_slice(&chain_index.to_be_bytes());
+        signed_data.extend_from_slice(ciphertext);
+        signed_data
     }
 
     /// Encrypt a message using the sender key chain.
@@ -185,10 +239,8 @@ impl SenderKeyState {
         let cipher = ChaCha20Poly1305Cipher::new(&message_key[..])?;
         let ciphertext = cipher.encrypt(&nonce, plaintext, &[])?;
 
-        // Sign (chain_index || ciphertext)
-        let mut signed_data = Vec::with_capacity(4 + ciphertext.len());
-        signed_data.extend_from_slice(&self.chain_index.to_be_bytes());
-        signed_data.extend_from_slice(&ciphertext);
+        // Sign (alg || chain_index || ciphertext), PNP-009-MUST-010.
+        let signed_data = Self::message_signable(self.alg, self.chain_index, &ciphertext);
         let signature = signing_key.sign(&signed_data);
 
         // Commit.
@@ -199,6 +251,7 @@ impl SenderKeyState {
         Ok(SenderKeyMessage {
             chain_index: old_index,
             ciphertext,
+            alg: self.alg,
             signature: signature.to_bytes().to_vec(),
         })
     }
@@ -212,6 +265,14 @@ impl SenderKeyState {
         // An index past the limit is refused before anything else is done with the message
         // (PNP-009-MUST-079): no sender produces one (`encrypt` stops at the limit).
         check_chain_index(msg.chain_index)?;
+        // The message's algorithm has to be known and the distribution's
+        // (PNP-009-MUST-084), before the signature is looked at.
+        check_sig_alg(msg.alg, "sender key message alg")?;
+        if msg.alg != self.alg {
+            return Err(CryptoError::SenderKeyError {
+                reason: "message alg differs from the sender's distribution".into(),
+            });
+        }
 
         // Verify Ed25519 signature
         let verifying_key = VerifyingKey::from_bytes(&self.signing_public_key).map_err(|_| {
@@ -220,9 +281,7 @@ impl SenderKeyState {
             }
         })?;
 
-        let mut signed_data = Vec::with_capacity(4 + msg.ciphertext.len());
-        signed_data.extend_from_slice(&msg.chain_index.to_be_bytes());
-        signed_data.extend_from_slice(&msg.ciphertext);
+        let signed_data = Self::message_signable(msg.alg, msg.chain_index, &msg.ciphertext);
 
         let sig_bytes: [u8; 64] =
             msg.signature
@@ -378,6 +437,45 @@ impl Drop for SenderKeyState {
 mod tests {
     use super::*;
 
+    /// PNP-009-MUST-084 / MUST-010: `alg` is in the distribution and in every message,
+    /// under the message's signature (its first byte); an unknown value is refused before
+    /// anything is verified, and a message whose `alg` is not the distribution's is refused.
+    #[test]
+    fn alg_is_carried_signed_and_checked() {
+        let mut sender = SenderKeyState::new();
+        assert_eq!(sender.alg(), ED25519);
+        let dist = sender.create_distribution([0xAA; 32]);
+        assert_eq!(dist.alg, ED25519);
+        let mut receiver = SenderKeyState::from_distribution(&dist).unwrap();
+        let msg = sender.encrypt(b"hello").unwrap();
+        assert_eq!(msg.alg, ED25519);
+        let signed = SenderKeyState::message_signable(msg.alg, msg.chain_index, &msg.ciphertext);
+        assert_eq!(signed[0], ED25519);
+        assert_eq!(&signed[1..5], &msg.chain_index.to_be_bytes());
+        assert_eq!(&signed[5..], msg.ciphertext.as_slice());
+        let vk = VerifyingKey::from_bytes(&dist.signing_public_key).unwrap();
+        let sig = Signature::from_bytes(msg.signature.as_slice().try_into().unwrap());
+        assert!(vk.verify(&signed, &sig).is_ok());
+        // Not the old input (without the alg byte).
+        assert!(vk.verify(&signed[1..], &sig).is_err());
+
+        for bad in [0x00u8, 0x02, 0xff] {
+            let mut d = dist.clone();
+            d.alg = bad;
+            assert!(matches!(
+                SenderKeyState::from_distribution(&d),
+                Err(CryptoError::UnknownAlgorithm { id, .. }) if id == bad
+            ));
+            let mut m = msg.clone();
+            m.alg = bad;
+            assert!(matches!(
+                receiver.decrypt(&m),
+                Err(CryptoError::UnknownAlgorithm { id, .. }) if id == bad
+            ));
+        }
+        assert_eq!(receiver.decrypt(&msg).unwrap(), b"hello");
+    }
+
     #[test]
     fn test_sender_key_encrypt_decrypt() {
         let mut sender = SenderKeyState::new();
@@ -524,8 +622,8 @@ mod tests {
         // Whoever holds the old signing key cannot sign for the new chain.
         let old_key = SigningKey::from_bytes(&old_secret);
         let mut forged = sender.encrypt(b"next").unwrap();
-        let mut signed = forged.chain_index.to_be_bytes().to_vec();
-        signed.extend_from_slice(&forged.ciphertext);
+        let signed =
+            SenderKeyState::message_signable(forged.alg, forged.chain_index, &forged.ciphertext);
         forged.signature = old_key.sign(&signed).to_bytes().to_vec();
         assert!(matches!(
             new_receiver.decrypt(&forged),
@@ -563,10 +661,11 @@ mod tests {
             .unwrap()
             .encrypt(&nonce, b"wrapped", &[])
             .unwrap();
-        let mut signed = MAX_SENDER_CHAIN_LENGTH.to_be_bytes().to_vec();
-        signed.extend_from_slice(&ciphertext);
+        let signed =
+            SenderKeyState::message_signable(ED25519, MAX_SENDER_CHAIN_LENGTH, &ciphertext);
         let at_max = SenderKeyMessage {
             chain_index: MAX_SENDER_CHAIN_LENGTH,
+            alg: ED25519,
             signature: sender
                 .signing_key
                 .as_ref()
@@ -618,6 +717,7 @@ mod tests {
             chain_key: [0x77; 32],
             signing_key: sender.signing_key.clone(),
             signing_public_key: sender.signing_public_key,
+            alg: ED25519,
             chain_index: 0,
             skipped_keys: HashMap::new(),
         };

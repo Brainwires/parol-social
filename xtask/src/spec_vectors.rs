@@ -1,16 +1,20 @@
 //! `spec-vectors`: regenerate the PNP-014 certificate, list and register vectors
 //! (`specs/vectors/PNP-014/{device_certificate,device_list,device_list_merge,
-//! device_list_mutual_removal,device_list_merge_limit,device_register}.json`) and PNP-001's
-//! register vector (`specs/vectors/PNP-001/relay_register.json`).
+//! device_list_mutual_removal,device_list_merge_limit,device_register}.json`), PNP-001's
+//! register vector (`specs/vectors/PNP-001/relay_register.json`) and PNP-009's sender-key
+//! and group-operation vectors (`specs/vectors/PNP-009/{sender_key_signing,
+//! group_operation_signing}.json`).
 //!
 //! Every signing input is built here byte by byte from the layouts of PNP-014 §3.2, §3.3,
-//! §8.1, §8.4 and PNP-001 §10.7 and signed with ed25519-dalek; the implementation's objects
-//! (`DeviceCertificate`, `DeviceList`, `register_signable`, ...) are then asserted to
-//! reproduce the same bytes, so a drift between the specification's layout and the code
-//! stops this command instead of being written into the vectors. The inputs (seeds, times,
-//! labels) are those of PNP-014 v0.1. The conformance tests
-//! (`crates/parolnet-conformance/tests/pnp_014_multi_device.rs`, `pnp_001_registration.rs`)
-//! reproduce every value from the inputs; this command is how the files are made.
+//! §8.1, §8.4, PNP-001 §10.7 and PNP-009 §5.5, §6.3 and signed with ed25519-dalek; the
+//! implementation's objects (`DeviceCertificate`, `DeviceList`, `register_signable`,
+//! `SenderKeyState`, `GroupOperation`, ...) are then asserted to reproduce the same bytes,
+//! so a drift between the specification's layout and the code stops this command instead
+//! of being written into the vectors. The inputs (seeds, times, labels) are those of
+//! PNP-014 v0.1. The conformance tests (`crates/parolnet-conformance/tests/
+//! pnp_014_multi_device.rs`, `pnp_001_registration.rs`, `pnp_009_sender_key.rs`,
+//! `pnp_009_groups.rs`) reproduce every value from the inputs; this command is how the
+//! files are made.
 //!
 //! ```text
 //! cargo run --manifest-path xtask/Cargo.toml --features spec-vectors -- spec-vectors
@@ -19,12 +23,15 @@
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::Signer as _;
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, device_id};
+use parolnet_crypto::sender_key::SenderKeyState;
 use parolnet_crypto::{ED25519, IdentityKeyPair};
+use parolnet_protocol::address::PeerId;
 use parolnet_protocol::device::{
     AccountLists, DeviceEntry, DeviceList, MergeOutcome, Outcome, Refusal,
     device_register_signable, device_revoke_signable, encode_device_certificate, fork_intersection,
     merge_entries, sign_device_register, sign_device_revoke,
 };
+use parolnet_protocol::group::{GroupId, GroupOpType, GroupOperation};
 use parolnet_protocol::relay_auth::{RelayName, register_signable};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -236,7 +243,140 @@ pub fn run(root: &Path) -> Result<()> {
     device_list_merge_limit(root)?;
     device_register(root)?;
     relay_register(root)?;
+    sender_key_signing(root)?;
+    group_operation_signing(root)?;
     Ok(())
+}
+
+const SENDER_CHAIN_KEY: [u8; 32] = [0x21; 32];
+const SENDER_SIGNING_SEED: [u8; 32] = [0x22; 32];
+const SENDER_PEER_ID: [u8; 32] = [0x23; 32];
+const GROUP_ADMIN_SEED: [u8; 32] = [0x31; 32];
+const GROUP_ID: [u8; 32] = [0x32; 32];
+const GROUP_MEMBER: [u8; 32] = [0x33; 32];
+
+/// PNP-009 §5.5 / §5.6 (v0.4): two messages of one sender key chain, their signature
+/// input `alg || chain_index_be || ciphertext` built by hand, and the distribution that
+/// opens the chain (§5.2).
+fn sender_key_signing(root: &Path) -> Result<()> {
+    let mut sender = SenderKeyState::from_secrets(SENDER_CHAIN_KEY, &SENDER_SIGNING_SEED, 0)?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&SENDER_SIGNING_SEED);
+    let public = signing_key.verifying_key().to_bytes();
+    let dist = sender.create_distribution(SENDER_PEER_ID);
+    ensure!(dist.alg == ED25519 && dist.signing_public_key == public);
+    ensure!(dist.chain_index == 0 && dist.chain_key == SENDER_CHAIN_KEY);
+    let plaintexts: [&[u8]; 2] = [b"hello group", b""];
+    let mut messages = Vec::new();
+    for (i, plaintext) in plaintexts.iter().enumerate() {
+        let msg = sender.encrypt(plaintext)?;
+        ensure!(msg.chain_index == i as u32 && msg.alg == ED25519);
+        let mut by_hand = vec![ED25519];
+        by_hand.extend_from_slice(&msg.chain_index.to_be_bytes());
+        by_hand.extend_from_slice(&msg.ciphertext);
+        ensure!(
+            by_hand == SenderKeyState::message_signable(msg.alg, msg.chain_index, &msg.ciphertext)
+        );
+        let signature = signing_key.sign(&by_hand).to_bytes().to_vec();
+        ensure!(signature == msg.signature);
+        // Nonce: SHA-256(signing_public_key)[0..8] || chain_index_be (§5.4).
+        let mut nonce = Sha256::digest(public)[..8].to_vec();
+        nonce.extend_from_slice(&msg.chain_index.to_be_bytes());
+        messages.push(json!({
+            "plaintext": h(plaintext),
+            "chain_index": msg.chain_index,
+            "nonce": h(&nonce),
+            "ciphertext": h(&msg.ciphertext),
+            "alg": msg.alg,
+            "signable": h(&by_hand),
+            "signature": h(&signature),
+        }));
+    }
+    // A receiver built from the distribution reads both.
+    let mut receiver = SenderKeyState::from_distribution(&dist)?;
+    let mut again = SenderKeyState::from_secrets(SENDER_CHAIN_KEY, &SENDER_SIGNING_SEED, 0)?;
+    for plaintext in plaintexts {
+        let msg = again.encrypt(plaintext)?;
+        ensure!(receiver.decrypt(&msg)? == plaintext);
+    }
+    let v = json!({
+        "clauses": ["PNP-009-MUST-010", "PNP-009-MUST-084"],
+        "description": "Sender key chain (PNP-009 §5, v0.4). The sender holds the chain key `chain_key` and the Ed25519 signing key with seed `signing_seed`, at chain index 0; `distribution` is what it sends each member (§5.2, with `alg` 1 before the key). Each message is encrypted with ChaCha20-Poly1305 under the message key of its index and the nonce of §5.4, and signed over `signable` = alg || chain_index (4 bytes, big-endian) || ciphertext (§5.5, MUST-010; alg 0x01 = Ed25519, PNP-002 §12, MUST-084). Generated by `cargo xtask spec-vectors`.",
+        "input": {
+            "chain_key": h(&SENDER_CHAIN_KEY),
+            "signing_seed": h(&SENDER_SIGNING_SEED),
+            "sender_peer_id": h(&SENDER_PEER_ID),
+            "chain_index": 0,
+        },
+        "expected": {
+            "distribution": {
+                "sender_peer_id": h(&dist.sender_peer_id),
+                "chain_key": h(&dist.chain_key),
+                "chain_index": dist.chain_index,
+                "alg": dist.alg,
+                "signing_public_key": h(&dist.signing_public_key),
+            },
+            "messages": messages,
+        },
+    });
+    write(root, "specs/vectors/PNP-009/sender_key_signing.json", &v)
+}
+
+/// PNP-009 §6.2 / §6.3 (v0.4): a `remove_member` operation, its signed map built by hand
+/// (`alg` before `admin_id`, `signature` empty) and the admin's signature.
+fn group_operation_signing(root: &Path) -> Result<()> {
+    let admin_key = ed25519_dalek::SigningKey::from_bytes(&GROUP_ADMIN_SEED);
+    let admin_pub = admin_key.verifying_key().to_bytes();
+    let admin = PeerId::from_public_key(&admin_pub);
+    let mut op = GroupOperation {
+        group_id: GroupId(GROUP_ID),
+        version: 7,
+        op: GroupOpType::RemoveMember {
+            peer_id: PeerId(GROUP_MEMBER),
+        },
+        alg: ED25519,
+        admin_peer_id: admin,
+        signature: Vec::new(),
+        timestamp: 0,
+    };
+    let mut by_hand = vec![0xA7];
+    by_hand.extend_from_slice(b"\x68group_id\x58\x20");
+    by_hand.extend_from_slice(&GROUP_ID);
+    by_hand.extend_from_slice(b"\x67version\x07");
+    by_hand.extend_from_slice(b"\x67op_type\x6dremove_member");
+    by_hand.extend_from_slice(b"\x67payload\xa1\x67peer_id\x58\x20");
+    by_hand.extend_from_slice(&GROUP_MEMBER);
+    by_hand.extend_from_slice(b"\x63alg\x01");
+    by_hand.extend_from_slice(b"\x68admin_id\x58\x20");
+    by_hand.extend_from_slice(&admin.0);
+    by_hand.extend_from_slice(b"\x69signature\x40");
+    ensure!(op.signable_bytes() == by_hand);
+    op.sign(&admin_key);
+    ensure!(op.alg == ED25519);
+    ensure!(op.signature == admin_key.sign(&by_hand).to_bytes().to_vec());
+    op.verify_signature(&admin_pub)?;
+    let v = json!({
+        "clauses": ["PNP-009-MUST-020", "PNP-009-MUST-084"],
+        "description": "Group operation (PNP-009 §6.2, §6.3, v0.4). The admin with Ed25519 seed `admin_seed` removes `member` from group `group_id` at version 7. `signable` is the CBOR of the §6.2 map (group_id, version, op_type, payload, alg, admin_id, signature) with `signature` a zero-length byte string (MUST-020); `alg` 0x01 = Ed25519 (PNP-002 §12, MUST-084) is under the signature. Generated by `cargo xtask spec-vectors`.",
+        "input": {
+            "admin_seed": h(&GROUP_ADMIN_SEED),
+            "group_id": h(&GROUP_ID),
+            "version": 7,
+            "op_type": "remove_member",
+            "member": h(&GROUP_MEMBER),
+        },
+        "expected": {
+            "admin_public_key": h(&admin_pub),
+            "admin_id": h(&admin.0),
+            "alg": op.alg,
+            "signable": h(&by_hand),
+            "signature": h(&op.signature),
+        },
+    });
+    write(
+        root,
+        "specs/vectors/PNP-009/group_operation_signing.json",
+        &v,
+    )
 }
 
 fn device_certificate(root: &Path) -> Result<()> {

@@ -5,6 +5,7 @@ use crate::file::FileOffer;
 use ciborium::Value;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use parolnet_crypto::CryptoError;
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of members in a group.
@@ -128,9 +129,12 @@ pub struct GroupOperation {
     /// Version number this operation applies to.
     pub version: u64,
     pub op: GroupOpType,
+    /// The algorithm of the admin's identity key and of `signature` (PNP-002 §12,
+    /// PNP-009-MUST-084); [`Self::sign`] writes it. Under the signature.
+    pub alg: u8,
     /// The admin peer who authorized this operation.
     pub admin_peer_id: PeerId,
-    /// 64-byte Ed25519 signature by the admin's identity key over
+    /// 64-byte signature by the admin's identity key, under `alg`, over
     /// [`Self::signable_bytes`]. Empty until [`Self::sign`] fills it.
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
@@ -154,6 +158,7 @@ impl GroupOperation {
             field("version", Value::Integer(self.version.into())),
             field("op_type", Value::Text(op_type.into())),
             field("payload", payload),
+            field("alg", Value::Integer(self.alg.into())),
             field("admin_id", Value::Bytes(self.admin_peer_id.0.to_vec())),
             field("signature", Value::Bytes(Vec::new())),
         ]);
@@ -166,6 +171,7 @@ impl GroupOperation {
     /// (PNP-009-MUST-020, MUST-071). The caller makes sure the key is the
     /// one `admin_peer_id` names; [`Self::verify_signature`] refuses otherwise.
     pub fn sign(&mut self, admin_signing_key: &SigningKey) {
+        self.alg = ED25519;
         self.signature = admin_signing_key
             .sign(&self.signable_bytes())
             .to_bytes()
@@ -173,10 +179,13 @@ impl GroupOperation {
     }
 
     /// Verify the signature against the admin's known Ed25519 public key
-    /// (PNP-009-MUST-022). The key must be the one `admin_peer_id` is the
-    /// hash of. Whether that peer is an admin of the group is the group
-    /// state's question (MUST-021), not this one's.
+    /// (PNP-009-MUST-022). An `alg` this version does not know is refused
+    /// before anything is verified (PNP-009-MUST-084,
+    /// [`CryptoError::UnknownAlgorithm`]). The key must be the one
+    /// `admin_peer_id` is the hash of. Whether that peer is an admin of the
+    /// group is the group state's question (MUST-021), not this one's.
     pub fn verify_signature(&self, admin_public_key: &[u8; 32]) -> Result<(), CryptoError> {
+        check_sig_alg(self.alg, "group operation alg")?;
         if PeerId::from_public_key(admin_public_key) != self.admin_peer_id {
             return Err(CryptoError::SignatureVerificationFailed);
         }

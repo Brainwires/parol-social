@@ -496,7 +496,7 @@ fn sender_key_distribution_rides_pairwise_ratchet() {
 
 // -- §6.3 GroupOperation signature + admin verification -----------------------
 
-#[clause("PNP-009-MUST-020")]
+#[clause("PNP-009-MUST-020", "PNP-009-MUST-084")]
 #[test]
 fn group_operation_signature_covers_the_spec_map_with_empty_signature() {
     use ed25519_dalek::Verifier;
@@ -508,19 +508,22 @@ fn group_operation_signature_covers_the_spec_map_with_empty_signature() {
         op: GroupOpType::RemoveMember {
             peer_id: PeerId([0x22; 32]),
         },
+        alg: parolnet_crypto::ED25519,
         admin_peer_id: admin,
         signature: Vec::new(),
         timestamp: 1_700_000_000,
     };
 
-    // MUST-020: the signed bytes are the CBOR of the §6.2 map with `signature` h''.
-    let mut expected = vec![0xA6];
+    // MUST-020: the signed bytes are the CBOR of the §6.2 map with `signature` h''
+    // (seven entries, `alg` 1 before `admin_id`).
+    let mut expected = vec![0xA7];
     expected.extend_from_slice(b"\x68group_id\x58\x20");
     expected.extend_from_slice(&[0x11; 32]);
     expected.extend_from_slice(b"\x67version\x07");
     expected.extend_from_slice(b"\x67op_type\x6dremove_member");
     expected.extend_from_slice(b"\x67payload\xa1\x67peer_id\x58\x20");
     expected.extend_from_slice(&[0x22; 32]);
+    expected.extend_from_slice(b"\x63alg\x01");
     expected.extend_from_slice(b"\x68admin_id\x58\x20");
     expected.extend_from_slice(&admin.0);
     expected.extend_from_slice(b"\x69signature\x40");
@@ -528,6 +531,10 @@ fn group_operation_signature_covers_the_spec_map_with_empty_signature() {
 
     op.sign(&admin_key);
     assert_eq!(op.signature.len(), 64);
+    assert_eq!(
+        op.alg, 1,
+        "sign() writes Ed25519's identifier (PNP-002 section 12)"
+    );
     // Signing does not change what is signed, and the signature is over those bytes.
     assert_eq!(op.signable_bytes(), expected);
     let sig = ed25519_dalek::Signature::from_slice(&op.signature).unwrap();
@@ -556,6 +563,28 @@ fn group_operation_signature_covers_the_spec_map_with_empty_signature() {
         mutate(&mut tampered);
         assert!(tampered.verify_signature(&admin_pub).is_err());
     }
+
+    // MUST-084: `alg` is under the signature (the input changes with it) and an
+    // unknown value is refused before verification, even when signed so.
+    for bad in [0x00u8, 0x02, 0xff] {
+        let mut other = op.clone();
+        other.alg = bad;
+        assert_ne!(other.signable_bytes(), expected);
+        assert!(matches!(
+            other.verify_signature(&admin_pub),
+            Err(parolnet_crypto::CryptoError::UnknownAlgorithm { id, .. }) if id == bad
+        ));
+        other.signature = ed25519_dalek::Signer::sign(&admin_key, &other.signable_bytes())
+            .to_bytes()
+            .to_vec();
+        assert!(other.verify_signature(&admin_pub).is_err());
+    }
+    // The identifier round-trips through CBOR with the operation.
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&op, &mut bytes).unwrap();
+    let back: GroupOperation = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(back.alg, 1);
+    assert!(back.verify_signature(&admin_pub).is_ok());
 }
 
 #[clause(
@@ -648,6 +677,7 @@ fn received_operations_keep_an_admin_and_rotate_on_removal() {
             group_id: gid,
             version,
             op,
+            alg: parolnet_crypto::ED25519,
             admin_peer_id: admin,
             signature: Vec::new(),
             timestamp: 0,
@@ -1186,4 +1216,40 @@ fn screenshare_conflict_notifies_user() {
 fn group_file_integrity_failure_notifies_user() {
     const INTEGRITY_FAIL_NOTIFY: bool = true;
     const { assert!(INTEGRITY_FAIL_NOTIFY) };
+}
+
+/// The known answers of `group_operation_signing.json`: the operation from
+/// fixed inputs reproduces the signed map and the admin's signature.
+#[clause("PNP-009-MUST-020", "PNP-009-MUST-084")]
+#[test]
+fn group_operation_signing_vector() {
+    use parolnet_conformance::vectors;
+    use parolnet_protocol::group::{GroupOpType, GroupOperation};
+    use serde_json::Value;
+    let v: Value = vectors::load("PNP-009", "group_operation_signing.json");
+    let hex_of = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let arr32 = |x: &Value| -> [u8; 32] { hex_of(x).try_into().unwrap() };
+    let input = &v["input"];
+    let expected = &v["expected"];
+    let admin_key = ed25519_dalek::SigningKey::from_bytes(&arr32(&input["admin_seed"]));
+    let admin_pub = admin_key.verifying_key().to_bytes();
+    assert_eq!(admin_pub, arr32(&expected["admin_public_key"]));
+    assert_eq!(input["op_type"].as_str(), Some("remove_member"));
+    let mut op = GroupOperation {
+        group_id: GroupId(arr32(&input["group_id"])),
+        version: input["version"].as_u64().unwrap(),
+        op: GroupOpType::RemoveMember {
+            peer_id: PeerId(arr32(&input["member"])),
+        },
+        alg: expected["alg"].as_u64().unwrap() as u8,
+        admin_peer_id: PeerId(arr32(&expected["admin_id"])),
+        signature: Vec::new(),
+        timestamp: 0,
+    };
+    assert_eq!(op.admin_peer_id, PeerId::from_public_key(&admin_pub));
+    assert_eq!(op.signable_bytes(), hex_of(&expected["signable"]));
+    op.sign(&admin_key);
+    assert_eq!(op.alg, expected["alg"].as_u64().unwrap() as u8);
+    assert_eq!(op.signature, hex_of(&expected["signature"]));
+    assert!(op.verify_signature(&admin_pub).is_ok());
 }

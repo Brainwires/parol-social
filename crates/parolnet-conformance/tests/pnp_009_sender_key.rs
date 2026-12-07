@@ -168,3 +168,101 @@ fn two_senders_produce_distinct_nonces_and_ciphertexts() {
         "N-SENDERKEY nonce depends on signing pubkey — distinct senders MUST diverge"
     );
 }
+
+// -- §5.2, §5.5, §5.6 algorithm identifiers (v0.4) ----------------------------
+
+/// MUST-084 / MUST-010: the distribution and every message carry `alg` (Ed25519,
+/// 0x01); the message's signature is over `alg || chain_index || ciphertext`;
+/// an unknown value is refused before anything is verified, on the
+/// distribution (no state is kept) and on the message (the chain is unchanged).
+#[clause("PNP-009-MUST-084", "PNP-009-MUST-010")]
+#[test]
+fn alg_is_carried_signed_and_refused_when_unknown() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use parolnet_crypto::{CryptoError, ED25519};
+    let mut sender = SenderKeyState::new();
+    let dist = sender.create_distribution([0xAA; 32]);
+    assert_eq!(dist.alg, ED25519);
+    let mut receiver = SenderKeyState::from_distribution(&dist).unwrap();
+    assert_eq!(receiver.alg(), ED25519);
+    let msg = sender.encrypt(b"group text").unwrap();
+    assert_eq!(msg.alg, ED25519);
+
+    // The signed bytes, by hand: alg, then the index big-endian, then the ciphertext.
+    let mut signed = vec![ED25519];
+    signed.extend_from_slice(&msg.chain_index.to_be_bytes());
+    signed.extend_from_slice(&msg.ciphertext);
+    let vk = VerifyingKey::from_bytes(&dist.signing_public_key).unwrap();
+    let sig = Signature::from_slice(&msg.signature).unwrap();
+    assert!(vk.verify(&signed, &sig).is_ok());
+    assert!(
+        vk.verify(&signed[1..], &sig).is_err(),
+        "the v0.3 input, without alg"
+    );
+
+    // Round trip through CBOR keeps the identifier.
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&msg, &mut bytes).unwrap();
+    let back: SenderKeyMessage = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(back.alg, ED25519);
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&dist, &mut bytes).unwrap();
+    let back_dist: parolnet_crypto::sender_key::SenderKeyDistribution =
+        ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(back_dist.alg, ED25519);
+
+    for bad in [0x00u8, 0x02, 0x7f, 0xff] {
+        let mut d = dist.clone();
+        d.alg = bad;
+        assert!(matches!(
+            SenderKeyState::from_distribution(&d),
+            Err(CryptoError::UnknownAlgorithm { id, .. }) if id == bad
+        ));
+        let mut m = msg.clone();
+        m.alg = bad;
+        assert!(matches!(
+            receiver.decrypt(&m),
+            Err(CryptoError::UnknownAlgorithm { id, .. }) if id == bad
+        ));
+    }
+    // The genuine message still decrypts: the refusals changed nothing.
+    assert_eq!(receiver.decrypt(&back).unwrap(), b"group text");
+}
+
+/// The known answers of `sender_key_signing.json`: the chain from fixed secrets
+/// reproduces the distribution, both messages and their signatures.
+#[clause("PNP-009-MUST-010", "PNP-009-MUST-084")]
+#[test]
+fn sender_key_signing_vector() {
+    use parolnet_conformance::vectors;
+    use serde_json::Value;
+    let v: Value = vectors::load("PNP-009", "sender_key_signing.json");
+    let hex_of = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let arr32 = |x: &Value| -> [u8; 32] { hex_of(x).try_into().unwrap() };
+    let input = &v["input"];
+    let mut sender = SenderKeyState::from_secrets(
+        arr32(&input["chain_key"]),
+        &arr32(&input["signing_seed"]),
+        input["chain_index"].as_u64().unwrap() as u32,
+    )
+    .unwrap();
+    let dist = sender.create_distribution(arr32(&input["sender_peer_id"]));
+    let ed = &v["expected"]["distribution"];
+    assert_eq!(dist.alg, ed["alg"].as_u64().unwrap() as u8);
+    assert_eq!(dist.signing_public_key, arr32(&ed["signing_public_key"]));
+    assert_eq!(dist.chain_key, arr32(&ed["chain_key"]));
+    let mut receiver = SenderKeyState::from_distribution(&dist).unwrap();
+    for m in v["expected"]["messages"].as_array().unwrap() {
+        let plaintext = hex_of(&m["plaintext"]);
+        let msg = sender.encrypt(&plaintext).unwrap();
+        assert_eq!(msg.chain_index, m["chain_index"].as_u64().unwrap() as u32);
+        assert_eq!(msg.alg, m["alg"].as_u64().unwrap() as u8);
+        assert_eq!(msg.ciphertext, hex_of(&m["ciphertext"]));
+        assert_eq!(msg.signature, hex_of(&m["signature"]));
+        let mut signable = vec![msg.alg];
+        signable.extend_from_slice(&msg.chain_index.to_be_bytes());
+        signable.extend_from_slice(&msg.ciphertext);
+        assert_eq!(signable, hex_of(&m["signable"]));
+        assert_eq!(receiver.decrypt(&msg).unwrap(), plaintext);
+    }
+}

@@ -1481,6 +1481,7 @@ pub fn recv_group_text(
     sender_peer_id_hex: &str,
     chain_index: u32,
     ciphertext_hex: &str,
+    alg: u8,
     signature_hex: &str,
 ) -> Result<String, JsError> {
     let group_id_bytes = decode_32(group_id_hex)?;
@@ -1497,6 +1498,7 @@ pub fn recv_group_text(
     let msg = parolnet_crypto::sender_key::SenderKeyMessage {
         chain_index,
         ciphertext,
+        alg,
         signature,
     };
 
@@ -1523,6 +1525,7 @@ pub fn process_sender_key(
     sender_peer_id_hex: &str,
     chain_key_hex: &str,
     chain_index: u32,
+    alg: u8,
     signing_public_key_hex: &str,
 ) -> Result<(), JsError> {
     let group_id_bytes = decode_32(group_id_hex)?;
@@ -1537,6 +1540,7 @@ pub fn process_sender_key(
         sender_peer_id: sender_bytes,
         chain_key,
         chain_index,
+        alg,
         signing_public_key,
     };
 
@@ -1577,12 +1581,14 @@ pub fn get_sender_key_distribution(group_id_hex: &str) -> Result<JsValue, JsErro
     struct DistJs {
         chain_key_hex: String,
         chain_index: u32,
+        alg: u8,
         signing_public_key_hex: String,
     }
 
     let result = DistJs {
         chain_key_hex: hex::encode(dist.chain_key),
         chain_index: dist.chain_index,
+        alg: dist.alg,
         signing_public_key_hex: hex::encode(dist.signing_public_key),
     };
 
