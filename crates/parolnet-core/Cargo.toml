@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "ParolNet client library: session management, bootstrap, panic wipe, decoy mode"
+description = "ParolNet client library: bootstrap, sessions (PQXDH, the PNP-015 ratchet), groups, files, the PNP-014 device layer"
 
 [features]
 default = ["native", "mesh"]

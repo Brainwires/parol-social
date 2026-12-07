@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Cryptographic primitives for ParolNet: X3DH, Double Ratchet, AEAD, deniable encryption"
+description = "Cryptographic primitives for ParolNet: Ed25519 identity, X3DH and PQXDH (ML-KEM-1024), Double Ratchet, the PNP-015 ratchet, AEAD"
 
 [features]
 # Test-only constructors for state near a counter limit, deterministic PQXDH / ML-KEM

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "WASM bindings for ParolNet — exposes crypto + protocol to JS/TS PWA shell"
+description = "WASM bindings for ParolNet: the web app's core (crypto, sessions, bootstrap, file transfer)"
 repository = "https://github.com/Brainwires/parol-social"
 
 [lib]
