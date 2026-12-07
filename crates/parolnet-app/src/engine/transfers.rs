@@ -116,8 +116,8 @@ impl Engine {
             .collect()
     }
 
-    /// The contact's connection transfers run over (PNP-014 §11 is phase 4c: one device's
-    /// connection for now) and its epoch, when it is verified.
+    /// The contact's connection transfers run over (PNP-014 §11, the per-device offer, is not
+    /// done yet: one device's connection for now) and its epoch, when it is verified.
     fn verified_route(&self, peer: &str) -> Option<(Route, u64)> {
         let route = self.primary_route(peer)?;
         let epoch = self

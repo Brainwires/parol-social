@@ -367,7 +367,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "event": "call", "call_id": c.call_id, "peer_id": c.peer_id,
                             "state": state, "video": c.video, "incoming": c.incoming,
                             "local_video": c.local_video, "remote_video": c.remote_video,
-                            "renegotiable": c.renegotiable
+                            "renegotiable": c.renegotiable, "remote_device": c.remote_device
                         }));
                         if c.state == CallState::Incoming {
                             last_call = Some((c.call_id.clone(), c.video));
@@ -385,6 +385,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    AppEvent::CallElsewhere { call_id, device_id, peer_id, held } => out(json!({
+                        "event": "call_elsewhere", "call_id": call_id, "device_id": device_id,
+                        "peer_id": peer_id, "held": held
+                    })),
                     AppEvent::CallQuality { call_id, quality } => out(json!({
                         "event": "quality", "call_id": call_id,
                         "rtt_ms": quality.stats.rtt_ms,

@@ -126,6 +126,270 @@ pub fn on_offer(known: bool, busy: bool) -> OfferDecision {
     }
 }
 
+/// A sibling's call that nothing has been heard of for this long stops making the account
+/// busy (PNP-014-SHOULD-007).
+pub const SIBLING_CALL_STALE: Duration = Duration::from_secs(120);
+/// Call ids remembered as answered on another device (PNP-014-MUST-114).
+const SETTLED_MAX: usize = 64;
+
+/// The devices of the callee an outgoing call rings on, and the one that won (PNP-014 §10).
+/// `R` names a device (the engine's route; a string in the tests).
+#[derive(Debug, Clone)]
+pub struct Legs<R> {
+    offered: Vec<R>,
+    answered: Option<R>,
+}
+
+impl<R> Default for Legs<R> {
+    fn default() -> Self {
+        Legs {
+            offered: Vec::new(),
+            answered: None,
+        }
+    }
+}
+
+/// What the caller does with an `answer` (PNP-014-MUST-076).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerOutcome<R> {
+    /// The first: apply it, go on with that device alone, and send `answeredElsewhere`
+    /// naming it to each of `others`.
+    Won { others: Vec<R> },
+    /// A later one, or from a device the offer did not go to: ignore it.
+    Ignore,
+}
+
+/// What the caller does with a `reject` or `hangup` from a callee device
+/// (PNP-014-MUST-113).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndOutcome<R> {
+    /// The call ends; `hangup` goes to each of `others`, the devices still ringing.
+    End { others: Vec<R> },
+    /// Not a device of this call (any more): ignore it.
+    Ignore,
+}
+
+impl<R: Clone + PartialEq> Legs<R> {
+    /// The offer went to these devices (PNP-014-MUST-075).
+    pub fn offer_to(&mut self, devices: Vec<R>) {
+        self.offered = devices;
+    }
+
+    pub fn offered(&self) -> &[R] {
+        &self.offered
+    }
+
+    pub fn answered(&self) -> Option<&R> {
+        self.answered.as_ref()
+    }
+
+    /// Where the caller's signals for the call go: every device it offered to until an
+    /// answer won, then that device alone (PNP-014-MUST-075, MUST-113).
+    pub fn targets(&self) -> Vec<R> {
+        match &self.answered {
+            Some(r) => vec![r.clone()],
+            None => self.offered.clone(),
+        }
+    }
+
+    /// An `answer` from `from`: the first one wins (PNP-014-MUST-076).
+    pub fn on_answer(&mut self, from: &R) -> AnswerOutcome<R> {
+        if self.answered.is_some() || !self.offered.contains(from) {
+            return AnswerOutcome::Ignore;
+        }
+        self.answered = Some(from.clone());
+        AnswerOutcome::Won {
+            others: self
+                .offered
+                .iter()
+                .filter(|r| *r != from)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// A `reject` or `hangup` from `from` (PNP-014-MUST-113): before an answer, from a
+    /// device the offer went to, it ends the call and the others are told; after an answer,
+    /// only the answering device's counts.
+    pub fn on_end(&self, from: &R) -> EndOutcome<R> {
+        match &self.answered {
+            Some(r) if r == from => EndOutcome::End { others: Vec::new() },
+            Some(_) => EndOutcome::Ignore,
+            None if self.offered.contains(from) => EndOutcome::End {
+                others: self
+                    .offered
+                    .iter()
+                    .filter(|r| *r != from)
+                    .cloned()
+                    .collect(),
+            },
+            None => EndOutcome::Ignore,
+        }
+    }
+
+    /// Whether a signal of the call under way (`ice`, `reoffer`, `reanswer`) from `from` is
+    /// the call's: only the answering device's is.
+    pub fn is_answerer(&self, from: &R) -> bool {
+        self.answered.as_ref() == Some(from)
+    }
+}
+
+/// Whether a signal is taken from where it came (PNP-014-MUST-079): `startedElsewhere` and
+/// `endedElsewhere` only from the account's own devices; `answeredElsewhere` from either (a
+/// sibling, or the caller); every other signal only from another account (a device does not
+/// call its own account).
+pub fn admits(from_own_account: bool, sig: &CallSignal) -> bool {
+    match sig {
+        CallSignal::StartedElsewhere { .. } | CallSignal::EndedElsewhere { .. } => from_own_account,
+        CallSignal::AnsweredElsewhere { .. } => true,
+        _ => !from_own_account,
+    }
+}
+
+/// What a callee device does with `answeredElsewhere` for a call it holds (PNP-014-MUST-077).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElsewhereDecision {
+    /// It rings: stop, and record the call as answered on another device.
+    StopRinging,
+    /// It answered too: end the call connection without a `hangup`, and record the same.
+    EndConnection,
+    /// It names this device, or the call is not one this device was called for.
+    Ignore,
+}
+
+/// Decide about `answeredElsewhere` naming `named` for a call in `state`; `incoming` when
+/// this device is the callee, `me` its device id.
+pub fn on_answered_elsewhere(
+    state: &CallState,
+    incoming: bool,
+    named: &str,
+    me: &str,
+) -> ElsewhereDecision {
+    if !incoming || named.eq_ignore_ascii_case(me) {
+        return ElsewhereDecision::Ignore;
+    }
+    match state {
+        CallState::Incoming => ElsewhereDecision::StopRinging,
+        CallState::Connecting | CallState::Active => ElsewhereDecision::EndConnection,
+        _ => ElsewhereDecision::Ignore,
+    }
+}
+
+/// The calls this account's other devices hold, as their `startedElsewhere`,
+/// `answeredElsewhere` and `endedElsewhere` said (PNP-014-MUST-078): while one is held the
+/// account is busy. Keyed by the sibling that said it (the device of the own-device session
+/// it came in) and the call id, so that one sibling's `endedElsewhere` does not clear
+/// another's call.
+#[derive(Debug, Default)]
+pub struct SiblingCalls {
+    held: std::collections::HashMap<(String, String), HeldElsewhere>,
+    /// Call ids some device of the account answered (PNP-014-MUST-114), newest last.
+    settled: std::collections::VecDeque<String>,
+}
+
+/// One call a sibling holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldElsewhere {
+    /// The other account of the call (hex), when the sibling said it (`startedElsewhere`)
+    /// or this device knows it (it rang for the call).
+    pub peer_id: Option<String>,
+    /// When the sibling was last heard from.
+    pub heard: std::time::Instant,
+}
+
+impl SiblingCalls {
+    /// `device` says it holds `call_id` (`startedElsewhere` with `peer`, or
+    /// `answeredElsewhere`). True when it was not known before.
+    pub fn hold(
+        &mut self,
+        device: &str,
+        call_id: &str,
+        peer_id: Option<String>,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (device.to_owned(), call_id.to_owned());
+        let new = !self.held.contains_key(&key);
+        let entry = self.held.entry(key).or_insert(HeldElsewhere {
+            peer_id: None,
+            heard: now,
+        });
+        entry.heard = now;
+        if peer_id.is_some() {
+            entry.peer_id = peer_id;
+        }
+        new
+    }
+
+    /// `call_id` was answered on another device (PNP-014-MUST-114).
+    pub fn settle(&mut self, call_id: &str) {
+        if self.settled.iter().any(|c| c == call_id) {
+            return;
+        }
+        if self.settled.len() >= SETTLED_MAX {
+            self.settled.pop_front();
+        }
+        self.settled.push_back(call_id.to_owned());
+    }
+
+    pub fn is_settled(&self, call_id: &str) -> bool {
+        self.settled.iter().any(|c| c == call_id)
+    }
+
+    /// `device` says its call `call_id` ended. The call, when it was held.
+    pub fn end(&mut self, device: &str, call_id: &str) -> Option<HeldElsewhere> {
+        self.held.remove(&(device.to_owned(), call_id.to_owned()))
+    }
+
+    /// Something arrived from `device`: its calls are still held.
+    pub fn heard_from(&mut self, device: &str, now: std::time::Instant) {
+        for ((d, _), held) in self.held.iter_mut() {
+            if d == device {
+                held.heard = now;
+            }
+        }
+    }
+
+    /// Whether a sibling holds a call (PNP-014-MUST-078): one heard from within
+    /// [`SIBLING_CALL_STALE`], or one with a verified data connection (`connected`), counts
+    /// (PNP-014-SHOULD-007).
+    pub fn busy(&self, now: std::time::Instant, connected: impl Fn(&str) -> bool) -> bool {
+        self.held
+            .iter()
+            .any(|((d, _), h)| connected(d) || now.duration_since(h.heard) < SIBLING_CALL_STALE)
+    }
+
+    /// Forget the calls that no longer count (PNP-014-SHOULD-007): `(device, call id,
+    /// call)` of each.
+    pub fn expire(
+        &mut self,
+        now: std::time::Instant,
+        connected: impl Fn(&str) -> bool,
+    ) -> Vec<(String, String, HeldElsewhere)> {
+        let stale: Vec<(String, String)> = self
+            .held
+            .iter()
+            .filter(|((d, _), h)| {
+                !connected(d) && now.duration_since(h.heard) >= SIBLING_CALL_STALE
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|k| {
+                let h = self.held.remove(&k)?;
+                Some((k.0, k.1, h))
+            })
+            .collect()
+    }
+
+    /// The calls held, as `(device, call id, call)`.
+    pub fn held(&self) -> impl Iterator<Item = (&str, &str, &HeldElsewhere)> {
+        self.held
+            .iter()
+            .map(|((d, c), h)| (d.as_str(), c.as_str(), h))
+    }
+}
+
 /// What to do with a `reoffer` (PNP-011 section 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReofferDecision {
@@ -209,6 +473,10 @@ pub enum CallEnd {
     NoAnswer,
     /// The media connection could not be set up or broke.
     Failed(String),
+    /// Another device of this account took the call (PNP-014-MUST-077): an incoming call
+    /// that stops ringing here, or one this device had answered too late. Not a missed
+    /// call. `device_id` (hex) is the device that answered.
+    AnsweredElsewhere { device_id: String },
 }
 
 /// A call as the UI shows it.
@@ -230,6 +498,10 @@ pub struct CallInfo {
     /// that is turned off stops its stream instead of sending black. Known once the call is
     /// answered.
     pub renegotiable: bool,
+    /// The contact's device the call is with (hex; PNP-014 §10): the caller's device for an
+    /// incoming call, the device that answered for an outgoing one (`None` while it rings
+    /// on every device, and for a contact of the single-device kind).
+    pub remote_device: Option<String>,
 }
 
 impl CallInfo {
@@ -500,6 +772,24 @@ pub enum CallSignal {
     Reject {
         call_id: String,
     },
+    /// Another device of the callee's account took the call (PNP-014 §10): sent by the
+    /// callee device that accepted to its own devices, and by the caller to the callee's
+    /// other devices. `device_id` (hex) is the device that answered.
+    AnsweredElsewhere {
+        call_id: String,
+        device_id: String,
+    },
+    /// This device placed a call to `peer_id` (hex); the account is busy (PNP-014 §10, own
+    /// devices only).
+    StartedElsewhere {
+        call_id: String,
+        device_id: String,
+        peer_id: String,
+    },
+    /// The call this device held has ended (PNP-014 §10, own devices only).
+    EndedElsewhere {
+        call_id: String,
+    },
 }
 
 /// The longest accepted call id (the relay's SDP cap does not apply here: the signal rides
@@ -518,8 +808,21 @@ impl CallSignal {
             | CallSignal::Reanswer { call_id, .. }
             | CallSignal::Ice { call_id, .. }
             | CallSignal::Hangup { call_id }
-            | CallSignal::Reject { call_id } => call_id,
+            | CallSignal::Reject { call_id }
+            | CallSignal::AnsweredElsewhere { call_id, .. }
+            | CallSignal::StartedElsewhere { call_id, .. }
+            | CallSignal::EndedElsewhere { call_id } => call_id,
         }
+    }
+
+    /// One of the three signals of PNP-014 §10 that keep the devices of an account in step.
+    pub fn is_elsewhere(&self) -> bool {
+        matches!(
+            self,
+            CallSignal::AnsweredElsewhere { .. }
+                | CallSignal::StartedElsewhere { .. }
+                | CallSignal::EndedElsewhere { .. }
+        )
     }
 
     pub fn to_json(&self) -> String {
@@ -553,6 +856,20 @@ impl CallSignal {
             }
             CallSignal::Hangup { call_id } => json!({"action": "hangup", "callId": call_id}),
             CallSignal::Reject { call_id } => json!({"action": "reject", "callId": call_id}),
+            CallSignal::AnsweredElsewhere { call_id, device_id } => {
+                json!({"action": "answeredElsewhere", "callId": call_id, "deviceId": device_id})
+            }
+            CallSignal::StartedElsewhere {
+                call_id,
+                device_id,
+                peer_id,
+            } => json!({
+                "action": "startedElsewhere", "callId": call_id, "deviceId": device_id,
+                "peerId": peer_id
+            }),
+            CallSignal::EndedElsewhere { call_id } => {
+                json!({"action": "endedElsewhere", "callId": call_id})
+            }
         }
         .to_string()
     }
@@ -607,9 +924,27 @@ impl CallSignal {
             }),
             "hangup" => Some(CallSignal::Hangup { call_id }),
             "reject" => Some(CallSignal::Reject { call_id }),
+            // PNP-014 §10: a device id and a PeerId are 64 hex digits; a signal without them
+            // is malformed and ignored.
+            "answeredElsewhere" => Some(CallSignal::AnsweredElsewhere {
+                call_id,
+                device_id: hex_id(&v, "deviceId")?,
+            }),
+            "startedElsewhere" => Some(CallSignal::StartedElsewhere {
+                call_id,
+                device_id: hex_id(&v, "deviceId")?,
+                peer_id: hex_id(&v, "peerId")?,
+            }),
+            "endedElsewhere" => Some(CallSignal::EndedElsewhere { call_id }),
             _ => None,
         }
     }
+}
+
+/// A member holding a 32-byte identifier as 64 hex digits, lowercased.
+fn hex_id(v: &Value, member: &str) -> Option<String> {
+    let id = v.get(member)?.as_str()?;
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
 }
 
 /// Add the `features` list to an offer or answer, when there is one: a signal without

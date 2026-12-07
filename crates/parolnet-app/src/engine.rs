@@ -42,8 +42,9 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 use crate::call::{
-    CallEnd, CallInfo, CallMedia, CallQuality, CallSignal, CallState, FrameSink, MediaEvent,
-    OfferDecision, OutFrame, PathWatch, ReofferDecision, VideoChange, local_features, new_call_id,
+    AnswerOutcome, CallEnd, CallInfo, CallMedia, CallQuality, CallSignal, CallState,
+    ElsewhereDecision, EndOutcome, FrameSink, Legs, MediaEvent, OfferDecision, OutFrame, PathWatch,
+    ReofferDecision, SiblingCalls, VideoChange, local_features, new_call_id,
 };
 use crate::reconnect::ProbeSchedule;
 use crate::signaling::{self, SigEvent, SigHandle};
@@ -467,6 +468,11 @@ struct Call {
     unsent: Option<CallSignal>,
     /// How long the call's connection has had no path (PNP-011-MUST-037).
     path: PathWatch,
+    /// Outgoing: the callee's devices the offer went to and the one whose answer won
+    /// (PNP-014 §10).
+    legs: Legs<Route>,
+    /// Incoming: the caller's device, the only one whose signals are this call's.
+    caller: Option<Route>,
 }
 
 struct PeerState {
@@ -560,6 +566,8 @@ struct Engine {
     pq_timer_armed: bool,
     /// The device link under way, in either role (PNP-014 §6, MUST-046: at most one).
     link: Option<link::LinkSlot>,
+    /// The calls this account's other devices hold (PNP-014-MUST-078).
+    sibling_calls: SiblingCalls,
 }
 
 pub(crate) async fn start(
@@ -747,6 +755,7 @@ pub(crate) async fn start(
         turn_notice_at: None,
         xfer,
         pq_timer_armed: false,
+        sibling_calls: SiblingCalls::default(),
         link: None,
     };
     // Messages queued in an earlier run show as queued again.
@@ -1154,6 +1163,7 @@ impl Engine {
             peer_id: self.me.clone(),
             device_id: self.my_device.clone(),
             devices: self.own_devices(),
+            connected_siblings: self.connected_devices(&self.me),
             relay: self.relay.clone(),
             contacts: self
                 .state
@@ -1181,6 +1191,7 @@ impl Engine {
                         .session_views(&c.peer_id)
                         .iter()
                         .any(|s| s.below_policy),
+                    connected_devices: self.connected_devices(&c.peer_id),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1431,6 +1442,27 @@ impl Engine {
         }
     }
 
+    /// The routes to an account's devices whose data channel is open and verified, in
+    /// order.
+    fn verified_routes(&self, peer: &str) -> Vec<Route> {
+        let mut routes: Vec<Route> = self
+            .peers
+            .iter()
+            .filter(|(r, p)| r.peer == peer && p.conn.as_ref().is_some_and(Conn::is_verified))
+            .map(|(r, _)| r.clone())
+            .collect();
+        routes.sort();
+        routes
+    }
+
+    /// The device ids of [`Engine::verified_routes`] (a legacy route has none).
+    fn connected_devices(&self, peer: &str) -> Vec<String> {
+        self.verified_routes(peer)
+            .into_iter()
+            .filter_map(|r| r.device)
+            .collect()
+    }
+
     /// Some device of the contact has an open data channel whose binding has verified.
     fn has_verified_channel(&self, peer: &str) -> bool {
         self.peers
@@ -1438,10 +1470,10 @@ impl Engine {
             .any(|(r, p)| r.peer == peer && p.conn.as_ref().is_some_and(Conn::is_verified))
     }
 
-    /// The connection a per-contact exchange (a call's signals, a file transfer's messages
-    /// and channels; PNP-014 §10, §11 are phase 4c) goes over: the contact's one connection
-    /// when it is of the single-device kind, else the verified device connection with the
-    /// lowest device id.
+    /// The connection a file transfer's messages and channels go over (PNP-014 §11, the
+    /// per-device offer, is not done yet): the contact's one connection when it is of the
+    /// single-device kind, else the verified device connection with the lowest device id.
+    /// Calls ring every device (PNP-014 §10, [`Engine::call_targets`]).
     fn primary_route(&self, peer: &str) -> Option<Route> {
         let mut verified: Vec<&Route> = self
             .peers
@@ -3097,6 +3129,7 @@ impl Engine {
         self.tick_pairings();
         self.tick_link();
         self.expire_transfers();
+        self.expire_sibling_calls();
         self.pq_maintenance();
         self.rotate_prekeys();
         if !self.registered {
@@ -3273,6 +3306,12 @@ impl Engine {
                 | parolnet_core::device::ReceivedKind::Discarded(_)
         );
         if decrypted {
+            // A sibling that is heard from still holds its call (PNP-014-SHOULD-007).
+            if route.peer == self.me
+                && let Some(d) = route.device.as_deref()
+            {
+                self.sibling_calls.heard_from(d, Instant::now());
+            }
             // The responder of a PNP-002 handshake: this is the session's first message.
             if self
                 .pairings
@@ -3346,7 +3385,7 @@ impl Engine {
             msg_type::CHANNEL_BINDING => self.on_binding(route, plaintext),
             parolnet_transfer::MSG_TYPE_FILE_TRANSFER => self.on_transfer_control(peer, plaintext),
             msg_type::CALL_SIGNAL => match CallSignal::parse(plaintext) {
-                Some(sig) => self.on_call_signal(peer, sig),
+                Some(sig) => self.on_call_signal(route, sig),
                 None => tracing::debug!(peer = %route, "malformed call signal"),
             },
             msg_type::IDENTITY_ROTATE => self.on_identity_rotate(route, key, plaintext),
@@ -3380,11 +3419,42 @@ impl Engine {
         }
     }
 
+    /// Busy is per account (PNP-014-MUST-078): a call of this device's that is not over, or
+    /// one a sibling said it holds and that still counts (PNP-014-SHOULD-007).
     fn busy(&self) -> bool {
         self.calls.values().any(|c| !c.info.is_over())
+            || self
+                .sibling_calls
+                .busy(Instant::now(), |d| self.sibling_connected(d))
     }
 
-    fn new_call(&mut self, call_id: String, peer: &str, video: bool, incoming: bool) {
+    /// The sibling `device` has a verified data connection with this device.
+    fn sibling_connected(&self, device: &str) -> bool {
+        self.peers
+            .get(&Route::device(&self.me, device))
+            .and_then(|p| p.conn.as_ref())
+            .is_some_and(Conn::is_verified)
+    }
+
+    /// Forget the siblings' calls that no longer count (PNP-014-SHOULD-007).
+    fn expire_sibling_calls(&mut self) {
+        let connected: HashSet<String> = self.connected_devices(&self.me).into_iter().collect();
+        for (device, call_id, held) in self
+            .sibling_calls
+            .expire(Instant::now(), |d| connected.contains(d))
+        {
+            tracing::info!(call = %call_id, "a sibling's call no longer counts: nothing heard");
+            self.emit(AppEvent::CallElsewhere {
+                call_id,
+                device_id: device,
+                peer_id: held.peer_id,
+                held: false,
+            });
+        }
+    }
+
+    fn new_call(&mut self, call_id: String, peer: &str, video: bool, caller: Option<Route>) {
+        let incoming = caller.is_some();
         let (frames_tx, frames_rx) = mpsc::unbounded_channel();
         let (media_tx, media_rx) = mpsc::channel(CALL_MEDIA_CAPACITY);
         let info = CallInfo {
@@ -3401,6 +3471,7 @@ impl Engine {
             local_video: video,
             remote_video: video,
             renegotiable: false,
+            remote_device: caller.as_ref().and_then(|r| r.device.clone()),
         };
         self.calls.insert(
             call_id.clone(),
@@ -3421,19 +3492,17 @@ impl Engine {
                 reoffer: None,
                 unsent: None,
                 path: PathWatch::default(),
+                legs: Legs::default(),
+                caller,
             },
         );
         self.after(CALL_RING_TIMEOUT, Timer::CallRing { call_id });
     }
 
-    /// Send a call signal on the contact's verified data channel (never queued: a ring
-    /// delivered hours later is wrong). With a PNP-014 contact that is the connection to
-    /// one of its devices (phase 4c rings every device, PNP-014 §10).
-    fn send_call_signal(&mut self, peer: &str, sig: &CallSignal) -> bool {
-        let Some(route) = self.primary_route(peer) else {
-            return false;
-        };
-        let Some(key) = self.session_key_of(&route) else {
+    /// Send a call signal to one device on its verified data channel (never queued: a ring
+    /// delivered hours later is wrong).
+    fn send_call_signal_to(&mut self, route: &Route, sig: &CallSignal) -> bool {
+        let Some(key) = self.session_key_of(route) else {
             return false;
         };
         let envelope = match encrypt_for_key(
@@ -3450,9 +3519,40 @@ impl Engine {
                 return false;
             }
         };
-        let ok = self.send_on_channel(&route, &envelope);
+        let ok = self.send_on_channel(route, &envelope);
         self.persist_sessions();
         ok
+    }
+
+    /// The devices a call's signals go to: the caller's device for an incoming call; for an
+    /// outgoing one every device the offer went to until an answer won, then the answering
+    /// device alone (PNP-014-MUST-075, MUST-113).
+    fn call_targets(&self, call_id: &str) -> Vec<Route> {
+        match self.calls.get(call_id) {
+            Some(c) if c.info.incoming => c.caller.iter().cloned().collect(),
+            Some(c) => c.legs.targets(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Send a call signal to the call's devices ([`Engine::call_targets`]). True when it
+    /// reached at least one.
+    fn send_call_signal(&mut self, call_id: &str, sig: &CallSignal) -> bool {
+        let mut any = false;
+        for route in self.call_targets(call_id) {
+            any |= self.send_call_signal_to(&route, sig);
+        }
+        any
+    }
+
+    /// Send one of PNP-014 §10's own-device signals to every sibling with a verified data
+    /// connection, in the own-device sessions (PNP-014-MUST-077, MUST-078).
+    fn send_to_siblings(&mut self, sig: &CallSignal) {
+        for route in self.verified_routes(&self.me.clone()) {
+            if !self.send_call_signal_to(&route, sig) {
+                tracing::debug!(sibling = %route, "own-device call signal not delivered");
+            }
+        }
     }
 
     fn start_call(&mut self, peer: &str, video: bool) -> Result<CallInfo, AppError> {
@@ -3474,7 +3574,7 @@ impl Engine {
             return Err(AppError::Busy);
         }
         let call_id = new_call_id();
-        self.new_call(call_id.clone(), peer, video, false);
+        self.new_call(call_id.clone(), peer, video, None);
         self.spawn_call_conn(&call_id, true);
         self.emit_call(&call_id);
         Ok(self.calls[&call_id].info.clone())
@@ -3488,6 +3588,11 @@ impl Engine {
             return Err(AppError::UnknownCall(call_id.to_owned()));
         }
         self.set_call_state(call_id, CallState::Connecting);
+        // PNP-014-MUST-077: the account's other devices stop ringing.
+        self.send_to_siblings(&CallSignal::AnsweredElsewhere {
+            call_id: call_id.to_owned(),
+            device_id: self.my_device.clone(),
+        });
         self.spawn_call_conn(call_id, false);
         self.after(
             CALL_CONNECT_TIMEOUT,
@@ -3526,9 +3631,6 @@ impl Engine {
 
     /// Tell the contact the call is over (`reject` for an unanswered incoming call).
     fn signal_call_end(&mut self, call_id: &str, reject: bool) {
-        let Some(peer) = self.calls.get(call_id).map(|c| c.info.peer_id.clone()) else {
-            return;
-        };
         let sig = if reject {
             CallSignal::Reject {
                 call_id: call_id.to_owned(),
@@ -3538,7 +3640,7 @@ impl Engine {
                 call_id: call_id.to_owned(),
             }
         };
-        if !self.send_call_signal(&peer, &sig) {
+        if !self.send_call_signal(call_id, &sig) {
             tracing::debug!(call = %call_id, "call end not delivered (no verified channel)");
         }
     }
@@ -3556,6 +3658,10 @@ impl Engine {
         if let Some(h) = c.handle.take() {
             tokio::spawn(h.close());
         }
+        // PNP-014-MUST-078: the account is no longer busy with it.
+        self.send_to_siblings(&CallSignal::EndedElsewhere {
+            call_id: call_id.to_owned(),
+        });
     }
 
     fn spawn_call_conn(&mut self, call_id: &str, initiator: bool) {
@@ -3743,7 +3849,21 @@ impl Engine {
                         },
                     );
                 }
-                if !self.send_call_signal(&peer, &sig) {
+                if first && !incoming {
+                    // PNP-014-MUST-075: the offer rings every device of the contact with a
+                    // verified connection now; MUST-078: the account's other devices hear
+                    // that it is busy.
+                    let devices = self.verified_routes(&peer);
+                    if let Some(c) = self.calls.get_mut(call_id) {
+                        c.legs.offer_to(devices);
+                    }
+                    self.send_to_siblings(&CallSignal::StartedElsewhere {
+                        call_id: call_id.to_owned(),
+                        device_id: self.my_device.clone(),
+                        peer_id: peer.clone(),
+                    });
+                }
+                if !self.send_call_signal(call_id, &sig) {
                     if first {
                         self.end_call(
                             call_id,
@@ -3886,7 +4006,7 @@ impl Engine {
             .filter_map(|(id, c)| Some((id.clone(), c.unsent.take()?)))
             .collect();
         for (call_id, sig) in waiting {
-            if !self.send_call_signal(peer, &sig)
+            if !self.send_call_signal(&call_id, &sig)
                 && let Some(c) = self.calls.get_mut(&call_id)
             {
                 c.unsent = Some(sig);
@@ -3894,7 +4014,18 @@ impl Engine {
         }
     }
 
-    fn on_call_signal(&mut self, peer: &str, sig: CallSignal) {
+    /// A call signal from `route`: a contact's device, or a sibling (PNP-014 §10).
+    fn on_call_signal(&mut self, route: &Route, sig: CallSignal) {
+        let own = route.peer == self.me;
+        if !crate::call::admits(own, &sig) {
+            tracing::debug!(peer = %route, "call signal from the wrong account for its kind; ignored");
+            return;
+        }
+        if own {
+            self.on_sibling_call_signal(route, sig);
+            return;
+        }
+        let peer = route.peer.as_str();
         let call_id = sig.call_id().to_owned();
         let ours = self.cfg.renegotiation;
         if let Some(c) = self.calls.get(&call_id)
@@ -3903,22 +4034,55 @@ impl Engine {
             tracing::warn!(peer = %crate::short_id(peer), "call signal for someone else's call");
             return;
         }
+        // Of the call held with this account, only the signals of the call's own device
+        // count: the caller's device for an incoming call; for an outgoing one, the devices
+        // the offer went to, and once an answer won that device alone (PNP-014-MUST-076,
+        // MUST-113).
+        if let Some(c) = self.calls.get(&call_id) {
+            let from_call = if c.info.incoming {
+                c.caller.as_ref() == Some(route)
+            } else {
+                match &sig {
+                    CallSignal::Answer { .. }
+                    | CallSignal::Reject { .. }
+                    | CallSignal::Hangup { .. } => {
+                        true // decided below
+                    }
+                    _ => c.legs.is_answerer(route),
+                }
+            };
+            if !from_call {
+                tracing::debug!(peer = %route, call = %call_id, "call signal from another device of the account; ignored");
+                return;
+            }
+        }
         match sig {
+            // PNP-014-MUST-079: only between own devices (refused by `admits` above).
+            CallSignal::StartedElsewhere { .. } | CallSignal::EndedElsewhere { .. } => {}
+            // The caller tells this device that another device of this account answered
+            // (PNP-014-MUST-076, MUST-077).
+            CallSignal::AnsweredElsewhere { device_id, .. } => {
+                self.on_answered_elsewhere(&call_id, &device_id);
+            }
             CallSignal::Offer {
                 video,
                 sdp,
                 features,
                 ..
             } => {
-                match crate::call::on_offer(self.calls.contains_key(&call_id), self.busy()) {
+                // PNP-014-MUST-114: a call another device of this account answered is not
+                // rung for, nor answered.
+                let known =
+                    self.calls.contains_key(&call_id) || self.sibling_calls.is_settled(&call_id);
+                match crate::call::on_offer(known, self.busy()) {
                     OfferDecision::Duplicate => return,
                     OfferDecision::Busy => {
-                        let _ = self.send_call_signal(peer, &CallSignal::Reject { call_id });
+                        let _ = self.send_call_signal_to(route, &CallSignal::Reject { call_id });
                         return;
                     }
                     OfferDecision::Ring => {}
                 }
-                self.new_call(call_id.clone(), peer, video, true);
+                self.new_call(call_id.clone(), peer, video, Some(route.clone()));
                 if let Some(c) = self.calls.get_mut(&call_id) {
                     c.remote_offer = Some(sdp);
                     c.info.renegotiable = crate::call::renegotiates(ours, &features);
@@ -3976,6 +4140,30 @@ impl Engine {
                 if c.info.incoming || c.remote_set {
                     return;
                 }
+                // PNP-014-MUST-076: the first answer wins; the other devices the offer went
+                // to are told which device took the call.
+                let others = match c.legs.on_answer(route) {
+                    AnswerOutcome::Won { others } => others,
+                    AnswerOutcome::Ignore => {
+                        tracing::debug!(peer = %route, call = %call_id, "a later answer; ignored");
+                        return;
+                    }
+                };
+                c.info.remote_device = route.device.clone();
+                if let Some(device_id) = route.device.clone() {
+                    for other in &others {
+                        let sig = CallSignal::AnsweredElsewhere {
+                            call_id: call_id.clone(),
+                            device_id: device_id.clone(),
+                        };
+                        if !self.send_call_signal_to(other, &sig) {
+                            tracing::debug!(device = %other, "answeredElsewhere not delivered");
+                        }
+                    }
+                }
+                let Some(c) = self.calls.get_mut(&call_id) else {
+                    return;
+                };
                 let applied = match (c.handle.as_ref(), RTCSessionDescription::answer(sdp)) {
                     (Some(h), Ok(desc)) => h.set_remote_description(desc).is_ok(),
                     _ => false,
@@ -4012,8 +4200,123 @@ impl Engine {
                     _ => {}
                 }
             }
-            CallSignal::Hangup { .. } => self.end_call(&call_id, CallEnd::RemoteHungUp),
-            CallSignal::Reject { .. } => self.end_call(&call_id, CallEnd::Rejected),
+            CallSignal::Hangup { .. } | CallSignal::Reject { .. } => {
+                let Some(c) = self.calls.get(&call_id) else {
+                    return;
+                };
+                let why = if matches!(sig, CallSignal::Reject { .. }) {
+                    CallEnd::Rejected
+                } else {
+                    CallEnd::RemoteHungUp
+                };
+                if c.info.incoming {
+                    self.end_call(&call_id, why);
+                    return;
+                }
+                // PNP-014-MUST-113: before an answer, the first device to decline ends the
+                // call and the others stop ringing; after one, only the answering device's
+                // signal counts.
+                match c.legs.on_end(route) {
+                    EndOutcome::Ignore => {
+                        tracing::debug!(peer = %route, call = %call_id, "end of the call from a device not in it; ignored");
+                    }
+                    EndOutcome::End { others } => {
+                        let hangup = CallSignal::Hangup {
+                            call_id: call_id.clone(),
+                        };
+                        for other in &others {
+                            let _ = self.send_call_signal_to(other, &hangup);
+                        }
+                        self.end_call(&call_id, why);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `answeredElsewhere` for `call_id` naming `device_id`, from the caller or from a
+    /// sibling (PNP-014-MUST-077): a ringing call stops, one this device answered as well
+    /// ends without a `hangup`; both are recorded as answered on another device.
+    fn on_answered_elsewhere(&mut self, call_id: &str, device_id: &str) {
+        if device_id.eq_ignore_ascii_case(&self.my_device) {
+            return;
+        }
+        let Some(c) = self.calls.get(call_id) else {
+            return;
+        };
+        match crate::call::on_answered_elsewhere(
+            &c.info.state,
+            c.info.incoming,
+            device_id,
+            &self.my_device,
+        ) {
+            ElsewhereDecision::Ignore => {}
+            ElsewhereDecision::StopRinging | ElsewhereDecision::EndConnection => {
+                tracing::info!(call = %call_id, "answered on another device");
+                self.end_call(
+                    call_id,
+                    CallEnd::AnsweredElsewhere {
+                        device_id: device_id.to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// One of PNP-014 §10's own-device signals from a sibling (MUST-077, MUST-078): the
+    /// account's busy state, and a ringing call that a sibling took. Any other call signal
+    /// in an own-device session is ignored (a device does not call its own account).
+    fn on_sibling_call_signal(&mut self, route: &Route, sig: CallSignal) {
+        let Some(device) = route.device.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        match sig {
+            CallSignal::StartedElsewhere {
+                call_id, peer_id, ..
+            } => {
+                if self
+                    .sibling_calls
+                    .hold(&device, &call_id, Some(peer_id.clone()), now)
+                {
+                    self.emit(AppEvent::CallElsewhere {
+                        call_id,
+                        device_id: device,
+                        peer_id: Some(peer_id),
+                        held: true,
+                    });
+                }
+            }
+            CallSignal::AnsweredElsewhere { call_id, device_id } => {
+                let peer = self.calls.get(&call_id).map(|c| c.info.peer_id.clone());
+                if self
+                    .sibling_calls
+                    .hold(&device, &call_id, peer.clone(), now)
+                {
+                    self.emit(AppEvent::CallElsewhere {
+                        call_id: call_id.clone(),
+                        device_id: device,
+                        peer_id: peer,
+                        held: true,
+                    });
+                }
+                // PNP-014-MUST-114: the caller's offer may still be on its way.
+                if !device_id.eq_ignore_ascii_case(&self.my_device) {
+                    self.sibling_calls.settle(&call_id);
+                }
+                self.on_answered_elsewhere(&call_id, &device_id);
+            }
+            CallSignal::EndedElsewhere { call_id } => {
+                if let Some(held) = self.sibling_calls.end(&device, &call_id) {
+                    self.emit(AppEvent::CallElsewhere {
+                        call_id,
+                        device_id: device,
+                        peer_id: held.peer_id,
+                        held: false,
+                    });
+                }
+            }
+            _ => tracing::debug!(sibling = %route, "a call signal from an own device; ignored"),
         }
     }
 }

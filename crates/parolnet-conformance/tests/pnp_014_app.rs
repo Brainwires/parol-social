@@ -844,3 +844,326 @@ async fn a_device_in_use_is_not_linked_and_a_plain_device_does_not_link() {
     plain.handle.shutdown().await;
     fresh.handle.shutdown().await;
 }
+
+// ── Calls on several devices (PNP-014 §10, phase 4c) ──────────────────────────────────
+
+/// A two-device account (both link-capable) and a contact paired with device one, with a
+/// verified data connection from the contact to both devices and between the two devices:
+/// `(account, device ids, one, two, contact)`.
+async fn connected_account_and_contact(relay: &Relay) -> (String, [String; 2], App, App, App) {
+    let (account, seeds) = two_device_account(true);
+    let mut one = seeds[0].0.start(relay).await;
+    let mut two = seeds[1].0.start(relay).await;
+    let ids = [seeds[0].1.clone(), seeds[1].1.clone()];
+    let mut contact = App::start(relay).await;
+    let code = one.handle.create_pairing_code().await.unwrap();
+    contact.handle.pair_with_code(&code).await.unwrap();
+    one.wait("the pairing on device one", 30, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    contact
+        .wait("the pairing on the contact", 30, |e| {
+            matches!(e, AppEvent::PairingComplete { .. })
+        })
+        .await;
+    // A message fanned out to both devices opens the contact's connection to each.
+    contact.handle.send_text(&account, "hello").await.unwrap();
+    one.wait("the message on device one", 60, |e| is_text(e, "hello"))
+        .await;
+    two.wait("the message on device two", 120, |e| is_text(e, "hello"))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let c = contact.handle.snapshot().await.unwrap();
+        let s1 = one.handle.snapshot().await.unwrap();
+        let s2 = two.handle.snapshot().await.unwrap();
+        let mut to_account = c.contacts[0].connected_devices.clone();
+        to_account.sort();
+        let mut want = ids.to_vec();
+        want.sort();
+        if to_account == want
+            && s1.connected_siblings == [ids[1].clone()]
+            && s2.connected_siblings == [ids[0].clone()]
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no verified connections to both devices and between them: contact {to_account:?}, \
+             one {:?}, two {:?}",
+            s1.connected_siblings,
+            s2.connected_siblings
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    (account, ids, one, two, contact)
+}
+
+fn is_call(ev: &AppEvent, call_id: &str, pred: impl Fn(&parolnet_app::CallInfo) -> bool) -> bool {
+    matches!(ev, AppEvent::Call(c) if c.call_id == call_id && pred(c))
+}
+
+fn call_of(ev: AppEvent) -> parolnet_app::CallInfo {
+    match ev {
+        AppEvent::Call(c) => c,
+        other => panic!("not a call event: {other:?}"),
+    }
+}
+
+/// Feed opaque Opus frames into a call and count the RTP the other side sends, until `want`
+/// packets or 30 s.
+async fn audio_received(media: parolnet_app::CallMedia, want: usize) -> usize {
+    use parolnet_app::{MediaEvent, MediaKind};
+    let parolnet_app::CallMedia { frames, mut events } = media;
+    let feeder = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if !frames.send(MediaKind::Audio, vec![0xf8; 60], 960) {
+                break;
+            }
+        }
+    });
+    let mut audio = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while audio < want {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(MediaEvent::Rtp {
+                kind: MediaKind::Audio,
+                ..
+            })) => audio += 1,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    feeder.abort();
+    audio
+}
+
+// A contact calls a two-device account: the offer rings both devices (MUST-075); device two
+// answers and the call goes on with it alone (MUST-076): the contact's call is with device
+// two, media flows between them, and device one stops ringing with the call recorded as
+// answered on device two (MUST-077), never reaching a call connection of its own. While
+// device two holds the call the account is busy on device one too (MUST-078); the end of the
+// call is announced to it.
+#[clause(
+    "PNP-014-MUST-075",
+    "PNP-014-MUST-076",
+    "PNP-014-MUST-077",
+    "PNP-014-MUST-078"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_rings_every_device_and_the_first_answer_takes_it() {
+    let relay = Relay::start(&[]).await;
+    let (account, ids, mut one, mut two, mut contact) = connected_account_and_contact(&relay).await;
+    let contact_id = contact.handle.peer_id().to_owned();
+
+    let call = contact.handle.start_call(&account, false).await.unwrap();
+    let caller_media = contact.handle.take_call_media(&call.call_id).await.unwrap();
+    let id = call.call_id.clone();
+    for (dev, name) in [(&mut one, "device one"), (&mut two, "device two")] {
+        let ring = call_of(
+            dev.wait(&format!("the call ringing on {name}"), 30, |e| {
+                is_call(e, &id, |c| c.state == parolnet_app::CallState::Incoming)
+            })
+            .await,
+        );
+        assert_eq!(ring.peer_id, contact_id);
+        assert!(ring.incoming);
+    }
+
+    two.handle.accept_call(&id).await.unwrap();
+    let callee_media = two.handle.take_call_media(&id).await.unwrap();
+
+    // Device one stops ringing: answered on device two, not missed, and it never set up a
+    // call connection.
+    let mut one_states = Vec::new();
+    let mut held_seen = false;
+    let is_held = |e: &AppEvent| {
+        matches!(e, AppEvent::CallElsewhere { call_id, device_id, held: true, .. }
+            if *call_id == id && *device_id == ids[1])
+    };
+    let ended = call_of(
+        one.wait_seeing(
+            "device one told the call was answered elsewhere",
+            30,
+            |e| is_call(e, &id, |c| c.is_over()),
+            |e| {
+                if let AppEvent::Call(c) = e {
+                    one_states.push(c.state.clone());
+                }
+                held_seen |= is_held(e);
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        ended.state,
+        parolnet_app::CallState::Ended(parolnet_app::CallEnd::AnsweredElsewhere {
+            device_id: ids[1].clone()
+        })
+    );
+    assert!(
+        !one_states.iter().any(|s| matches!(
+            s,
+            parolnet_app::CallState::Connecting | parolnet_app::CallState::Active
+        )),
+        "device one never took the call: {one_states:?}"
+    );
+
+    // The caller goes on with device two alone.
+    let active = call_of(
+        contact
+            .wait("the caller's call active", 45, |e| {
+                is_call(e, &id, |c| c.state == parolnet_app::CallState::Active)
+            })
+            .await,
+    );
+    assert_eq!(active.remote_device.as_deref(), Some(ids[1].as_str()));
+    two.wait("device two's call active", 45, |e| {
+        is_call(e, &id, |c| c.state == parolnet_app::CallState::Active)
+    })
+    .await;
+    let (to_two, to_contact) = tokio::join!(
+        audio_received(callee_media, 25),
+        audio_received(caller_media, 25)
+    );
+    assert!(to_two >= 25, "device two received {to_two} audio packets");
+    assert!(
+        to_contact >= 25,
+        "the contact received {to_contact} audio packets"
+    );
+
+    // MUST-078: device one counts the account busy while device two holds the call.
+    if !held_seen {
+        one.wait("device two's call held", 30, is_held).await;
+    }
+    assert!(matches!(
+        one.handle.start_call(&contact_id, false).await,
+        Err(parolnet_app::AppError::Busy)
+    ));
+
+    contact.handle.hangup(&id);
+    two.wait("device two's call over", 30, |e| {
+        is_call(e, &id, |c| {
+            c.state == parolnet_app::CallState::Ended(parolnet_app::CallEnd::RemoteHungUp)
+        })
+    })
+    .await;
+    one.wait(
+        "device two's call no longer held",
+        30,
+        |e| matches!(e, AppEvent::CallElsewhere { call_id, held: false, .. } if *call_id == id),
+    )
+    .await;
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
+    contact.handle.shutdown().await;
+}
+
+// A decline on one device is the account's answer: the caller ends the call as declined and
+// the other device stops ringing (MUST-113). A caller that hangs up before any answer stops
+// every device ringing (MUST-113).
+#[clause("PNP-014-MUST-113", "PNP-014-MUST-075")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decline_or_the_callers_hangup_stops_every_device() {
+    let relay = Relay::start(&[]).await;
+    let (account, _ids, mut one, mut two, mut contact) =
+        connected_account_and_contact(&relay).await;
+
+    let call = contact.handle.start_call(&account, false).await.unwrap();
+    let id = call.call_id.clone();
+    for dev in [&mut one, &mut two] {
+        dev.wait("the call ringing", 30, |e| {
+            is_call(e, &id, |c| c.state == parolnet_app::CallState::Incoming)
+        })
+        .await;
+    }
+    one.handle.reject_call(&id);
+    contact
+        .wait("the call declined", 30, |e| {
+            is_call(e, &id, |c| {
+                c.state == parolnet_app::CallState::Ended(parolnet_app::CallEnd::Rejected)
+            })
+        })
+        .await;
+    let stopped = call_of(
+        two.wait("device two stops ringing", 30, |e| {
+            is_call(e, &id, |c| c.is_over())
+        })
+        .await,
+    );
+    assert_eq!(
+        stopped.state,
+        parolnet_app::CallState::Ended(parolnet_app::CallEnd::RemoteHungUp)
+    );
+
+    let call = contact.handle.start_call(&account, true).await.unwrap();
+    let id = call.call_id.clone();
+    for dev in [&mut one, &mut two] {
+        dev.wait("the second call ringing", 30, |e| {
+            is_call(e, &id, |c| c.state == parolnet_app::CallState::Incoming)
+        })
+        .await;
+    }
+    contact.handle.hangup(&id);
+    for dev in [&mut one, &mut two] {
+        dev.wait("the caller hung up", 30, |e| {
+            is_call(e, &id, |c| {
+                c.state == parolnet_app::CallState::Ended(parolnet_app::CallEnd::RemoteHungUp)
+            })
+        })
+        .await;
+    }
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
+    contact.handle.shutdown().await;
+}
+
+// Nobody answers: after 60 s the caller reports no answer and both devices stop ringing,
+// each with one missed call for the call id (PNP-011-MUST-010 under PNP-014 §10 item 5).
+#[clause("PNP-014-SHOULD-008")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_call_stops_ringing_on_every_device() {
+    let relay = Relay::start(&[]).await;
+    let (account, _ids, mut one, mut two, mut contact) =
+        connected_account_and_contact(&relay).await;
+    let call = contact.handle.start_call(&account, false).await.unwrap();
+    let id = call.call_id.clone();
+    for dev in [&mut one, &mut two] {
+        dev.wait("the call ringing", 30, |e| {
+            is_call(e, &id, |c| c.state == parolnet_app::CallState::Incoming)
+        })
+        .await;
+    }
+    contact
+        .wait("no answer", 75, |e| {
+            is_call(e, &id, |c| {
+                c.state == parolnet_app::CallState::Ended(parolnet_app::CallEnd::NoAnswer)
+            })
+        })
+        .await;
+    for dev in [&mut one, &mut two] {
+        let missed = call_of(
+            dev.wait("the call over", 20, |e| is_call(e, &id, |c| c.is_over()))
+                .await,
+        );
+        // The caller's hangup or the device's own timer, whichever comes first: a missed
+        // call either way, and only one.
+        assert!(matches!(
+            missed.state,
+            parolnet_app::CallState::Ended(
+                parolnet_app::CallEnd::RemoteHungUp | parolnet_app::CallEnd::NoAnswer
+            )
+        ));
+        let again = dev.drain(Duration::from_secs(2)).await;
+        assert!(
+            !again.iter().any(|e| is_call(e, &id, |_| true)),
+            "one missed call per call id"
+        );
+    }
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
+    contact.handle.shutdown().await;
+}
