@@ -3,9 +3,9 @@
 //! [`FederationLink`] owns a single authenticated WSS connection to a remote
 //! relay and drives the post-handshake frame loop:
 //!
-//! 1. Initiator sends an initial [`FederationSync`] (MUST-081).
-//! 2. Responder answers with a [`FederationSync`] of its own, then both peers
-//!    interleave [`FederationHeartbeat`]s (MUST-082) on a fixed cadence.
+//! 1. Initiator sends an initial [`FederationSync`](parolnet_protocol::federation::FederationSync) (MUST-081).
+//! 2. Responder answers with a `FederationSync` of its own, then both peers
+//!    interleave [`FederationHeartbeat`](parolnet_protocol::federation::FederationHeartbeat)s (MUST-082) on a fixed cadence.
 //! 3. On any codec error the link closes with the close code from
 //!    [`CodecError::close_code`] (MUST-079, MUST-080, MUST-084).
 //! 4. On rate-limit violation the link closes with 4001 (MUST-022 → MUST-084).

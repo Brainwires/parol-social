@@ -258,7 +258,7 @@ impl RelayDirectory {
     /// Returns `true` when no reputation is tracked (reputation-neutral); the
     /// PNP-008-MUST-034 / MUST-035 exclusions only fire once observations
     /// have driven the flags. Unknown peers therefore keep Tor-style benefit
-    /// of the doubt — see also [`RelayDirectory::MIN_HEALTH_SCORE`].
+    /// of the doubt — see also `RelayDirectory::MIN_HEALTH_SCORE`.
     pub fn is_reputation_eligible(&self, peer_id: &PeerId) -> bool {
         self.reputation
             .get(peer_id)
@@ -669,7 +669,7 @@ impl RelayDirectory {
 
     /// Pick a random relay weighted by PNP-008 reputation score.
     ///
-    /// Complements [`select_random`]: where `select_random` weights by
+    /// Complements [`Self::select_random`]: where `select_random` weights by
     /// connection health (latency + success rate), this method weights by
     /// the federation-peer trust signal defined in PNP-008 §7. Use it when
     /// the federation manager needs to pick a peer whose long-term trust

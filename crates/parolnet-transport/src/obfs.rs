@@ -5,7 +5,7 @@
 //!
 //! - [`RandomPrefix`] emits the ≥ 32 byte per-session random prefix that
 //!   must be sent on every obfuscated session before any PNP-002 frame.
-//! - [`LengthDistribution`] produces per-frame length targets drawn from a
+//! - `LengthDistribution` produces per-frame length targets drawn from a
 //!   cover-traffic profile so DPI length-frequency analysis sees the same
 //!   distribution as benign traffic.
 //!

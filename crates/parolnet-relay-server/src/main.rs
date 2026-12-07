@@ -1198,7 +1198,8 @@ async fn relay_directory_sync(
 /// framing, 2 MiB cap, unknown-type close (4002). Peer-identity admission
 /// (MUST-018: PNP-002 handshake inside PNP-006 TLS camouflage) is not yet
 /// wired — the handler currently accepts the upgrade and runs the frame
-/// decode loop without admitting any peer into [`FederationManager`]. Dedup
+/// decode loop without admitting any peer into
+/// [`FederationManager`](parolnet_relay::federation::FederationManager). Dedup
 /// (MUST-083) and reputation accounting therefore do NOT fire on this path
 /// until the handshake commit lands; unit tests on `FederationLink::admit_inbound`
 /// continue to exercise that code path directly.

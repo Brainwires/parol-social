@@ -13,7 +13,7 @@
 //!   delta frame is usable only when the frame before it was, otherwise a keyframe is
 //!   requested (PLI) and everything waits for it. The times of usable frames give the frame
 //!   gaps ([`VideoMetrics::longest_gap`]): the objective reading of "without freezing".
-//!   With the `vpx` feature, [`VideoSourceKind::Pattern`] encodes the real test pattern with
+//!   With the `vpx` feature, `VideoSourceKind::Pattern` encodes the real test pattern with
 //!   libvpx and decodes it on the other side instead.
 //!
 //! Signaling (offer, answer) crosses a channel with its own delay, outside the simulated
