@@ -1,5 +1,15 @@
 # Conformance audit, November 2026
 
+> **Superseded in part (2026-12-07).** The six defects under "Reported defects" below have all
+> been fixed since (CHANGELOG: "forwarded gossip verifies after the first hop", "comparisons of
+> authenticators are constant-time", "sender-key rotation replaces the signing key pair", "group
+> operations can be signed and are verified before they apply", "an authority endorsement signs
+> the descriptor it endorses", "the scanner's pairing-code timestamp check has no gaps"). PNP-004
+> and PNP-005 were since brought to a real test per MUST and SHOULD clause; PNP-007's call and
+> file clauses are deprecated (PNP-007 v0.5); PNP-010, PNP-011, PNP-014 and PNP-015 did not exist
+> when this audit was made and were never audited here. The counts below are those of master
+> `d8ceedb` (595 MUST); `specs/SPEC-INDEX.md` has the current ones.
+
 `cargo xtask clauses` counts a spec clause as covered when a test in `crates/parolnet-conformance` names its id in a `#[clause(...)]` attribute. On master d8ceedb it reported 591 of 595 MUST and 102 of 109 SHOULD clauses covered. This audit asked a different question of every MUST and SHOULD clause: does a test call the implementation and fail if the implementation breaks the clause?
 
 Mostly not. Large parts of the specs describe a design the product did not build or has moved away from (onion circuits, the gossip mesh, traffic shaping, the X3DH handshake messages, passphrase / SAS / mDNS / BLE bootstrap, SRTP keyed from the ratchet, federation), and the tests for those clauses pass because they assert constants or values they build themselves.
@@ -47,15 +57,15 @@ Not verified:
 - Anything in the legacy PWA or the web app's TypeScript. Where a file names `pwa/src/...`, a reviewer read it; nobody ran it. The legacy PWA has since been removed from the repository, so those paths refer to the tree the audit read, and its "legacy PWA" rows no longer describe anything that ships.
 - MAY clauses: not audited.
 
-## Reported defects, not verified
+## Reported defects (all six since fixed)
 
-These came out of the reviewers' reading. None was reproduced, and none was fixed on the branch. Each needs a test that shows it before it is acted on.
+These came out of the reviewers' reading. None was reproduced, and none was fixed on the branch. All six have been fixed since, each with a test (see the banner at the top); the text is kept as the audit found it.
 
-- **Forwarded gossip fails signature verification after one hop.** `signable_bytes` covers `ttl` (`crates/parolnet-protocol/src/gossip.rs:248`), the forwarder decrements `ttl` (`crates/parolnet-mesh/src/gossip.rs:488`) and the next hop verifies over the new value (`gossip.rs:468-471`). The spec is inconsistent on the point: PNP-005-MUST-003 excludes only `sig`, `seen` and `hops` from the signature while §5.2 has `ttl` change at each hop. See PNP-005.md.
-- **File hashes are compared in variable time.** `crates/parolnet-core/src/file_transfer.rs:181` (`computed != self.offer.sha256`) and `crates/parolnet-core/src/group_file.rs:203` (`computed != self.expected_hash`), against PNP-007-MUST-062, PNP-009-MUST-069 and CLAUDE.md security invariant 5. The conformance tests for both clauses do their own `subtle` comparison, so they pass regardless.
-- **Sender-key rotation keeps the signing key.** `SenderKeyState::rotate()` replaces the chain key and index only (`crates/parolnet-crypto/src/sender_key.rs:267-276`); PNP-009-MUST-029 / -033 require a new signing keypair.
-- **Group operations are neither signed nor verified.** `GroupManager::add_member` / `remove_member` return `signature: Vec::new()` (`crates/parolnet-core/src/group.rs:250-338`) and nothing fills or checks it, the PWA's GROUP_ADMIN handler included (`pwa/src/messaging.js:1474`). PNP-009-MUST-020 to -024 and -071. The last admin can also be removed (`group.rs:297-319`, MUST-019).
-- **Authority endorsements are not bound to the descriptor they endorse.** The endorsement signs `SHA-256(peer_id || endorsed_at || expires_at)` (`crates/parolnet-relay/src/authority.rs:72-78`), not the descriptor with its keys and address (PNP-008-MUST-002); `verify_threshold` also skips the descriptor's self-signature and age (`authority.rs:98-134`).
-- **The QR timestamp check has gaps.** `crates/parolnet-core/src/bootstrap.rs:127`: `if payload.ts > 0 && now.saturating_sub(ts) > 1800`. A payload with `ts = 0` skips the check and a timestamp in the future is never refused (PNP-003-MUST-011).
+- *(fixed)* **Forwarded gossip fails signature verification after one hop.** `signable_bytes` covers `ttl` (`crates/parolnet-protocol/src/gossip.rs:248`), the forwarder decrements `ttl` (`crates/parolnet-mesh/src/gossip.rs:488`) and the next hop verifies over the new value (`gossip.rs:468-471`). The spec is inconsistent on the point: PNP-005-MUST-003 excludes only `sig`, `seen` and `hops` from the signature while §5.2 has `ttl` change at each hop. See PNP-005.md.
+- *(fixed)* **File hashes are compared in variable time.** `crates/parolnet-core/src/file_transfer.rs:181` (`computed != self.offer.sha256`) and `crates/parolnet-core/src/group_file.rs:203` (`computed != self.expected_hash`), against PNP-007-MUST-062, PNP-009-MUST-069 and CLAUDE.md security invariant 5. The conformance tests for both clauses do their own `subtle` comparison, so they pass regardless.
+- *(fixed)* **Sender-key rotation keeps the signing key.** `SenderKeyState::rotate()` replaces the chain key and index only (`crates/parolnet-crypto/src/sender_key.rs:267-276`); PNP-009-MUST-029 / -033 require a new signing keypair.
+- *(fixed)* **Group operations are neither signed nor verified.** `GroupManager::add_member` / `remove_member` return `signature: Vec::new()` (`crates/parolnet-core/src/group.rs:250-338`) and nothing fills or checks it, the PWA's GROUP_ADMIN handler included (`pwa/src/messaging.js:1474`). PNP-009-MUST-020 to -024 and -071. The last admin can also be removed (`group.rs:297-319`, MUST-019).
+- *(fixed)* **Authority endorsements are not bound to the descriptor they endorse.** The endorsement signs `SHA-256(peer_id || endorsed_at || expires_at)` (`crates/parolnet-relay/src/authority.rs:72-78`), not the descriptor with its keys and address (PNP-008-MUST-002); `verify_threshold` also skips the descriptor's self-signature and age (`authority.rs:98-134`).
+- *(fixed)* **The QR timestamp check has gaps.** `crates/parolnet-core/src/bootstrap.rs:127`: `if payload.ts > 0 && now.saturating_sub(ts) > 1800`. A payload with `ts = 0` skips the check and a timestamp in the future is never refused (PNP-003-MUST-011).
 
 Others of the same standing are listed in the per-spec files, among them: the relay accepts a CREATE on an existing circuit id and overwrites the circuit; gossip scoring and rate limiting key on the claimed `src` before the signature is checked; `X3dhKeyAgreement::respond` never reads the signed pre-key id; bundle descriptors are parsed before the bundle signature is verified; the desktop QR code uses error-correction level L where PNP-003-MUST-008 asks for at least M.

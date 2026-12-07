@@ -2,7 +2,15 @@
 
 This document is the **phased implementation plan** for the relay federation, bootstrap resilience, and anti-censorship features specified in **PNP-008** (`specs/PNP-008-relay-federation.md`). It tracks *where code changes land*; the spec tracks *what must be true on the wire*.
 
-> **Status (2026-04-17):** Current code includes authority keys, endorsed descriptors, `/endorse`, `/directory`, and simple polling-based relay directory sync through configured `PEER_RELAY_URLS`. It does not yet implement the full federation manager, bridge relay design, health/reputation system, or pluggable transports described below.
+> **Archived (2026-12-07).** This was the plan of April 2026 and is kept for its history; it is
+> not maintained. The pieces it called missing have since been built: the federation manager and
+> link (`parolnet-relay/src/federation.rs`, `federation_link.rs`), bridges (`bridge.rs`), health
+> scoring (`health.rs`) and pluggable transports (`parolnet-transport/src/pluggable.rs`), all in
+> the opt-in relay profile; PNP-008 (v0.13 at this writing) and the CHANGELOG are the
+> current description, and the default relay is signaling-only (PNP-001 §10.5) and federates
+> with nobody.
+>
+> *Status as written (2026-04-17):* Current code includes authority keys, endorsed descriptors, `/endorse`, `/directory`, and simple polling-based relay directory sync through configured `PEER_RELAY_URLS`. It does not yet implement the full federation manager, bridge relay design, health/reputation system, or pluggable transports described below.
 
 ## Motivation
 

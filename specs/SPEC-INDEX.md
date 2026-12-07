@@ -50,7 +50,7 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 ## Related Documents
 
 - `/CLAUDE.md` — project coding conventions and security invariants.
-- `/FEDERATION-IMPLEMENTATION.md` — non-normative phased roadmap for PNP-008 code changes.
+- `/FEDERATION-IMPLEMENTATION.md` — the April 2026 phased roadmap for PNP-008, archived (PNP-008 itself and the CHANGELOG are current).
 - `crates/parolnet-conformance/` — clause-pinned test suite.
 - `xtask/` — coverage-enforcement tooling (`cargo xtask clauses`, `cargo xtask vectors --validate`).
 
