@@ -429,11 +429,18 @@ jobs:
           cache-to: type=gha,scope=relay-image,mode=max
           build-args: |
             BUILD_COMMIT=${{ github.sha }}
-      - name: Run it (signaling-only, no STUN)
+      - name: Run it (signaling-only, no STUN; non-root, read-only root filesystem)
+        # The same hardening as docker-compose.yml (S1): the image's unprivileged user, no
+        # capabilities, a read-only root filesystem with tmpfs on /tmp and on the nginx
+        # config directory, a named volume for /data (it takes the image's uid 101 ownership).
         run: |
-          docker run -d --name parolnet-ci -p 127.0.0.1:8080:80 \
+          docker run -d --name parolnet-ci -p 127.0.0.1:8080:8080 \
+            --cap-drop ALL --read-only \
+            --tmpfs /tmp:mode=1777,size=64m \
+            --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
             -e SIGNALING_ONLY=1 -e STUN_URIS= -e PAROLNET_ANALYTICS=0 \
             -v parolnet-ci-data:/data parolnet-relay:ci
+          docker exec parolnet-ci id -u | grep -qx 101
           for _ in $(seq 1 60); do
             curl -fsS -o /dev/null http://127.0.0.1:8080/health && exit 0
             sleep 1

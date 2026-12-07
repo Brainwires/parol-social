@@ -60,7 +60,8 @@ volume mount picks it up:
 
 ```
 mkdir -p ./relay-data-secondary
-chmod 700 ./relay-data-secondary
+sudo chown 101:101 ./relay-data-secondary   # the container runs as uid 101 (S1)
+sudo chmod 700 ./relay-data-secondary
 ```
 
 Do **not** copy `relay.key` from the primary — each relay must have its

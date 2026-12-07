@@ -130,11 +130,14 @@ a relay without it accepts only clients on the same machine (`localhost`, `127.0
 
 ### Option B: Run with Docker
 
-A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA. Inside the container nginx listens on port 80 and proxies to the relay on its default port 9000 (`server/entrypoint.sh`, `server/nginx.conf`), so publish port 80 and do not set `RELAY_PORT` in the container; the `/data` volume keeps the relay's identity key across restarts. The repository's `docker-compose.yml` is the production deployment of parol.social and shows the rest (loopback binding behind a tunnel, `TRUSTED_PROXY_IPS`, `STUN_URIS`).
+A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA. The container runs as an unprivileged user (uid 101, the unprivileged nginx image's): inside it nginx listens on port 8080 and proxies to the relay on its default port 9000 (`server/entrypoint.sh`, `server/nginx.conf`), so publish port 8080 and do not set `RELAY_PORT` in the container; the `/data` volume keeps the relay's identity key across restarts and must be writable by uid 101 (`chown 101:101` a bind-mounted directory; a named volume takes the image's ownership). The repository's `docker-compose.yml` is the production deployment of parol.social and shows the rest (a read-only root filesystem with tmpfs mounts, no capabilities, loopback binding behind a tunnel, `TRUSTED_PROXY_IPS`, `STUN_URIS`).
 
 ```bash
 docker build -t parolnet-relay .
-docker run -d -p 9000:80 \
+mkdir -p relay-data && sudo chown 101:101 relay-data
+docker run -d -p 9000:8080 --cap-drop ALL --read-only \
+  --tmpfs /tmp:mode=1777,size=64m \
+  --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
   -v "$PWD/relay-data:/data" \
   -e RELAY_PUBLIC_NAMES=relay.example.com \
   parolnet-relay

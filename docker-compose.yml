@@ -18,15 +18,29 @@ services:
     pids_limit: 512
     security_opt:
       - no-new-privileges:true
+    # Production-readiness S1: the image runs nginx and the relay as its unprivileged user
+    # (uid 101), with no capabilities and a read-only root filesystem. The only writable
+    # places are the two tmpfs mounts (nginx's pid and temp files; the active nginx config
+    # the entrypoint installs), the /data volume and the abuse log directory, which the host
+    # owns to uid 101: `sudo chown -R 101:101 relay-data /var/log/parolnet` once, before
+    # the first start. Memory is not capped here: the relay's working set under load is not
+    # measured yet, and a limit guessed too low would kill the service.
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m
     stop_grace_period: 20s
     ports:
-      # DO NOT CHANGE 1411:80 — Cloudflare tunnel binds to host:1411.
+      # DO NOT CHANGE the host side, 1411 — Cloudflare tunnel binds to host:1411. The
+      # container side is 8080: the unprivileged nginx image's port.
       # Only the web port: parol.social is signaling-only (PNP-001 §10.5),
       # so there is no TURN server and no TURN port range. Bound to loopback:
       # cloudflared runs on the host, and nginx trusts CF-Connecting-IP, which
       # anyone reaching the port directly could forge (Docker's DNAT bypasses
       # the host firewall's INPUT chain).
-      - "127.0.0.1:1411:80"
+      - "127.0.0.1:1411:8080"
     env_file: .env
     environment:
       - DEV_MODE=false
@@ -57,7 +71,7 @@ services:
       - /etc/parolnet/banned:/etc/nginx/banned:ro
       # Persistent relay identity — survives container rebuilds so the
       # Ed25519 pubkey (and therefore the relay's PeerId and authority
-      # endorsements) remains stable.
+      # endorsements) remains stable. Owned by uid 101 on the host (above).
       - ./relay-data:/data
     restart: unless-stopped
 
@@ -82,9 +96,15 @@ services:
     pids_limit: 512
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m
     stop_grace_period: 20s
     ports:
-      - "127.0.0.1:1412:80"
+      - "127.0.0.1:1412:8080"
     env_file: .env
     environment:
       - DEV_MODE=false
@@ -96,5 +116,6 @@ services:
       # PEER_RELAY_URLS is populated via the runbook so the two relays
       # mutually discover each other over /directory polling.
     volumes:
+      # Owned by uid 101 on the host (ops/deploy-secondary.md).
       - ./relay-data-secondary:/data
     restart: unless-stopped

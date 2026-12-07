@@ -8,7 +8,8 @@
 #   relay-builder  the relay binary (musl, static)
 #   web-tools      Rust (from rust-toolchain.toml) + the wasm32 target, wasm-pack and Denext
 #   web            the wasm core (web/scripts/build-wasm.ts) and the static export (web/out)
-#   (final)        nginx:alpine with the relay, the nginx configs, the landing pages, web/out
+#   (final)        nginxinc/nginx-unprivileged:alpine with the relay, the nginx configs, the
+#                  landing pages, web/out; runs as the image's unprivileged user (uid 101)
 #
 # The Rust stages copy only the Rust workspace, so a change under web/ does not rebuild Rust,
 # and the web app's dependencies are fetched in a layer of their own before its sources.
@@ -97,16 +98,29 @@ RUN cd web && denext task build
 # No TURN server: the default relay profile is signaling-only (PNP-001 §10.5) and carries no
 # user traffic. Relay-profile operators who want TURN run their own TURN server and set
 # SIGNALING_ONLY=0, TURN_SECRET and TURN_URIS (see ops/turn.md).
-FROM nginx:alpine
+#
+# Non-root, read-only (production-readiness S1): the unprivileged nginx image runs as its
+# `nginx` user (uid 101) and listens on 8080; its pid file and temp paths are under /tmp. The
+# relay runs as the same user. docker-compose.yml mounts the root filesystem read-only with a
+# tmpfs on /tmp and on /etc/nginx/conf.d (the entrypoint writes the active nginx config
+# there), so the only writable places are those, the /data volume and the abuse log mount,
+# which the host owns to uid 101.
+FROM nginxinc/nginx-unprivileged:alpine
+USER root
 
-# Nginx config (signaling-only profile). The relay-profile config is kept beside it; the
-# entrypoint installs it when SIGNALING_ONLY=0. Both include the shared security headers.
-COPY server/nginx.conf /etc/nginx/conf.d/default.conf
+# Nginx configs (both profiles) kept outside conf.d, which may be a tmpfs: the entrypoint
+# copies the one the profile needs to /etc/nginx/conf.d/default.conf at startup. Both include
+# the shared security headers.
+COPY server/nginx.conf /etc/nginx/parolnet-signaling.conf
 COPY server/nginx.relay.conf /etc/nginx/parolnet-relay.conf
 COPY server/nginx-security-headers.conf /etc/nginx/snippets/parolnet-security-headers.conf
-# Abuse log directory and the (possibly empty) fail2ban ban list directory
-# that the nginx configs include; see ops/fail2ban.md.
-RUN mkdir -p /var/log/nginx/parolnet /etc/nginx/banned
+# Abuse log directory and the (possibly empty) fail2ban ban list directory that the nginx
+# configs include (ops/fail2ban.md); /data for the relay's identity; conf.d for the active
+# config. All writable by the runtime user, for a run without the compose file's mounts.
+RUN mkdir -p /var/log/nginx/parolnet /etc/nginx/banned /data \
+ && cp /etc/nginx/parolnet-signaling.conf /etc/nginx/conf.d/default.conf \
+ && chown -R 101:101 /var/log/nginx/parolnet /etc/nginx/conf.d /data \
+ && chmod 0700 /data
 # File descriptors: the relay caps sockets at 5000 (RELAY_MAX_CONNS) and the stock
 # worker_connections (1024) would refuse accepts long before that (production-readiness S2).
 # docker-compose.yml raises the container's nofile limit to match.
@@ -136,13 +150,13 @@ COPY --from=relay-builder /parolnet-relay /usr/local/bin/parolnet-relay
 COPY server/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-EXPOSE 80
+EXPOSE 8080
 
 # The relay behind nginx: a relay that is gone makes /health a 502 and the container
 # unhealthy (B2). The entrypoint also exits when either process dies, which is what makes
 # `restart: unless-stopped` restart it; this is the visible state.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -qO- http://127.0.0.1/health >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1
 
 # RELAY_PUBLIC_NAMES (comma-separated host or host:port, no port = 443) is the name clients dial
 # this relay under. A client signs its registration for the name it dialed and the relay refuses
@@ -153,9 +167,12 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # Persistent relay identity — mount this as a volume to keep the Ed25519
 # signing key stable across container restarts. On first boot the relay
-# generates /data/relay.key (mode 0600); subsequent boots load it.
+# generates /data/relay.key (mode 0600); subsequent boots load it. The
+# directory must be writable by uid 101 (a bind mount: `chown 101:101` it on
+# the host; a named volume takes the image's ownership).
 # RELAY_KEY_FILE may override the path; RELAY_SECRET_KEY (hex) wins over both
 # and never touches disk (useful for CI / one-shot runs).
 VOLUME /data
 
+USER 101
 CMD ["/entrypoint.sh"]
