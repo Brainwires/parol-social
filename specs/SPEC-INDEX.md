@@ -15,13 +15,13 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
 | PNP-006 | Traffic Shaping & Camouflage | 0.3 | CANDIDATE | 45 | 15 | 5 | 65 | M 39/45 · S 12/15 · MAY 0/5 |
 | PNP-007 | Media & File Transfer | 0.4 | CANDIDATE | 90 | 13 | 3 | 106 | M 90/90 · S 12/13 · MAY 0/3 |
-| PNP-008 | Relay Federation & Network Resilience | 0.9 | CANDIDATE | 102 | 11 | 3 | 116 | M 102/102 · S 11/11 · MAY 0/3 |
+| PNP-008 | Relay Federation & Network Resilience | 0.10 | CANDIDATE | 105 | 11 | 3 | 119 | M 105/105 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.6 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
 | PNP-014 | Multi-Device Accounts | 0.5 | DRAFT | 112 | 13 | 4 | 129 | M 87/112 · S 4/13 · MAY 2/4 |
 | PNP-015 | Post-Quantum Ratchet | 0.5 | DRAFT | 24 | 1 | 2 | 27 | M 24/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **840** | **141** | **42** | **1023** | **M 795/840 · S 120/141 · MAY 13/42** |
+| **Totals** | — | — | — | **843** | **141** | **42** | **1026** | **M 798/843 · S 120/141 · MAY 13/42** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -70,3 +70,4 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-12-05** — Post-quantum phase 3, notes only: PNP-002 v0.11 (§11.0: SPK / PQSPK rotation and the stored `pq_policy` implemented; the open question of what a change from `allowed` to `required` does to an existing classical session, and the reading taken), PNP-014 v0.3 (§9.7: a peer of a revision before PNP-002 §11 pairs only as the responder and only under `allowed`; §12: the web backup's format 2 holds no session; implementation note), PNP-015 v0.3 (implementation note: MUST-023 and the web backup). No clause ids added or removed.
 - **2026-12-05** — PNP-015 v0.5: §5.7's `L0'` is measured at the `message_number` M takes after a carrier, and the size check is made before anything is encrypted (a refused M changes no state, PNP-002-MUST-048); PNP-011 v0.6: §5.2 note, native clients key calls with `SecP384r1MLKEM1024` (`rtci` 0.6.7). No clause ids added or removed.
 - **2026-12-07** — PNP-014 v0.5 from the linking implementation (phase 4b): MUST-033 restated (the link exchange travels in `link` data-channel frames, §4.5: PNP-001 §5.3.1 needs a ratchet key the LinkPayload does not carry, and a session derived from `ls` alone is readable by anyone who saw the code), MUST-112 (N opens the own-device session on L's certified LINK_INIT bundle after both SAS confirmations; the grant rides only that session, after its channel binding); §6.7's state table follows MUST-034 for a failing proof; §6.6 says when a client that made its own account at first start may be linked. 112 MUST.
+- **2026-12-07** — PNP-008 v0.10: §4.1.1 gives `FederationSync` and `FederationHeartbeat` their CBOR encoding in CDDL; MUST-103 (byte fields are byte strings), MUST-104 (`requested_digests` is null or at most 500 distinct `bstr .size 32`), MUST-105 (a receiver rejects the whole message otherwise and closes the link); vector `specs/vectors/PNP-008/federation_sync_requested_digests.json`. 105 MUST.
