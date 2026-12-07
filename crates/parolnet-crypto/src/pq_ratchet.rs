@@ -476,7 +476,11 @@ impl PqRatchetSession {
     /// Erase every secret of the session and refuse everything after (PNP-015-MUST-006,
     /// PNP-002-MUST-028). Held messages are discarded (MUST-019).
     pub fn close(&mut self) {
+        // The epoch keys, the pending KEM keys and ciphertext (derive-Zeroize fields)...
         self.zeroize();
+        // ...and the Double Ratchet under them: root key, chain keys, DH secret, skipped
+        // message keys (`#[zeroize(skip)]`, erased in place; security review L-2).
+        self.dr.wipe();
         self.held.clear();
         self.held_since = None;
         self.closed = true;
@@ -987,6 +991,29 @@ impl PqRatchetSession {
 
 #[cfg(test)]
 mod tests {
+
+    /// `close` erases the Double Ratchet under the epoch state too (PNP-015-MUST-006,
+    /// PNP-002-MUST-028): root key, chain keys, DH secret, skipped keys.
+    #[test]
+    fn close_wipes_the_double_ratchet_as_well() {
+        let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_pub: [u8; 32] = *PublicKey::from(&bob_sk).as_bytes();
+        let sk = SharedSecret([0x42u8; 32]);
+        let mut a = PqRatchetSession::initialize_initiator(&sk, &bob_pub, 1_000).unwrap();
+        let mut b = PqRatchetSession::initialize_responder(&sk, bob_sk, 1_000).unwrap();
+        let (h, c) = a.encrypt(b"x", &[], 1_000).unwrap();
+        assert!(matches!(
+            b.decrypt(&h, &c, &[], 1_000).unwrap(),
+            PqReceive::Plaintext { .. }
+        ));
+        assert!(!a.dr.is_wiped() && !b.dr.is_wiped());
+        a.close();
+        b.close();
+        assert!(a.dr.is_wiped(), "the initiator's Double Ratchet is erased");
+        assert!(b.dr.is_wiped(), "the responder's Double Ratchet is erased");
+        assert!(a.is_closed() && b.is_closed());
+        assert!(a.encrypt(b"y", &[], 1_001).is_err());
+    }
     use super::*;
     use x25519_dalek::PublicKey;
 

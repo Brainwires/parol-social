@@ -18,6 +18,10 @@
 //! All types holding secret key material implement `Zeroize` and `ZeroizeOnDrop`.
 //! This crate has no async runtime dependency and compiles to WASM.
 
+// The end-to-end layer has no `unsafe` (CLAUDE.md invariant 6 keeps C out; this keeps
+// layout assumptions out). Tests read erased slots with `read_volatile`.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod aead;
 pub mod deniable;
 pub mod device;
