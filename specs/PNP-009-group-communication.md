@@ -30,7 +30,7 @@
 
 ## Implementation Note
 
-This specification describes the group-communication design target. Current code includes sender-key primitives and core/WASM group helpers. The current PWA does not yet route group text, group files, or group calls through production 3-hop onion circuits as required below.
+Implemented as library code: sender keys in `parolnet-crypto`, group management with signed operations in `parolnet-core` (`group`, `group_file`, `group_call`) and their WASM bindings. Neither default client has groups; MLS groups (PNP-012) are planned for M2 and replace this design.
 
 ---
 

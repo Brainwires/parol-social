@@ -13,9 +13,9 @@
 //! | [`duplex`] | - | the audio path of a call: capture → processor → 20 ms frames, playout → processor's reverse stream → device |
 //! | [`selftest`] | - | the echo-cancellation measurement (ERLE) the tests and `--media-check` run |
 //! | [`opus`] | `opus` | Opus encode / decode (opus-rs) |
-//! | [`vp8`] | `vpx` | VP8 encode / decode (system libvpx) |
-//! | [`audio_io`] | `audio-io` | microphone and speakers (cpal) |
-//! | [`camera`] | `camera` | camera capture (nokhwa) |
+//! | `vp8` | `vpx` | VP8 encode / decode (system libvpx) |
+//! | `audio_io` | `audio-io` | microphone and speakers (cpal) |
+//! | `camera` | `camera` | camera capture (nokhwa) |
 //!
 //! The default features are pure Rust; `vpx`, `audio-io` and `camera` need system libraries or
 //! devices and are turned on by the desktop app.

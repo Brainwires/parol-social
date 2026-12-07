@@ -133,7 +133,7 @@ pub async fn sleep_until(deadline: Option<Instant>) {
 /// eight addresses (each one adds a candidate to every description, and the signalling
 /// envelope is bounded). Loopback is never gathered here (RFC 8445 section 5.1.1.1:
 /// "Addresses from a loopback interface MUST NOT be included"); a test between two processes
-/// on one machine binds `127.0.0.1:0` with [`Gather::Bind`].
+/// on one machine binds `127.0.0.1:0` with [`Gather::Bound`].
 pub fn interface_selection() -> AddressSelection {
     AddressSelection::new()
         .with_user_consent(true)

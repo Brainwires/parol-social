@@ -149,7 +149,7 @@
 
 ## Implementation Note
 
-This document is a protocol design target. Current code implements envelope and padding helpers, but the user-facing PWA path does not yet make all traffic indistinguishable from normal HTTPS traffic end to end.
+Implemented by `parolnet-protocol` (envelopes, CBOR, the padding inside the AEAD) and the clients: the native client (`parolnet-app`) and the web app (`web/`, through `parolnet-wasm`) send every envelope over a direct data channel bound to the session (§10.5.1), and register with and signal through the relay (§10.5, §10.7). The relay server implements both profiles of §10.5. What a relay and the network still see is stated in THREAT_MODEL.md §5: the default mode does not make traffic indistinguishable from other HTTPS traffic.
 
 ## 1. Overview
 

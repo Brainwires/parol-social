@@ -13,7 +13,7 @@
 //! - **PNP-008-MUST-079** — 2 MiB hard cap ([`MAX_FRAME_BYTES`]).
 //! - **PNP-008-MUST-080** — unknown payload type ⇒ close 4002
 //!   ([`CodecError::UnknownType`], [`CLOSE_UNKNOWN_TYPE`]).
-//! - **PNP-008-MUST-084** — close-code registry ([`CLOSE_*`] constants).
+//! - **PNP-008-MUST-084** — close-code registry (the `CLOSE_*` constants).
 
 use parolnet_protocol::federation::{FederationHeartbeat, FederationPayloadType, FederationSync};
 

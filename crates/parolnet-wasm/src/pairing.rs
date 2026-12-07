@@ -8,7 +8,7 @@
 //!
 //! - a **code** to display ([`pairing_create_code`]) and the presenter's pending half of it
 //!   (`export_pending_bootstrap` and friends in the crate root);
-//! - **steps** to carry out in order after each call (see [`Step`]): a handshake message to
+//! - **steps** to carry out in order after each call (see `Step`): a handshake message to
 //!   send as a `HANDSHAKE` (0x05) envelope, a SAS to show, the PNP-002 session to install
 //!   ([`pairing_install_session`]) and the end of the pairing.
 //!

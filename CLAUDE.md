@@ -72,7 +72,7 @@ parolnet-transport (depends on crypto + protocol, native only)
   v
 parolnet-core (depends on all above)
 
-parolnet-wasm (depends on crypto + protocol + transfer, WASM target only)
+parolnet-wasm (depends on crypto + protocol + transfer + core (feature `wasm`), WASM target only)
 
 parolnet-transfer (PNP-010 file transfer, sans-I/O; no workspace deps, WASM-compatible: no tokio)
 
@@ -81,8 +81,9 @@ parolnet-rtc (native only; a façade over the sans-I/O `rtci` engine driven by
   |
   +---> parolnet-simnet (test-only; an in-memory network on `rtci-stream-driver`'s
           `MockRuntime` that runs parolnet-rtc in virtual time, and the M1 call checks;
-          + parolnet-media default features; `vpx` opt-in;
-          parolnet-app as a dev-dependency only, for the call rules its tests replay)
+          + parolnet-media (feature `opus` only); `vpx` opt-in;
+          parolnet-app and parolnet-transfer as dev-dependencies only, for the call rules and
+          the PNP-010 record stream its tests replay)
 parolnet-store (native only; encrypted persistence: SQLite + SQLCipher, key in the OS keychain; no workspace deps)
   |
   v
@@ -106,4 +107,4 @@ systems, a vendored OpenSSL libcrypto elsewhere). Security invariant 6 covers th
 
 ## Protocol Specifications
 
-The `specs/` directory contains formal RFC-style specifications (PNP-001 through PNP-011; PNP-010 is file transfer and supersedes PNP-007 §7; PNP-011 is 1:1 calls and supersedes PNP-007's call and media sections). These define the wire formats, state machines, and behavioral rules. Code implementations must match the specs. If the spec needs to change, update the spec document first, then update the code.
+The `specs/` directory contains formal RFC-style specifications (PNP-001 through PNP-011, PNP-014 multi-device accounts and PNP-015 the post-quantum ratchet; PNP-010 is file transfer and supersedes PNP-007 §7; PNP-011 is 1:1 calls and supersedes PNP-007's call and media sections). These define the wire formats, state machines, and behavioral rules. Code implementations must match the specs. If the spec needs to change, update the spec document first, then update the code.

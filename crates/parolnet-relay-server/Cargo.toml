@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "WebSocket relay server for ParolNet — routes encrypted messages between peers"
+description = "ParolNet relay server: signaling-only by default; store-and-forward, federation and TURN credentials in the opt-in relay profile"
 
 [lib]
 name = "parolnet_relay_server"
@@ -13,6 +13,8 @@ path = "src/lib.rs"
 [[bin]]
 name = "parolnet-relay"
 path = "src/main.rs"
+# Its rustdoc output would land on `doc/parolnet_relay/`, the `parolnet-relay` library's.
+doc = false
 
 [dependencies]
 zeroize.workspace = true

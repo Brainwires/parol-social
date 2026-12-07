@@ -51,7 +51,7 @@ pub enum PeerState {
     /// Not connected; awaiting the MUST-020 reconnect backoff.
     Idle,
     /// Reputation decided to ban this peer (PNP-008-MUST-035 — enforced via
-    /// [`crate::MeshError`] flow in the FederationManager; here we record
+    /// `MeshError` flow in the FederationManager; here we record
     /// that the state machine was transitioned into BANNED so other logic
     /// can refuse to re-enter HANDSHAKE during the cooldown).
     Banned,

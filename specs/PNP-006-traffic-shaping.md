@@ -25,7 +25,7 @@
 
 ## Implementation Note
 
-This document is a traffic-shaping design target. Current code has transport camouflage primitives, but the user-facing PWA/relay path does not yet provide constant-rate cover traffic, HTTP/2-shaped browser relay traffic, or full TLS fingerprint mimicry end to end.
+Implemented by the send scheduler in `parolnet-protocol` (bandwidth modes, send slots, jitter), which the native client applies to what it sends on direct data channels (the user's bandwidth mode; no cover traffic there); constant-rate padding and cover traffic for library circuits (`parolnet_relay::shaped`); the HTTP/2-framed TLS transport (`parolnet_transport::tls_stream`) and TLS camouflage profiles, which follow a fingerprint as far as rustls allows (no full browser ClientHello mimicry). Not used by the default clients' relay socket, which is a WebSocket over HTTP/1.1 with no cover traffic; the web app applies no shaping.
 
 ## 1. Overview
 

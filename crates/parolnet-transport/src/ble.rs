@@ -85,7 +85,7 @@ impl BleConnection {
     }
 
     /// Fragment a message into BLE_MTU-sized chunks.
-    /// Format: [1 byte flags (0x01=first, 0x02=last)] [2 bytes total_len BE (first chunk only)] [data]
+    /// Format: `[1 byte flags (0x01=first, 0x02=last)] [2 bytes total_len BE (first chunk only)] [data]`
     pub fn fragment(data: &[u8]) -> Vec<Vec<u8>> {
         if data.is_empty() {
             return vec![];

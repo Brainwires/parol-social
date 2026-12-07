@@ -12,6 +12,10 @@ ParolNet is encrypted messaging infrastructure under active development. The cur
 
 No tracking. No phone numbers. No registration. No names. Your identity is a cryptographic key that exists only on your device.
 
+A relay in its default, signaling-only profile offers no TURN server, and the apps never take one
+from a relay. A user who needs TURN (two strict NATs, or hiding their IP from contacts) runs their
+own and enters it in the app's settings: see [TURN-SELF-HOST.md](TURN-SELF-HOST.md).
+
 ---
 
 ## 2. What You Need
@@ -126,29 +130,38 @@ a relay without it accepts only clients on the same machine (`localhost`, `127.0
 
 ### Option B: Run with Docker
 
-A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA.
+A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA. Inside the container nginx listens on port 80 and proxies to the relay on its default port 9000 (`server/entrypoint.sh`, `server/nginx.conf`), so publish port 80 and do not set `RELAY_PORT` in the container; the `/data` volume keeps the relay's identity key across restarts. The repository's `docker-compose.yml` is the production deployment of parol.social and shows the rest (loopback binding behind a tunnel, `TRUSTED_PROXY_IPS`, `STUN_URIS`).
 
 ```bash
 docker build -t parolnet-relay .
 docker run -d -p 9000:80 \
-  -e RELAY_PORT=9000 \
+  -v "$PWD/relay-data:/data" \
   -e RELAY_PUBLIC_NAMES=relay.example.com \
   parolnet-relay
 ```
 
 ### Environment Variables
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `RELAY_PORT` | No | `9000` | Port the relay listens on. `0` lets the OS pick a free port. Once it serves, the relay prints `PAROLNET_RELAY_LISTENING=<addr>` (the address and port it bound) on stdout, at any log level. |
-| `RELAY_PUBLIC_NAMES` | **Yes, on a public relay** | Loopback names only | Comma-separated `host` or `host:port` that clients dial this relay under; no port means 443. Example: `relay.example.com` for `wss://relay.example.com/ws`, `203.0.113.5:9000` for `ws://203.0.113.5:9000/ws`. A registration is signed for the dialed name and refused under any other (PNP-001 §10.7). Unset, only clients that dialed `localhost` / `127.0.0.1` / `[::1]` can register. A malformed entry stops the relay at startup. |
-| `SIGNALING_ONLY` | No | `1` | `0` selects the relay profile (store-and-forward, tokens, federation, TURN credentials). The default serves signaling only. |
-| `FEDERATION_PEER_KEYS` | No | Empty | Relay profile only. Comma-separated Ed25519 public keys (64 hex characters, the "Relay Ed25519 public key" a relay logs at startup) of the relays allowed to read this relay's `/peers/presence`. Empty means nobody is. |
-| `RELAY_SECRET_KEY` | No | Random on each start | 64-char hex Ed25519 secret key for the relay's identity. Set this so the relay keeps the same PeerId across restarts. |
-| `PEER_RELAY_URLS` | No | Empty | Comma-separated URLs of other relays for directory sync. Example: `https://relay2.example.com,https://relay3.example.com` |
-| `ADMIN_TOKEN` | No | Empty | Secret token for admin endpoints |
-| `CORS_ORIGINS` | No | Allow all | Comma-separated allowed CORS origins. Example: `https://app.example.com,https://backup.example.com` |
-| `PAROLNET_ANALYTICS` | No | `0` | Set to `1` to enable the `/stats` endpoint (only works if built with `--features analytics`) |
+| Variable | Profile | Default | Description |
+|----------|---------|---------|-------------|
+| `RELAY_PORT` | both | `9000` | Port the relay listens on (the binary run directly; leave it unset in the Docker image, whose nginx proxies to 9000). `0` lets the OS pick a free port. Once it serves, the relay prints `PAROLNET_RELAY_LISTENING=<addr>` (the address and port it bound) on stdout, at any log level. |
+| `RELAY_PUBLIC_NAMES` | both, **required on a public relay** | Loopback names only | Comma-separated `host` or `host:port` that clients dial this relay under; no port means 443. Example: `relay.example.com` for `wss://relay.example.com/ws`, `203.0.113.5:9000` for `ws://203.0.113.5:9000/ws`. A registration is signed for the dialed name and refused under any other (PNP-001 §10.7). Unset, only clients that dialed `localhost` / `127.0.0.1` / `[::1]` can register. A malformed entry stops the relay at startup. |
+| `SIGNALING_ONLY` | — | `1` | `0` (or `false`, `off`, `no`) selects the relay profile (store-and-forward, tokens, federation, TURN credentials). The default serves signaling only. |
+| `STUN_URIS` | both | Empty | Comma-separated `stun:` / `stuns:` URIs that `GET /turn-credentials` announces. A `turn:` entry stops the relay at startup: a relay never serves a TURN server from here (users run their own: [TURN-SELF-HOST.md](TURN-SELF-HOST.md)). |
+| `TRUSTED_PROXY_IPS` | both | Empty | Comma-separated addresses of reverse proxies whose `X-Real-IP` (else the rightmost untrusted `X-Forwarded-For` entry) is taken as the client address for per-address limits. Empty: the socket's address. A malformed entry stops the relay. |
+| `RELAY_SECRET_KEY` | both | Unset | 64-char hex Ed25519 secret key for the relay's identity, from a secret store; never written to disk. Takes precedence over the key file. |
+| `RELAY_KEY_FILE` | both | `/data/relay.key` | The relay's identity key file. Loaded if it exists, else a new key is generated and written there (mode 0600), so the relay keeps its PeerId across restarts. |
+| `ADMIN_TOKEN` | both | Empty | Secret token for the operator endpoints (`/peers`) |
+| `CORS_ORIGINS` | both | Allow all | Comma-separated allowed CORS origins. Example: `https://app.example.com,https://backup.example.com` |
+| `RELAY_MAX_CONNS`, `RELAY_MAX_CONNS_PER_IP`, `RELAY_CONN_PER_MINUTE`, `RELAY_MAX_PEERS_PER_IP`, `RELAY_REGISTER_TIMEOUT_SECS`, `RELAY_FRAMES_PER_MINUTE`, `RELAY_SIGNAL_PER_MINUTE`, `RELAY_SIGNAL_PER_HOUR`, `RELAY_SIGNAL_PER_PAIR_10MIN`, `RELAY_MAX_WS_MESSAGE_BYTES`, `RELAY_MAX_REVOCATIONS` | both | 5000, 128, 120, 64, 10 s, 120 (600 in the relay profile), 60, 240, 64, 32 KiB (128 KiB), 65536 | Resource limits (PNP-001 §10.5, §10.6; `crates/parolnet-relay-server/src/policy.rs`). Each must be an unsigned integer or the relay refuses to start; the effective values are logged as one line at startup. |
+| `PAROLNET_ANALYTICS` | both | `0` | Set to `1` to enable the `/stats` endpoint (only works if built with `--features analytics`) |
+| `PAROLNET_BUILD_COMMIT` | both | Empty | The commit shown in the startup banner and `/health` (the image sets it from the `BUILD_COMMIT` build argument). |
+| `FEDERATION_PEER_KEYS` | relay | Empty | Comma-separated Ed25519 public keys (64 hex characters, the "Relay Ed25519 public key" a relay logs at startup) of the relays allowed to read this relay's `/peers/presence`. Empty means nobody is. |
+| `PEER_RELAY_URLS` | relay | Empty | Comma-separated URLs of other relays for directory sync. Example: `https://relay2.example.com,https://relay3.example.com` |
+| `RELAY_PUBLIC_URL` | relay | `http://0.0.0.0:<port>` | The URL this relay advertises as its home-relay URL in presence (PNP-008). |
+| `RELAY_AUTHORITY_KEY_FILE` | relay | `/data/relay-authority.cbor` | The Privacy Pass token authority's keys (current and prior epoch), persisted so a restart keeps issued tokens valid. |
+| `BRIDGE_MODE`, `BRIDGE_FRONT_DOMAIN` | both | Off, empty | `BRIDGE_MODE=true` runs an unlisted bridge (PNP-008): it does not join the public directory, serves `/bridge-info` and the cover page on every other path; `BRIDGE_FRONT_DOMAIN` is the fronting domain it hands out. |
+| `TURN_SECRET`, `TURN_URIS`, `TURN_DOMAIN`, `TURN_EXTERNAL_IP` | relay | Empty | TURN credentials for signed requests from registered peers (PNP-001-MUST-092): the TURN server's REST secret, and the URIs to announce (`TURN_URIS`, else built from `TURN_DOMAIN` or `TURN_EXTERNAL_IP`). Ignored by a signaling-only relay. The ParolNet apps never use them (PNP-001-MUST-082). See [ops/turn.md](ops/turn.md). |
 
 ### Get the relay's PeerId
 
@@ -160,7 +173,7 @@ Relay PeerId: 7a3f9b2c...  (64 hex characters)
 
 **Save this PeerId.** You need it for the endorsement step.
 
-If you did NOT set `RELAY_SECRET_KEY`, the PeerId changes every time the relay restarts. To keep a stable PeerId, generate a key and set it:
+The relay keeps its key in `RELAY_KEY_FILE` (default `/data/relay.key`), so the PeerId survives restarts as long as that file does (mount `/data` as a volume in Docker). To inject a key from a secret store instead, generate one and set `RELAY_SECRET_KEY`:
 
 ```bash
 # Generate a random 32-byte hex key
@@ -184,15 +197,25 @@ Relays sync their directory of endorsed relays every 60 seconds.
 
 ### Endpoints
 
-| Path | Method | Purpose |
-|------|--------|---------|
-| `/ws` | GET | WebSocket connection for messaging |
-| `/health` | GET | Health check (returns "OK") |
-| `/peers` | GET | List connected peers (operator only: needs `ADMIN_TOKEN`) |
-| `/directory` | GET | Get the relay directory |
-| `/endorse` | POST | Relay profile: submit an endorsed descriptor (CBOR body) |
-| `/peers/presence`, `/peers/lookup` | GET | Relay profile: who is online, to signed requests only (PNP-008 §10.8). Not served by a signaling-only relay |
-| `/bootstrap` | GET | Always `[]` (kept for older clients) |
+| Path | Method | Profile | Purpose |
+|------|--------|---------|---------|
+| `/ws` | GET | both | WebSocket for clients: registration, signaling, presence (and, in the relay profile, messages and cells) |
+| `/health` | GET | both | Health check: JSON `{"status":"ok","version":...}` |
+| `/turn-credentials` | GET | both | ICE servers: STUN URIs (`STUN_URIS`); in the relay profile, TURN credentials to signed requests from registered peers (PNP-001-MUST-092) |
+| `/directory` | GET | both | The relay directory |
+| `/peers` | GET | both | List connected peers (operator only: needs `ADMIN_TOKEN`) |
+| `/bootstrap` | GET | both | Always `[]` (kept for older clients) |
+| `/` | GET | both | A generic cover page (PNP-006) |
+| `/endorse` | POST | relay | Submit an endorsed descriptor (CBOR body) |
+| `/directory/push` | POST | relay | Directory gossip from peer relays |
+| `/tokens/issue` | POST | relay | Privacy Pass token issuance (PNP-001) |
+| `/telemetry` | POST | relay | Client telemetry |
+| `/peers/presence`, `/peers/lookup` | GET | relay | Who is online, to signed requests only (PNP-008 §10.8) |
+| `/federation/v1` | GET (WebSocket) | relay | The federation link between relays (PNP-008) |
+| `/bridge-info` | GET | `BRIDGE_MODE=true` | Bridge address disclosure (rate-limited) |
+| `/stats` | GET | both, `--features analytics` and `PAROLNET_ANALYTICS=1` | Usage counters |
+
+A signaling-only relay answers every relay-profile path with 404 (PNP-001-MUST-071).
 
 ---
 
@@ -279,7 +302,7 @@ This shows the authority, the descriptor and whether the signature is valid for 
    curl http://relay-address:9000/health
    ```
 
-   Should return `OK`.
+   Should return `{"status":"ok","version":"..."}`.
 
 3. **Open the PWA in a browser.** Go to wherever you hosted the PWA files. The app should load and connect to your relay.
 

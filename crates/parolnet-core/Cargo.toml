@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "ParolNet client library: session management, bootstrap, panic wipe, decoy mode"
+description = "ParolNet client library: bootstrap, sessions (PQXDH, the PNP-015 ratchet), groups, files, the PNP-014 device layer"
 
 [features]
 default = ["native", "mesh"]
@@ -12,8 +12,8 @@ native = ["parolnet-transport", "parolnet-relay", "tokio", "tracing-subscriber",
 # Store-forward and LAN discovery (parolnet-mesh). Optional: the desktop client builds without
 # it until M4 (plan section 1).
 mesh = ["native", "dep:parolnet-mesh"]
-# Codec2 is LGPL-2.1 and fails the licence gate (deny.toml). Opt-in only until PNP-011
-# removes it from the protocol in M1.
+# Codec2 is LGPL-2.1 and fails the licence gate (deny.toml). Opt-in only, and being removed
+# (PNP-011 superseded the call sections of PNP-007 that used it).
 codec2 = ["dep:codec2"]
 wasm = ["js-sys"]
 

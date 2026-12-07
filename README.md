@@ -7,7 +7,8 @@ ParolNet is a decentralized, end-to-end encrypted communication system: 1:1 and 
 video, screen sharing, messages, file transfer, and application-defined data channels. It ships as
 
 - **Rust crates** others can build on (identity, sessions, the realtime engine driver, transfer),
-- **a federated relay** anyone can run (signaling, store-and-forward, directory, TURN credentials),
+- **a federated relay** anyone can run (signaling only by default; store-and-forward, directory,
+  federation and TURN credentials in its relay profile),
 - **desktop clients** built with [GPUI](https://www.gpui.rs/) for macOS, Windows and Linux,
 - **the PWA**, which stays a first-class client on the same protocol.
 
@@ -18,9 +19,11 @@ account spans several devices.
 > *Parol*: *parole* (word) in French, *пароль* (password) in Russian, *parola* in Italian and
 > Turkish.
 
-**Status: pre-release, milestone M0.** The crypto, protocol, relay and PWA code is substantial; the
-native clients, media engine integration and multi-device support are being built now. Nothing is
-audited yet (a third-party audit is planned before 1.0). Read
+**Status: pre-release, milestone M2.** Desktop and web 1:1 (M1) works: pairing, chat, files and
+voice / video calls. Multi-device accounts (PNP-014) are implemented in the native client up to
+linking a device and calls on several devices, without the device-management interface; MLS
+groups, SFrame and the SFU are not built. Nothing is audited yet (a third-party audit is planned
+before 1.0). Read
 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [THREAT_MODEL.md](THREAT_MODEL.md) before
 relying on it.
 
@@ -51,7 +54,8 @@ relying on it.
   message, file, group, call or decoy traffic transits or is stored on it
   ([PNP-001 §10.5](specs/PNP-001-wire-protocol.md)). Content travels peer to peer, so a contact you
   connect to sees your IP address unless you relay through your own TURN server (Settings; the
-  relay never offers one and the apps have none built in); messages to an offline
+  relay never offers one and the apps have none built in; [TURN-SELF-HOST.md](TURN-SELF-HOST.md)
+  walks through running one with coturn and entering it); messages to an offline
   contact wait on your device. Operators who want store-and-forward, tokens, TURN credentials or
   federation run the relay profile (`SIGNALING_ONLY=0`). A registration is signed for the relay
   it is made at (its `host:port`, which an operator sets in `RELAY_PUBLIC_NAMES`), so one relay
@@ -69,13 +73,14 @@ relying on it.
 ```
 apps/desktop (GPUI)      web/ (TS + wasm)        later: iOS / Android shells (UniFFI)
         \                    |                         /
-         parolnet-app   (headless app core: accounts, conversations, calls as observable state)
-            |        |          |            |            |
-   parolnet-core  parolnet-call  parolnet-transfer  parolnet-mls  parolnet-store
-                  |        \
-              parolnet-media  parolnet-rtc ── rtci-stream-driver (PeerDriver: sockets, timers)
-                                   |              └─ rtci (sans-I/O: ICE, STUN, TURN, DTLS, SRTP, SCTP)
-   relay-server (+ feature sfu → parolnet-sfu)      coturn (until a Rust TURN server)
+         parolnet-app   (headless app core: accounts, devices, conversations, 1:1 calls)
+            |             |                |               |
+   parolnet-core   parolnet-transfer   parolnet-store   parolnet-rtc
+                                                          └─ rtci-stream-driver (PeerDriver: sockets, timers)
+                                                               └─ rtci (sans-I/O: ICE, STUN, TURN, DTLS, SRTP, SCTP)
+   parolnet-media (codecs, capture, echo cancellation; used by apps/desktop)
+   parolnet-relay-server (signaling-only by default)   a TURN server of the user's own (coturn)
+   planned (M2, not in the tree): parolnet-mls, parolnet-sframe, parolnet-sfu
 ```
 
 | Crate | Role | State |
@@ -83,18 +88,20 @@ apps/desktop (GPUI)      web/ (TS + wasm)        later: iOS / Android shells (Un
 | `parolnet-crypto` | Ed25519 identity, X3DH and PQXDH (ML-KEM-1024), Double Ratchet and the PNP-015 post-quantum ratchet, AEAD, KDF (pure Rust, wasm) | exists |
 | `parolnet-protocol` | Envelopes, CBOR, message padding, the PNP-006 send scheduler (bandwidth modes, send slots, jitter) (wasm) | exists |
 | `parolnet-transport`, `-relay`, `-mesh` | Relay connections, federation, directory, tokens; onion circuits (PNP-004: relay node and service, circuit builder and pool, descriptor publishing) with PNP-006 cover traffic, an HTTP/2-framed TLS transport and the gossip mesh (PNP-005: validation and forwarding, store-and-forward, sync, scoring, mDNS and UDP discovery). Library code and the opt-in relay profile; the default clients do not use them | exists |
-| `parolnet-core` | Client library: bootstrap, sessions, groups, files | exists |
+| `parolnet-core` | Client library: bootstrap, sessions (PQXDH and the PNP-015 ratchet), groups, files, and the PNP-014 device layer (`device::`: per-device sessions, device lists, linking) | exists |
 | `parolnet-wasm` | Browser bindings for the PWA | exists |
 | `parolnet-relay-server` | Axum relay: signaling-only by default (register, SDP / ICE, presence, STUN URIs); opt-in relay profile with store-and-forward, federation, TURN credentials | exists |
 | `parolnet-rtc` | Async façade (`RtcHandle` / `RtcEvent`) over the sans-I/O [`rtci`](https://crates.io/crates/rtci) ([source](https://github.com/Brainwires/rtci)) engine (native), driven by [`rtci-stream-driver`](https://crates.io/crates/rtci-stream-driver)'s `PeerDriver`: sockets on every interface (IPv4 and IPv6), the engine's STUN and TURN gathering for the user's servers, data channels, RTP with RTX, ICE restart, track renegotiation, the congestion controller's estimate, a statistics digest; runs on tokio or, in virtual time, on `parolnet-simnet` | M1 |
 | `parolnet-store` | Encrypted native persistence: SQLite with SQLCipher (bundled), database key in the OS keychain (`keyring`) or an owner-only key file on machines without one; identity, contacts, sessions, messages, sender queue, settings; schema migrations, incremental transactional writes, import of the earlier plaintext data directory, wipe | M1 |
-| `parolnet-app` | Headless client core: identity, PNP-003 pairing (code or QR, verification code, the same exchange as the web app), signaling-only relay client, a direct data channel per contact bound to the E2EE session (DTLS fingerprints, PNP-001 §10.5.1), 1:1 encrypted chat paced by the PNP-006 bandwidth mode, sender-side queue, 1:1 voice / video calls, file transfer that survives a lost connection and a restart (PNP-010) | M1 |
+| `parolnet-app` | Headless client core: identity, PNP-003 pairing (code or QR, verification code, the same exchange as the web app), signaling-only relay client, a direct data channel per contact bound to the E2EE session (DTLS fingerprints, PNP-001 §10.5.1), 1:1 encrypted chat paced by the PNP-006 bandwidth mode, sender-side queue, 1:1 voice / video calls, file transfer that survives a lost connection and a restart (PNP-010); multi-device accounts (PNP-014: one device of its account, linking a device, calls ringing every device), `pq_policy` and signed pre-key rotation; the user's own TURN server ([TURN-SELF-HOST.md](TURN-SELF-HOST.md)) | M1 / M2 |
 | `apps/desktop` | GPUI desktop client: contacts, pairing, chat (UI v0), 1:1 calls with camera, echo cancellation and device menus; the M0 video spike behind `--spike` | M1 |
 | `parolnet-media` | Call media for native clients (no dependency on the rest of the workspace): frames, the capture traits and synthetic sources, resampling, Opus, echo cancellation / noise suppression / gain (AEC3, pure Rust), the audio duplex path; behind opt-in features, VP8 through libvpx, microphone and speakers (cpal), camera capture (nokhwa) | M1 |
 | `parolnet-transfer` | File transfer (PNP-010) without I/O, for native and wasm: the offer and its answers, sealed 64 KiB records (ChaCha20-Poly1305, STREAM nonces, a key per attempt), resume at the record the receiver names, the final SHA-256 check, limits. `parolnet-app` streams files from and to disk with it; the web app drives it through `parolnet-wasm` | M1 |
 | `parolnet-simnet` | Test-only: a deterministic in-memory network (loss, jitter, reordering, a rate cap) on `rtci-stream-driver`'s `MockRuntime` that runs `parolnet-rtc` in virtual time, and the M1 call checks on it (setup, renegotiation, ICE restart, the end of a call that lost its path, the estimate; 2% loss, 300 kbit/s cap, 100 ms jitter); a call replays exactly from its seed (`rtci-stream-driver`'s `MockRuntime::deterministic`, test-only) | M1 |
-| `parolnet-call` | Calls | M1 |
-| `parolnet-mls`, `-sframe`, `-sfu` | MLS groups and devices, SFrame, the SFU | M2 |
+| `parolnet-cli` | Headless test client (QR bootstrap, messaging over the relay WebSocket) | exists |
+| `parolnet-authority-cli` | Operator CLI: authority keys, relay endorsements | exists |
+| `parolnet-clause`, `parolnet-conformance`, `xtask` | The `#[clause]` attribute, the spec-clause test suite, `cargo xtask clauses` | test / tooling |
+| `parolnet-mls`, `-sframe`, `-sfu` | MLS groups, SFrame, the SFU | M2, planned, not in the tree |
 
 Media: Opus audio with echo cancellation (AEC3), VP8 video (VP9 / AV1 later), DTLS-SRTP end to end
 for 1:1 and mesh calls, SFrame keyed from MLS for SFU calls.
@@ -111,7 +118,7 @@ The specs in [`specs/`](specs/) are the source of truth for wire formats and beh
 | [PNP-004](specs/PNP-004-relay-circuit.md) | Relay Circuit Protocol | Onion circuits: experimental, `hardened` only |
 | [PNP-005](specs/PNP-005-gossip-mesh.md) | Gossip/Mesh Protocol | Store-and-forward, LAN discovery: optional (`mesh`) |
 | [PNP-006](specs/PNP-006-traffic-shaping.md) | Traffic Shaping Protocol | Experimental, `hardened` only |
-| [PNP-007](specs/PNP-007-media-file-transfer.md) | Media and File Transfer | To be superseded by PNP-010 (files) and PNP-011 (calls) in M1 |
+| [PNP-007](specs/PNP-007-media-file-transfer.md) | Media and File Transfer | Superseded: §7 by PNP-010, calls (§4-§6, §8) by PNP-011 |
 | [PNP-008](specs/PNP-008-relay-federation.md) | Relay Federation | Directory, federation, bridges |
 | [PNP-009](specs/PNP-009-group-communication.md) | Group Communication | Sender keys: replaced by MLS (PNP-012) in M2 |
 | [PNP-010](specs/PNP-010-file-transfer.md) | File Transfer | Sealed records on a data channel of their own, resume |
@@ -183,9 +190,9 @@ denext task test         # unit tests; `denext task e2e` and `e2e:flows` run the
 
 | Milestone | Scope |
 | --- | --- |
-| **M0** | GPUI + `webrtc-rs-rtc` spike, licence gate, repositioning (this) |
+| **M0** | GPUI + `webrtc-rs-rtc` spike, licence gate, repositioning |
 | **M1** | Desktop 1:1: pairing, messages, PNP-010 file transfer, voice and video calls with the PWA |
-| **M2** | Multi-device accounts (PNP-014) first, then MLS groups, SFrame, the SFU, group calls |
+| **M2** | Multi-device accounts (PNP-014) first, then MLS groups, SFrame, the SFU, group calls (this) |
 | **M3** | Screen sharing |
 | **M4** | 1:1 on MLS, fuzzing, external audit, 1.0 |
 

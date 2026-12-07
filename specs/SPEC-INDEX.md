@@ -14,14 +14,14 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-004 | Relay Circuit Construction | 0.3 | CANDIDATE | 59 | 7 | 1 | 67 | M 59/59 · S 7/7 · MAY 0/1 |
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
 | PNP-006 | Traffic Shaping & Camouflage | 0.3 | CANDIDATE | 45 | 15 | 5 | 65 | M 39/45 · S 12/15 · MAY 0/5 |
-| PNP-007 | Media & File Transfer | 0.4 | CANDIDATE | 90 | 13 | 3 | 106 | M 90/90 · S 12/13 · MAY 0/3 |
+| PNP-007 | Media & File Transfer | 0.5 | CANDIDATE | 9 | 2 | 0 | 11 | M 9/9 · S 2/2 · MAY 0/0 |
 | PNP-008 | Relay Federation & Network Resilience | 0.13 | CANDIDATE | 112 | 11 | 3 | 126 | M 112/112 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.6 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
 | PNP-014 | Multi-Device Accounts | 0.6 | DRAFT | 114 | 13 | 4 | 131 | M 94/114 · S 6/13 · MAY 2/4 |
 | PNP-015 | Post-Quantum Ratchet | 0.6 | DRAFT | 24 | 1 | 2 | 27 | M 24/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **858** | **141** | **42** | **1041** | **M 818/858 · S 122/141 · MAY 13/42** |
+| **Totals** | — | — | — | **777** | **130** | **39** | **946** | **M 737/777 · S 112/130 · MAY 13/39** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 
@@ -50,18 +50,18 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 ## Related Documents
 
 - `/CLAUDE.md` — project coding conventions and security invariants.
-- `/FEDERATION-IMPLEMENTATION.md` — non-normative phased roadmap for PNP-008 code changes.
+- `/FEDERATION-IMPLEMENTATION.md` — the April 2026 phased roadmap for PNP-008, archived (PNP-008 itself and the CHANGELOG are current).
 - `crates/parolnet-conformance/` — clause-pinned test suite.
 - `xtask/` — coverage-enforcement tooling (`cargo xtask clauses`, `cargo xtask vectors --validate`).
 
 ## Changelog
 
+- **2026-04-17** — Initial SPEC-INDEX. All 9 specs harmonized to v0.2 CANDIDATE with numbered clause IDs. Cross-spec inconsistencies resolved (nonce construction catalog in PNP-001 §9, AEAD layering in PNP-001 §6.6, replay-window consolidation, TTL scope table in PNP-005 §3.6, BLE UUID assignment in PNP-003, onion ChaCha-only clarification in PNP-004, IBLT parameter pinning in PNP-005, MediaSource naming note in PNP-007, PNP-008 rewritten from roadmap to normative spec).
 - **2026-11-21** — The registry table is generated in full (versions, statuses, clause counts, coverage per level, totals) and checked in CI. The gate (`--check`, not yet run in CI) is 100% MUST and 100% SHOULD; MAY is reported. `[DEPRECATED]` is recognized by the tooling.
 - **2026-11-21** — PNP-010 (File Transfer) v0.1 CANDIDATE added: 36 MUST, 7 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-010/`. It supersedes PNP-007 §7, whose clauses are marked `[DEPRECATED]` in place (PNP-007 v0.4). PNP-001 v0.15 allocates message type 0x15. (The Totals row is not recomputed here.)
-- **2026-04-17** — Initial SPEC-INDEX. All 9 specs harmonized to v0.2 CANDIDATE with numbered clause IDs. Cross-spec inconsistencies resolved (nonce construction catalog in PNP-001 §9, AEAD layering in PNP-001 §6.6, replay-window consolidation, TTL scope table in PNP-005 §3.6, BLE UUID assignment in PNP-003, onion ChaCha-only clarification in PNP-004, IBLT parameter pinning in PNP-005, MediaSource naming note in PNP-007, PNP-008 rewritten from roadmap to normative spec).
-- **2026-11-28** — The end of candidates: PNP-001 v0.18 (MUST-088, MUST-089: the data connection signals and applies it) and PNP-011 v0.3 (MUST-035, MUST-036 for the call connection; MUST-037: a call that stays disconnected for 30 s ends).
-- **2026-11-23** — PNP-011 v0.2: SRTP re-keying in a call (section 7.6), no new clauses.
 - **2026-11-21** — Counter limits: PNP-002 v0.7 (MUST-045 to MUST-048), PNP-009 v0.3 (MUST-078 to MUST-083), PNP-004 v0.3 (MUST-059), PNP-001 v0.16 (nonce catalog corrected). The Version and clause-count columns of every row were brought up to the specifications as they stand; several had not been updated since v0.2.
+- **2026-11-23** — PNP-011 v0.2: SRTP re-keying in a call (section 7.6), no new clauses.
+- **2026-11-28** — The end of candidates: PNP-001 v0.18 (MUST-088, MUST-089: the data connection signals and applies it) and PNP-011 v0.3 (MUST-035, MUST-036 for the call connection; MUST-037: a call that stays disconnected for 30 s ends).
 - **2026-12-04** — PNP-014 (Multi-Device Accounts) v0.1 DRAFT added: 99 MUST, 12 SHOULD, 2 MAY, vectors under `specs/vectors/PNP-014/`; nothing implements it yet, so its coverage is 0, and as a DRAFT it is not a conformance target. PNP-001 v0.19 allocates message types 0x16–0x18 and adds forward references, as do PNP-002 v0.8, PNP-003 v0.3, PNP-010 v0.2 (cancel reason 5) and PNP-011 v0.4 (three call signals); no clause of any of them changes.
 - **2026-12-04** — PNP-014 clarifications from the core implementation: MUST-100 (`Recert` after an identity rotation), MUST-101 (receiving during a fork), MUST-102 (a rotated contact's old-key devices stay known); MUST-020, MUST-089, MUST-094 and §4.4 amended. 102 MUST.
 - **2026-12-04** — PNP-014 clarifications from the app wiring: MUST-103 (carrying a device-to-device handshake), MAY-003 / MUST-104 (`State{contacts}` to siblings outside linking), MUST-105 (an account watching its own PeerId), MUST-106 (`Recert` carries the new account key to link-capable siblings), MUST-107 (a link-capable device still pairs with a single-device peer), MUST-109 / MUST-110 (a device without the account key is read-only towards such a peer; DEVICE_SYNC `Received`), MUST-108 / MAY-004 (a fanned-out message counts as sent on the first acknowledgment); forward references at PNP-002-MUST-009 and PNP-001-MUST-076. 110 MUST, 12 SHOULD, 4 MAY.
@@ -73,3 +73,4 @@ Clause IDs are stable. Once a clause ID is published in a CANDIDATE or ADOPTED s
 - **2026-12-07** — PNP-008 v0.10: §4.1.1 gives `FederationSync` and `FederationHeartbeat` their CBOR encoding in CDDL; MUST-103 (byte fields are byte strings), MUST-104 (`requested_digests` is null or at most 500 distinct `bstr .size 32`), MUST-105 (a receiver rejects the whole message otherwise and closes the link); vector `specs/vectors/PNP-008/federation_sync_requested_digests.json`. 105 MUST.
 - **2026-12-07** — PNP-008 v0.11: the descriptor digest is `SHA-256("PNP-008-descriptor-digest-v1" || descriptor_cbor)` (§4.1.1, new MUST-106); new §4.1.2 signing input (label || deterministic CBOR of the map without `signature`, so `timestamp` is signed), MUST-007 restated on it and new MUST-107 for `FederationHeartbeat`; MUST-078 restated: frames are `len_be32 || type || cbor_bytes` with deterministic CBOR, MUST-080 reads the type byte. Vector `specs/vectors/PNP-008/federation_message_signing.json`. 107 MUST.
 - **2026-12-07** — PNP-014 v0.6 from the calls implementation (phase 4c): MUST-113 (a `reject` from one ringing device before an answer ends the call and the caller hangs up on the others; the caller's `hangup` before an answer goes to every device; after an answer only the answering device's end counts), MUST-114 (a call id held as answered elsewhere is neither rung for nor answered when its offer comes late); SHOULD-007 counts a verified data connection with the sibling as hearing from it. 114 MUST.
+- **2026-12-07** — PNP-007 v0.5: the clauses of §4, §5, §6 and §8 (calls, superseded by PNP-011) and of §7 (files, superseded by PNP-010 in v0.4 but left unmarked) carry `[DEPRECATED]` after their ids, so the table counts 9 MUST, 2 SHOULD for PNP-007 instead of 90 / 13 / 3 (95 clauses retired; ids unchanged). The changelog is now in date order.

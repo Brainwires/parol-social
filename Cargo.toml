@@ -70,7 +70,7 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
-# ML-KEM-768 (FIPS 203) for PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015): pure
+# ML-KEM-1024 (FIPS 203) for PQXDH (PNP-002 §11) and the post-quantum ratchet (PNP-015): pure
 # Rust (invariant 6), WASM-compatible. `zeroize` wipes the decapsulation key on drop.
 ml-kem = { version = "0.3.4", features = ["zeroize"] }
 # The RNG trait generation `ml-kem` encapsulates with; parolnet-crypto adapts its own OsRng to it.

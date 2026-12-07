@@ -17,7 +17,7 @@
 //! - §7.1 MUST-033 event table → [`ObservationEvent`]
 //! - §7.2 MUST-034 SUSPECT (score < 0.2 for > 15 min) → [`RelayReputation::evaluate_flags`]
 //! - §7.2 MUST-035 BANNED (score < 0.05 OR > 3 invalid sigs / 60 s) → same
-//! - §7.2 SHOULD-005 STABLE promotion (7 d ACTIVE + score ≥ 0.8) → [`mark_active_tick`]
+//! - §7.2 SHOULD-005 STABLE promotion (7 d ACTIVE + score ≥ 0.8) → [`RelayReputation::mark_active_tick`]
 //! - §7.3 MUST-036 persistence cadence (≤ 10 min) is a caller responsibility;
 //!   this module exposes [`RelayReputation::last_persisted`] and
 //!   [`RelayReputation::persist_due`] to let the caller decide.

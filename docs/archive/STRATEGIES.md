@@ -271,7 +271,7 @@ ParolNet uses a federated authority system to prevent network infiltration:
 - If one authority key is lost or compromised: the network still functions (2-of-3 threshold)
 - If two keys are compromised: rebuild the network with new keys, users export/reimport their data
 - Authority private keys must NEVER be on relay servers, in the PWA, or on internet-connected machines used for other purposes
-- See [STARTUP-GUIDE.md](STARTUP-GUIDE.md) for key management procedures
+- See [STARTUP-GUIDE.md](../../STARTUP-GUIDE.md) for key management procedures
 
 ### 9.6 Relay-to-Relay Resilience
 - Every relay syncs the full directory with every other relay
@@ -339,7 +339,7 @@ The technology is the easy part. Building trust, reaching users, and sustaining 
 
 Start here:
 - Run a relay: `docker run parolnet/relay` (coming soon)
-- Contribute: See [CONTRIBUTING.md](CONTRIBUTING.md)
+- Contribute: See [CONTRIBUTING.md](../../CONTRIBUTING.md)
 - Donate: See funding page (coming soon)
 - Translate: Open an issue with your language
 - Spread the word: Share this project with someone who needs it
