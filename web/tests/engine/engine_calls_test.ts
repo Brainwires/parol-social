@@ -1,8 +1,13 @@
 // 1:1 calls: signalling on the verified channel, non-trickle SDP, callId matching, busy,
 // reject / hangup teardown on both sides, ring and connect timeouts, mute and camera.
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { CALL_CONNECT_TIMEOUT_MS, CALL_RING_TIMEOUT_MS } from "../../src/engine/calls.ts";
-import { type CallInfo, EngineError } from "../../src/engine/types.ts";
+import {
+  CALL_CONNECT_TIMEOUT_MS,
+  CALL_FAILED_MEDIA,
+  CALL_RING_TIMEOUT_MS,
+} from "../../src/engine/calls.ts";
+import type { MediaConstraints } from "../../src/engine/platform.ts";
+import { type CallEnd, type CallInfo, EngineError } from "../../src/engine/types.ts";
 import { type CallSignal, callSignalJson, chatFrame } from "../../src/engine/wire.ts";
 import { FakeStream, FakeTrack } from "./harness/fakes.ts";
 import { type Device, withWorld, type World } from "./harness/world.ts";
@@ -519,5 +524,173 @@ Deno.test(
     );
     assertEquals(err.code, "UnknownCall");
     assert(late.tracks[0].stopped);
+  }),
+);
+
+// ── The microphone or camera cannot be used ─────────────────────────
+
+type Fail = (c: MediaConstraints) => string | undefined;
+
+async function pairFailing(w: World, aFails: Fail, bFails?: Fail): Promise<[Device, Device]> {
+  const a = await w.device("a", { media: { fail: aFails } });
+  const b = await w.device("b", { media: bFails ? { fail: bFails } : true });
+  await w.pair(a, b);
+  return [a, b];
+}
+
+function failedWith(d: Device): CallEnd | undefined {
+  const last = d.eventsOf("Call").at(-1)?.call.state;
+  return last?.kind === "Ended" ? last.end : undefined;
+}
+
+for (
+  const [name, capture] of [
+    ["NotAllowedError", "Permission"],
+    ["SecurityError", "Insecure"],
+    ["NotFoundError", "NoMicrophone"],
+    ["NotReadableError", "MicrophoneBusy"],
+    ["AbortError", "MicrophoneBusy"],
+    ["OverconstrainedError", "Other"],
+    ["TypeError", "Other"],
+  ] as const
+) {
+  Deno.test(
+    `call: a voice call whose capture fails with ${name} ends Failed(${capture}), and says so in the log`,
+    withWorld(async (w) => {
+      const [a, b] = await pairFailing(w, () => name);
+      const started = await a.engine.startCall(b.id, false);
+      await w.settle();
+      assertEquals(failedWith(a), {
+        kind: "Failed",
+        reason: CALL_FAILED_MEDIA,
+        capture,
+      });
+      assertEquals(a.captures, [{ audio: true, video: false }]);
+      assert(
+        a.logs.includes(
+          `[Call] ${started.callId.slice(0, 8)} over (Failed: ${capture} (${name}: fake ${name}))`,
+        ),
+        a.logs.filter((l) => l.startsWith("[Call]")).join("\n"),
+      );
+      // Nothing was offered: the contact never rang.
+      assertEquals(b.eventsOf("Call").length, 0);
+      assertEquals(a.engine.snapshot().call, null);
+      // The verified data channel is untouched, also long after.
+      await w.advance(120_000);
+      assertEquals(a.path(b), "Direct");
+      assertEquals(b.path(a), "Direct");
+      assertEquals(a.logs.filter((l) => l.includes("[WebRTC] connection to")), []);
+    }),
+  );
+}
+
+for (
+  const [name, camera] of [
+    ["NotFoundError", "NoCamera"],
+    ["NotReadableError", "CameraBusy"],
+    ["AbortError", "CameraBusy"],
+    ["OverconstrainedError", "Other"],
+  ] as const
+) {
+  Deno.test(
+    `call: a video call whose camera fails with ${name} goes on with sound only (${camera})`,
+    withWorld(async (w) => {
+      const [a, b] = await pairFailing(w, (c) => c.video ? name : undefined);
+      const started = await a.engine.startCall(b.id, true);
+      await w.settle();
+      assertEquals(a.captures, [{ audio: true, video: true }, { audio: true, video: false }]);
+      // Said once, and the offer is a voice call.
+      assertEquals(call(a).cameraUnavailable, camera);
+      assertEquals(call(a).video, false);
+      assertEquals(a.eventsOf("Call").filter((e) => e.call.cameraUnavailable !== null).length, 1);
+      assertEquals(call(b).video, false);
+      assertEquals(call(b).cameraUnavailable, null);
+      assert(a.logs.some((l) => l.includes(`camera unusable: ${camera} (${name}`)));
+
+      await b.engine.acceptCall(started.callId);
+      await w.settle();
+      assertEquals(callStates(a), ["Outgoing", "Outgoing", "Connecting", "Active"]);
+      assertEquals(call(b).state.kind, "Active");
+      assertEquals(a.streams[0].getVideoTracks().length, 0);
+      assertEquals(b.streams[0].getVideoTracks().length, 0);
+    }),
+  );
+}
+
+Deno.test(
+  "call: a video call with neither a camera nor a microphone fails with NoMicrophone",
+  withWorld(async (w) => {
+    const [a, b] = await pairFailing(w, () => "NotFoundError");
+    await a.engine.startCall(b.id, true);
+    await w.settle();
+    assertEquals(a.captures, [{ audio: true, video: true }, { audio: true, video: false }]);
+    assertEquals(failedWith(a), {
+      kind: "Failed",
+      reason: CALL_FAILED_MEDIA,
+      capture: "NoMicrophone",
+    });
+    assertEquals(b.eventsOf("Call").length, 0);
+  }),
+);
+
+Deno.test(
+  "call: a refused permission on a video call is not asked again for sound only",
+  withWorld(async (w) => {
+    const [a, b] = await pairFailing(w, () => "NotAllowedError");
+    await a.engine.startCall(b.id, true);
+    await w.settle();
+    assertEquals(a.captures, [{ audio: true, video: true }]);
+    assertEquals(failedWith(a), {
+      kind: "Failed",
+      reason: CALL_FAILED_MEDIA,
+      capture: "Permission",
+    });
+  }),
+);
+
+Deno.test(
+  "call: answering a video call without a camera sends sound only and still receives video",
+  withWorld(async (w) => {
+    const [a, b] = await pairFailing(
+      w,
+      () => undefined,
+      (c) => c.video ? "NotFoundError" : undefined,
+    );
+    const started = await a.engine.startCall(b.id, true);
+    await w.settle();
+    await b.engine.acceptCall(started.callId);
+    await w.settle();
+    assertEquals(b.captures, [{ audio: true, video: true }, { audio: true, video: false }]);
+    assertEquals(call(b).cameraUnavailable, "NoCamera");
+    // Still a video call on both sides: the caller's camera reaches the callee.
+    assertEquals([call(a).video, call(b).video], [true, true]);
+    assertEquals([call(a).state.kind, call(b).state.kind], ["Active", "Active"]);
+    assertEquals(b.engine.callMedia(started.callId)!.remote, a.streams[0]);
+    assertEquals(b.streams[0].getVideoTracks().length, 0);
+  }),
+);
+
+Deno.test(
+  "call: a callee whose microphone fails ends the call on both sides, and the line stays",
+  withWorld(async (w) => {
+    const [a, b] = await pairFailing(w, () => undefined, () => "NotReadableError");
+    const started = await a.engine.startCall(b.id, false);
+    await w.settle();
+    await b.engine.acceptCall(started.callId);
+    await w.settle();
+    assertEquals(failedWith(b), {
+      kind: "Failed",
+      reason: CALL_FAILED_MEDIA,
+      capture: "MicrophoneBusy",
+    });
+    assertEquals(callStates(a).at(-1), "Ended(RemoteHungUp)");
+    await w.advance(120_000);
+    assertEquals(a.path(b), "Direct");
+    assertEquals(b.path(a), "Direct");
+    // And the next call rings.
+    const again = await a.engine.startCall(b.id, false);
+    await w.settle();
+    assertEquals(call(b).callId, again.callId);
+    assertEquals(call(b).state.kind, "Incoming");
   }),
 );

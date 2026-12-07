@@ -3,6 +3,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   ANSWER_TIMEOUT_MS,
+  DISCONNECT_GRACE_MS,
   OFFER_FALLBACK_MS,
   OFFER_WINDOW_MS,
   RATE_LIMIT_BASE_MS,
@@ -504,5 +505,87 @@ Deno.test(
       "no description without a relay candidate left the device",
     );
     assert(a.notices().some((n) => n.includes("TURN server cannot be used")));
+  }),
+);
+
+/** The live data connection of `d` (the one that is not a call's). */
+function dataPc(d: Device) {
+  const pc = d.pcs.find((p) => p.senders.length === 0 && p.connectionState !== "closed");
+  if (!pc) throw new Error(`${d.name} has no data connection`);
+  return pc;
+}
+
+function received(d: Device): string[] {
+  return d.eventsOf("Message").filter((e) => e.message.direction === "Received").map((e) =>
+    e.message.text
+  );
+}
+
+function ended(d: Device): string[] {
+  return d.logs.filter((l) => l.includes("[WebRTC] connection to"));
+}
+
+Deno.test(
+  "connection: a verified line that is disconnected for 20 s and comes back is kept; what was sent meanwhile arrives",
+  withWorld(async (w) => {
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+    const pc = dataPc(a);
+    pc.losePath();
+    await w.advance(5_000);
+    // Still the same verified line, and sending still goes on it.
+    assertEquals(a.path(b), "Direct");
+    const sent = await a.engine.sendText(b.id, "while the path was gone");
+    assertEquals(sent.state, "Sent");
+    await w.advance(15_000);
+    assertEquals(received(b), []);
+    pc.regainPath();
+    await w.settle();
+    assertEquals(received(b), ["while the path was gone"]);
+    // Long after: no timer ends it.
+    await w.advance(DISCONNECT_GRACE_MS * 2);
+    assertEquals(ended(a), []);
+    assertEquals(ended(b), []);
+    assertEquals(dataPc(a), pc);
+    assertEquals([a.path(b), b.path(a)], ["Direct", "Direct"]);
+    assert(a.logs.some((l) => l.includes("lost; waiting up to 30 s")));
+    assert(a.logs.some((l) => l.includes("is back")));
+  }),
+);
+
+Deno.test(
+  "connection: a verified line disconnected for 30 s ends as Timeout, and the log names the timer",
+  withWorld(async (w) => {
+    assertEquals(DISCONNECT_GRACE_MS, 30_000);
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+    const pc = dataPc(a);
+    pc.losePath();
+    await w.advance(20_000);
+    // A second report of the same loss keeps the first deadline.
+    pc.setState("disconnected");
+    await w.advance(9_000);
+    assertEquals(ended(a), []);
+    await w.advance(2_000);
+    assertEquals(ended(a), [
+      `[WebRTC] connection to ${b.id.slice(0, 8)} ended (Timeout: disconnected for 30 s)`,
+    ]);
+  }),
+);
+
+Deno.test(
+  "connection: a verified line whose ICE fails ends at once",
+  withWorld(async (w) => {
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+    const pc = dataPc(a);
+    pc.losePath();
+    await w.advance(1_000);
+    pc.setState("failed");
+    await w.settle();
+    assertEquals(ended(a), [`[WebRTC] connection to ${b.id.slice(0, 8)} ended (IceFailed)`]);
   }),
 );

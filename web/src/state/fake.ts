@@ -619,6 +619,7 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
           state: { kind: "Outgoing" },
           muted: false,
           cameraOff: false,
+          cameraUnavailable: null,
         };
       }
       return Promise.resolve();

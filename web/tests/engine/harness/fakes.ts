@@ -386,9 +386,12 @@ export class FakeDc implements DataChannel {
     }
     this.sent.push(data);
     if (rtc.dropFrame?.(this.pc, data)) return;
-    queueMicrotask(() => {
+    const deliver = () => {
       if (other && other.readyState === "open") other.onmessage?.({ data });
-    });
+    };
+    // As SCTP: while the path is lost the frame waits, and goes once it is back.
+    if (this.pc.pathLost) this.pc.held.push(deliver);
+    else queueMicrotask(deliver);
   }
 
   /** Put a raw frame in front of the other end, as if this end had sent it. */
@@ -439,6 +442,9 @@ export class FakePc implements PeerConnection {
   senders: { track: MediaTrack; stream: MediaStreamLike }[] = [];
   peer: FakePc | null = null;
   readonly dtls = new FakeDtls();
+  /** The path is gone (`losePath`): text frames wait in `held` until `regainPath`. */
+  pathLost = false;
+  held: (() => void)[] = [];
 
   constructor(readonly rtc: FakeRtc, readonly config: PeerConfig) {}
 
@@ -566,6 +572,25 @@ export class FakePc implements PeerConnection {
     const peer = this.peer;
     if (peer && peer.connectionState !== "closed") {
       queueMicrotask(() => peer.setState("disconnected"));
+    }
+  }
+
+  /** The path went away for a while: both ends see `disconnected`; frames wait. */
+  losePath(): void {
+    for (const pc of [this, this.peer]) {
+      if (!pc) continue;
+      pc.pathLost = true;
+      pc.setState("disconnected");
+    }
+  }
+
+  /** The path is back: both ends see `connected`, and the frames that waited go. */
+  regainPath(): void {
+    for (const pc of [this, this.peer]) {
+      if (!pc) continue;
+      pc.pathLost = false;
+      pc.setState("connected");
+      for (const deliver of pc.held.splice(0)) queueMicrotask(deliver);
     }
   }
 

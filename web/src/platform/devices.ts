@@ -68,24 +68,52 @@ function device(id: string): { deviceId?: { exact: string } } {
   return id ? { deviceId: { exact: id } } : {};
 }
 
+function errorName(error: unknown): string | undefined {
+  return (error as { name?: string } | null | undefined)?.name;
+}
+
 /**
  * Capture for a call, from the chosen devices. A chosen device that is gone (unplugged since)
- * falls back to the browser's default instead of failing the call.
+ * falls back to the browser's default instead of failing the call; a camera that cannot give
+ * the size asked for (`OverconstrainedError`) is asked again without one. Any other error is
+ * the engine's to sort (src/engine/calls.ts). Without `navigator.mediaDevices` (a page that
+ * is not secure) it rejects with a `SecurityError`.
  */
 export const callMedia: EngineMedia = {
   async getUserMedia(constraints: MediaConstraints) {
-    const chosen = choice.value;
-    const wanted = (useChoice: boolean): MediaStreamConstraints => ({
-      audio: constraints.audio ? (useChoice ? device(chosen.microphone) : true) : false,
-      video: constraints.video ? { ...VIDEO, ...(useChoice ? device(chosen.camera) : {}) } : false,
-    });
-    try {
-      return await navigator.mediaDevices.getUserMedia(wanted(true));
-    } catch (error) {
-      const name = (error as { name?: string })?.name;
-      if (name !== "OverconstrainedError" && name !== "NotFoundError") throw error;
-      return await navigator.mediaDevices.getUserMedia(wanted(false));
+    const devices = globalThis.navigator?.mediaDevices;
+    if (!devices?.getUserMedia) {
+      throw new DOMException("capture needs a secure page", "SecurityError");
     }
+    const chosen = choice.value;
+    const wanted = (useChoice: boolean, sized: boolean): MediaStreamConstraints => ({
+      audio: constraints.audio ? (useChoice ? device(chosen.microphone) : true) : false,
+      video: constraints.video
+        ? (sized ? { ...VIDEO, ...(useChoice ? device(chosen.camera) : {}) } : true)
+        : false,
+    });
+    const usesChoice = (constraints.audio && chosen.microphone !== "") ||
+      (!!constraints.video && chosen.camera !== "");
+    let error: unknown;
+    try {
+      return await devices.getUserMedia(wanted(true, true));
+    } catch (e) {
+      error = e;
+    }
+    if (
+      usesChoice &&
+      (errorName(error) === "OverconstrainedError" || errorName(error) === "NotFoundError")
+    ) {
+      try {
+        return await devices.getUserMedia(wanted(false, true));
+      } catch (e) {
+        error = e;
+      }
+    }
+    if (constraints.video && errorName(error) === "OverconstrainedError") {
+      return await devices.getUserMedia(wanted(false, false));
+    }
+    throw error;
   },
 };
 

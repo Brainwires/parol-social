@@ -754,6 +754,10 @@
   .call__timer {
     font-size: var(--text-body);
   }
+  .call__note {
+    max-inline-size: 40rem;
+    font-size: var(--text-caption);
+  }
   .call__timer {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;

@@ -231,6 +231,7 @@ export function Lab({ controls: store }: { controls: AppStore & FakeControls }) 
       state,
       muted: false,
       cameraOff: false,
+      cameraUnavailable: null,
     });
   };
   const selfOnline = store.selfOnline.value;
