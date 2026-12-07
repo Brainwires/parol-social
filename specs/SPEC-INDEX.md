@@ -15,13 +15,13 @@ This index is the authoritative registry of ParolNet Protocol (PNP) specificatio
 | PNP-005 | Gossip Mesh & Diffusion | 0.3 | CANDIDATE | 49 | 17 | 4 | 70 | M 49/49 · S 17/17 · MAY 0/4 |
 | PNP-006 | Traffic Shaping & Camouflage | 0.3 | CANDIDATE | 45 | 15 | 5 | 65 | M 39/45 · S 12/15 · MAY 0/5 |
 | PNP-007 | Media & File Transfer | 0.4 | CANDIDATE | 90 | 13 | 3 | 106 | M 90/90 · S 12/13 · MAY 0/3 |
-| PNP-008 | Relay Federation & Network Resilience | 0.11 | CANDIDATE | 107 | 11 | 3 | 121 | M 107/107 · S 11/11 · MAY 0/3 |
+| PNP-008 | Relay Federation & Network Resilience | 0.12 | CANDIDATE | 112 | 11 | 3 | 126 | M 112/112 · S 11/11 · MAY 0/3 |
 | PNP-009 | Group Communication | 0.3 | CANDIDATE | 83 | 7 | 3 | 93 | M 83/83 · S 7/7 · MAY 0/3 |
 | PNP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | PNP-011 | 1:1 Calls | 0.6 | CANDIDATE | 37 | 8 | 1 | 46 | M 37/37 · S 8/8 · MAY 1/1 |
 | PNP-014 | Multi-Device Accounts | 0.4 | DRAFT | 111 | 13 | 4 | 128 | M 77/111 · S 4/13 · MAY 2/4 |
 | PNP-015 | Post-Quantum Ratchet | 0.5 | DRAFT | 24 | 1 | 2 | 27 | M 24/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **844** | **141** | **42** | **1027** | **M 790/844 · S 120/141 · MAY 13/42** |
+| **Totals** | — | — | — | **849** | **141** | **42** | **1032** | **M 795/849 · S 120/141 · MAY 13/42** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 

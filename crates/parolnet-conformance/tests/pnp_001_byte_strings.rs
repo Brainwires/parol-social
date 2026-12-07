@@ -16,7 +16,8 @@ use parolnet_crypto::sender_key::{SenderKeyDistribution, SenderKeyMessage};
 use parolnet_protocol::address::{BridgeAddress, PeerId};
 use parolnet_protocol::envelope::PayloadContent;
 use parolnet_protocol::federation::{
-    FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, SyncScope,
+    Endorsement, FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, ResponseDescriptor,
+    SyncScope,
 };
 use parolnet_protocol::file::{FileAction, FileChunkHeader, FileControl, FileOffer};
 use parolnet_protocol::gossip::{PeerAnnouncement, SenderBinding};
@@ -308,7 +309,13 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
         iblt: vec![0x52; 64],
         scope: SyncScope::DescriptorsOnly,
         requested_digests: Some(vec![[0x53; 32], [0x54; 32]]),
-        response_descriptors: Some(vec![serde_bytes::ByteBuf::from(vec![0x55; 40])]),
+        response_descriptors: Some(vec![ResponseDescriptor {
+            descriptor: vec![0x55; 40],
+            endorsements: vec![Endorsement {
+                authority_pubkey: [0x58; 32],
+                signature: [0x59; 64],
+            }],
+        }]),
         timestamp: 1_700_000_100,
         signature: [0x56; 64],
     };
@@ -320,7 +327,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
     let Value::Map(entries) = cbor(&sync) else {
         panic!("FederationSync is not a map")
     };
-    for (key, len) in [("requested_digests", 32), ("response_descriptors", 40)] {
+    let list = |key: &str| {
         let (_, list) = entries
             .iter()
             .find(|(k, _)| k.as_text() == Some(key))
@@ -328,11 +335,31 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
         let Value::Array(items) = list else {
             panic!("{key}: array expected, got {list:?}")
         };
-        for item in items {
-            match item {
-                Value::Bytes(b) => assert_eq!(b.len(), len, "{key}"),
-                other => panic!("{key}: major type 2 expected, got {other:?}"),
-            }
+        items.clone()
+    };
+    for item in list("requested_digests") {
+        match item {
+            Value::Bytes(b) => assert_eq!(b.len(), 32, "requested_digests"),
+            other => panic!("requested_digests: major type 2 expected, got {other:?}"),
+        }
+    }
+    // PNP-008-MUST-108: each response entry is a map; its descriptor and the
+    // endorsements' fields are byte strings (PNP-008-MUST-103).
+    for item in list("response_descriptors") {
+        bytes_at(&item, &["descriptor"], 40);
+        let Value::Map(fields) = &item else {
+            panic!("response_descriptors entry: map expected, got {item:?}")
+        };
+        let (_, ends) = fields
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("endorsements"))
+            .expect("endorsements");
+        let Value::Array(ends) = ends else {
+            panic!("endorsements: array expected")
+        };
+        for e in ends {
+            bytes_at(e, &["authority_pubkey"], 32);
+            bytes_at(e, &["signature"], 64);
         }
     }
     check(
