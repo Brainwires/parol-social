@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Spec-clause-pinned conformance test suite for PNP-001 through PNP-009."
+description = "Spec-clause-pinned conformance test suite for the PNP specifications (specs/SPEC-INDEX.md)."
 publish = false
 
 [lib]
