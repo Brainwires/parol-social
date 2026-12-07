@@ -64,3 +64,21 @@ allow-git = []
 
 [advisories]
 version = 2
+# Each ignore names one advisory that no upgrade can clear today, with why it does not reach us.
+# Re-check them whenever `voprf` or the dalek crates move.
+ignore = [
+    # crypto-bigint 0.5.5: secret-dependent branches in constant-time arithmetic (fixed in 0.7.9).
+    # Its only path in is voprf 0.5 -> elliptic-curve 0.13 (`crypto-bigint = "^0.5"`), and voprf
+    # 0.5 is the latest stable release (0.6 is pre-release only). We use voprf's Ristretto255
+    # ciphersuite only, whose group and scalar arithmetic is curve25519-dalek; from
+    # elliptic-curve it takes just `hash2curve::ExpandMsgXmd`, a hash expansion that does no
+    # crypto-bigint arithmetic. The NIST-curve group that would use crypto-bigint is never
+    # instantiated (no p256 / p384 / k256 in the tree).
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 is reached only through voprf's elliptic-curve; our Ristretto255 suite never runs its arithmetic" },
+    # curve25519-dalek 4.1.3: wrong results from the AVX-512 backend (fixed only in 5.x, which
+    # ed25519-dalek 2, x25519-dalek 2 and voprf 0.5 cannot use). In 4.x that backend is compiled
+    # only on a nightly compiler (`cfg(nightly)` from its build script); every toolchain we build
+    # with is stable (rust-toolchain.toml 1.92.0, apps/desktop 1.99.1, the rust:1.92 images), so
+    # the serial / AVX2 backends, which the advisory says are unaffected, are the ones we run.
+    { id = "RUSTSEC-2026-0620", reason = "the AVX-512 backend of curve25519-dalek 4.x exists only on nightly; we build on stable" },
+]

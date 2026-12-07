@@ -220,6 +220,9 @@ mod tests {
     }
 
     #[test]
+    // rustls 0.23.48 deprecates its ring provider for lacking ML-KEM, which is exactly the
+    // classical server this test needs.
+    #[allow(deprecated)]
     fn a_classical_server_takes_the_x25519_share_without_a_hello_retry() {
         // rustls's own ring provider: X25519, secp256r1, secp384r1, no ML-KEM.
         let (server, anchor) = server(rustls::crypto::ring::default_provider());
