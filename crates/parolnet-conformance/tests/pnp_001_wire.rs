@@ -1305,3 +1305,109 @@ fn fragmenter_split_produces_spec_compliant_fragments() {
     assert_eq!(frags.iter().filter(|f| f.is_final).count(), 1);
     assert!(frags.last().unwrap().is_final);
 }
+
+/// PNP-001-MUST-057: a fragment's AEAD is over the message AAD extended by
+/// `fragment_id || fragment_seq_be`. The same ciphertext under the AAD of
+/// another position, another message or no fragment metadata at all fails to
+/// authenticate, so a relay cannot reshuffle or splice fragments.
+#[clause("PNP-001-MUST-057")]
+#[test]
+fn fragment_aad_binds_id_and_seq() {
+    use parolnet_crypto::Aead;
+    use parolnet_crypto::aead::ChaCha20Poly1305Cipher;
+    use parolnet_protocol::codec::fragment_extra_aad;
+    let header = CleartextHeader {
+        version: 1,
+        msg_type: 0x01,
+        dest_peer_id: PeerId([0xD0; 32]),
+        message_id: [0x1D; 16],
+        timestamp: 1_800_000_000 / 300 * 300,
+        ttl_and_hops: 0x0300,
+        source_hint: None,
+        dest_device_id: None,
+    };
+    let header_bytes = encode_header(&header).unwrap();
+    let fid = [0xF1; 16];
+    let aad = fragment_extra_aad(&header_bytes, &fid, 3);
+    assert_eq!(&aad[..header_bytes.len()], header_bytes.as_slice());
+    assert_eq!(&aad[header_bytes.len()..header_bytes.len() + 16], &fid);
+    assert_eq!(&aad[header_bytes.len() + 16..], &3u32.to_be_bytes());
+
+    // Any AEAD over that AAD (the session's ratchet header rides in front of it, as
+    // for every envelope): the tag holds only under the same id and seq.
+    let key = [0x4B; 32];
+    let cipher = ChaCha20Poly1305Cipher::new(&key).unwrap();
+    let nonce = [0x11; 12];
+    let ct = cipher.encrypt(&nonce, b"slice three", &aad).unwrap();
+    assert_eq!(cipher.decrypt(&nonce, &ct, &aad).unwrap(), b"slice three");
+    for other in [
+        fragment_extra_aad(&header_bytes, &fid, 2),
+        fragment_extra_aad(&header_bytes, &[0xF2; 16], 3),
+        header_bytes.clone(),
+    ] {
+        assert!(cipher.decrypt(&nonce, &ct, &other).is_err());
+    }
+}
+
+/// PNP-001-MUST-062: the fragments of one message carry the same `msg_type`,
+/// `dest_peer_id` and `source_hint`; a fragment that differs rejects the
+/// message, and the reassembled message takes the first fragment's fields.
+#[clause("PNP-001-MUST-062", "PNP-001-MUST-061")]
+#[test]
+fn fragments_with_inconsistent_headers_are_rejected() {
+    use parolnet_core::fragmentation::{FragmentError, FragmentHeader};
+    let sender = PeerId([0xC0; 32]);
+    let fid = [0xA7; 16];
+    let piece = |seq: u32, is_final: bool| FragmentPiece {
+        fragment_id: fid,
+        fragment_seq: seq,
+        is_final,
+        body: vec![seq as u8; 4],
+    };
+    let header = FragmentHeader {
+        msg_type: 0x01,
+        dest_peer_id: [0xD0; 32],
+        source_hint: Some([0x5A; 32]),
+    };
+    let mut r = Reassembler::new();
+    assert_eq!(
+        r.push_with_header(sender, piece(0, false), Some(&header), 0),
+        ReassemblyResult::Buffered
+    );
+    for changed in [
+        FragmentHeader {
+            msg_type: 0x0C,
+            ..header.clone()
+        },
+        FragmentHeader {
+            dest_peer_id: [0xD1; 32],
+            ..header.clone()
+        },
+        FragmentHeader {
+            source_hint: None,
+            ..header.clone()
+        },
+    ] {
+        assert_eq!(
+            r.push_with_header(sender, piece(1, true), Some(&changed), 0),
+            ReassemblyResult::Rejected(FragmentError::InconsistentHeader)
+        );
+        assert_eq!(r.inflight_for(&sender), 0, "the message is dropped");
+        assert_eq!(
+            r.push_with_header(sender, piece(0, false), Some(&header), 0),
+            ReassemblyResult::Buffered
+        );
+    }
+    // MUST-061: a duplicate whose AEAD failed drops the buffer.
+    assert!(r.drop_on_aead_failure(&sender, &fid));
+    assert_eq!(r.inflight_for(&sender), 0);
+    // Consistent fragments complete.
+    assert_eq!(
+        r.push_with_header(sender, piece(0, false), Some(&header), 0),
+        ReassemblyResult::Buffered
+    );
+    assert_eq!(
+        r.push_with_header(sender, piece(1, true), Some(&header), 0),
+        ReassemblyResult::Complete(vec![0, 0, 0, 0, 1, 1, 1, 1])
+    );
+}

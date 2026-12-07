@@ -459,6 +459,7 @@ fn contact_record(c: &Contact) -> ContactRecord {
             Some(PairingMark::New) => 1,
             Some(PairingMark::Again) => 2,
         },
+        pq_seen: c.pq_seen,
     }
 }
 
@@ -474,6 +475,7 @@ fn contact_from(r: ContactRecord) -> Contact {
             1 => Some(PairingMark::New),
             _ => Some(PairingMark::Again),
         },
+        pq_seen: r.pq_seen,
     }
 }
 
@@ -1049,6 +1051,7 @@ mod tests {
             added_ms: 1,
             sas_verified: false,
             pairing: None,
+            pq_seen: false,
         }
     }
 
@@ -1117,6 +1120,27 @@ mod tests {
         assert_eq!(mark("p"), None);
         assert!(back.contact("old").unwrap().sas_verified);
         assert!(!back.contact("p").unwrap().sas_verified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Security review L-8: `pq_seen` survives the store, per contact.
+    #[test]
+    fn pq_seen_survives_the_store() {
+        let dir = tmp_dir("pq-seen");
+        let keys = memory();
+        let store = Store::open(&dir, &keys).unwrap();
+        let mut st = State::default();
+        st.contacts.push(Contact {
+            peer_id: "seen".into(),
+            pq_seen: true,
+            ..pat()
+        });
+        st.contacts.push(pat());
+        store.save_state(&st).unwrap();
+        drop(store);
+        let back = Store::open(&dir, &keys).unwrap().load_state().unwrap();
+        assert!(back.contact("seen").unwrap().pq_seen);
+        assert!(!back.contact("p").unwrap().pq_seen);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

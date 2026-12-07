@@ -93,10 +93,14 @@ async fn the_scanning_client_sends_a_bootstrap_handshake_and_moves_to_pnp002() {
     assert_eq!(message_type(&first.plaintext), Some(BOOTSTRAP_INIT));
     let init: BootstrapHandshake = from_cbor(&first.plaintext);
     assert_eq!(init.ik, peer.app_ik);
-    // MUST-021: proof = HMAC-SHA-256(BS, ik || ek || nonce), recomputed here from our own BS.
+    // MUST-021 (v0.7): proof = HMAC-SHA-256(BS, ik || ek || nonce || sas), recomputed here
+    // from our own BS.
     assert_eq!(
         init.proof,
-        hmac_sha256(&peer.bs, &[&init.ik, &init.ek, &init.nonce])
+        hmac_sha256(
+            &peer.bs,
+            &[&init.ik, &init.ek, &init.nonce, &[u8::from(init.sas)]]
+        )
     );
     assert_eq!((init.ek.len(), init.nonce.len()), (32, 16));
 
@@ -195,7 +199,10 @@ async fn the_presenting_client_answers_and_moves_to_pnp002() {
     assert_eq!(resp.ik, peer.app_ik);
     assert_eq!(
         resp.proof,
-        hmac_sha256(&peer.bs, &[&resp.ik, &resp.ek, &resp.nonce])
+        hmac_sha256(
+            &peer.bs,
+            &[&resp.ik, &resp.ek, &resp.nonce, &[u8::from(resp.sas)]]
+        )
     );
     // PNP-014 §9.6: the bundle is the app's device's, certified by its account key.
     assert!(resp.prekey_bundle.verified_device(&peer.app_ik).is_ok());
@@ -520,7 +527,15 @@ async fn the_client_rejects_a_bootstrap_handshake_nonce_it_has_seen() {
     .unwrap();
     let mut replay: BootstrapHandshake = from_cbor(&init);
     replay.nonce = seen.nonce.clone();
-    replay.proof = hmac_sha256(&second.bs, &[&replay.ik, &replay.ek, &replay.nonce]);
+    replay.proof = hmac_sha256(
+        &second.bs,
+        &[
+            &replay.ik,
+            &replay.ek,
+            &replay.nonce,
+            &[u8::from(replay.sas)],
+        ],
+    );
     second.send_bootstrap_payload(&to_cbor(&replay));
     let mut contact = false;
     let ev = app

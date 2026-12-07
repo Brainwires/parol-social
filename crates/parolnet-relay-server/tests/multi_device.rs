@@ -478,3 +478,55 @@ async fn presence_carries_the_device_ids() {
     let p = recv_type(&mut ww, "presence", 3000).await.unwrap();
     assert_eq!(p["online"], false);
 }
+
+/// PNP-014-MUST-099: the signaling caps of PNP-001-MUST-074 are per account, and a
+/// frame without `to_device` that fans out to every device of the recipient counts
+/// once against each budget, not once per copy. Three devices of one account each
+/// receive all sixty offers a contact may send in a minute; the sixty-first is
+/// refused, as it would be with one device.
+#[tokio::test]
+async fn a_fanned_out_signal_counts_once_against_the_senders_budgets() {
+    let relay = Relay::start(&[]).await;
+    let q = Account::new();
+    let (q1, q2, q3) = (q.device(), q.device(), q.device());
+    let mut w1 = online(&relay, &q, &q1).await;
+    let mut w2 = online(&relay, &q, &q2).await;
+    let mut w3 = online(&relay, &q, &q3).await;
+    let p = Account::new();
+    let p1 = p.device();
+    let mut pw = online(&relay, &p, &p1).await;
+
+    // Sixty offers, each to all three devices: 180 copies, 60 against the budget.
+    for i in 0..60u32 {
+        send(
+            &mut pw,
+            json!({"type": "rtc_offer", "to": q.peer_id, "payload": format!("offer-{i}")}),
+        )
+        .await;
+    }
+    for w in [&mut w1, &mut w2, &mut w3] {
+        for i in 0..60u32 {
+            let got = recv_type(w, "rtc_offer", 5000).await.expect("fan-out copy");
+            assert_eq!(got["payload"], format!("offer-{i}"));
+            assert_eq!(got["from"], p.peer_id);
+        }
+    }
+    // Nothing was refused so far.
+    assert!(recv_type(&mut pw, "error", 300).await.is_none());
+
+    // The sixty-first in the minute: the per-sender budget (60/min) is spent; the
+    // fan-out did not spend it three times over, or the twenty-first would have been
+    // the one refused.
+    send(
+        &mut pw,
+        json!({"type": "rtc_offer", "to": q.peer_id, "payload": "offer-60"}),
+    )
+    .await;
+    let e = recv_type(&mut pw, "error", 3000)
+        .await
+        .expect("the 61st is refused");
+    assert_eq!(e["code"], "rate_limited", "{e}");
+    for w in [&mut w1, &mut w2, &mut w3] {
+        assert!(recv_type(w, "rtc_offer", 300).await.is_none());
+    }
+}

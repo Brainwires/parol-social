@@ -21,6 +21,10 @@ pub struct ContactRecord {
     /// found with a mark at start is one that was never finished.
     #[serde(default)]
     pub pairing: u8,
+    /// A post-quantum bundle or session of the contact's was seen once: a classical bundle
+    /// of theirs is refused from then on, whatever the policy (security review L-8).
+    #[serde(default)]
+    pub pq_seen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

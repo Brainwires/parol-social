@@ -1,12 +1,18 @@
 # PNP-009: ParolNet Group Communication Protocol
 
 ### Status: CANDIDATE
-### Version: 0.3
-### Date: 2026-11-21
+### Version: 0.4
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.4 (2026-12-07) — Algorithm identifiers (wire-incompatible)**
+
+- Every format of this specification that carries a signing key or a signature carries `alg`, the one-byte signature algorithm identifier of PNP-002 §12 (`0x01` = Ed25519, the only value): `SenderKeyDistribution` before `signing_public_key` (§5.2), `SenderKeyMessage` (§5.6), `GroupOperation` before `admin_id` (§6.2). New **PNP-009-MUST-084**: a receiver refuses a value it does not know before any cryptographic operation; a `SenderKeyMessage`'s `alg` has to be that of the distribution its chain came from; nothing is negotiated.
+- §5.5 (**PNP-009-MUST-010** restated, same clause ID): the signature is over `alg || chain_index.to_be_bytes() || ciphertext`, so the identifier is under it. §6.3 (**PNP-009-MUST-020** restated, same clause ID): the signed map holds `alg`. The distribution has no signature of its own; its `alg` is authenticated by the pairwise Double Ratchet session that carries it (MUST-004).
+- Why: the December 2026 post-quantum brief (PNP-002 v0.14 §12). Adding ML-DSA or SLH-DSA for sender keys or admin keys is then a new value and the verifiers that know it, not a new format. §12 layouts updated; vectors `specs/vectors/PNP-009/sender_key_signing.json` and `group_operation_signing.json` (`cargo xtask spec-vectors`). MUST count: 84. **Wire-incompatible** for the three formats; nothing deployed relies on them (no default client has groups).
 
 **v0.3 (2026-11-21) — Counter limits**
 
@@ -124,9 +130,12 @@ SenderKeyDistribution = {
   "sender_peer_id"    : bstr(32),    -- PeerId of the sender key owner
   "chain_key"         : bstr(32),    -- Current symmetric chain key
   "chain_index"       : uint32,      -- Current chain index
-  "signing_public_key": bstr(32)     -- Ed25519 public key for signature verification
+  "alg"               : uint8,       -- Algorithm of signing_public_key (PNP-002 §12): 0x01 = Ed25519
+  "signing_public_key": bstr(32)     -- Public key for signature verification, of algorithm alg
 }
 ```
+
+`alg` stands before the key it describes (PNP-002 §12). The distribution carries no signature of its own: it is authenticated, `alg` included, by the pairwise Double Ratchet session that carries it (MUST-004), and a receiver that does not know the value refuses the distribution and keeps no state from it (MUST-084).
 
 Each distribution message MUST be sent individually to each group member through their respective pairwise Double Ratchet session. **PNP-009-MUST-005** The sender MUST NOT broadcast sender key material through the group channel. **PNP-009-MUST-006**
 
@@ -175,10 +184,10 @@ This construction ensures nonce uniqueness: the signing key prefix differentiate
 After encryption, the sender computes an Ed25519 signature over the concatenation:
 
 ```
-signature = Ed25519_Sign(signing_private_key, chain_index.to_be_bytes() || ciphertext)
+signature = Sign_alg(signing_private_key, alg || chain_index.to_be_bytes() || ciphertext)
 ```
 
-**PNP-009-MUST-010**
+where `alg` is the one byte the message carries (§5.6), the algorithm of the signing key and so of this signature (`0x01` = Ed25519). **PNP-009-MUST-010** The identifier is the first signed byte, so a party on the path cannot have the signature read under another algorithm (PNP-002-MUST-064).
 
 Recipients MUST verify this signature before decryption. If verification fails, the message MUST be discarded. **PNP-009-MUST-011**
 
@@ -188,9 +197,12 @@ Recipients MUST verify this signature before decryption. If verification fails, 
 SenderKeyMessage = {
   "chain_index" : uint32,           -- Sender's chain index for this message
   "ciphertext"  : bstr,             -- ChaCha20-Poly1305 encrypted payload
-  "signature"   : bstr(64)          -- Ed25519 signature over (chain_index || ciphertext)
+  "alg"         : uint8,            -- Algorithm of the signature (PNP-002 §12): 0x01 = Ed25519
+  "signature"   : bstr(64)          -- Signature over (alg || chain_index || ciphertext), §5.5
 }
 ```
+
+`alg` MUST be the `alg` of the SenderKeyDistribution the recipient holds for the sender (§5.2); a message whose `alg` differs from it, or is a value the recipient does not know, is refused before the signature is checked (MUST-084).
 
 ### 5.7 Out-of-Order Handling
 
@@ -244,8 +256,9 @@ GroupOperation = {
   "version"    : uint64,            -- Monotonically increasing operation version
   "op_type"    : tstr,              -- Operation type (see below)
   "payload"    : any,               -- Operation-specific payload
+  "alg"        : uint8,             -- Algorithm of the admin's identity key (PNP-002 §12): 0x01 = Ed25519
   "admin_id"   : bstr(32),          -- PeerId of the admin performing the operation
-  "signature"  : bstr(64)           -- Ed25519 signature by admin's identity key
+  "signature"  : bstr(64)           -- Signature by the admin's identity key, under alg (§6.3)
 }
 ```
 
@@ -262,10 +275,11 @@ GroupOperation = {
 
 ### 6.3 Operation Verification
 
-1. The `signature` field MUST be an Ed25519 signature over the CBOR-encoded GroupOperation with the `signature` field set to a zero-length byte string. **PNP-009-MUST-020**
+1. The `signature` field MUST be the signature, by the admin's identity key under the algorithm `alg` names, over the CBOR-encoded GroupOperation (`group_id`, `version`, `op_type`, `payload`, `alg`, `admin_id`, `signature`, in that order) with the `signature` field set to a zero-length byte string; `alg` is therefore under the signature. **PNP-009-MUST-020**
 2. Recipients MUST verify that `admin_id` corresponds to a current Admin of the group. **PNP-009-MUST-021**
 3. Recipients MUST verify the signature against the admin's known Ed25519 public key. **PNP-009-MUST-022**
 4. If verification fails, the operation MUST be discarded. **PNP-009-MUST-023**
+5. Every format of this specification that carries a signing key or a signature (`SenderKeyDistribution`, `SenderKeyMessage`, `GroupOperation`) MUST carry `alg`, the one-byte identifier of its algorithm from the registry of PNP-002 §12 (`0x01` = Ed25519; no other value is defined by this version). A receiver MUST reject, before any cryptographic operation on it, one whose `alg` it does not know, and a `SenderKeyMessage` whose `alg` is not that of the sender's distribution; it MUST verify under the algorithm the `alg` as received names and MUST NOT negotiate one. **PNP-009-MUST-084** The operation's and the message's `alg` are under their signatures (MUST-020, MUST-010); the distribution's is under the AEAD of the session that carries it (MUST-004).
 
 ### 6.4 Version Ordering
 
@@ -593,10 +607,12 @@ Implementations MUST enforce the 256-member text/file limit. **PNP-009-MUST-075*
 +-------------------+---------------------------+
 | ciphertext        | variable (ciphertext_len) |
 +-------------------+---------------------------+
+| alg               | 1 byte (PNP-002 §12)      |
++-------------------+---------------------------+
 | signature         | 64 bytes (Ed25519)        |
 +-------------------+---------------------------+
 
-Total: 72 + ciphertext_len bytes
+Total: 73 + ciphertext_len bytes
 ```
 
 ### 12.2 SenderKeyDistribution Layout
@@ -613,10 +629,12 @@ Total: 72 + ciphertext_len bytes
 +---------------------+-------------------------+
 | chain_index         | 4 bytes (uint32, BE)    |
 +---------------------+-------------------------+
+| alg                 | 1 byte (PNP-002 §12)    |
++---------------------+-------------------------+
 | signing_public_key  | 32 bytes                |
 +---------------------+-------------------------+
 
-Total: 100 bytes (fixed)
+Total: 101 bytes (fixed)
 ```
 
 ### 12.3 GroupOperation Layout
@@ -639,6 +657,8 @@ Total: 100 bytes (fixed)
 +-------------------+---------------------------+
 | payload           | variable (CBOR-encoded)   |
 +-------------------+---------------------------+
+| alg               | 1 byte (PNP-002 §12)      |
++-------------------+---------------------------+
 | admin_id          | 32 bytes                  |
 +-------------------+---------------------------+
 | signature         | 64 bytes (Ed25519)        |
@@ -650,7 +670,7 @@ Total: 100 bytes (fixed)
 | Spec | Relationship |
 |------|-------------|
 | PNP-001 (Wire Protocol) | GROUP_TEXT (0x0C), GROUP_CALL_SIGNAL (0x0D), GROUP_FILE_OFFER (0x0E), GROUP_FILE_CHUNK (0x0F), GROUP_FILE_CONTROL (0x10), SENDER_KEY_DISTRIBUTION (0x11) message types are allocated by this spec and registered in PNP-001 §3.4. MessageFlags bit 0x10 indicates group messages. Nonce scheme `N-SENDERKEY` defined in PNP-001 §9 governs §5.4. |
-| PNP-002 (Handshake) | Pairwise Double Ratchet sessions established via PNP-002 are used to distribute sender key material (§5.2) and to derive SRTP keys for group call media (§9.1). |
+| PNP-002 (Handshake) | Pairwise Double Ratchet sessions established via PNP-002 are used to distribute sender key material (§5.2) and to derive SRTP keys for group call media (§9.1). The `alg` of §5.2, §5.6 and §6.2 is PNP-002 §12's signature algorithm identifier (MUST-084). |
 | PNP-004 (Relay Circuit) | All group traffic flows through 3-hop onion circuits. Group messages are indistinguishable from 1:1 messages at the relay layer. |
 | PNP-005 (Gossip Mesh) | GroupOperations are distributed via gossip with GossipPayloadType 0x04 (§6.5). |
 | PNP-006 (Traffic Shaping) | Group call circuits use MediaCall bandwidth mode (PNP-007 §8) for real-time media streams. |

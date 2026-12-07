@@ -626,9 +626,10 @@ fn verify_proof(
     ik: &[u8; 32],
     ek: &[u8; 32],
     nonce: &[u8; 16],
+    sas: bool,
     proof: &[u8],
 ) -> Result<(), PairingError> {
-    let expected = compute_bootstrap_proof(bs, ik, ek, nonce)?;
+    let expected = compute_bootstrap_proof(bs, ik, ek, nonce, sas)?;
     if bool::from(expected.ct_eq(proof)) {
         Ok(())
     } else {
@@ -789,7 +790,8 @@ impl Pairing {
             return Err(PairingError::WrongState);
         };
         let nonce: [u8; 16] = random();
-        let proof = compute_bootstrap_proof(bs, &self.our_ik, &self.our_ek, &nonce)?;
+        let proof =
+            compute_bootstrap_proof(bs, &self.our_ik, &self.our_ek, &nonce, self.request_sas)?;
         let one_time_prekeys = vec![OneTimePreKey {
             id: opk.id,
             key: *opk.public_key.as_bytes(),
@@ -1062,13 +1064,14 @@ impl Pairing {
             return Err(PairingError::Malformed);
         }
         let mut bs = key.bootstrap_secret(&our_ik, &their_ik)?;
-        let checked = verify_proof(&bs, &their_ik, &their_ek, &nonce, &msg.proof).and_then(|()| {
-            if nonces.check_and_record(&nonce, now_ms / 1000) {
-                Ok(())
-            } else {
-                Err(PairingError::Replay)
-            }
-        });
+        let checked = verify_proof(&bs, &their_ik, &their_ek, &nonce, msg.sas, &msg.proof)
+            .and_then(|()| {
+                if nonces.check_and_record(&nonce, now_ms / 1000) {
+                    Ok(())
+                } else {
+                    Err(PairingError::Replay)
+                }
+            });
         if let Err(e) = checked {
             bs.zeroize();
             return Err(e);
@@ -1301,7 +1304,7 @@ impl Pairing {
                 if ik != self.their_ik {
                     return Err(PairingError::ProofFailed);
                 }
-                verify_proof(bs, &ik, &ek, &nonce, &msg.proof)?;
+                verify_proof(bs, &ik, &ek, &nonce, msg.sas, &msg.proof)?;
                 if !nonces.check_and_record(&nonce, now_ms / 1000) {
                     return Err(PairingError::Replay);
                 }

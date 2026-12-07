@@ -1,12 +1,16 @@
 # PNP-003: ParolNet Bootstrap Protocol
 
 ### Status: CANDIDATE
-### Version: 0.6
+### Version: 0.7
 ### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.7 (2026-12-07) — The SAS request is a field of the handshake and under its proof (wire-incompatible)**
+
+- §3.3: the `BootstrapHandshake` map gains `sas`, a boolean the sender sets when it asks for SAS verification (§5.5 step 1); absent means false. The reference implementation carried the field since the pairing flow was built, outside the specification. §5.4 step 2 (**PNP-003-MUST-021** restated, same clause ID): `proof = HMAC-SHA-256(BS, ik || ek || nonce || sas)` with `sas` one byte (`0x01` requested, `0x00` not), the value as carried. Until now a relay could clear the flag on both messages so that neither side showed the SAS unless its user had asked locally (security review L-9); it is now under the proof, which a party without BS cannot make. **Wire-incompatible** for the proof; nothing deployed relies on it.
 
 **v0.6 (2026-12-07) — The SAS confirmation names its sender's role**
 
@@ -126,9 +130,11 @@ BootstrapHandshake = CBOR Map:
     "type"          : uint8,         -- 0x10 (BOOTSTRAP_INIT) or 0x11 (BOOTSTRAP_RESP).
     "ik"            : bstr(32),      -- Sender's Ed25519 identity public key.
     "ek"            : bstr(32),      -- Ephemeral X25519 public key.
-    "proof"         : bstr(32),      -- HMAC-SHA-256(BS, ik || ek || nonce).
+    "proof"         : bstr(32),      -- HMAC-SHA-256(BS, ik || ek || nonce || sas), §5.4 step 2.
     "nonce"         : bstr(16),      -- 128-bit random nonce.
-    "prekey_bundle" : PreKeyBundle   -- Sender's pre-key bundle (Section 3.1 of PNP-002).
+    "prekey_bundle" : PreKeyBundle,  -- Sender's pre-key bundle (Section 3.1 of PNP-002).
+    "sas"           : bool           -- OPTIONAL; the sender asks for SAS verification (§5.5
+                                     -- step 1). Absent means false. Under the proof.
   }
 ```
 
@@ -283,8 +289,9 @@ State transition table:
 1. The peer who scanned the QR (or both peers simultaneously after passphrase exchange) MUST send a BootstrapHandshake message. **PNP-003-MUST-020**
 2. The `proof` field MUST be computed as: **PNP-003-MUST-021**
    ```
-   proof = HMAC-SHA-256(BS, ik_sender || ek_sender || nonce)
+   proof = HMAC-SHA-256(BS, ik_sender || ek_sender || nonce || sas)
    ```
+   where `sas` is one byte: `0x01` when the message's `sas` field is true, `0x00` when it is false or absent. A receiver computes it from the field as received, so a party on the path that changes whether SAS verification was asked for makes the proof fail (§5.4 step 3).
 3. The receiver MUST verify the `proof` by recomputing the HMAC with the received values and the locally derived BS. If verification fails, the bootstrap MUST be aborted and BS MUST be erased. **PNP-003-MUST-022**
 4. After successful proof verification, both peers MUST exchange PreKeyBundles (included in the BootstrapHandshake) and transition to PNP-002 handshake. **PNP-003-MUST-023**
 5. Both peers MUST erase the `seed` and BS from memory after the PNP-002 session reaches ESTABLISHED state. The long-term contact binding is maintained through the identity key association, not the bootstrap secret. **PNP-003-MUST-024**

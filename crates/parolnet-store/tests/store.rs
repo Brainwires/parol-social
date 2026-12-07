@@ -50,6 +50,7 @@ fn contact(peer_id: &str, name: &str, added_ms: u64) -> ContactRecord {
         added_ms,
         sas_verified: false,
         pairing: 0,
+        pq_seen: false,
     }
 }
 

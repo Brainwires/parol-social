@@ -324,12 +324,13 @@ pub fn derive_bootstrap_secret(
 
 /// Compute the HMAC proof for bootstrap authentication (PNP-003 Section 5.4).
 ///
-/// proof = HMAC-SHA-256(BS, ik || ek || nonce)
+/// proof = HMAC-SHA-256(BS, ik || ek || nonce || sas)   (sas: one byte, PNP-003 §5.4 step 2, v0.7)
 pub fn compute_bootstrap_proof(
     bootstrap_secret: &[u8; 32],
     identity_key: &[u8; 32],
     ephemeral_key: &[u8; 32],
     nonce: &[u8; 16],
+    sas_requested: bool,
 ) -> Result<[u8; 32], CoreError> {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -339,6 +340,9 @@ pub fn compute_bootstrap_proof(
     mac.update(identity_key);
     mac.update(ephemeral_key);
     mac.update(nonce);
+    // PNP-003 §5.4 step 2 (v0.7): the `sas` request flag, one byte, as the message
+    // carries it (security review L-9).
+    mac.update(&[u8::from(sas_requested)]);
     Ok(mac.finalize().into_bytes().into())
 }
 
@@ -348,10 +352,17 @@ pub fn verify_bootstrap_proof(
     identity_key: &[u8; 32],
     ephemeral_key: &[u8; 32],
     nonce: &[u8; 16],
+    sas_requested: bool,
     proof: &[u8; 32],
 ) -> Result<bool, CoreError> {
     use subtle::ConstantTimeEq;
-    let expected = compute_bootstrap_proof(bootstrap_secret, identity_key, ephemeral_key, nonce)?;
+    let expected = compute_bootstrap_proof(
+        bootstrap_secret,
+        identity_key,
+        ephemeral_key,
+        nonce,
+        sas_requested,
+    )?;
     Ok(expected.ct_eq(proof).into())
 }
 

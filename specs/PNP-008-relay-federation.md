@@ -1,11 +1,12 @@
 # PNP-008: Relay Federation & Network Resilience
 
-**Version:** 0.13
+**Version:** 0.14
 **Status:** CANDIDATE
 **Last-Updated:** 2026-12-07
 
 ## Changelog
 
+- **v0.14 (2026-12-07):** Algorithm identifiers (PNP-002 §12) in every signed structure of this specification, signing inputs for the two authority formats that had none, and endorsements in bootstrap bundles. (1) New **PNP-008-MUST-113** (§3): every map of this specification that carries a signing key or a signature carries `alg`, the one-byte identifier of its algorithm (`0x01` = Ed25519, the only value), under that map's signature; a receiver refuses a value it does not know before any cryptographic operation, and the `alg` of a `FederationSync` or `FederationHeartbeat` has to be the `alg` of the peer's relay descriptor. `relay-descriptor` carries `alg` (the algorithm of `identity_key`, `next_pubkey` and `signature`; `x25519_key` has none, as PNP-002 §12 says of a key its protocol is particular to), `endorsement` carries `alg` (the authority key's), `FederationSync` and `FederationHeartbeat` carry `alg` (the sender's relay identity key's), `PublicKeyBundle` carries `alg` before `identity_key`. **PNP-008-MUST-001**, **PNP-008-MUST-007**, **PNP-008-MUST-107**, **PNP-008-MUST-110** and **PNP-008-MUST-111** are restated (same clause IDs) to refuse an unknown `alg` first. (2) **PNP-008-MUST-002** is restated (same clause ID): an endorsement's signature is over `endorsement_signing_input = "PNP-008-endorsement-v1" || det_cbor({ "alg", "authority_pubkey", "descriptor" })`, where `descriptor` is the descriptor's deterministic CBOR as before (the relay's signature included, no endorsement), so that the endorsement's own `alg` and key are under its signature; what an endorsement stands for (one descriptor, for its lifetime) is unchanged, and the digest of MUST-106 is unchanged. §3 names the pair `{ descriptor, endorsements }` `endorsed-descriptor`; §4.1.1's `response-descriptor` is that map, and so are the entries of the two authority formats below. (3) New §6.6 defines the authority's signed directory snapshot (`SignedDirectory`, which the reference implementation carried with a signature over an ad-hoc hash): a map with `alg` and `authority_pubkey`, its entries `endorsed-descriptor`s, signed over `"PNP-008-signed-directory-v1" || det_cbor(map without "signature")`; new **PNP-008-MUST-114**. (4) §8.3's `BootstrapBundle` (**PNP-008-MUST-042** and **PNP-008-MUST-043** restated, same clause IDs) is a map with `alg` and `authority_pubkey`, its `descriptors` entries `endorsed-descriptor`s, signed over `"PNP-008-bootstrap-bundle-v1" || det_cbor(map without "signature")`; new **PNP-008-MUST-115**: a receiver runs MUST-027 on every entry with that entry's endorsements and uses no entry that fails, which is what MUST-038 and MUST-049 required of a channel's data and which a bundle of bare descriptors could not satisfy. (5) §6.4 (MUST-030, clause text unchanged) says which bytes the equal-timestamp tie-break compares (`descriptor_cbor`) and that the retained descriptor keeps the endorsements held for it. Known-answer vectors regenerated (`federation_message_signing.json`, `bridge_announcement_signing.json`) and new (`directory_and_bundle_signing.json`). **Wire-incompatible** for every signed structure of this specification; nothing was deployed that relies on them.
 - **v0.13 (2026-12-07):** No clause added. §10.8.1 (`PNP-008-MUST-100`, same clause ID) lists request kind `0x03`, `GET /turn-credentials` on a relay-profile relay, which PNP-001 §10.5 (v0.24, `PNP-001-MUST-092`) authenticates with this scheme; `target` is 32 zero bytes for it, as for presence. §10.8.2 says who it is answered to (a registered peer; PNP-001's rule). No change for presence and lookup.
 - **v0.12 (2026-12-07):** The remaining signed structures get a defined signing input, endorsements travel with the descriptors a `FederationSync` returns, and unknown map keys are refused. (1) `PNP-008-MUST-001` is restated (same clause ID): a relay descriptor's signature is Ed25519 over `"PNP-008-relay-descriptor-v1" || det_cbor(descriptor map without "signature")`, the shape §4.1.2 gives the two federation messages. The clause already required the deterministic CBOR; the reference implementation signed a hand-made concatenation of the fields. §3 now gives the descriptor and the endorsement in CDDL; the bytes MUST-002 endorses and the digest of MUST-106 keep their definitions (the whole descriptor's deterministic CBOR, which now holds a signature over the new input). (2) A `response_descriptors` entry is no longer a bare descriptor: MUST-027 item 2 requires an endorsement check on every received descriptor and the message gave the receiver nothing to check. Each entry is now `{ "descriptor": bstr, "endorsements": [* endorsement] }`, the descriptor's deterministic CBOR (still what the digest is computed over) beside the endorsements its sender holds; new `PNP-008-MUST-108` (the entry) and `PNP-008-MUST-109` (the receiver runs MUST-027 on every entry with that entry's endorsements and drops, without rejecting the message, an entry that fails or whose bytes are not deterministic). `PNP-008-MUST-103` and `PNP-008-MUST-106` are restated for the entry's `descriptor` field (same clause IDs). (3) New §4.3.1 gives `BridgeAnnouncement` and `BridgeDescriptor` (§9.1) in CDDL, with their `PluggableTransport` and `PublicKeyBundle`, and their signing inputs, labels `PNP-008-bridge-descriptor-v1` and `PNP-008-bridge-announcement-v1`; both are signed by the bridge's identity key, whose hash is the descriptor's `peer_id`. New `PNP-008-MUST-110` (descriptor) and `PNP-008-MUST-111` (announcement). (4) New `PNP-008-MUST-112`: a map of this specification's CDDL that carries a key its definition does not give, or lacks one it gives, is rejected; the reference implementation skipped unknown keys. Known-answer vectors: `specs/vectors/PNP-008/federation_message_signing.json` (regenerated) and `specs/vectors/PNP-008/bridge_announcement_signing.json`. **Wire-incompatible** for descriptor signatures (so for endorsements and digests too), `response_descriptors` and bridge messages; nothing was deployed that relies on them.
 - **v0.11 (2026-12-07):** The federation messages' digest, encoding and signatures are defined, and the signature covers `timestamp`. (1) §4.1.1 defines the descriptor digest that `requested_digests` and the IBLT carry, which no revision defined: `SHA-256("PNP-008-descriptor-digest-v1" || descriptor_cbor)` over the descriptor's deterministic CBOR (the bytes MUST-002 endorses), new `PNP-008-MUST-106`. (2) New §4.1.2 gives the signing input of both messages: a label, then the deterministic CBOR of the message's map without `signature`. `PNP-008-MUST-007` is restated on it (same clause ID) and new `PNP-008-MUST-107` does the same for `FederationHeartbeat`, whose signature no clause covered. The structs of §4.1 and §4.2 listed `signature` before `timestamp` while MUST-007 said the signature covers "all preceding fields", which left `timestamp`, the replay bound of MUST-008, unsigned by its letter; `timestamp` now comes first and the signature covers every field but itself. The reference implementation signed a domain-separated SHA-256 over a hand-made concatenation of the fields, not their CBOR. (3) `PNP-008-MUST-078` is restated (same clause ID): the frame is `len_be32 || type || cbor_bytes`, with the payload type code as one byte ahead of the CBOR (PNP-005 §5.7's type prefix) and `cbor_bytes` deterministic. It said the first byte of the CBOR doubled as the type discriminator, which a CBOR map's header cannot be; the reference implementation wrote ciborium's externally tagged enum (`{"Sync": {...}}`) with keys in field order. `PNP-008-MUST-080`'s check now reads that byte. Known-answer vectors: `specs/vectors/PNP-008/federation_message_signing.json`. **Wire-incompatible** for every federation frame and signature; nothing was deployed that relies on them.
@@ -52,39 +53,56 @@ Throughout this document the key words **MUST**, **MUST NOT**, **SHOULD**, **SHO
 
 All primitives are those specified in PNP-001 §2. In particular:
 
-**PNP-008-MUST-001**: A relay descriptor's `signature` MUST be the Ed25519 signature, by the key in the descriptor's `identity_key`, over `descriptor_signing_input`: the ASCII label `PNP-008-relay-descriptor-v1`, then the deterministic CBOR (as the note on MUST-002 gives it) of the descriptor's map with its `"signature"` entry removed. A receiver MUST rebuild the input from the fields it decoded, not from the bytes it received.
+**PNP-008-MUST-001**: A relay descriptor's `signature` MUST be the signature, by the key in the descriptor's `identity_key` under the algorithm its `alg` names (PNP-002 §12; `0x01` = Ed25519, the only value this version defines), over `descriptor_signing_input`: the ASCII label `PNP-008-relay-descriptor-v1`, then the deterministic CBOR (as the note on MUST-002 gives it) of the descriptor's map with its `"signature"` entry removed. A receiver MUST refuse a descriptor whose `alg` it does not know before it verifies anything, and MUST rebuild the input from the fields it decoded, not from the bytes it received.
 
 ```
 descriptor_signing_input = "PNP-008-relay-descriptor-v1" || det_cbor(descriptor map without "signature")   (label: 27 ASCII bytes)
 ```
 
-> **Note on MUST-001 (v0.12).** The clause asked for the deterministic CBOR of the descriptor body from the start; the reference implementation signed a hand-made concatenation of the fields instead (the PeerId, the keys, a family byte, the address, the counters, a presence byte for `next_pubkey`). The label is a domain-separation tag, as the labels of §4.1.2 are: the relay identity key also signs `FederationSync` and `FederationHeartbeat` messages (MUST-007, MUST-107) and presence entries (MUST-064). The bytes MUST-002 endorses and the digest of MUST-106 keep their definitions; they are the whole descriptor's deterministic CBOR, `signature` included, so they change with it.
+> **Note on MUST-001 (v0.12, v0.14).** The clause asked for the deterministic CBOR of the descriptor body from the start; the reference implementation signed a hand-made concatenation of the fields instead (the PeerId, the keys, a family byte, the address, the counters, a presence byte for `next_pubkey`). The label is a domain-separation tag, as the labels of §4.1.2 are: the relay identity key also signs `FederationSync` and `FederationHeartbeat` messages (MUST-007, MUST-107) and presence entries (MUST-064). The bytes MUST-002 endorses and the digest of MUST-106 keep their definitions; they are the whole descriptor's deterministic CBOR, `signature` included, so they change with it. `alg` (v0.14) is the algorithm of `identity_key`, of `next_pubkey` when there is one (it is the relay's next identity key) and of `signature`; it is in the map, so it is under the relay's signature and under every endorsement. `x25519_key` carries no identifier: it is the onion key of PNP-004's circuit construction, which is particular to X25519 as X3DH is to Ed25519 (PNP-002 §12); a circuit protocol with another key agreement is a later revision of PNP-004.
 
-**PNP-008-MUST-002**: Authority endorsement signatures MUST be Ed25519 computed over the deterministic CBOR encoding of the descriptor *including* the relay's own signature but *excluding* the `endorsements` array.
+**PNP-008-MUST-002**: An authority endorsement's `signature` MUST be the signature, by the key in its `authority_pubkey` under the algorithm its `alg` names, over `endorsement_signing_input`: the ASCII label `PNP-008-endorsement-v1`, then the deterministic CBOR of the map `{ "alg": alg, "authority_pubkey": authority_pubkey, "descriptor": descriptor_cbor }`, where `descriptor_cbor` is the deterministic CBOR encoding of the descriptor *including* the relay's own signature and *excluding* every endorsement. A verifier MUST refuse an endorsement whose `alg` it does not know before it verifies anything, and MUST build `descriptor_cbor` from the descriptor it decoded.
 
-> **Note on MUST-002 (v0.8, v0.9).** An endorsement is the pair `{ authority_pubkey: bstr32, signature: bstr64 }`. In the descriptor's data model `peer_id`, `identity_key` and `x25519_key` are `bstr32`, `next_pubkey` is `bstr32` or null, `signature` is `bstr64`, the counters and the bandwidth class are unsigned integers, and `addr` is the socket address as `{"V4": [[a, b, c, d], port]}` (or `"V6"` with sixteen octets). The signed bytes are the descriptor's CBOR data model in the deterministic encoding of RFC 8949 §4.2.1: map entries sorted by the bytewise order of their encoded keys, definite lengths, integers and lengths in their shortest form. They contain the relay's own `signature` field and nothing of the `endorsements` array, so adding or removing other authorities' endorsements does not disturb one. Three things follow. (1) An endorsement stands for one descriptor: change the address, a key, the timestamp or the relay's signature and it no longer verifies, even when the relay itself signed the change. A relay that publishes a new descriptor needs new endorsements. (2) An endorsement carries no lifetime of its own, because a field outside the signed bytes could be rewritten by whoever passes it on; it is valid for as long as its descriptor is, which §6.3 bounds at seven days from the descriptor's `timestamp`. (3) Holding a relay's identity key is no longer enough to move an endorsed relay to another address or to give it other onion keys.
+```
+endorsement_signing_input = "PNP-008-endorsement-v1" || det_cbor({ "alg": alg, "authority_pubkey": authority_pubkey, "descriptor": descriptor_cbor })   (label: 22 ASCII bytes)
+```
+
+> **Note on MUST-002 (v0.8, v0.9, v0.14).** An endorsement is the map `{ alg: uint, authority_pubkey: bstr32, signature: bstr64 }`. In the descriptor's data model `peer_id`, `identity_key` and `x25519_key` are `bstr32`, `next_pubkey` is `bstr32` or null, `signature` is `bstr64`, `alg`, the counters and the bandwidth class are unsigned integers, and `addr` is the socket address as `{"V4": [[a, b, c, d], port]}` (or `"V6"` with sixteen octets). `descriptor_cbor` is the descriptor's CBOR data model in the deterministic encoding of RFC 8949 §4.2.1: map entries sorted by the bytewise order of their encoded keys, definite lengths, integers and lengths in their shortest form. It contains the relay's own `signature` field and nothing of any endorsement, so adding or removing other authorities' endorsements does not disturb one. Until v0.13 the authority signed `descriptor_cbor` itself; it now signs a map that holds those bytes beside its own `alg` and key, so that the endorsement's identifier is under its signature (MUST-113) and an endorsement cannot be presented as another authority's or another algorithm's. Three things follow, as before. (1) An endorsement stands for one descriptor: change the address, a key, the timestamp or the relay's signature and it no longer verifies, even when the relay itself signed the change. A relay that publishes a new descriptor needs new endorsements. (2) An endorsement carries no lifetime of its own, because a field outside the signed bytes could be rewritten by whoever passes it on; it is valid for as long as its descriptor is, which §6.3 bounds at seven days from the descriptor's `timestamp`. (3) Holding a relay's identity key is no longer enough to move an endorsed relay to another address or to give it other onion keys.
 
 In CDDL (RFC 8610; as in §4.1.1, the order of the keys below is not their order on the wire):
 
 ```cddl
 relay-descriptor = {
   "peer_id":            bstr .size 32,        ; SHA-256(identity_key)
-  "identity_key":       bstr .size 32,        ; Ed25519
+  "alg":                uint,                 ; PNP-002 §12: 0x01 = Ed25519 (MUST-113)
+  "identity_key":       bstr .size 32,        ; a key of algorithm alg
   "x25519_key":         bstr .size 32,
   "addr":               { "V4": [[4*4 uint], uint] } / { "V6": [[16*16 uint], uint] },
   "bandwidth_class":    uint,
   "uptime_secs":        uint,
   "timestamp":          uint,
-  "signature":          bstr .size 64,        ; MUST-001
+  "signature":          bstr .size 64,        ; MUST-001, under alg
   "bandwidth_estimate": uint,
-  "next_pubkey":        bstr .size 32 / null,
+  "next_pubkey":        bstr .size 32 / null, ; a key of algorithm alg
 }
 
 endorsement = {
+  "alg":              uint,                   ; the authority key's algorithm (MUST-113)
   "authority_pubkey": bstr .size 32,
-  "signature":        bstr .size 64,          ; MUST-002, over det_cbor(relay-descriptor)
+  "signature":        bstr .size 64,          ; MUST-002, over endorsement_signing_input
+}
+
+endorsed-descriptor = {
+  "descriptor":   bstr,                       ; descriptor_cbor: det_cbor(relay-descriptor), no endorsement
+  "endorsements": [* endorsement],            ; those the sender holds for this descriptor
 }
 ```
+
+`endorsed-descriptor` is how a descriptor travels with its endorsements wherever this specification carries both: a `response_descriptors` entry of a `FederationSync` (§4.1.1, where it is named `response-descriptor`), an entry of an authority's signed directory (§6.6) and of a bootstrap bundle (§8.3). The descriptor is a byte string, not a nested map, so that the bytes the receiver hashes (MUST-106) and checks the endorsements over (MUST-002) are the bytes it received, and the receiver refuses an entry whose bytes are not the deterministic CBOR of the descriptor they decode to (MUST-109).
+
+**PNP-008-MUST-113**: Every map this specification defines that carries a signing key or a signature (`relay-descriptor`, `endorsement`, `FederationSync`, `FederationHeartbeat`, `PublicKeyBundle`, `signed-directory`, `bootstrap-bundle`) MUST carry `alg`, the one-byte identifier of that key's algorithm from the registry of PNP-002 §12 (`0x01` = Ed25519; no other value is defined by this version), as a field under that map's signature (`endorsement`'s under `endorsement_signing_input`). A receiver MUST reject, before any cryptographic operation on it, a map whose `alg` it does not know, and MUST verify the signature under the algorithm the `alg` as received names; it MUST NOT negotiate an algorithm. The `alg` of a `FederationSync` or `FederationHeartbeat` MUST equal the `alg` of the relay descriptor whose key verifies it; a message whose `alg` differs is rejected as MUST-105 rejects a malformed message. A `BridgeAnnouncement`'s signature is under the `alg` of the `PublicKeyBundle` it carries (§4.3.1).
+
+A later version that adds an algorithm defines its value, lengths and the maps that may carry it, as PNP-002 §12 says; a verifier of this version refuses that value, and nothing it accepts can have been made under an algorithm it does not know, because the identifier is under the signature it checks.
 
 **PNP-008-MUST-003**: Federation peer identity MUST be authenticated using the peer's relay descriptor public key via the PNP-002 handshake, layered inside the PNP-006 TLS camouflage.
 
@@ -117,13 +135,14 @@ struct FederationSync {
     requested_digests: Option<Vec<Digest>>,  // explicit fetch list after IBLT decode (§4.1.1)
     response_descriptors: Option<Vec<ResponseDescriptor>>,  // each a descriptor and its endorsements (§4.1.1)
     timestamp: u64,
-    signature: [u8; 64],                     // Ed25519 by sender's relay key over every other field (§4.1.2)
+    alg: u8,                                 // the sender's relay identity key's algorithm (PNP-002 §12, MUST-113)
+    signature: [u8; 64],                     // by the sender's relay key, under alg, over every other field (§4.1.2)
 }
 ```
 
 **PNP-008-MUST-006**: `sync_id` MUST be a cryptographically random 128-bit value; receivers MUST reject duplicate `sync_id` seen within the last 5 minutes.
 
-**PNP-008-MUST-007**: `signature` MUST be the Ed25519 signature, by the sender's relay identity key, over `sync_signing_input` (§4.1.2), which covers every field of the `FederationSync` except `signature` itself, `timestamp` included. A receiver MUST verify the signature against the federation peer's relay descriptor public key before processing.
+**PNP-008-MUST-007**: `signature` MUST be the signature, by the sender's relay identity key under the algorithm `alg` names (MUST-113), over `sync_signing_input` (§4.1.2), which covers every field of the `FederationSync` except `signature` itself, `timestamp` and `alg` included. A receiver MUST refuse a message whose `alg` it does not know, or that is not the `alg` of the federation peer's relay descriptor, before it verifies anything, and MUST verify the signature against the federation peer's relay descriptor public key before processing.
 
 **PNP-008-MUST-008**: `timestamp` MUST be within ±300 seconds of the receiver's clock; messages outside this window MUST be rejected as replayed.
 
@@ -142,21 +161,20 @@ FederationSync = {
   "requested_digests":    [* descriptor-digest] / null,  ; at most 500, no two equal
   "response_descriptors": [* response-descriptor] / null,  ; MUST-108
   "timestamp":            uint,
+  "alg":                  uint,          ; the sender's relay identity key's algorithm (MUST-113)
   "signature":            bstr .size 64,
 }
 
 descriptor-digest = bstr .size 32
 
-response-descriptor = {
-  "descriptor":   bstr,              ; det_cbor(relay-descriptor) (§3), endorsements not included
-  "endorsements": [* endorsement],   ; §3; those the sender holds for this descriptor
-}
+response-descriptor = endorsed-descriptor   ; §3: det_cbor(relay-descriptor) beside the endorsements the sender holds
 
 FederationHeartbeat = {
   "counter":   uint,
   "load_hint": { "circuits": uint, "bandwidth_bps": uint },
   "flags":     uint,
   "timestamp": uint,
+  "alg":       uint,                     ; the sender's relay identity key's algorithm (MUST-113)
   "signature": bstr .size 64,
 }
 ```
@@ -207,7 +225,7 @@ sync_signing_input      = "PNP-008-federation-sync-v1"      || det_cbor(Federati
 heartbeat_signing_input = "PNP-008-federation-heartbeat-v1" || det_cbor(FederationHeartbeat map without "signature")  (label: 31 ASCII bytes)
 ```
 
-The map without `signature` holds the other seven entries of a `FederationSync` and the other four of a `FederationHeartbeat`, `timestamp` among them, so the signature covers every field but itself. Ed25519 signs these bytes directly, with no hash in between. A receiver rebuilds the input from the fields it decoded, not from the bytes it received. The label is a domain-separation tag, as the labels of PNP-001 §10.7's register message and PNP-002 §8.3's identity rotation are: the relay identity key also signs descriptors (MUST-001) and presence entries (MUST-064), and the labels keep the two messages' inputs apart from those and from each other.
+The map without `signature` holds the other eight entries of a `FederationSync` and the other five of a `FederationHeartbeat`, `timestamp` and `alg` among them, so the signature covers every field but itself. Ed25519 signs these bytes directly, with no hash in between. A receiver rebuilds the input from the fields it decoded, not from the bytes it received. The label is a domain-separation tag, as the labels of PNP-001 §10.7's register message and PNP-002 §8.3's identity rotation are: the relay identity key also signs descriptors (MUST-001) and presence entries (MUST-064), and the labels keep the two messages' inputs apart from those and from each other.
 
 Known-answer vector (`specs/vectors/PNP-008/federation_message_signing.json`): a `FederationSync` and a `FederationHeartbeat` with their signing inputs, signatures, deterministic CBOR and frames (MUST-078); a descriptor with its signing input and signature (MUST-001), its deterministic CBOR and digest (MUST-106) and an authority's endorsement of it (MUST-002); the `FederationSync` returns that descriptor and endorsement as one `response-descriptor` (MUST-108).
 
@@ -219,11 +237,12 @@ struct FederationHeartbeat {
     load_hint: LoadHint,           // { circuits: u32, bandwidth_bps: u64 }
     flags: HeartbeatFlags,         // BRIDGE_CAPABLE, ACCEPTING_CIRCUITS, READ_ONLY
     timestamp: u64,
-    signature: [u8; 64],           // Ed25519 by sender's relay key over every other field (§4.1.2)
+    alg: u8,                       // the sender's relay identity key's algorithm (PNP-002 §12, MUST-113)
+    signature: [u8; 64],           // by the sender's relay key, under alg, over every other field (§4.1.2)
 }
 ```
 
-**PNP-008-MUST-107**: `signature` MUST be the Ed25519 signature, by the sender's relay identity key, over `heartbeat_signing_input` (§4.1.2), which covers every field of the `FederationHeartbeat` except `signature` itself, `timestamp` included. A receiver MUST verify the signature against the federation peer's relay descriptor public key before acting on the heartbeat (MUST-010, MUST-011).
+**PNP-008-MUST-107**: `signature` MUST be the signature, by the sender's relay identity key under the algorithm `alg` names (MUST-113), over `heartbeat_signing_input` (§4.1.2), which covers every field of the `FederationHeartbeat` except `signature` itself, `timestamp` and `alg` included. A receiver MUST refuse a heartbeat whose `alg` it does not know, or that is not the `alg` of the federation peer's relay descriptor, before it verifies anything, and MUST verify the signature against the federation peer's relay descriptor public key before acting on the heartbeat (MUST-010, MUST-011).
 
 **PNP-008-MUST-010**: `counter` MUST strictly increase within a single federation link; a receiver MUST drop heartbeats with non-increasing `counter` and MUST treat repeated violations as a peer protocol fault per §7.
 
@@ -272,7 +291,8 @@ BridgeDescriptor = {
 }
 
 PublicKeyBundle = {
-  "identity_key": bstr .size 32,         ; Ed25519 (PNP-002 identity key)
+  "alg":          uint,                  ; the identity key's algorithm (PNP-002 §12, MUST-113)
+  "identity_key": bstr .size 32,         ; a key of algorithm alg (PNP-002 identity key)
   "x25519_key":   bstr .size 32,
 }
 
@@ -284,7 +304,7 @@ PluggableTransport = {
 
 `args` is the one open map of this specification: its keys are the parameters of the transport `id` names (for example the address to dial, or for `domain_front` the front domain and the inner `Host`), not fields of the descriptor, and MUST-112 does not apply to them. Every byte field above is a CBOR byte string of the length given, as MUST-103 requires of the federation messages.
 
-Both structures are signed by the bridge's identity key, `bridge_descriptor.public_keys.identity_key`, over a label and the deterministic CBOR of the map without its `"signature"` entry:
+Both structures are signed by the bridge's identity key, `bridge_descriptor.public_keys.identity_key`, under the algorithm `public_keys.alg` names (MUST-113), over a label and the deterministic CBOR of the map without its `"signature"` entry:
 
 ```
 bridge_descriptor_signing_input   = "PNP-008-bridge-descriptor-v1"   || det_cbor(BridgeDescriptor map without "signature")    (label: 28 ASCII bytes)
@@ -293,9 +313,9 @@ bridge_announcement_signing_input = "PNP-008-bridge-announcement-v1" || det_cbor
 
 The announcement's input holds the whole `bridge_descriptor` map, the descriptor's own `signature` included. Bridge descriptors are not authority-endorsed (§9.1): the key a recipient checks the signatures against is the one the descriptor carries, tied to the bridge's `peer_id` as a relay descriptor's key is tied to its PeerId (MUST-027 item 1); the out-of-band channel that delivered the announcement (SHOULD-009) is what vouches for that `peer_id`.
 
-**PNP-008-MUST-110**: A `BridgeDescriptor`'s `signature` MUST be the Ed25519 signature, by `public_keys.identity_key`, over `bridge_descriptor_signing_input`; `peer_id` MUST be `SHA-256(public_keys.identity_key)`; and `transports` MUST hold at least one entry, each `id` a MUST-093 identifier. A recipient MUST check all of this, rebuilding the input from the fields it decoded, before it uses the descriptor.
+**PNP-008-MUST-110**: A `BridgeDescriptor`'s `signature` MUST be the signature, by `public_keys.identity_key` under the algorithm `public_keys.alg` names, over `bridge_descriptor_signing_input`; `peer_id` MUST be `SHA-256(public_keys.identity_key)`; and `transports` MUST hold at least one entry, each `id` a MUST-093 identifier. A recipient MUST refuse a descriptor whose `public_keys.alg` it does not know before it verifies anything, and MUST check all of this, rebuilding the input from the fields it decoded, before it uses the descriptor.
 
-**PNP-008-MUST-111**: A `BridgeAnnouncement`'s `signature` MUST be the Ed25519 signature, by `bridge_descriptor.public_keys.identity_key`, over `bridge_announcement_signing_input`. A recipient MUST verify it and the descriptor's (MUST-110) and MUST reject the announcement when either fails, as it rejects one MUST-013 refuses.
+**PNP-008-MUST-111**: A `BridgeAnnouncement`'s `signature` MUST be the signature, by `bridge_descriptor.public_keys.identity_key` under the algorithm `bridge_descriptor.public_keys.alg` names, over `bridge_announcement_signing_input`. A recipient MUST verify it and the descriptor's (MUST-110) and MUST reject the announcement when either fails, as it rejects one MUST-013 refuses.
 
 Known-answer vector (`specs/vectors/PNP-008/bridge_announcement_signing.json`): a `BridgeDescriptor` and a `BridgeAnnouncement` carrying it, with their signing inputs, signatures and deterministic CBOR.
 
@@ -429,11 +449,33 @@ IBLT cell counts are tiered to match expected set-difference sizes:
 - If timestamps are equal, the descriptor with the lexicographically smaller deterministic-CBOR encoding MUST be retained (deterministic tie-break, not first-arrival);
 - If the received `timestamp` is strictly lesser, it MUST be discarded without generating any peer score penalty (legitimate race).
 
+The encoding the tie-break compares is `descriptor_cbor` (§3, §4.1.1): the bytes the digest is computed over, compared as byte strings (shorter is smaller when one is a prefix of the other). Two descriptors of one relay with the same `timestamp` and the same `descriptor_cbor` are the same descriptor: the receiver keeps the one it holds and adds to it the endorsements of the received one that verify (MUST-002) and that it does not hold yet. When a descriptor is replaced or discarded, the endorsements held for it go with it; the retained descriptor's endorsements are the ones a relay returns for it (MUST-108).
+
 ### 6.5 Descriptor Expiry
 
 **PNP-008-MUST-031**: Relays MUST remove descriptors from the active directory once `timestamp + 7*86400 < now`.
 
 **PNP-008-SHOULD-004**: Relays SHOULD retain expired descriptor digests for an additional 24 hours to suppress re-acceptance of replays.
+
+### 6.6 Authority Directory Snapshot
+
+An authority can publish its view of the directory as one signed object, for a relay or a client that starts from nothing but the authority keys and for tooling (`parolnet-authority-cli sign-directory`). In CDDL (the order of the keys below is not their order on the wire):
+
+```cddl
+signed-directory = {
+  "descriptors":      [* endorsed-descriptor],   ; §3
+  "timestamp":        uint,                      ; when the snapshot was made
+  "alg":              uint,                      ; the authority key's algorithm (MUST-113)
+  "authority_pubkey": bstr .size 32,
+  "signature":        bstr .size 64,             ; MUST-114
+}
+
+signed_directory_signing_input = "PNP-008-signed-directory-v1" || det_cbor(signed-directory map without "signature")   (label: 27 ASCII bytes)
+```
+
+**PNP-008-MUST-114**: A signed directory's `signature` MUST be the signature, by the key in `authority_pubkey` under the algorithm `alg` names, over `signed_directory_signing_input`. A receiver MUST refuse a snapshot whose `authority_pubkey` is not a compiled-in authority key or whose `alg` it does not know before it verifies anything, MUST verify the signature over the input rebuilt from the fields it decoded, and MUST then run the checks of MUST-109 on every entry with that entry's endorsements: an entry that fails is dropped (MUST-028) and the rest of the snapshot is used. The authority's signature says who assembled the snapshot and when; it does not stand in for the endorsements (MUST-027 item 2), which are per descriptor and may come from other authorities.
+
+Known-answer vector (`specs/vectors/PNP-008/directory_and_bundle_signing.json`): a signed directory and a bootstrap bundle (§8.3) carrying the endorsed descriptor of §4.1.2's vector, with their signing inputs, signatures and deterministic CBOR.
 
 ---
 
@@ -518,17 +560,26 @@ A node with no prior state MUST obtain at least one valid relay descriptor befor
 
 **PNP-008-MUST-041**: DNS TXT bootstrap records MUST be queried at `_parolnet-relay._tcp.<domain>` where `<domain>` is supplied by configuration.
 
-**PNP-008-MUST-042**: The TXT record MUST contain a base64-encoded, deterministic-CBOR-encoded `BootstrapBundle` structure:
-```
-struct BootstrapBundle {
-    version: u8,                       // = 1
-    descriptors: Vec<RelayDescriptor>, // each endorsed per §6.3
-    issued_at: u64,
-    signature: [u8; 64],               // Ed25519 by an authority
+**PNP-008-MUST-042**: The TXT record MUST contain a base64-encoded, deterministic-CBOR-encoded `BootstrapBundle`: a CBOR map keyed by its field names, in the deterministic encoding of MUST-078 (RFC 8949 §4.2.1), with exactly these entries (MUST-112 applies):
+
+```cddl
+bootstrap-bundle = {
+  "version":          uint,                      ; = 1 (MUST-071)
+  "descriptors":      [* endorsed-descriptor],   ; §3: each descriptor with its endorsements (MUST-115)
+  "issued_at":        uint,                      ; Unix seconds (MUST-072)
+  "alg":              uint,                      ; the authority key's algorithm (MUST-113)
+  "authority_pubkey": bstr .size 32,             ; a compiled-in authority key
+  "signature":        bstr .size 64,             ; MUST-043
 }
+
+bootstrap_bundle_signing_input = "PNP-008-bootstrap-bundle-v1" || det_cbor(bootstrap-bundle map without "signature")   (label: 27 ASCII bytes)
 ```
 
-**PNP-008-MUST-043**: The bundle signature MUST be verified against a compiled-in authority key before any descriptor within the bundle is parsed.
+> **Note on MUST-042 (v0.14).** Until v0.13 the bundle was written as a Rust struct with bare `RelayDescriptor`s and a signature over an ad-hoc hash of their fields; a receiver that was told to validate each descriptor "per §6.3" (MUST-038, MUST-049) had no endorsement to check item 2 of MUST-027 against. The entries are now `endorsed-descriptor`s, the same map a `FederationSync` returns (§4.1.1), and the bundle is signed as every other map of this specification is.
+
+**PNP-008-MUST-043**: The bundle `signature` MUST be the signature, by the key in `authority_pubkey` under the algorithm `alg` names, over `bootstrap_bundle_signing_input`. A receiver MUST refuse a bundle whose `authority_pubkey` is not a compiled-in authority key or whose `alg` it does not know, and MUST verify the signature over the input rebuilt from the fields it decoded, before any descriptor within the bundle is parsed (after the version gate of MUST-071 and before the freshness check of MUST-072).
+
+**PNP-008-MUST-115**: After the checks of MUST-071, MUST-043 and MUST-072, a receiver MUST run the checks of MUST-109 on every entry of `descriptors` with that entry's endorsements, and MUST use no entry that fails (MUST-038, MUST-049, MUST-028); an entry that fails does not reject the bundle. The authority's signature on the bundle says who assembled it; a descriptor is trusted on its endorsements (MUST-027 item 2), as it is when it arrives by any other way.
 
 **PNP-008-MUST-044**: TXT records may be split across multiple segments by DNS length limits; implementations MUST concatenate all segments of a single TXT record set in lexicographic order before base64 decoding.
 
@@ -809,7 +860,7 @@ Registration is free (PNP-001 §10.7), so MUST-102 does not hide a peer's presen
 
 This specification declares:
 
-- **112 MUST** clauses (`PNP-008-MUST-001` through `PNP-008-MUST-112`)
+- **115 MUST** clauses (`PNP-008-MUST-001` through `PNP-008-MUST-115`)
 - **11 SHOULD** clauses (`PNP-008-SHOULD-001` through `PNP-008-SHOULD-011`)
 - **3 MAY** clauses (`PNP-008-MAY-001` through `PNP-008-MAY-003`)
 
