@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — rtci 0.6.10 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `TURN-SELF-HOST.md`, `specs/PNP-011-calls.md`)
+
+- The engine moves from 0.6.9 to 0.6.10: the pause/resume interceptor's per-source map is bounded,
+  and `with_require_post_quantum_key_exchange` now also covers TURN over TLS and `stuns:`.
+  ParolNet uses neither (`turns:` is refused, TURN runs over UDP), so behaviour is unchanged; the
+  documents that name the pinned version say 0.6.10, and the duties and TURN guides note the TLS
+  requirement for when `turns:` is accepted.
+
 ### Added — Rustdoc: every public item of `parolnet-crypto`, `parolnet-transfer`, `parolnet-rtc` and `parolnet-store` is documented, and the four crates set `#![warn(missing_docs)]` (documentation audit PN-M6)
 - 217 items: struct fields, enum variants (struct-like variants written out one field per line so each field has its doc), error variants, constructors and trait methods. `RUSTDOCFLAGS="-W missing_docs" cargo doc -p <crate> --no-deps` reports nothing for the four crates; `cargo doc --workspace --no-deps` has no warnings.
 - Still undocumented (`-W missing_docs`): `parolnet-protocol` 286, `parolnet-core` 220, `parolnet-app` 233 (and `parolnet-media`, `parolnet-wasm` as the audit counted them). Protocol and core are left while train 4 changes their PNP-008 / PNP-009 / PNP-014 files.

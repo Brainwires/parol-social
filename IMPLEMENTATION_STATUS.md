@@ -35,7 +35,7 @@ The root Cargo workspace has 18 crates and `xtask`; the desktop app is a separat
 | `parolnet-authority-cli` | Authority key and relay endorsement CLI |
 | `parolnet-cli` | Headless test client (QR bootstrap, messaging over the relay) |
 | `parolnet-clause`, `parolnet-conformance` | Spec-clause attribute and the conformance suite |
-| `parolnet-rtc` | Async façade over the sans-I/O `rtci` engine (0.6.9, pinned in `Cargo.lock`) driven by `rtci-stream-driver`'s `PeerDriver`: host, STUN and user TURN candidates, data channels, RTP, ICE restart, renegotiation, statistics |
+| `parolnet-rtc` | Async façade over the sans-I/O `rtci` engine (0.6.10, pinned in `Cargo.lock`) driven by `rtci-stream-driver`'s `PeerDriver`: host, STUN and user TURN candidates, data channels, RTP, ICE restart, renegotiation, statistics |
 | `parolnet-store` | Encrypted native persistence: SQLite with SQLCipher, key in the OS keychain or a key file; identity, contacts, sessions, messages, queue, device records, settings and the rest of the app's state (transfers among it) |
 | `parolnet-app` | Headless native client core: identity, pairing, signaling, bound direct data channels, 1:1 chat, calls, PNP-010 files, multi-device accounts, `pq_policy`, the user's TURN server |
 | `parolnet-transfer` | PNP-010 file transfer without I/O (native and wasm) |
