@@ -10,12 +10,11 @@
 //!
 //! `RelayDescriptor` is defined in `parolnet-relay`, which depends on this
 //! crate. To keep the layering acyclic, `FederationSync::response_descriptors`
-//! carries each descriptor as a CBOR byte blob (`serde_bytes::ByteBuf`); the
-//! receiver decodes each blob with `ciborium` before validating. The blobs are
-//! included in the signing input verbatim so two valid encodings of the same
-//! descriptor are never treated as equivalent under the outer signature
-//! (deterministic-CBOR invariance is the descriptor's own responsibility per
-//! PNP-008-MUST-001).
+//! carries each descriptor as a CBOR byte string inside a [`ResponseDescriptor`],
+//! beside the authority endorsements its sender holds for it
+//! (PNP-008-MUST-108); the receiver decodes the byte string and runs the
+//! PNP-008-MUST-027 checks with those endorsements (PNP-008-MUST-109, in
+//! `parolnet-relay`). The digest of PNP-008-MUST-106 is over the byte string.
 //!
 //! ## Encoding and signatures (PNP-008 §4.1.1, §4.1.2)
 //!
@@ -23,7 +22,16 @@
 //! ([`crate::det_cbor`]). A message's signature is Ed25519 over its signing
 //! input: an ASCII label, then the deterministic CBOR of the message's map
 //! without the `signature` entry, so every other field, `timestamp` included,
-//! is covered (PNP-008-MUST-007, MUST-107).
+//! is covered (PNP-008-MUST-007, MUST-107). A relay descriptor
+//! (PNP-008-MUST-001) and the bridge structures of §4.3.1
+//! (PNP-008-MUST-110, MUST-111) are signed the same way, each with its own
+//! label ([`signing_input`]).
+//!
+//! ## Unknown keys (PNP-008-MUST-112)
+//!
+//! Every map here is decoded with `deny_unknown_fields` and every key is
+//! required: a map with a key its definition does not give, or without one it
+//! gives, does not decode. The one open map is a pluggable transport's `args`.
 //!
 //! All values here are spec-normative constants, not implementation choices.
 
@@ -43,6 +51,18 @@ pub const FEDERATION_HEARTBEAT_SIGNING_LABEL: &[u8] = b"PNP-008-federation-heart
 /// Label of the descriptor digest (PNP-008 §4.1.1, PNP-008-MUST-106).
 pub const DESCRIPTOR_DIGEST_LABEL: &[u8] = b"PNP-008-descriptor-digest-v1";
 
+/// Label that begins a relay descriptor's signing input (PNP-008 §3,
+/// PNP-008-MUST-001).
+pub const RELAY_DESCRIPTOR_SIGNING_LABEL: &[u8] = b"PNP-008-relay-descriptor-v1";
+
+/// Label that begins a `BridgeDescriptor`'s signing input (PNP-008 §4.3.1,
+/// PNP-008-MUST-110).
+pub const BRIDGE_DESCRIPTOR_SIGNING_LABEL: &[u8] = b"PNP-008-bridge-descriptor-v1";
+
+/// Label that begins a `BridgeAnnouncement`'s signing input (PNP-008 §4.3.1,
+/// PNP-008-MUST-111).
+pub const BRIDGE_ANNOUNCEMENT_SIGNING_LABEL: &[u8] = b"PNP-008-bridge-announcement-v1";
+
 /// The digest of a relay descriptor, as `requested_digests` and the IBLT carry
 /// it (PNP-008-MUST-106): `SHA-256(DESCRIPTOR_DIGEST_LABEL || descriptor_cbor)`,
 /// where `descriptor_cbor` is the descriptor's deterministic CBOR, the relay's
@@ -55,13 +75,15 @@ pub fn descriptor_digest(descriptor_cbor: &[u8]) -> [u8; DESCRIPTOR_DIGEST_LEN] 
     h.finalize().into()
 }
 
-/// `label || det_cbor(message without its "signature" entry)` (PNP-008 §4.1.2).
-fn signing_input<T: Serialize>(label: &[u8], message: &T) -> Result<Vec<u8>, ProtocolError> {
+/// `label || det_cbor(map without its "signature" entry)`: the signing input
+/// of every signed PNP-008 map (the federation messages of §4.1.2, a relay
+/// descriptor for PNP-008-MUST-001, the bridge structures of §4.3.1).
+pub fn signing_input<T: Serialize>(label: &[u8], message: &T) -> Result<Vec<u8>, ProtocolError> {
     let mut value = ciborium::Value::serialized(message)
         .map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
     let ciborium::Value::Map(entries) = &mut value else {
         return Err(ProtocolError::CborEncode(
-            "a federation message is not a CBOR map".into(),
+            "a signed PNP-008 structure is not a CBOR map".into(),
         ));
     };
     entries.retain(|(k, _)| k.as_text() != Some("signature"));
@@ -178,6 +200,7 @@ impl HeartbeatFlags {
 
 /// Advertised load from a federation peer (PNP-008 §4.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoadHint {
     /// Number of active circuits on the sender.
     pub circuits: u32,
@@ -185,12 +208,54 @@ pub struct LoadHint {
     pub bandwidth_bps: u64,
 }
 
+/// One authority endorsement of a relay descriptor, as a `response_descriptors`
+/// entry carries it (PNP-008 §3 `endorsement`, PNP-008-MUST-002). The same map
+/// as `parolnet_relay::authority::AuthorityEndorsement`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endorsement {
+    /// The authority's Ed25519 public key.
+    #[serde(with = "bytes32")]
+    pub authority_pubkey: [u8; 32],
+    /// Its signature over the descriptor's deterministic CBOR.
+    #[serde(with = "sig64")]
+    pub signature: [u8; 64],
+}
+
+/// One entry of `FederationSync::response_descriptors` (PNP-008 §4.1.1
+/// `response-descriptor`, PNP-008-MUST-108): a descriptor's deterministic CBOR
+/// and the endorsements its sender holds for it. The digest of
+/// PNP-008-MUST-106 is over `descriptor` as received; the endorsements are
+/// outside it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseDescriptor {
+    /// The relay descriptor's deterministic CBOR (`bstr`, PNP-008-MUST-103).
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "strict_bstr::vec"
+    )]
+    pub descriptor: Vec<u8>,
+    /// Authority endorsements of that descriptor.
+    pub endorsements: Vec<Endorsement>,
+}
+
+impl ResponseDescriptor {
+    /// The digest of this entry's descriptor (PNP-008-MUST-106), over the
+    /// `descriptor` bytes as they are.
+    pub fn digest(&self) -> [u8; DESCRIPTOR_DIGEST_LEN] {
+        descriptor_digest(&self.descriptor)
+    }
+}
+
 /// `FederationSync` payload (PNP-008 §4.1).
 ///
-/// `response_descriptors` carries each relay descriptor as a CBOR byte blob
-/// (see module docs). Receivers decode each blob independently and run it
-/// through §6.3 validation before storing.
+/// `response_descriptors` carries each relay descriptor as a CBOR byte string
+/// with its endorsements (see module docs). Receivers decode each one
+/// independently and run it through §6.3 validation before storing
+/// (PNP-008-MUST-109).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationSync {
     /// 128-bit cryptographically random request correlation ID
     /// (PNP-008-MUST-006).
@@ -213,12 +278,13 @@ pub struct FederationSync {
     /// [`MAX_REQUESTED_DIGESTS`] entries, no two equal (PNP-008-MUST-104).
     /// Encoding a list that breaks this fails; decoding one fails too, so a
     /// receiver never answers part of it (PNP-008-MUST-105).
-    #[serde(default, with = "digest_list")]
+    #[serde(with = "digest_list")]
     pub requested_digests: Option<Vec<[u8; 32]>>,
-    /// Descriptors returned in response to `requested_digests`; each entry is
-    /// a deterministic-CBOR-encoded RelayDescriptor.
-    #[serde(default, deserialize_with = "strict_bstr::opt_vec_buf")]
-    pub response_descriptors: Option<Vec<serde_bytes::ByteBuf>>,
+    /// Descriptors returned in response to `requested_digests`, each with its
+    /// endorsements (PNP-008-MUST-108). The key is required, its value may be
+    /// null (PNP-008-MUST-112).
+    #[serde(deserialize_with = "required_option")]
+    pub response_descriptors: Option<Vec<ResponseDescriptor>>,
     /// Emission timestamp (Unix seconds). Must satisfy PNP-008-MUST-008.
     pub timestamp: u64,
     /// Ed25519 signature by the sender's relay identity key over
@@ -230,6 +296,7 @@ pub struct FederationSync {
 
 /// `FederationHeartbeat` payload (PNP-008 §4.2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationHeartbeat {
     /// Monotonically increasing counter per sender (PNP-008-MUST-010).
     pub counter: u64,
@@ -254,7 +321,7 @@ pub struct FederationHeartbeat {
 /// string to an array visitor too; the visitor here has no `visit_seq`, so an
 /// array is refused.
 mod strict_bstr {
-    use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
+    use serde::de::{self, Deserialize, Deserializer, Visitor};
     use std::fmt;
 
     struct BstrVisitor;
@@ -294,33 +361,6 @@ mod strict_bstr {
         v.try_into().map_err(|v: Vec<u8>| {
             de::Error::custom(format!("{what} must be {N} bytes, got {}", v.len()))
         })
-    }
-
-    /// `[* bstr] / null`.
-    pub fn opt_vec_buf<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<Vec<serde_bytes::ByteBuf>>, D::Error> {
-        struct ListVisitor;
-        impl<'de> Visitor<'de> for ListVisitor {
-            type Value = Vec<serde_bytes::ByteBuf>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("an array of CBOR byte strings")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(Bstr(b)) = seq.next_element()? {
-                    out.push(serde_bytes::ByteBuf::from(b));
-                }
-                Ok(out)
-            }
-        }
-        struct List(Vec<serde_bytes::ByteBuf>);
-        impl<'de> Deserialize<'de> for List {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                d.deserialize_seq(ListVisitor).map(List)
-            }
-        }
-        Ok(Option::<List>::deserialize(d)?.map(|l| l.0))
     }
 }
 
@@ -428,6 +468,28 @@ mod serde_bytes_array_16 {
     }
 }
 
+/// An `Option` whose map key must be present (its value may be null).
+///
+/// serde treats a missing `Option` field as `None` unless the field has a
+/// `deserialize_with`; this one makes the key required (PNP-008-MUST-112).
+fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
+}
+
+mod bytes32 {
+    use serde::{Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        serde_bytes::Bytes::new(bytes.as_slice()).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        super::strict_bstr::array(d, "a 32-byte field")
+    }
+}
+
 mod sig64 {
     use serde::{Deserializer, Serialize, Serializer};
     pub fn serialize<S: Serializer>(bytes: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
@@ -514,6 +576,182 @@ impl FederationHeartbeat {
     }
 }
 
+// -- Bridge structures (PNP-008 §4.3.1, §9.1) ----------------------------------
+
+/// Longest pluggable-transport identifier (PNP-008-MUST-093).
+pub const TRANSPORT_ID_MAX_LEN: usize = 32;
+
+/// Whether `id` is a pluggable-transport identifier: ASCII `[a-z0-9_-]{1,32}`
+/// (PNP-008-MUST-093).
+pub fn is_transport_id(id: &str) -> bool {
+    (1..=TRANSPORT_ID_MAX_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// One pluggable transport a bridge offers (PNP-008 §4.3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluggableTransport {
+    /// Registry identifier (PNP-008-MUST-093), e.g. `direct_tls`.
+    pub id: String,
+    /// The transport's parameters (endpoint, front domain, ...). An open map:
+    /// its keys belong to the transport, not to the descriptor, so
+    /// PNP-008-MUST-112 does not apply to them.
+    pub args: std::collections::BTreeMap<String, String>,
+}
+
+/// A bridge's PNP-002 identity keys (PNP-008 §4.3.1 `PublicKeyBundle`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicKeyBundle {
+    /// Ed25519 identity key; signs the descriptor and the announcement.
+    #[serde(with = "bytes32")]
+    pub identity_key: [u8; 32],
+    /// X25519 key.
+    #[serde(with = "bytes32")]
+    pub x25519_key: [u8; 32],
+}
+
+/// A bridge descriptor (PNP-008 §9.1). Not authority-endorsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeDescriptor {
+    /// `SHA-256(public_keys.identity_key)` (PNP-008-MUST-110).
+    #[serde(with = "bytes32")]
+    pub peer_id: [u8; 32],
+    /// At least one transport (PNP-008-MUST-110).
+    pub transports: Vec<PluggableTransport>,
+    /// The bridge's identity keys.
+    pub public_keys: PublicKeyBundle,
+    /// Capability bits.
+    pub capabilities: u32,
+    /// Issue time (Unix seconds).
+    pub issued_at: u64,
+    /// Ed25519 by `public_keys.identity_key` over [`Self::signable_bytes`]
+    /// (PNP-008-MUST-110).
+    #[serde(with = "sig64")]
+    pub signature: [u8; 64],
+}
+
+/// `BridgeAnnouncement` payload, type `0x08` (PNP-008 §4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeAnnouncement {
+    /// The bridge disclosed.
+    pub bridge_descriptor: BridgeDescriptor,
+    /// Issue time (Unix seconds).
+    pub issued_at: u64,
+    /// Expiry (Unix seconds); at most seven days after `issued_at`
+    /// (PNP-008-MUST-013).
+    pub expires_at: u64,
+    /// Identifies this disclosure; private to the recipient (PNP-008-MUST-014).
+    #[serde(with = "bytes32")]
+    pub distribution_token: [u8; 32],
+    /// Ed25519 by `bridge_descriptor.public_keys.identity_key` over
+    /// [`Self::signable_bytes`] (PNP-008-MUST-111).
+    #[serde(with = "sig64")]
+    pub signature: [u8; 64],
+}
+
+fn ed25519_verifies(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(public_key) else {
+        return false;
+    };
+    vk.verify(message, &Signature::from_bytes(signature))
+        .is_ok()
+}
+
+impl BridgeDescriptor {
+    /// The signing input (PNP-008 §4.3.1): [`BRIDGE_DESCRIPTOR_SIGNING_LABEL`],
+    /// then the deterministic CBOR of the map without `signature`.
+    pub fn signable_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        signing_input(BRIDGE_DESCRIPTOR_SIGNING_LABEL, self)
+    }
+
+    /// Sign in place with the bridge's identity key (the secret half of
+    /// `public_keys.identity_key`).
+    pub fn sign(&mut self, identity_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.signature = identity_key.sign(&self.signable_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// PNP-008-MUST-110: `peer_id` is the hash of the identity key, there is at
+    /// least one transport and every `id` is a registry identifier, and
+    /// `signature` is the identity key's over [`Self::signable_bytes`].
+    pub fn verify(&self) -> bool {
+        let peer_id: [u8; 32] = Sha256::digest(self.public_keys.identity_key).into();
+        if peer_id != self.peer_id {
+            return false;
+        }
+        if self.transports.is_empty() || !self.transports.iter().all(|t| is_transport_id(&t.id)) {
+            return false;
+        }
+        let Ok(input) = self.signable_bytes() else {
+            return false;
+        };
+        ed25519_verifies(&self.public_keys.identity_key, &input, &self.signature)
+    }
+}
+
+impl BridgeAnnouncement {
+    /// The signing input (PNP-008 §4.3.1):
+    /// [`BRIDGE_ANNOUNCEMENT_SIGNING_LABEL`], then the deterministic CBOR of
+    /// the map without `signature` (the whole `bridge_descriptor` included).
+    pub fn signable_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        signing_input(BRIDGE_ANNOUNCEMENT_SIGNING_LABEL, self)
+    }
+
+    /// Sign in place with the bridge's identity key.
+    pub fn sign(&mut self, identity_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.signature = identity_key.sign(&self.signable_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// PNP-008-MUST-111: the descriptor verifies (PNP-008-MUST-110) and
+    /// `signature` is the descriptor's identity key's over
+    /// [`Self::signable_bytes`].
+    pub fn verify(&self) -> bool {
+        if !self.bridge_descriptor.verify() {
+            return false;
+        }
+        let Ok(input) = self.signable_bytes() else {
+            return false;
+        };
+        ed25519_verifies(
+            &self.bridge_descriptor.public_keys.identity_key,
+            &input,
+            &self.signature,
+        )
+    }
+
+    /// PNP-008-MUST-013: not expired at `now`, and valid for at most
+    /// [`BRIDGE_ANNOUNCEMENT_MAX_VALIDITY_SECS`].
+    pub fn validity_ok(&self, now: u64) -> bool {
+        now <= self.expires_at
+            && self.expires_at >= self.issued_at
+            && self.expires_at - self.issued_at <= BRIDGE_ANNOUNCEMENT_MAX_VALIDITY_SECS
+    }
+
+    /// Whether a recipient may use this announcement at `now`: both signatures
+    /// (PNP-008-MUST-111) and the lifetime (PNP-008-MUST-013).
+    pub fn accept(&self, now: u64) -> bool {
+        self.verify() && self.validity_ok(now)
+    }
+
+    /// Deterministic CBOR encode (RFC 8949 §4.2.1).
+    pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        crate::det_cbor::to_deterministic_cbor(self)
+    }
+
+    /// CBOR decode; a map with an unknown or missing key fails
+    /// (PNP-008-MUST-112).
+    pub fn from_cbor(data: &[u8]) -> Result<Self, ProtocolError> {
+        ciborium::from_reader(data).map_err(|e| ProtocolError::CborDecode(format!("{e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +807,17 @@ mod tests {
         let mut s = [0u8; 32];
         s[0] = seed;
         SigningKey::from_bytes(&s)
+    }
+
+    /// A `response_descriptors` entry with one endorsement.
+    fn entry(descriptor: Vec<u8>) -> ResponseDescriptor {
+        ResponseDescriptor {
+            descriptor,
+            endorsements: vec![Endorsement {
+                authority_pubkey: [0xA1; 32],
+                signature: [0xA2; 64],
+            }],
+        }
     }
 
     fn sample_sync() -> FederationSync {
@@ -727,7 +976,7 @@ mod tests {
     fn encoding_is_deterministic_and_reencodes_identically() {
         let signer = sk(8);
         let mut s = sample_sync();
-        s.response_descriptors = Some(vec![serde_bytes::ByteBuf::from(vec![7u8; 40])]);
+        s.response_descriptors = Some(vec![entry(vec![7u8; 40])]);
         s.sign(&signer).unwrap();
         let bytes = s.to_cbor().unwrap();
         let keys = encoded_keys(&bytes);
@@ -796,7 +1045,7 @@ mod tests {
         let signer = sk(2);
         let pubkey = signer.verifying_key().to_bytes();
         let mut s = sample_sync();
-        s.response_descriptors = Some(vec![serde_bytes::ByteBuf::from(vec![7u8; 120])]);
+        s.response_descriptors = Some(vec![entry(vec![7u8; 120])]);
         s.sign(&signer).unwrap();
         let bytes = s.to_cbor().unwrap();
         let back = FederationSync::from_cbor(&bytes).unwrap();
@@ -1031,7 +1280,7 @@ mod tests {
         // MUST-103 for the other byte fields: each is a bstr on the wire, and
         // the same bytes as an array of integers are refused.
         let mut s = sample_sync();
-        s.response_descriptors = Some(vec![serde_bytes::ByteBuf::from(vec![7u8; 4])]);
+        s.response_descriptors = Some(vec![entry(vec![7u8; 4])]);
         let mut h = sample_heartbeat();
         h.signature = [9u8; 64];
         let ints = |b: &[u8]| {
@@ -1063,7 +1312,40 @@ mod tests {
             ("signature", ints(&s.signature)),
             (
                 "response_descriptors",
-                ciborium::Value::Array(vec![ints(&[7u8; 4])]),
+                ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                    (ciborium::Value::Text("descriptor".into()), ints(&[7u8; 4])),
+                    (
+                        ciborium::Value::Text("endorsements".into()),
+                        ciborium::Value::Array(vec![]),
+                    ),
+                ])]),
+            ),
+            (
+                "response_descriptors",
+                ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                    (
+                        ciborium::Value::Text("descriptor".into()),
+                        ciborium::Value::Bytes(vec![7u8; 4]),
+                    ),
+                    (
+                        ciborium::Value::Text("endorsements".into()),
+                        ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                            (
+                                ciborium::Value::Text("authority_pubkey".into()),
+                                ints(&[0xA1; 32]),
+                            ),
+                            (
+                                ciborium::Value::Text("signature".into()),
+                                ciborium::Value::Bytes(vec![0xA2; 64]),
+                            ),
+                        ])]),
+                    ),
+                ])]),
+            ),
+            // MUST-108: an entry is the map, not the bare descriptor bytes.
+            (
+                "response_descriptors",
+                ciborium::Value::Array(vec![ciborium::Value::Bytes(vec![7u8; 4])]),
             ),
         ] {
             let bytes = replaced(sync_bytes.clone(), key, v);
@@ -1081,6 +1363,213 @@ mod tests {
                 .signature,
             h.signature
         );
+    }
+
+    /// `bytes` (a CBOR map) with `edit` applied to its entries.
+    fn edited(
+        bytes: &[u8],
+        edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
+    ) -> Vec<u8> {
+        let mut value: ciborium::Value = ciborium::from_reader(bytes).unwrap();
+        let ciborium::Value::Map(entries) = &mut value else {
+            panic!("not a map")
+        };
+        edit(entries);
+        let mut out = Vec::new();
+        ciborium::into_writer(&value, &mut out).unwrap();
+        out
+    }
+
+    fn extra_key(entries: &mut Vec<(ciborium::Value, ciborium::Value)>) {
+        entries.push((ciborium::Value::Text("zz_extension".into()), 0u8.into()));
+    }
+
+    /// MUST-112: an unknown key, at the top or in a nested map, is refused,
+    /// and so is a missing one (a null value is not a missing key).
+    #[test]
+    fn unknown_and_missing_keys_are_refused() {
+        let mut s = sample_sync();
+        s.response_descriptors = Some(vec![entry(vec![7u8; 4])]);
+        let sync = s.to_cbor().unwrap();
+        assert!(FederationSync::from_cbor(&sync).is_ok());
+        assert!(FederationSync::from_cbor(&edited(&sync, extra_key)).is_err());
+        for key in ["requested_digests", "response_descriptors", "timestamp"] {
+            let without = edited(&sync, |e| e.retain(|(k, _)| k.as_text() != Some(key)));
+            assert!(FederationSync::from_cbor(&without).is_err(), "{key}");
+        }
+        // An extra key inside a response entry or inside an endorsement.
+        let nested = edited(&sync, |e| {
+            let (_, v) = e
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("response_descriptors"))
+                .unwrap();
+            let ciborium::Value::Array(items) = v else {
+                panic!("not an array")
+            };
+            let ciborium::Value::Map(entry) = &mut items[0] else {
+                panic!("not a map")
+            };
+            extra_key(entry);
+        });
+        assert!(FederationSync::from_cbor(&nested).is_err());
+        let in_endorsement = edited(&sync, |e| {
+            let (_, v) = e
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("response_descriptors"))
+                .unwrap();
+            let ciborium::Value::Array(items) = v else {
+                panic!("not an array")
+            };
+            let ciborium::Value::Map(entry) = &mut items[0] else {
+                panic!("not a map")
+            };
+            let (_, ends) = entry
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("endorsements"))
+                .unwrap();
+            let ciborium::Value::Array(ends) = ends else {
+                panic!("not an array")
+            };
+            let ciborium::Value::Map(end) = &mut ends[0] else {
+                panic!("not a map")
+            };
+            extra_key(end);
+        });
+        assert!(FederationSync::from_cbor(&in_endorsement).is_err());
+
+        let hb = sample_heartbeat().to_cbor().unwrap();
+        assert!(FederationHeartbeat::from_cbor(&hb).is_ok());
+        assert!(FederationHeartbeat::from_cbor(&edited(&hb, extra_key)).is_err());
+        let in_load_hint = edited(&hb, |e| {
+            let (_, v) = e
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("load_hint"))
+                .unwrap();
+            let ciborium::Value::Map(lh) = v else {
+                panic!("not a map")
+            };
+            extra_key(lh);
+        });
+        assert!(FederationHeartbeat::from_cbor(&in_load_hint).is_err());
+
+        let ann = sample_announcement().to_cbor().unwrap();
+        assert!(BridgeAnnouncement::from_cbor(&ann).is_ok());
+        assert!(BridgeAnnouncement::from_cbor(&edited(&ann, extra_key)).is_err());
+        let in_descriptor = edited(&ann, |e| {
+            let (_, v) = e
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("bridge_descriptor"))
+                .unwrap();
+            let ciborium::Value::Map(d) = v else {
+                panic!("not a map")
+            };
+            extra_key(d);
+        });
+        assert!(BridgeAnnouncement::from_cbor(&in_descriptor).is_err());
+    }
+
+    fn sample_announcement() -> BridgeAnnouncement {
+        let key = sk(9);
+        let identity_key = key.verifying_key().to_bytes();
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("addr".to_string(), "198.51.100.9:443".to_string());
+        let mut d = BridgeDescriptor {
+            peer_id: Sha256::digest(identity_key).into(),
+            transports: vec![PluggableTransport {
+                id: "direct_tls".into(),
+                args,
+            }],
+            public_keys: PublicKeyBundle {
+                identity_key,
+                x25519_key: [0x55; 32],
+            },
+            capabilities: 1,
+            issued_at: 1_800_000_000,
+            signature: [0u8; 64],
+        };
+        d.sign(&key).unwrap();
+        let mut a = BridgeAnnouncement {
+            bridge_descriptor: d,
+            issued_at: 1_800_000_000,
+            expires_at: 1_800_000_000 + 86_400,
+            distribution_token: [0x66; 32],
+            signature: [0u8; 64],
+        };
+        a.sign(&key).unwrap();
+        a
+    }
+
+    /// MUST-110 / MUST-111: both signatures cover every other field, and the
+    /// key is the one whose hash is `peer_id`.
+    #[test]
+    fn bridge_signatures_cover_every_field() {
+        let a = sample_announcement();
+        assert!(a.verify());
+        assert!(a.accept(1_800_000_100));
+        let back = BridgeAnnouncement::from_cbor(&a.to_cbor().unwrap()).unwrap();
+        assert_eq!(back, a);
+        assert!(back.verify());
+
+        let mutations: [fn(&mut BridgeAnnouncement); 11] = [
+            |a| a.issued_at += 1,
+            |a| a.expires_at -= 1,
+            |a| a.distribution_token[0] ^= 1,
+            |a| a.bridge_descriptor.peer_id[0] ^= 1,
+            |a| a.bridge_descriptor.transports[0].id = "obfs".into(),
+            |a| {
+                a.bridge_descriptor.transports[0]
+                    .args
+                    .insert("addr".into(), "203.0.113.1:443".into());
+            },
+            |a| a.bridge_descriptor.public_keys.x25519_key[0] ^= 1,
+            |a| a.bridge_descriptor.capabilities ^= 1,
+            |a| a.bridge_descriptor.issued_at += 1,
+            |a| a.bridge_descriptor.signature[0] ^= 1,
+            |a| a.signature[0] ^= 1,
+        ];
+        for (i, m) in mutations.iter().enumerate() {
+            let mut x = a.clone();
+            m(&mut x);
+            assert!(!x.verify(), "mutation {i}");
+        }
+
+        // Re-signed by another key: peer_id no longer matches it.
+        let other = sk(10);
+        let mut x = a.clone();
+        x.bridge_descriptor.public_keys.identity_key = other.verifying_key().to_bytes();
+        x.bridge_descriptor.sign(&other).unwrap();
+        x.sign(&other).unwrap();
+        assert!(!x.verify());
+        x.bridge_descriptor.peer_id = Sha256::digest(other.verifying_key().to_bytes()).into();
+        x.bridge_descriptor.sign(&other).unwrap();
+        x.sign(&other).unwrap();
+        assert!(x.verify());
+
+        // No transport, or one with an id outside the registry grammar.
+        let key = sk(9);
+        for bad in [None, Some("Direct-TLS"), Some(""), Some(&*"a".repeat(33))] {
+            let mut x = a.clone();
+            match bad {
+                None => x.bridge_descriptor.transports.clear(),
+                Some(id) => x.bridge_descriptor.transports[0].id = id.into(),
+            }
+            x.bridge_descriptor.sign(&key).unwrap();
+            x.sign(&key).unwrap();
+            assert!(!x.verify(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn bridge_announcement_lifetime() {
+        let a = sample_announcement();
+        assert!(a.validity_ok(a.expires_at));
+        assert!(!a.validity_ok(a.expires_at + 1));
+        let key = sk(9);
+        let mut long = a.clone();
+        long.expires_at = long.issued_at + BRIDGE_ANNOUNCEMENT_MAX_VALIDITY_SECS + 1;
+        long.sign(&key).unwrap();
+        assert!(long.verify());
+        assert!(!long.accept(long.issued_at));
     }
 
     #[test]

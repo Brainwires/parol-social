@@ -43,8 +43,10 @@ mod sig_bytes {
 /// A single authority's endorsement of one relay descriptor (mirror of
 /// `parolnet_relay::authority::AuthorityEndorsement`). The signature covers
 /// the whole descriptor, the relay's own signature included
-/// (PNP-008-MUST-002).
+/// (PNP-008-MUST-002). An unknown or a missing key does not decode
+/// (PNP-008-MUST-112).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityEndorsement {
     #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
@@ -53,7 +55,9 @@ pub struct AuthorityEndorsement {
 }
 
 /// A signed relay descriptor (mirror of `parolnet_relay::directory::RelayDescriptor`).
+/// An unknown or a missing key does not decode (PNP-008-MUST-112).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayDescriptor {
     pub peer_id: PeerId,
     #[serde(with = "serde_bytes")]
@@ -67,7 +71,7 @@ pub struct RelayDescriptor {
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
     pub bandwidth_estimate: u64,
-    #[serde(default, with = "serde_bytes")]
+    #[serde(with = "serde_bytes")]
     pub next_pubkey: Option<[u8; 32]>,
 }
 
@@ -113,35 +117,16 @@ impl AuthorityEndorsement {
 pub const MAX_ENDORSED_DESCRIPTOR_AGE_SECS: u64 = 7 * 86400;
 
 impl RelayDescriptor {
-    /// The bytes the relay signs (mirror of
-    /// `parolnet_relay::directory::RelayDescriptor::signable_bytes`).
+    /// The bytes the relay signs (PNP-008-MUST-001; mirror of
+    /// `parolnet_relay::directory::RelayDescriptor::signable_bytes`): the label
+    /// `PNP-008-relay-descriptor-v1`, then the deterministic CBOR of the
+    /// descriptor's map without `signature`.
     pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(&self.peer_id.0);
-        buf.extend_from_slice(&self.identity_key);
-        buf.extend_from_slice(&self.x25519_key);
-        match self.addr {
-            std::net::SocketAddr::V4(a) => {
-                buf.push(4);
-                buf.extend_from_slice(&a.ip().octets());
-            }
-            std::net::SocketAddr::V6(a) => {
-                buf.push(6);
-                buf.extend_from_slice(&a.ip().octets());
-            }
-        }
-        buf.extend_from_slice(&self.addr.port().to_be_bytes());
-        buf.push(self.bandwidth_class);
-        buf.extend_from_slice(&self.uptime_secs.to_be_bytes());
-        buf.extend_from_slice(&self.timestamp.to_be_bytes());
-        buf.extend_from_slice(&self.bandwidth_estimate.to_be_bytes());
-        if let Some(ref next_key) = self.next_pubkey {
-            buf.push(1);
-            buf.extend_from_slice(next_key);
-        } else {
-            buf.push(0);
-        }
-        buf
+        parolnet_protocol::federation::signing_input(
+            parolnet_protocol::federation::RELAY_DESCRIPTOR_SIGNING_LABEL,
+            self,
+        )
+        .expect("a relay descriptor always encodes as CBOR")
     }
 
     /// The bytes an authority signs to endorse this descriptor
@@ -308,6 +293,25 @@ mod tests {
             descriptor: old,
         };
         assert!(!old.verify_threshold(&trusted, 1, now).unwrap());
+    }
+
+    /// PNP-008-MUST-001: the relay signs the label, then the deterministic CBOR
+    /// of the descriptor's map without `signature` (nine keys, `addr` first).
+    #[test]
+    fn descriptor_signing_input_is_label_then_map_without_signature() {
+        let relay = SigningKey::from_bytes(&[7; 32]);
+        let d = descriptor(&relay, "198.51.100.7:443", 1_800_000_000);
+        let input = d.signable_bytes();
+        let label = b"PNP-008-relay-descriptor-v1";
+        assert!(input.starts_with(label));
+        let body = &input[label.len()..];
+        assert_eq!(body[0], 0xa9);
+        assert_eq!(&body[1..6], b"\x64addr");
+        assert!(!body.windows(9).any(|w| w == b"signature"));
+        assert!(d.verify_self_signature());
+        let mut moved = d.clone();
+        moved.addr = "198.51.100.7:444".parse().unwrap();
+        assert!(!moved.verify_self_signature());
     }
 
     /// The native relay crate and this mirror sign and verify the same bytes:
