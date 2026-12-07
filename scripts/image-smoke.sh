@@ -4,6 +4,7 @@
 # MIME types, and that nginx reaches the relay.
 #
 # Usage: scripts/image-smoke.sh [BASE_URL]      (default http://127.0.0.1:8080)
+#        EXPECT_COMMIT=<sha> also checks that /health reports that commit
 set -euo pipefail
 
 BASE="${1:-http://127.0.0.1:8080}"
@@ -38,8 +39,13 @@ expect_security_headers() {
   expect_header Referrer-Policy no-referrer
 }
 
-# The landing page.
+# The landing page, and the privacy notice it links to.
 expect_status / 200 && expect_security_headers
+grep -q 'href="/privacy.html"' "$TMP/b" || fail "/ does not link the privacy notice"
+expect_status /privacy.html 200 && {
+  expect_security_headers
+  grep -q '<h1>Privacy notice</h1>' "$TMP/b" || fail "/privacy.html is not the privacy notice"
+}
 
 # The web app's shell: CSP, revalidated on every use.
 expect_status /pwa/ 200 && {
@@ -98,7 +104,13 @@ expect_status /turn-credentials 200 && {
   case "$(header Content-Type)" in application/json*) ;; *) fail "/turn-credentials is not JSON";; esac
   echo "     $(head -c 200 "$TMP/b")"
 }
-expect_status /health 200
+expect_status /health 200 && {
+  echo "     $(head -c 300 "$TMP/b")"
+  # EXPECT_COMMIT: the commit the image was built from; /health must report it (S12).
+  if [ -n "${EXPECT_COMMIT:-}" ]; then
+    grep -q "\"commit\":\"$EXPECT_COMMIT\"" "$TMP/b" || fail "/health does not report commit $EXPECT_COMMIT"
+  fi
+}
 # A plain GET (no upgrade) reaches the relay, which refuses it.
 expect_status /ws 400 426
 # A signaling-only relay tells no HTTP caller who is online (PNP-001-MUST-071).

@@ -308,6 +308,7 @@
   "settings.about": "À propos",
   "settings.version": "Version",
   "settings.licences": "Licences",
+  "settings.privacy": "Avis de confidentialité",
   "settings.about.body": "ParolNet envoie messages et appels directement entre appareils, chiffrés de bout en bout. Les messages restent sur cet appareil et y attendent que l’autre personne soit en ligne. ParolNet sonne et reçoit uniquement lorsqu’il est ouvert.",
   "safety.label": "Numéro de sécurité",
   "code.label": "Votre code en texte",

@@ -307,6 +307,7 @@
   "settings.about": "About",
   "settings.version": "Version",
   "settings.licences": "Licences",
+  "settings.privacy": "Privacy notice",
   "settings.about.body": "ParolNet sends messages and calls straight between devices, encrypted end to end. Messages stay on this device and wait here until the other person is online. ParolNet rings and receives only while it is open.",
   "safety.label": "Safety number",
   "code.label": "Your code as text",

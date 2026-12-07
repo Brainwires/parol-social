@@ -1,0 +1,119 @@
+# cargo-fuzz targets for the decoders that take peer- or relay-controlled bytes (testing audit
+# P1.1). Its own workspace with its own lock file (committed): fuzzing needs a nightly
+# toolchain and sanitizer flags the main workspace never sees.
+#
+#   cargo +nightly fuzz build                          # every target
+#   cargo +nightly fuzz run envelope_header seeds/envelope_header -- -max_total_time=60
+#
+# Seeds: `seeds/<target>/`, written by `seeds.py` from the spec vectors (`specs/vectors/`) and
+# the spec's wire examples. CI copies them into the (cached) corpus before each run
+# (`.github/workflows/fuzz.yml`). See README.md.
+[package]
+name = "parolnet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+# Detached from the main workspace.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+parolnet-crypto = { path = "../crates/parolnet-crypto" }
+parolnet-protocol = { path = "../crates/parolnet-protocol" }
+parolnet-transfer = { path = "../crates/parolnet-transfer" }
+# No default features: the bootstrap decoders only (no mesh, no transport stack).
+parolnet-core = { path = "../crates/parolnet-core", default-features = false }
+parolnet-relay = { path = "../crates/parolnet-relay" }
+parolnet-app = { path = "../crates/parolnet-app" }
+
+[[bin]]
+name = "envelope_header"
+path = "fuzz_targets/envelope_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prekey_bundle"
+path = "fuzz_targets/prekey_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_certificate"
+path = "fuzz_targets/device_certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_messages"
+path = "fuzz_targets/device_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_code"
+path = "fuzz_targets/link_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qr_payload"
+path = "fuzz_targets/qr_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "channel_binding"
+path = "fuzz_targets/channel_binding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_text_frames"
+path = "fuzz_targets/relay_text_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_cells"
+path = "fuzz_targets/relay_cells.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "federation_frames"
+path = "fuzz_targets/federation_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gossip_and_shaping"
+path = "fuzz_targets/gossip_and_shaping.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_transfer"
+path = "fuzz_targets/file_transfer.rs"
+test = false
+doc = false
+bench = false
+
+# Line tables for readable crash stacks; debug assertions stay on (cargo-fuzz's default).
+[profile.release]
+debug = 1

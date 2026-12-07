@@ -14,8 +14,11 @@ pub enum Received {
     /// The next record's plaintext, to be stored at `offset`. After the one with `last`
     /// set, store it and call [`Receiver::finish`].
     Chunk {
+        /// Where the plaintext goes in the file, in bytes from its start.
         offset: u64,
+        /// The record's plaintext.
         data: Vec<u8>,
+        /// This is the file's last record.
         last: bool,
     },
 }

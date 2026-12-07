@@ -475,6 +475,18 @@ function About() {
           {t("settings.licences")}
         </a>
       </p>
+      <p>
+        {/* parol.social's notice, served next to the app (server/privacy.html; PRIVACY.md). */}
+        <a
+          className="link"
+          href="/privacy.html"
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="settings-privacy"
+        >
+          {t("settings.privacy")}
+        </a>
+      </p>
     </Group>
   );
 }

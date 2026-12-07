@@ -8,10 +8,13 @@ use zeroize::Zeroizing;
 /// A paired contact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRecord {
+    /// The contact's PeerId (hex).
     pub peer_id: String,
+    /// The name the user gave the contact.
     pub name: String,
     /// The contact's Ed25519 identity key (hex) at pairing time.
     pub identity_key: Option<String>,
+    /// When the contact was added, in milliseconds since the Unix epoch.
     pub added_ms: u64,
     /// Both users confirmed the Short Authentication String when they paired (PNP-003 §5.5).
     #[serde(default)]
@@ -28,27 +31,41 @@ pub struct ContactRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Who wrote a message.
 pub enum Direction {
+    /// This device's user.
     Sent,
+    /// The contact.
     Received,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a message is in its delivery.
 pub enum DeliveryState {
+    /// Waiting for the contact's data channel.
     Queued,
+    /// Handed to the data channel.
     Sent,
+    /// A message the contact sent us.
     Received,
+    /// Given up on (the queue dropped it).
     Dropped,
 }
 
 /// One chat message. `(peer_id, id)` is its key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// The message's id, unique per contact.
     pub id: u64,
+    /// The contact's PeerId (hex).
     pub peer_id: String,
+    /// Sent or received.
     pub direction: Direction,
+    /// The message text.
     pub text: String,
+    /// When it was written or received, in milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
+    /// Its delivery state.
     pub state: DeliveryState,
 }
 
@@ -69,11 +86,13 @@ impl fmt::Debug for MessageRecord {
 /// envelope is for, `None` for a contact of the single-device kind (PNP-014 §9.7).
 #[derive(Clone, PartialEq, Eq)]
 pub struct QueuedRecord {
+    /// The contact's PeerId (hex).
     pub peer_id: String,
     /// The recipient device's id (hex), `None` for the contact's one unnamed device.
     pub device_id: Option<String>,
     /// The padded PNP-001 envelope (already ratchet-encrypted).
     pub envelope: Vec<u8>,
+    /// When it was queued, in milliseconds since the Unix epoch.
     pub created_ms: u64,
     /// The chat message this envelope carries, if any.
     pub message_id: Option<u64>,
@@ -100,9 +119,11 @@ impl fmt::Debug for QueuedRecord {
 /// §9.7), which is also what a store written before PNP-014 holds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionRecord {
+    /// The contact's PeerId (hex).
     pub peer_id: String,
     /// The remote device's id (hex), `None` for the contact's one unnamed device.
     pub device_id: Option<String>,
+    /// The session as the crypto layer exports it.
     pub data: Zeroizing<Vec<u8>>,
 }
 
@@ -117,7 +138,9 @@ impl fmt::Debug for SessionRecord {
 /// data; the account key it is verified under is the contact's (or the own account's).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceListsRecord {
+    /// The account's PeerId (hex).
     pub peer_id: String,
+    /// The client's encoding of the lists.
     pub state: Vec<u8>,
 }
 
@@ -158,58 +181,80 @@ impl fmt::Debug for OwnDeviceRecord {
 pub enum Op {
     /// Insert or replace a contact.
     PutContact(ContactRecord),
+    /// Delete a contact.
     DeleteContact {
+        /// The contact's PeerId (hex).
         peer_id: String,
     },
     /// Insert or replace a device's exported Double Ratchet session.
     PutSession(SessionRecord),
     /// Delete one device's session (`device_id` `None`: the unnamed device's).
     DeleteSession {
+        /// The contact's PeerId (hex).
         peer_id: String,
+        /// The device's id (hex).
         device_id: Option<String>,
     },
     /// Delete every session with a contact's devices.
     DeleteSessionsFor {
+        /// The contact's PeerId (hex).
         peer_id: String,
     },
     /// Insert or replace a message.
     PutMessage(MessageRecord),
+    /// Delete one message.
     DeleteMessage {
+        /// The contact's PeerId (hex).
         peer_id: String,
+        /// The message's id.
         id: u64,
     },
     /// Delete a contact's whole history.
     DeleteMessagesFor {
+        /// The contact's PeerId (hex).
         peer_id: String,
     },
     /// Add a queued envelope at position `seq` (the queue is read back in `seq` order; a
     /// lower `seq` than every stored one puts it at the front).
     QueueInsert {
+        /// The position in the queue.
         seq: i64,
+        /// The envelope.
         record: QueuedRecord,
     },
+    /// Delete the queued envelope at a position.
     QueueDelete {
+        /// The position in the queue.
         seq: i64,
     },
     /// Drop the queue of one device (PNP-014-MUST-069: a device that left the list).
     QueueDeleteFor {
+        /// The contact's PeerId (hex).
         peer_id: String,
+        /// The device's id (hex), `None` for the unnamed device.
         device_id: Option<String>,
     },
+    /// Empty the whole queue.
     QueueClear,
     /// Insert or replace an application setting.
     PutSetting {
+        /// The setting's name.
         key: String,
+        /// Its value.
         value: Vec<u8>,
     },
+    /// Delete an application setting.
     DeleteSetting {
+        /// The setting's name.
         key: String,
     },
     /// The last allocated message id.
     SetNextMessageId(u64),
     /// Insert or replace the device lists held for an account.
     PutDeviceLists(DeviceListsRecord),
+    /// Delete the device lists held for an account.
     DeleteDeviceLists {
+        /// The account's PeerId (hex).
         peer_id: String,
     },
     /// Insert or replace this device's own PNP-014 identity.

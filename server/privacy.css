@@ -1,0 +1,6 @@
+/* privacy.html: the privacy notice. It uses index.css for the palette, type and lists; this
+   adds the spacing of its sub-headings. */
+
+.privacy h3 { margin-top: 24px; }
+.privacy h3 + p { margin-top: 8px; }
+.privacy section > p + p { margin-top: 8px; }

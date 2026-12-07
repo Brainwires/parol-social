@@ -1,9 +1,15 @@
 #!/bin/sh
-# Build metadata baked in at image build time. (The web app at /pwa/ reads no build metadata,
-# so none is written.)
+# Build metadata baked in at image build time (production-readiness S12; /health reports the
+# commit too). (The web app at /pwa/ reads no build metadata, so none is written.)
 # DEV_MODE env var wins over the baked-in PAROLNET_DEV_MODE build arg.
 _dev="${DEV_MODE:-${PAROLNET_DEV_MODE:-false}}"
-echo "Build: v${PAROLNET_BUILD_VERSION} ${PAROLNET_BUILD_COMMIT} ${PAROLNET_BUILD_DATE} | dev=${_dev}"
+echo "Build: version=${PAROLNET_BUILD_VERSION:-unknown} commit=${PAROLNET_BUILD_COMMIT:-unknown} date=${PAROLNET_BUILD_DATE:-unknown} | dev=${_dev}"
+if [ -r /etc/parolnet/build-source ]; then
+    echo "Build $(cat /etc/parolnet/build-source)"
+fi
+if [ -z "${PAROLNET_BUILD_COMMIT:-}" ]; then
+    echo "WARNING: this image records no commit (built without BUILD_COMMIT); deploy with scripts/deploy.sh"
+fi
 
 # The image runs no TURN server. The relay defaults to the signaling-only
 # profile (SIGNALING_ONLY unset or 1): it serves STUN URIs from STUN_URIS and

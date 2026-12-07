@@ -18,6 +18,7 @@
 //! All types holding secret key material implement `Zeroize` and `ZeroizeOnDrop`.
 //! This crate has no async runtime dependency and compiles to WASM.
 
+#![warn(missing_docs)]
 // The end-to-end layer has no `unsafe` (CLAUDE.md invariant 6 keeps C out; this keeps
 // layout assumptions out). Tests read erased slots with `read_volatile`.
 #![cfg_attr(not(test), forbid(unsafe_code))]
@@ -27,6 +28,7 @@ pub mod alg;
 pub mod deniable;
 pub mod device;
 pub mod double_ratchet;
+/// The errors of this crate.
 pub mod error;
 pub mod identity;
 pub mod kdf;
@@ -58,11 +60,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// vs AES-256-GCM (transport disguise, matches TLS cipher) without changing
 /// protocol code.
 pub trait Aead: Send + Sync {
+    /// Seal `plaintext` under `nonce`, authenticating `aad`; returns ciphertext and tag.
     fn encrypt(&self, nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
+    /// Open `ciphertext` (with its tag) under `nonce` and `aad`.
     fn decrypt(&self, nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
+    /// The key length in bytes.
     fn key_len(&self) -> usize;
+    /// The nonce length in bytes.
     fn nonce_len(&self) -> usize;
 }
 
@@ -73,6 +79,7 @@ pub trait Aead: Send + Sync {
 /// Each ratchet step produces a new chain key and a message key.
 /// Implements `Zeroize` to ensure chain keys are wiped from memory.
 pub trait KdfChain: Zeroize + Send {
+    /// One step: the next chain key and this step's message key.
     fn ratchet(&mut self) -> (ChainKey, MessageKey);
 }
 
@@ -91,12 +98,14 @@ pub trait KdfChain: Zeroize + Send {
 /// so the complete ratchet header (PNP-002-MUST-042) and the external context are
 /// authenticated by the same tag.
 pub trait RatchetSession: Send {
+    /// Encrypt the next message; returns its header and the ciphertext.
     fn encrypt(
         &mut self,
         plaintext: &[u8],
         extra_aad: &[u8],
     ) -> Result<(RatchetHeader, Vec<u8>), CryptoError>;
 
+    /// Decrypt a message with its header, stepping the ratchet as the header requires.
     fn decrypt(
         &mut self,
         header: &RatchetHeader,
@@ -112,11 +121,15 @@ pub trait RatchetSession: Send {
 /// Adapted for decentralized use — no central key server required.
 /// Pre-key bundles are distributed via relay network or direct exchange.
 pub trait KeyAgreement {
+    /// The initiator's side: the shared secret and the header to send, from the
+    /// recipient's bundle.
     fn initiate(
         &self,
         recipient_bundle: &PreKeyBundle,
     ) -> Result<(SharedSecret, X3dhHeader), CryptoError>;
 
+    /// The responder's side: the shared secret from the initiator's header and the
+    /// pre-key secrets it names.
     fn respond(
         &self,
         header: &X3dhHeader,
@@ -208,7 +221,9 @@ pub struct PreKeyBundle {
 /// A single one-time pre-key in a pre-key bundle.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OneTimePreKey {
+    /// The key's id.
     pub id: u32,
+    /// The X25519 public key.
     pub key: [u8; 32],
 }
 

@@ -25,7 +25,8 @@ linking a device and calls on several devices, without the device-management int
 groups, SFrame and the SFU are not built. Nothing is audited yet (a third-party audit is planned
 before 1.0). Read
 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [THREAT_MODEL.md](THREAT_MODEL.md) before
-relying on it.
+relying on it. What the public service at parol.social (and Cloudflare in front of it) sees and
+keeps is in [PRIVACY.md](PRIVACY.md).
 
 ---
 
@@ -134,6 +135,7 @@ cargo check --workspace                 # the library, relay and CLI crates
 cargo test --workspace
 wasm-pack build crates/parolnet-wasm    # the wasm core (web/ builds it with `denext task build-wasm`)
 cargo deny check licenses sources bans  # the licence gate (no GPL / AGPL)
+cd fuzz && cargo +nightly fuzz build    # fuzz targets for the untrusted decoders (fuzz/README.md)
 ```
 
 The desktop app is its own Cargo workspace (it needs a newer toolchain and system libraries):
@@ -144,6 +146,14 @@ brew install libvpx                     # macOS; apt install libvpx-dev (+ X11/W
 cd apps/desktop && cargo run --release  # see apps/desktop/README.md
 ```
 
+Desktop releases: a `v*` tag runs the Desktop release workflow, which builds Linux (`.tar.gz`,
+`.deb`), macOS (`.dmg`) and Windows (`.zip`) packages and puts them, with `SHA256SUMS` and a
+minisign signature per file, in a draft GitHub release; the macOS DMGs are then signed with
+Developer ID and notarized by hand on a Mac before the draft is published. Signing needs keys the
+maintainer sets up once. There is no updater, no signed update manifest and no reproducible
+desktop build yet, and Windows builds are unsigned. See
+[apps/desktop/release/README.md](apps/desktop/release/README.md).
+
 ### Relay server and web app (deployment)
 
 The relay image builds everything from source: the relay binary, the wasm core and the web
@@ -152,12 +162,17 @@ and cache rules, the relay behind it at the same origin. Nothing has to be built
 first. To deploy or update:
 
 ```bash
-git pull && docker compose up -d --build
+scripts/deploy.sh
 ```
 
+It refuses a checkout with local changes, runs `git pull --ff-only`, builds with `BUILD_COMMIT`
+(the full commit), `BUILD_VERSION` and `BUILD_DATE`, has the image build check every source
+file in the context against that commit (`build-manifest.sha256`; a stale context or layer fails
+the build), restarts the service, and fails unless `/health` then reports the commit it built.
 Build arguments: `AUTHORITY_PUBKEYS` (comma-separated hex Ed25519 keys) and
 `AUTHORITY_THRESHOLD` are baked into the wasm core (the dev placeholder keys when empty);
-`BUILD_COMMIT`, `BUILD_VERSION`, `BUILD_DATE` are printed by the container at startup. The
+`BUILD_COMMIT`, `BUILD_VERSION`, `BUILD_DATE` are printed by the container at startup, and
+`/health` reports `commit` and `built`. The
 first build takes a while (Rust twice: the relay and the wasm core); later builds reuse the
 Rust and Denext layers when only the app changes. `scripts/image-smoke.sh http://127.0.0.1:1411`
 checks a running container (CI's `image` job runs it). See [server/README.md](server/README.md).

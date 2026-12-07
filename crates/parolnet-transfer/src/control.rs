@@ -74,6 +74,7 @@ impl FileKey {
         FileKey(crate::random_bytes())
     }
 
+    /// A key the offer carried (PNP-010 §4.1 `key`).
     pub fn from_bytes(bytes: [u8; 32]) -> FileKey {
         FileKey(bytes)
     }
@@ -101,6 +102,7 @@ impl fmt::Debug for FileKey {
 /// What the sender proposes (PNP-010 §4.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
+    /// The transfer's id, which names its channel (`pn-file/<id>`).
     pub id: TransferId,
     /// The file's name as the sender has it. Never a path on the receiver: see
     /// [`crate::sanitize_file_name`].
@@ -111,6 +113,7 @@ pub struct Offer {
     pub mime: String,
     /// SHA-256 of the plaintext.
     pub sha256: [u8; 32],
+    /// The file key the records are sealed under (PNP-010 §5).
     pub key: FileKey,
 }
 
@@ -148,6 +151,7 @@ pub enum CancelReason {
 }
 
 impl CancelReason {
+    /// The reason's code on the wire (PNP-010 §4.4).
     pub fn code(self) -> u8 {
         match self {
             CancelReason::User => 0,
@@ -159,6 +163,7 @@ impl CancelReason {
         }
     }
 
+    /// The reason a code on the wire names; an unknown code is [`CancelReason::Other`].
     pub fn from_code(code: u8) -> CancelReason {
         match code {
             0 => CancelReason::User,
@@ -177,16 +182,27 @@ pub enum Control {
     /// Sender → receiver.
     Offer(Offer),
     /// Receiver → sender: the receiver will open the channel.
-    Accept { id: TransferId },
+    Accept {
+        /// The offer's transfer id.
+        id: TransferId,
+    },
     /// Receiver → sender: no.
-    Decline { id: TransferId },
+    Decline {
+        /// The offer's transfer id.
+        id: TransferId,
+    },
     /// Either side: stop for good.
     Cancel {
+        /// The transfer being cancelled.
         id: TransferId,
+        /// Why.
         reason: CancelReason,
     },
     /// Receiver → sender: every record arrived and the hash verified.
-    Complete { id: TransferId },
+    Complete {
+        /// The completed transfer.
+        id: TransferId,
+    },
 }
 
 fn text(s: &str) -> Value {
@@ -194,6 +210,7 @@ fn text(s: &str) -> Value {
 }
 
 impl Control {
+    /// The transfer this message is about.
     pub fn id(&self) -> TransferId {
         match self {
             Control::Offer(o) => o.id,

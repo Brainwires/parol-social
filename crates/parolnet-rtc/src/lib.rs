@@ -39,6 +39,8 @@
 //! `MockRuntime` (`parolnet-simnet`) the same loop runs in virtual time. Still to come: TURN
 //! over TCP and TLS.
 
+#![warn(missing_docs)]
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -147,14 +149,19 @@ const MAX_ADDRESSES: usize = 8;
 #[derive(Debug, thiserror::Error)]
 pub enum RtcError {
     #[error("socket: {0}")]
+    /// A socket could not be opened or used.
     Io(#[from] std::io::Error),
     #[error("engine: {0}")]
+    /// The engine refused an operation.
     Engine(#[from] rtci::shared::error::Error),
     #[error("the bind address must name an interface, not {0}")]
+    /// A bind address such as `0.0.0.0` that names no interface.
     UnspecifiedBind(SocketAddr),
     #[error("the connection task has stopped")]
+    /// The connection's task is gone; nothing more can be sent to it.
     Stopped,
     #[error("TURN server address: {0}")]
+    /// A TURN URI that does not parse or resolve.
     TurnUri(String),
     /// No relay candidate could be gathered although [`IcePolicy::Relay`] needs one.
     #[error("TURN: {0}")]
@@ -217,7 +224,9 @@ pub struct MediaConfig {
 /// The kind of a local track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MediaKind {
+    /// An audio track.
     Audio,
+    /// A video track.
     Video,
 }
 
@@ -250,6 +259,7 @@ pub struct CongestionConfig {
     /// a picture that is still one: at the floor the encoder sends that much whatever the
     /// path does.
     pub min_bps: u32,
+    /// The estimate never goes over this, in bits per second.
     pub max_bps: u32,
 }
 
@@ -443,13 +453,15 @@ pub struct ConnectionQuality {
     /// The share of what the peer sent that did not arrive (0.0 to 1.0) in this interval.
     /// `None` when nothing was expected.
     pub loss_received: Option<f32>,
-    /// What we sent and received as RTP, in bits per second.
+    /// What we sent as RTP, in bits per second.
     pub send_bps: u32,
+    /// What we received as RTP, in bits per second.
     pub recv_bps: u32,
     /// The congestion controller's estimate of what the path carries, when it runs.
     pub available_bps: Option<u32>,
-    /// The selected pair's two ends.
+    /// Our end of the selected pair.
     pub local_candidate: Option<CandidateKind>,
+    /// The peer's end of the selected pair.
     pub remote_candidate: Option<CandidateKind>,
     /// How often the transport moved to another candidate pair (1 once connected; an ICE
     /// restart that selects a pair adds one).
@@ -481,42 +493,79 @@ pub enum RtcEvent {
     SelectedCandidatePairChanged,
     /// The first RTP packet of a track arrived; names its kind and negotiated codec.
     Track {
+        /// The track's id.
         track_id: MediaStreamTrackId,
+        /// Audio or video.
         kind: RtpCodecKind,
+        /// The negotiated codec, such as `audio/opus` or `video/VP8`.
         mime_type: String,
     },
     /// An RTP packet of a track (after SRTP and the interceptors).
     Rtp {
+        /// The track it belongs to.
         track_id: MediaStreamTrackId,
+        /// The packet.
         packet: rtci::rtp::Packet,
     },
     /// A data channel opened.
-    DataChannelOpen { id: usize, label: String },
+    DataChannelOpen {
+        /// The channel's id on this connection.
+        id: usize,
+        /// The channel's label.
+        label: String,
+    },
     /// A data-channel message.
-    DataChannelMessage { id: usize, payload: BytesMut },
+    DataChannelMessage {
+        /// The channel it arrived on.
+        id: usize,
+        /// The message.
+        payload: BytesMut,
+    },
     /// A data channel closed (either side closed it, or the connection is going down).
-    DataChannelClose { id: usize },
+    DataChannelClose {
+        /// The channel.
+        id: usize,
+    },
     /// A data channel's buffered amount fell to its low threshold
     /// ([`DataSender::set_buffered_low`]): the sender may continue.
-    DataChannelBufferedLow { id: usize },
+    DataChannelBufferedLow {
+        /// The channel.
+        id: usize,
+    },
     /// The peer asked for a keyframe of our video track (RTCP PLI or FIR): at most once per
     /// [`KEYFRAME_REQUEST_INTERVAL`], however often it asks.
     KeyframeRequested,
     /// The peer's description changed whether it sends media of `kind` (a video section was
     /// added, or its direction changed): reported after each remote description that changes
     /// it, and for every kind the first one offers.
-    RemoteMedia { kind: MediaKind, sending: bool },
+    RemoteMedia {
+        /// Audio or video.
+        kind: MediaKind,
+        /// The peer sends media of this kind.
+        sending: bool,
+    },
     /// The Opus parameters of the peer's description ([`opus_fmtp`]: its `a=fmtp` for Opus,
     /// such as `minptime=10;useinbandfec=1`), which the audio encoder has to keep within (RFC
     /// 7587 section 7.1: `maxaveragebitrate`, `maxplaybackrate`, `stereo`): reported after the
     /// first remote description with an Opus format and whenever a later one changes them.
-    RemoteOpusParameters { fmtp: String },
+    RemoteOpusParameters {
+        /// The `a=fmtp` parameters of the peer's Opus format.
+        fmtp: String,
+    },
     /// The negotiated state of a local track changed: whether the peer accepts our media of
     /// `kind` (false after it was turned off, or when the peer answered without receiving).
-    LocalMedia { kind: MediaKind, sending: bool },
+    LocalMedia {
+        /// Audio or video.
+        kind: MediaKind,
+        /// The peer accepts our media of this kind.
+        sending: bool,
+    },
     /// The congestion controller's estimate of what may be sent in total, in bits per second
     /// ([`RtcConfig::congestion`]): once when the connection is up and on every change.
-    TargetBitrate { bps: u32 },
+    TargetBitrate {
+        /// The estimate, in bits per second.
+        bps: u32,
+    },
     /// A digest of the statistics: once right after the connection first reaches
     /// `Connected` (so that a consumer learns the selected candidate pair, and with it whether
     /// the path runs through a TURN server, without asking), then every
@@ -526,7 +575,10 @@ pub enum RtcEvent {
     /// the peer answers ours instead.
     RemoteOfferIgnored,
     /// The task stopped; `error` is set when it stopped on an error.
-    Closed { error: Option<String> },
+    Closed {
+        /// Why it stopped, when an error stopped it.
+        error: Option<String>,
+    },
 }
 
 enum Command {

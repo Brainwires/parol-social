@@ -96,6 +96,7 @@ impl TestTurnServer {
         Ok(TestTurnServer { addr, stats, task })
     }
 
+    /// The address the server listens on (UDP).
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }

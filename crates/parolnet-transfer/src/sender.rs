@@ -22,6 +22,7 @@ struct Attempt {
 }
 
 impl Sender {
+    /// A sender of the file `id`, `size` bytes, sealed under `key`.
     pub fn new(id: TransferId, size: u64, key: FileKey) -> Sender {
         Sender {
             id,

@@ -1872,10 +1872,15 @@ async fn main() {
             "/health",
             get(|| async {
                 // Reached through nginx by the image's HEALTHCHECK: a relay that is gone makes
-                // the container unhealthy. The version says what is running (S12).
+                // the container unhealthy. The version and the commit say what is running
+                // (S12): `scripts/deploy.sh` compares `commit` with the commit it built and
+                // fails when they differ. `commit` and `built` are null for an image built
+                // without them.
                 Json(serde_json::json!({
                     "status": "ok",
                     "version": relay_version(),
+                    "commit": build_env("PAROLNET_BUILD_COMMIT"),
+                    "built": build_env("PAROLNET_BUILD_DATE"),
                 }))
             }),
         )
@@ -2159,10 +2164,19 @@ async fn main() {
 /// S12).
 fn relay_version() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    match std::env::var("PAROLNET_BUILD_COMMIT") {
-        Ok(commit) if !commit.trim().is_empty() => format!("{version} ({})", commit.trim()),
-        _ => version.to_string(),
+    match build_env("PAROLNET_BUILD_COMMIT") {
+        Some(commit) => format!("{version} ({commit})"),
+        None => version.to_string(),
     }
+}
+
+/// A build-metadata variable the image bakes in (`PAROLNET_BUILD_COMMIT`,
+/// `PAROLNET_BUILD_DATE`), trimmed; `None` when it is unset or empty.
+fn build_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// SIGTERM (what `docker stop` sends) or SIGINT.
@@ -3591,6 +3605,11 @@ mod tests {
     #[test]
     fn the_version_string_names_the_crate_version() {
         assert!(super::relay_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn an_unset_build_variable_is_none() {
+        assert_eq!(super::build_env("PAROLNET_BUILD_VARIABLE_NEVER_SET"), None);
     }
 
     /// The provider `main` installs for the server's outbound TLS offers the hybrid

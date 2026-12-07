@@ -14,11 +14,15 @@ use zeroize::Zeroize;
 /// additional rotation period to handle in-flight handshakes.
 #[derive(Zeroize)]
 pub struct SignedPreKey {
+    /// The key's id, which the bundle and the handshake name it by.
     pub id: u32,
     #[zeroize(skip)]
+    /// The X25519 secret.
     pub private_key: x25519_dalek::StaticSecret,
     #[zeroize(skip)]
+    /// The X25519 public key the bundle publishes.
     pub public_key: x25519_dalek::PublicKey,
+    /// The identity key's Ed25519 signature over the public key.
     pub signature: [u8; 64],
 }
 
@@ -85,10 +89,13 @@ impl SignedPreKey {
 /// Peers should maintain a pool of 20-100 OPKs and replenish proactively.
 #[derive(Zeroize)]
 pub struct OneTimePreKeyPair {
+    /// The key's id, which the bundle and the handshake name it by.
     pub id: u32,
     #[zeroize(skip)]
+    /// The X25519 secret.
     pub private_key: x25519_dalek::StaticSecret,
     #[zeroize(skip)]
+    /// The X25519 public key the bundle publishes.
     pub public_key: x25519_dalek::PublicKey,
 }
 

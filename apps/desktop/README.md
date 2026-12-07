@@ -30,7 +30,11 @@ needs system libraries the root workspace does not.
 is needed for that shim. Echo cancellation, Opus and pixel conversion are pure Rust.
 
 On macOS the executable carries `macos/Info.plist` (camera and microphone usage strings) in its
-`__TEXT,__info_plist` section; an app bundle's `Info.plist` must carry the same two keys.
+`__TEXT,__info_plist` section; an app bundle's `Info.plist` must carry the same two keys
+(`release/package.sh` builds the bundle's from that file).
+
+Release packages (Linux `.tar.gz` / `.deb`, macOS `.dmg`, Windows `.zip`), their checksums and
+signatures, and macOS notarization: [release/README.md](release/README.md).
 
 ```sh
 cargo build --release

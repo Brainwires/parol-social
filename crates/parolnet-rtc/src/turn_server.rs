@@ -20,7 +20,9 @@ const DEFAULT_PORT: u16 = 3478;
 pub struct TurnServer {
     /// `turn:host[:port]`, optionally with `?transport=udp`.
     pub uri: String,
+    /// The long-term credential's user name.
     pub username: String,
+    /// The long-term credential's password (wiped on drop).
     pub password: String,
 }
 

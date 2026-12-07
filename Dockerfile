@@ -5,6 +5,8 @@
 # the host. `docker compose up -d --build` is the whole deployment.
 #
 # Stages:
+#   source-check   checks the build context against build-manifest.sha256 when there is one
+#                  (scripts/deploy.sh writes it; see below)
 #   relay-builder  the relay binary (musl, static)
 #   web-tools      Rust (from rust-toolchain.toml) + the wasm32 target, wasm-pack and Denext
 #   web            the wasm core (web/scripts/build-wasm.ts) and the static export (web/out)
@@ -13,6 +15,39 @@
 #
 # The Rust stages copy only the Rust workspace, so a change under web/ does not rebuild Rust,
 # and the web app's dependencies are fetched in a layer of their own before its sources.
+
+# ── Stage 0: what is being built ─────────────────────────────────────────────────────────────
+# scripts/deploy.sh (and CI's image job) write build-manifest.sha256 into the context: a
+# `# commit <sha>` line and the SHA-256 of every tracked file the image is built from. This stage
+# fails the build when the manifest names another commit than BUILD_COMMIT, or when any file in
+# the context differs from what the commit holds. That catches a build that reuses a stale
+# context or stale layers (2026-12-07: `docker compose build` reused an image after a same-size
+# Cargo.lock edit, and the COPY step showed CACHED). Without a manifest (a plain `docker build`)
+# nothing is checked and the image records that. The result is one small file the final stage
+# copies, so the check is part of every build that has a manifest.
+FROM rust:1.92-alpine AS source-check
+ARG BUILD_COMMIT=""
+WORKDIR /src
+COPY . .
+RUN set -eu; \
+    out=/build-source.txt; \
+    if [ ! -f build-manifest.sha256 ]; then \
+      echo "source: unverified (no build-manifest.sha256)" > "$out"; \
+    else \
+      want="$(sed -n 's/^# commit //p' build-manifest.sha256)"; \
+      if [ -z "$BUILD_COMMIT" ] || [ "$want" != "$BUILD_COMMIT" ]; then \
+        echo "ERROR: build-manifest.sha256 is for commit '$want' but BUILD_COMMIT is '$BUILD_COMMIT'" >&2; \
+        exit 1; \
+      fi; \
+      grep -v '^#' build-manifest.sha256 > /tmp/manifest; \
+      if ! sha256sum -c /tmp/manifest > /tmp/check 2>&1; then \
+        echo "ERROR: the build context is not commit $BUILD_COMMIT; these files differ:" >&2; \
+        grep -v ': OK$' /tmp/check >&2; \
+        exit 1; \
+      fi; \
+      echo "source: commit $BUILD_COMMIT, $(wc -l < /tmp/manifest) files verified" > "$out"; \
+    fi; \
+    cat "$out"
 
 # ── Stage 1: the relay binary ────────────────────────────────────────────────────────────────
 FROM rust:1.92-alpine AS relay-builder
@@ -132,11 +167,16 @@ RUN sed -i 's/worker_connections  *[0-9]*;/worker_connections  8192;/' /etc/ngin
 
 # Static files: the landing pages, and the web app's export (web/out only).
 COPY server/index.html server/index.css server/index.js server/install.html server/install.css \
+     server/privacy.html server/privacy.css \
      /usr/share/nginx/html/
 COPY --from=web /src/web/out/ /usr/share/nginx/html/pwa/
 
-# Build metadata, baked into the image's environment and printed by the entrypoint at startup.
-# (The web app's About screen shows the wasm core's crate version; it reads no build metadata.)
+# Build metadata, baked into the image's environment, printed by the entrypoint at startup and
+# reported by /health (`commit`, `built`). scripts/deploy.sh passes all three and checks /health
+# after the deploy. (The web app's About screen shows the wasm core's crate version; it reads
+# no build metadata.) /etc/parolnet/build-source says whether the source-check stage verified
+# the context against the commit.
+COPY --from=source-check /build-source.txt /etc/parolnet/build-source
 ARG BUILD_DATE=""
 ARG BUILD_COMMIT=""
 ARG BUILD_VERSION=""

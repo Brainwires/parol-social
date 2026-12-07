@@ -26,6 +26,7 @@ impl StoreKey {
         key
     }
 
+    /// A key from its 32 bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> StoreKey {
         StoreKey(bytes)
     }
@@ -38,6 +39,7 @@ impl StoreKey {
         Some(key)
     }
 
+    /// The key's bytes, to hand to SQLCipher.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -53,6 +55,7 @@ impl fmt::Debug for StoreKey {
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     #[error("io: {0}")]
+    /// Reading or writing the key file failed.
     Io(#[from] std::io::Error),
     /// The provider cannot be reached (no keychain service, locked keychain, access denied).
     #[error("key storage is unavailable: {0}")]
@@ -61,6 +64,7 @@ pub enum KeyError {
     #[error("the stored key is malformed")]
     Malformed,
     #[error("{0}")]
+    /// Any other failure of the provider.
     Other(String),
 }
 
@@ -88,6 +92,7 @@ pub struct MemoryKeyProvider {
 }
 
 impl MemoryKeyProvider {
+    /// A provider that holds no key yet.
     pub fn new() -> MemoryKeyProvider {
         MemoryKeyProvider::default()
     }

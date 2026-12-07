@@ -1,0 +1,158 @@
+name: Desktop release
+
+# Builds the desktop app (apps/desktop) for Linux, macOS and Windows, packages it
+# (apps/desktop/release/package.sh), writes SHA256SUMS and signs every file with the release key
+# (minisign format; apps/desktop/release/sign.sh), and on a version tag puts it all in a DRAFT
+# GitHub release. Nothing is published by this workflow: the macOS DMGs are notarized by hand on
+# a Mac (apps/desktop/release/notarize-macos.sh), and a person publishes the draft after that.
+# Runs only on a v* tag or by hand (a dispatch builds and uploads workflow artifacts, no
+# release). No schedule. See apps/desktop/release/README.md.
+#
+# Secrets (each optional; without it the step says so and the result is marked unsigned):
+#   MINISIGN_SECRET_KEY  the content of the release signing key made by
+#                        apps/desktop/release/setup-keys.sh (rsign2, password-less)
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: linux-x64, os: ubuntu-24.04 }
+          - { label: macos-arm64, os: macos-15 }
+          - { label: macos-x64, os: macos-15-intel }
+          - { label: windows-x64, os: windows-2025, triplet: x64-windows-static-md }
+          - { label: windows-arm64, os: windows-11-arm, triplet: arm64-windows-static-md }
+    # runners-first: macOS and Windows arm64 have no self-hosted pool, and a release builds on clean hosted images (the same five as the Desktop spike workflow)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKGRS_TRIPLET: ${{ matrix.triplet }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libvpx-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan1 clang libclang-dev
+      - name: System packages (macOS; libvpx linked statically)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libvpx pkgconf
+          prefix="$(brew --prefix libvpx)"
+          # The static archive, so the app does not need Homebrew on the user's Mac.
+          {
+            echo "VPX_LIB_DIR=$prefix/lib"
+            echo "VPX_INCLUDE_DIR=$prefix/include"
+            echo "VPX_STATIC=1"
+          } >> "$GITHUB_ENV"
+      - name: System packages (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install "libvpx:${{ matrix.triplet }}"
+      - name: Perl for the vendored OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          perl="C:/Strawberry/perl/bin/perl.exe"
+          [ -f "$perl" ] || choco install strawberryperl -y --no-progress
+          echo "OPENSSL_SRC_PERL=$perl" >> "$GITHUB_ENV"
+
+      - name: Toolchain (apps/desktop/rust-toolchain.toml)
+        working-directory: apps/desktop
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build
+        # No cache: a release builds from scratch, so what ships does not depend on an earlier
+        # run's target directory.
+        working-directory: apps/desktop
+        run: cargo build --release --locked
+
+      - name: Package
+        run: apps/desktop/release/package.sh "${{ matrix.label }}" "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/desktop/*
+          if-no-files-found: error
+
+  publish:
+    name: checksums, signatures, draft release
+    needs: build
+    # runners-first: a short job that holds the release signing key; it stays on a fresh hosted image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      HAS_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          pattern: desktop-*
+          merge-multiple: true
+      - name: rsign2 (pure-Rust minisign)
+        if: env.HAS_KEY == 'true'
+        run: cargo install --locked rsign2
+      - name: SHA256SUMS and signatures
+        id: sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set +e
+          apps/desktop/release/sign.sh dist
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "signed=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "signed=false" >> "$GITHUB_OUTPUT"
+               echo "::warning::MINISIGN_SECRET_KEY is not set: the artifacts are NOT signed (apps/desktop/release/README.md, 'What you must provide')" ;;
+            *) exit "$rc" ;;
+          esac
+          ls -l dist
+      - name: Draft release (tags only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
+        run: |
+          {
+            echo "ParolNet desktop $TAG. Built by the Desktop release workflow from $GITHUB_SHA."
+            echo
+            if [ "$SIGNED" = true ]; then
+              echo "Every file has a minisign signature (.minisig); verify with the public key in apps/desktop/release/parolnet-minisign.pub. SHA256SUMS lists every file."
+            else
+              echo "**UNSIGNED**: no release signing key was configured. Check SHA256SUMS against a trusted copy, or build from source."
+            fi
+            echo
+            echo "macOS: until notarize-macos.sh has run, the DMGs are ad hoc signed and not notarized. Windows: unsigned (no Authenticode certificate). Builds are not reproducible yet, and there is no updater. See THREAT_MODEL.md §3.5."
+          } > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "ParolNet desktop $TAG" --notes-file notes.md dist/*
+          echo "Draft release $TAG created. Next: apps/desktop/release/notarize-macos.sh $TAG on a Mac, then publish." >> "$GITHUB_STEP_SUMMARY"
+      - name: Artifacts (dispatch)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-release-signed
+          path: dist/

@@ -52,7 +52,7 @@ marks link-capable; every other device holds a device key the account key certif
 | Post-quantum confidentiality of sessions (harvest now, decrypt later) | PQXDH: ML-KEM-1024 pre-keys in every bundle, the KEM secret in the handshake KDF (PNP-002 §11); a sparse ML-KEM-1024 ratchet for post-compromise security within a session (PNP-015); no session in a backup. Call media between two native clients: DTLS 1.3 with the hybrid `SecP384r1MLKEM1024` (RFC 10024), which the engine (the pinned `rtci`, 0.6.9 in `Cargo.lock`) offers first at ParolNet's setting, and which a callee requires when its caller lists `pq-dtls` (another native client), so such a call fails rather than key classically; a call with a browser peer is as the browser's DTLS is, and is not claimed. Section 8 | implemented for sessions (native and web clients) and for call media between native clients; not claimed for call media with a browser peer |
 | Membership integrity | MLS commits ordered by a sequencing relay; clients refuse forks; signed room admission tokens | M2 |
 | Device loss handling | At-rest encryption keyed from the OS keychain; remote unlink issues a device list without the device, after which nothing is encrypted to it (PNP-014; in `parolnet-core`, not yet offered by the native client) | M1 / M2 |
-| Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 (`cargo-deny` and the reproducible-build check exist; signing and the updater are not built) |
+| Software integrity | Signed releases and update manifests (Ed25519), reproducible builds, `cargo-deny` licence / source gate | M1 (`cargo-deny` and the relay's reproducible-build check exist; desktop releases get `SHA256SUMS`, minisign signatures and macOS notarization once the keys exist, §3.5; the updater, update manifests and reproducible desktop builds are not built) |
 
 ## 3. Adversaries in scope
 
@@ -69,6 +69,16 @@ addresses and traffic volume. An SFU (M2) sees who is in a room, RTP headers, pa
 timing, never media. **Must not** read content, impersonate a participant, add itself to a group or
 room, or fork a group's history unnoticed. **Can** deny service, drop or delay traffic, and log
 metadata. *Detail: M2 (SFU trust boundary, commit sequencing, PNP-012 / PNP-013).*
+
+A relay's **TLS edge** is part of this adversary. parol.social sits behind Cloudflare, which
+terminates TLS for `/`, `/pwa/` and `/ws` and reaches the relay host through a tunnel: Cloudflare
+sees everything the relay sees (every client's IP address and every PNP-001 §10 signaling frame in
+plaintext, PeerIds, device ids and public keys, and the SDP of each data connection with its
+candidate addresses and DTLS fingerprints), and could alter frames the way a compromised relay
+could. The same limits hold for it: it cannot read content, which is end-to-end encrypted, and a
+substituted DTLS fingerprint fails the channel binding (PNP-001 §10.5.1). A relay someone else
+runs has whatever edge its operator chose. What parol.social and its operator keep is in
+[PRIVACY.md](PRIVACY.md).
 
 A relay **must not** be able to register a client's `PeerId` at another relay: the answer to a
 relay's register challenge is signed for the `host:port` the client dialed and a relay accepts
@@ -138,9 +148,17 @@ dependencies are pinned with lockfiles, licence- and source-checked by `cargo-de
 realtime engine is the released `rtci` crate from crates.io, its exact version pinned in
 `Cargo.lock`, never a git branch; ParolNet carries no engine patches. Code signing:
 macOS Developer ID and notarization; Windows builds ship unsigned until an Authenticode
-certificate exists. Not built yet: release and manifest signing, the updater and code signing (CI
-builds `Dockerfile.release` artefacts unsigned); `cargo-deny` and a reproducible-build check run
-in CI. *Detail: M1 (packaging and updater).*
+certificate exists. **What exists** for the desktop app (`apps/desktop/release/README.md`): a
+release workflow that builds Linux, macOS and Windows packages from a clean checkout on a version
+tag, writes `SHA256SUMS` and signs every file with an Ed25519 minisign key into a draft release,
+and a manual step on a Mac that signs the macOS app with Developer ID (hardened runtime, camera
+and microphone entitlements only), notarizes and staples it. Signatures and notarization start
+once the signing key and the Apple Developer ID exist (until then the draft says it is
+unsigned); the key is held by the maintainer and in the repository's CI secrets, not offline.
+**Not built yet:** an updater and a signed update manifest (users download and verify releases
+themselves), client-side verification before install, reproducible desktop builds (nothing
+compares two builds), and Windows code signing. `cargo-deny` and a reproducible-build check of
+the relay artefacts (`Dockerfile.release`) run in CI. *Detail: M1 (packaging and updater).*
 
 ## 4. Explicit non-goals of the default mode
 
@@ -178,6 +196,10 @@ Stated exactly, for the default mode:
   routes is for; never a device's label, the device list or which device is link-capable
   (PNP-014 §16).
 - **A federated relay** forwarding an envelope learns the same for that envelope.
+- **The relay's TLS edge** (for parol.social, Cloudflare) learns everything the relay learns
+  (§3.2). parol.social's own logs: [PRIVACY.md](PRIVACY.md) (an abuse access log of IP, time,
+  path and user agent kept 14 days; the container log, which names no `PeerId`).
+- **A STUN server** learns the public address and port of each device that asks it, and when.
 - **A TURN server** learns both endpoints' addresses and the traffic volume and timing of each
   connection it relays (messages and files as well as calls).
 - **An SFU** learns room membership by connection, RTP headers (SSRCs, sequence numbers,
@@ -196,6 +218,7 @@ Stated exactly, for the default mode:
 | E2EE session / MLS group | Members' devices | Relays, SFUs, TURN, network | M1 / M2 |
 | Media path | Encoder and decoder at the endpoints | Packetizer clear ranges, SFU, TURN | M1 / M2 |
 | Relay | Its own logs and metadata | Content (ciphertext only) | M2 |
+| Relay TLS edge (parol.social: Cloudflare) | The same metadata as the relay: IPs, signaling frames, SDP | Content (ciphertext only) | [PRIVACY.md](PRIVACY.md) |
 | Update channel | Signing key (offline) | Release hosting, CDN | M1 |
 
 ## 7. Analysis to come (per milestone)
@@ -392,3 +415,5 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 1.0 (outline) | 2026-12-07 | §5: the metadata statement names what a relay reads of an envelope: the bucket and no finer (PNP-001 v0.23 moves the padding inside the AEAD; until then a relay read the ciphertext length to the byte), the cleartext `msg_type`, timestamp, TTL and `source_hint` (security review H-1, I-1) |
 | 1.0 (outline, M2) | 2026-12-07 | Documentation audit: §1 and §5 distinguish the signaling-only default from the relay profile (no envelope transits the default relay; the data connection's SDP crosses it); §5 says contacts learn your address for messages and files as well as calls, unless relay-only is on with the user's own TURN server (the setting was misnamed "Always relay calls"); §3.4 states what linking a device protects (PNP-014 §6 as built) and that unlink is not offered by the native client yet; §2 and §3.5: release signing and the updater are not built, the engine comes from crates.io; the pinned `rtci` is 0.6.8; §7 now precedes §8 and its post-quantum line is "analysis owed"; the revision dates above follow the commits |
 | 1.0 (outline, M2) | 2026-12-07 | §8: `rtci` 0.6.9; a native callee requires the hybrid key exchange of a caller that lists `pq-dtls` (PNP-011 v0.7, SHOULD-009), so a call between two native clients can no longer key classically; the caller cannot know its peer before its offer and the web app's DTLS is 1.2, so a call with the web app keeps the fallback. 0.6.9 also drops forged unauthenticated DTLS 1.3 records after the hellos, caps a peer's KeyUpdates, and raises its rustls / rustls-webpki floors to 0.23.46 / 0.103.16 (both lock files already had 0.23.48 / 0.103.17, which the app's relay TLS runs on) |
+| 1.0 (outline, M2) | 2026-12-07 | §3.2, §5, §6: the relay's TLS edge (Cloudflare for parol.social) sees what the relay sees; a STUN server sees each asking device's address; what parol.social keeps is in PRIVACY.md (production-readiness B7) |
+| 1.0 (outline, M2) | 2026-12-07 | §3.5: what the desktop release path provides (tagged builds for Linux, macOS and Windows, `SHA256SUMS` and minisign signatures in a draft release, manual Developer ID signing and notarization on a Mac) and what it does not (updater, signed update manifest, client verification, reproducible desktop builds, Windows signing); the signing key is not yet offline (production-readiness B6) |

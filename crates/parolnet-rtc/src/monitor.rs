@@ -86,6 +86,7 @@ pub struct ChangeDetector {
 }
 
 impl ChangeDetector {
+    /// A detector that starts from the addresses `initial`.
     pub fn new(initial: Vec<IpAddr>) -> Self {
         ChangeDetector {
             current: initial.into_iter().collect(),

@@ -119,10 +119,12 @@ pub struct FileHasher {
 }
 
 impl FileHasher {
+    /// A hasher over no bytes yet.
     pub fn new() -> FileHasher {
         FileHasher::default()
     }
 
+    /// Hash the next piece of the file.
     pub fn update(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
         self.len += bytes.len() as u64;
@@ -133,10 +135,12 @@ impl FileHasher {
         self.len
     }
 
+    /// No bytes hashed yet.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// The SHA-256 of everything hashed.
     pub fn finalize(self) -> [u8; 32] {
         self.hasher.finalize().into()
     }

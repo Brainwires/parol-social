@@ -14,10 +14,20 @@ const HANDSHAKE_LEN: usize = 1 + 4 + 16;
 pub enum Frame<'a> {
     /// Receiver → sender, first on every channel: the next record the receiver needs and
     /// its nonce for this attempt.
-    Resume { next: u32, nonce: [u8; 16] },
+    Resume {
+        /// The index of the first record the receiver does not have.
+        next: u32,
+        /// The receiver's random contribution to this attempt's record keys.
+        nonce: [u8; 16],
+    },
     /// Sender → receiver: the record the stream starts at (the receiver's `next`) and the
     /// sender's salt for this attempt.
-    Start { next: u32, salt: [u8; 16] },
+    Start {
+        /// The index of the first record the stream carries.
+        next: u32,
+        /// The sender's random contribution to this attempt's record keys.
+        salt: [u8; 16],
+    },
     /// Sender → receiver: one sealed record, ciphertext followed by the tag.
     Record(&'a [u8]),
 }

@@ -37,6 +37,8 @@
 //!
 //! Nothing in this crate logs key material, record contents or peer ids.
 
+#![warn(missing_docs)]
+
 mod db;
 mod fsutil;
 mod key;
@@ -61,10 +63,13 @@ pub use writer::Writer;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("io: {0}")]
+    /// A file operation failed.
     Io(#[from] std::io::Error),
     #[error("database: {0}")]
+    /// SQLite / SQLCipher failed.
     Sqlite(#[from] rusqlite::Error),
     #[error("key provider: {0}")]
+    /// The key provider failed.
     Key(#[from] KeyError),
     /// The key the provider returned does not open this database (or the file is not a
     /// database at all).
@@ -72,13 +77,18 @@ pub enum StoreError {
     WrongKey,
     /// The database exists but its key is gone from the provider.
     #[error("the storage key is missing from the {provider} key provider")]
-    KeyMissing { provider: String },
+    KeyMissing {
+        /// The provider's kind (`keychain`, `file`, `memory`).
+        provider: String,
+    },
     /// The store was created with one kind of key provider and opened with another.
     #[error(
         "this store keeps its key in the {created_with} key provider; refusing to open it with the {configured} provider"
     )]
     KeyProviderMismatch {
+        /// The provider the store was created with.
         created_with: String,
+        /// The provider configured now.
         configured: String,
     },
     /// `store.json` is missing or unreadable next to an existing database.
@@ -86,7 +96,12 @@ pub enum StoreError {
     Metadata(String),
     /// The database was written by a newer version of the app.
     #[error("database schema {found} is newer than this build supports ({supported})")]
-    SchemaTooNew { found: u32, supported: u32 },
+    SchemaTooNew {
+        /// The database's schema version.
+        found: u32,
+        /// The newest this build reads.
+        supported: u32,
+    },
     /// Another process (or another instance in this one) has the store open.
     #[error("the store is in use by another instance")]
     Busy,
@@ -97,6 +112,7 @@ pub enum StoreError {
     #[error("legacy data: {0}")]
     Legacy(String),
     #[error("corrupt record in {0}")]
+    /// A stored record of this table does not decode.
     Corrupt(&'static str),
     /// The writer thread is gone.
     #[error("the store writer has stopped")]

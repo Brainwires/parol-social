@@ -308,6 +308,7 @@
   "settings.about": "Informazioni",
   "settings.version": "Versione",
   "settings.licences": "Licenze",
+  "settings.privacy": "Informativa sulla privacy",
   "settings.about.body": "ParolNet invia messaggi e chiamate direttamente tra dispositivi, con crittografia end-to-end. I messaggi restano su questo dispositivo e aspettano qui finché l'altra persona non è online. ParolNet squilla e riceve solo mentre è aperto.",
   "safety.label": "Numero di sicurezza",
   "code.label": "Il tuo codice come testo",

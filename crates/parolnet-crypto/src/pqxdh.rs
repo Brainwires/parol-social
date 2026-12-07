@@ -166,8 +166,11 @@ pub fn verify_prekey_signatures(
 /// signature by IK (or DK) over [`pqopk_signature_input`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqOneTimePreKey {
+    /// The key's id.
     pub id: u32,
+    /// The ML-KEM-1024 encapsulation key.
     pub key: MlKemEncapsulationKey,
+    /// The signature over [`pqopk_signature_input`].
     pub sig: [u8; 64],
 }
 
@@ -179,8 +182,11 @@ pub struct PqPreKeys {
     /// `kem_id` (PNP-002 §12) as the bundle carries it: [`KEM_ID`] for every bundle this
     /// version makes; verification refuses any other value before looking at the keys.
     pub kem_id: u8,
+    /// The last-resort PQ pre-key (PQSPK).
     pub pqspk: MlKemEncapsulationKey,
+    /// Its id.
     pub pqspk_id: u32,
+    /// The one-time PQ pre-keys.
     pub pqopks: Vec<PqOneTimePreKey>,
 }
 
@@ -267,8 +273,11 @@ impl PqPreKeyRef {
 /// the SPK (§11.9), with which it is signed ([`SignedPreKey::generate_with_pq`]).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PqSignedPreKey {
+    /// The key's id.
     pub id: u32,
+    /// The ML-KEM-1024 decapsulation key (secret).
     pub secret: MlKemDecapsulationKey,
+    /// The ML-KEM-1024 encapsulation key the bundle publishes.
     pub public: MlKemEncapsulationKey,
 }
 
@@ -294,9 +303,13 @@ impl PqSignedPreKey {
 /// (MUST-051).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PqOneTimePreKeyPair {
+    /// The key's id.
     pub id: u32,
+    /// The ML-KEM-1024 decapsulation key (secret).
     pub secret: MlKemDecapsulationKey,
+    /// The ML-KEM-1024 encapsulation key the bundle publishes.
     pub public: MlKemEncapsulationKey,
+    /// The signature over [`pqopk_signature_input`].
     pub signature: [u8; 64],
 }
 
@@ -422,6 +435,7 @@ pub struct PqPreKeyBundle {
     pub identity_key: [u8; 32],
     /// X25519 signed pre-key public key.
     pub signed_prekey: [u8; 32],
+    /// The signed pre-key's id.
     pub signed_prekey_id: u32,
     /// Ed25519 signature by IK over `prekeys_v2_input` (PNP-002-MUST-050).
     pub signed_prekey_sig: [u8; 64],
@@ -457,11 +471,15 @@ impl PqPreKeyBundle {
 pub struct PqDevicePreKeyBundle {
     /// The device's Ed25519 public key (`dk`).
     pub device_key: [u8; 32],
+    /// X25519 signed pre-key public key.
     pub signed_prekey: [u8; 32],
+    /// The signed pre-key's id.
     pub signed_prekey_id: u32,
     /// Ed25519 signature BY THE DEVICE KEY over `prekeys_v2_input`.
     pub signed_prekey_sig: [u8; 64],
+    /// Classical one-time pre-keys (may be empty).
     pub one_time_prekeys: Vec<OneTimePreKey>,
+    /// The post-quantum pre-keys.
     pub pq: PqPreKeys,
     /// The device's certificate; its `dk` MUST equal `device_key`.
     pub cert: DeviceCertificate,
@@ -499,11 +517,14 @@ impl PqDevicePreKeyBundle {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum PreKeyBundleKind {
+    /// A bundle without post-quantum pre-keys.
     Classical(PreKeyBundle),
+    /// A bundle with them (PNP-002 §11.1).
     PostQuantum(PqPreKeyBundle),
 }
 
 impl PreKeyBundleKind {
+    /// The bundle carries post-quantum pre-keys.
     pub fn is_post_quantum(&self) -> bool {
         matches!(self, Self::PostQuantum(_))
     }
@@ -521,11 +542,14 @@ impl PreKeyBundleKind {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum DevicePreKeyBundleKind {
+    /// A device bundle without post-quantum pre-keys.
     Classical(DevicePreKeyBundle),
+    /// A device bundle with them.
     PostQuantum(PqDevicePreKeyBundle),
 }
 
 impl DevicePreKeyBundleKind {
+    /// The bundle carries post-quantum pre-keys.
     pub fn is_post_quantum(&self) -> bool {
         matches!(self, Self::PostQuantum(_))
     }
@@ -615,6 +639,7 @@ pub fn responder_session_kind(
 /// which PQ pre-key of the responder was encapsulated to and the ciphertext.
 #[derive(Clone, Debug)]
 pub struct PqxdhHeader {
+    /// The classical part of the header (keys and pre-key ids).
     pub x3dh: X3dhHeader,
     /// `kem_id` (PNP-002 §11.3, §12): the bundle's, as the init carries it.
     pub kem_id: u8,
@@ -774,6 +799,7 @@ fn respond_pq_core(
 /// PQXDH between identity keys (PNP-002 §11; the single-device path of §5.1 with the KEM).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PqxdhKeyAgreement {
+    /// This side's identity key pair.
     pub identity: IdentityKeyPair,
 }
 
@@ -846,6 +872,7 @@ impl PqxdhKeyAgreement {
 /// key's place, the bundle verified through its certificate first.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DevicePqxdhKeyAgreement {
+    /// This device's key pair.
     pub device: DeviceKeyPair,
 }
 
