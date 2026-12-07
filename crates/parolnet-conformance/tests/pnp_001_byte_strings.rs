@@ -3,7 +3,8 @@
 //! Every specification writes them `bstr` (PNP-001 §3.3 `body`; PNP-005 §3 `src`; PNP-007 §4
 //! and §7 `call_id`, `file_id`, `sha256`; PNP-009 §5 to §9 `group_id`, `peer_id`,
 //! `sender_peer_id`, `chain_key`, `signing_public_key`, `ciphertext`, `signature`; PNP-002 §8
-//! the rotation payload; PNP-001 §10.2 the token's `epoch_id`). serde writes a `Vec<u8>` or
+//! the rotation payload; PNP-001 §10.2 the token's `epoch_id`; PNP-008 §4.1.1 the federation
+//! messages' `sync_id`, `iblt`, `requested_digests`, `response_descriptors`, `signature`). serde writes a `Vec<u8>` or
 //! a `[u8; N]` as an array unless the field says otherwise, which doubled the size of a text
 //! in a PNP-014 device envelope (each byte of 24 or more is two bytes as an array element). Each wire struct is encoded here and
 //! every named byte field checked; a walk over the whole value also refuses any array that
@@ -14,6 +15,9 @@ use parolnet_core::group_file::GroupFileChunk;
 use parolnet_crypto::sender_key::{SenderKeyDistribution, SenderKeyMessage};
 use parolnet_protocol::address::{BridgeAddress, PeerId};
 use parolnet_protocol::envelope::PayloadContent;
+use parolnet_protocol::federation::{
+    FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, SyncScope,
+};
 use parolnet_protocol::file::{FileAction, FileChunkHeader, FileControl, FileOffer};
 use parolnet_protocol::gossip::{PeerAnnouncement, SenderBinding};
 use parolnet_protocol::group::{
@@ -296,6 +300,52 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
     ciborium::into_writer(&token, &mut out).unwrap();
     let back: Token = ciborium::from_reader(out.as_slice()).unwrap();
     assert_eq!(back.epoch_id, token.epoch_id);
+
+    // PNP-008 §4.1.1: the federation messages. Each requested digest is `bstr .size 32`.
+    let sync = FederationSync {
+        sync_id: [0x51; 16],
+        since_timestamp: 1_700_000_000,
+        iblt: vec![0x52; 64],
+        scope: SyncScope::DescriptorsOnly,
+        requested_digests: Some(vec![[0x53; 32], [0x54; 32]]),
+        response_descriptors: Some(vec![serde_bytes::ByteBuf::from(vec![0x55; 40])]),
+        timestamp: 1_700_000_100,
+        signature: [0x56; 64],
+    };
+    check(
+        "FederationSync",
+        &sync,
+        &[(&["sync_id"], 16), (&["iblt"], 64), (&["signature"], 64)],
+    );
+    let Value::Map(entries) = cbor(&sync) else {
+        panic!("FederationSync is not a map")
+    };
+    for (key, len) in [("requested_digests", 32), ("response_descriptors", 40)] {
+        let (_, list) = entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"));
+        let Value::Array(items) = list else {
+            panic!("{key}: array expected, got {list:?}")
+        };
+        for item in items {
+            match item {
+                Value::Bytes(b) => assert_eq!(b.len(), len, "{key}"),
+                other => panic!("{key}: major type 2 expected, got {other:?}"),
+            }
+        }
+    }
+    check(
+        "FederationHeartbeat",
+        &FederationHeartbeat {
+            counter: 1,
+            load_hint: LoadHint::default(),
+            flags: HeartbeatFlags::empty(),
+            timestamp: 1_700_000_000,
+            signature: [0x57; 64],
+        },
+        &[(&["signature"], 64)],
+    );
 }
 
 /// The doubling this fixes: a device envelope's plaintext map grows by one byte per byte of
