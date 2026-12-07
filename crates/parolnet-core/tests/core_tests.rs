@@ -341,7 +341,7 @@ fn test_file_transfer_small_file() {
 
     let data = b"hello world, this is a test file!".to_vec();
     let mut sender = FileTransferSender::new(data.clone(), "test.txt".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     while let Some((header, chunk)) = sender.next() {
         receiver.receive_chunk(&header, chunk).unwrap();
@@ -365,7 +365,7 @@ fn test_file_transfer_large_file() {
         "large.bin".into(),
         Some("application/octet-stream".into()),
     );
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(sender.total_chunks(), 25); // ceil(100000/4096) = 25
 
@@ -386,7 +386,7 @@ fn test_file_transfer_empty_file() {
 
     let data = vec![];
     let mut sender = FileTransferSender::new(data.clone(), "empty.txt".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(sender.total_chunks(), 1);
 
@@ -407,7 +407,7 @@ fn test_file_transfer_resume() {
 
     let data = vec![0xCDu8; 20_000]; // 5 chunks
     let mut sender = FileTransferSender::new(data.clone(), "resume.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     // Send first 3 chunks
     for _ in 0..3 {
@@ -439,7 +439,7 @@ fn test_file_transfer_integrity_failure() {
 
     let data = b"original data".to_vec();
     let mut sender = FileTransferSender::new(data, "test.txt".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     // Tamper with chunk data
     let (header, mut chunk) = sender.next().unwrap();
@@ -1600,7 +1600,7 @@ fn test_file_transfer_exact_chunk_boundary() {
     // Exactly 2 chunks: 8192 bytes at 4096 chunk size
     let data = vec![0xAB; 8192];
     let mut sender = FileTransferSender::new(data.clone(), "exact.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(sender.total_chunks(), 2);
 
@@ -1625,7 +1625,7 @@ fn test_file_transfer_single_byte() {
 
     let data = vec![0x42];
     let mut sender = FileTransferSender::new(data.clone(), "one.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(sender.total_chunks(), 1);
     let (header, chunk) = sender.next().unwrap();
@@ -1643,7 +1643,7 @@ fn test_file_transfer_receiver_wrong_file_id() {
 
     let data = vec![0; 100];
     let sender = FileTransferSender::new(data, "test.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     let wrong_header = FileChunkHeader {
         file_id: [0xFF; 16], // wrong ID
@@ -1660,7 +1660,7 @@ fn test_file_transfer_last_chunk_index() {
 
     let data = vec![0; 10000]; // 3 chunks
     let mut sender = FileTransferSender::new(data, "test.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(receiver.last_chunk_index(), None);
 
@@ -1704,7 +1704,7 @@ fn test_file_transfer_receiver_progress() {
 
     let data = vec![0; 12288]; // 3 chunks
     let mut sender = FileTransferSender::new(data, "prog.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     assert_eq!(receiver.progress(), (0, 3));
 
@@ -1728,7 +1728,7 @@ fn test_file_transfer_receiver_not_complete_without_last() {
 
     let data = vec![0; 10000]; // 3 chunks
     let mut sender = FileTransferSender::new(data, "test.bin".into(), None);
-    let mut receiver = FileTransferReceiver::new(sender.offer.clone());
+    let mut receiver = FileTransferReceiver::new(sender.offer.clone()).unwrap();
 
     // Send only the first chunk
     let (h, c) = sender.next().unwrap();

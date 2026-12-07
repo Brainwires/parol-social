@@ -146,10 +146,12 @@ pub struct GroupFileReceiver {
 }
 
 impl GroupFileReceiver {
-    /// Create a receiver from a GroupFileOffer.
-    pub fn from_offer(offer: &GroupFileOffer) -> Self {
+    /// Create a receiver from a GroupFileOffer. The offer is a member's: its sizes are checked
+    /// first (`FileOffer::validate`).
+    pub fn from_offer(offer: &GroupFileOffer) -> Result<Self, crate::CoreError> {
+        offer.offer.validate()?;
         let total_chunks = offer.offer.total_chunks();
-        Self {
+        Ok(Self {
             group_id: offer.group_id,
             file_id: offer.offer.file_id,
             file_name: crate::file_transfer::sanitize_filename(&offer.offer.file_name),
@@ -158,7 +160,7 @@ impl GroupFileReceiver {
             total_chunks,
             chunk_size: offer.offer.chunk_size,
             chunks: HashMap::new(),
-        }
+        })
     }
 
     /// Receive a chunk of file data. Duplicate chunks overwrite silently.
@@ -261,13 +263,15 @@ impl GroupFileManager {
             .next_chunk()
     }
 
-    /// Register an incoming file transfer from a received offer.
-    pub fn receive_offer(&self, offer: &GroupFileOffer) {
-        let receiver = GroupFileReceiver::from_offer(offer);
+    /// Register an incoming file transfer from a received offer; an offer whose sizes are
+    /// not ones a receiver can act on is refused (`FileOffer::validate`).
+    pub fn receive_offer(&self, offer: &GroupFileOffer) -> Result<(), CoreError> {
+        let receiver = GroupFileReceiver::from_offer(offer)?;
         self.receivers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(offer.offer.file_id, receiver);
+        Ok(())
     }
 
     /// Feed a received chunk into an incoming transfer.
@@ -363,7 +367,7 @@ mod tests {
         let mut sender = GroupFileSender::new(group_id, "test.txt".into(), data.clone());
         let offer = sender.offer();
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
 
         while let Some(chunk) = sender.next_chunk() {
             receiver
@@ -386,7 +390,7 @@ mod tests {
         let mut sender = GroupFileSender::new(group_id, "integrity.bin".into(), data);
         let offer = sender.offer();
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
 
         while let Some(mut chunk) = sender.next_chunk() {
             if chunk.chunk_index == 0
@@ -422,7 +426,7 @@ mod tests {
         assert_eq!(sender.total_chunks, 4);
         assert_eq!(sender.progress(), 0.0);
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
         assert_eq!(receiver.progress(), 0.0);
 
         let chunk = sender.next_chunk().unwrap();
@@ -456,7 +460,7 @@ mod tests {
             chunks.push(chunk);
         }
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
         for chunk in chunks.into_iter().rev() {
             receiver
                 .receive_chunk(chunk.chunk_index, chunk.data)
@@ -494,7 +498,7 @@ mod tests {
         let (file_id1, offer1) = mgr.create_send(group_id, "a.txt".into(), b"aaa".to_vec());
         let (file_id2, _offer2) = mgr.create_send(group_id, "b.txt".into(), b"bbb".to_vec());
 
-        mgr.receive_offer(&offer1);
+        mgr.receive_offer(&offer1).unwrap();
 
         assert_eq!(mgr.active_send_count(), 2);
         assert_eq!(mgr.active_recv_count(), 1);
@@ -516,7 +520,7 @@ mod tests {
         let mut sender = GroupFileSender::new(group_id, "dup.txt".into(), data.clone());
         let offer = sender.offer();
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
 
         let chunk = sender.next_chunk().unwrap();
         let chunk_data = chunk.data.clone();
@@ -544,7 +548,7 @@ mod tests {
         assert_eq!(sender.total_chunks, 1);
         assert_eq!(sender.file_size, 0);
 
-        let mut receiver = GroupFileReceiver::from_offer(&offer);
+        let mut receiver = GroupFileReceiver::from_offer(&offer).unwrap();
 
         let chunk = sender.next_chunk().unwrap();
         assert!(chunk.data.is_empty());

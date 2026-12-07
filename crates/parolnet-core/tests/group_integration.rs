@@ -369,7 +369,7 @@ fn test_group_file_transfer() {
         file_mgr_a.create_send(group_id, "payload.bin".into(), original_data.clone());
 
     // Peer B creates a receiver from the offer.
-    file_mgr_b.receive_offer(&offer);
+    file_mgr_b.receive_offer(&offer).unwrap();
 
     // Extract all chunks from sender and feed to receiver.
     let mut chunk_count = 0u32;
@@ -484,7 +484,7 @@ fn test_full_group_lifecycle() {
     let (file_id, offer) =
         file_mgr_sender.create_send(f.group_id, "doc.txt".into(), test_data.clone());
 
-    file_mgr_receiver.receive_offer(&offer);
+    file_mgr_receiver.receive_offer(&offer).unwrap();
 
     while let Some(chunk) = file_mgr_sender.get_next_chunk(&file_id) {
         file_mgr_receiver

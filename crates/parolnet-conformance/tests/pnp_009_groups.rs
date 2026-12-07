@@ -310,7 +310,7 @@ fn group_file_hash_covers_plaintext_and_receiver_verifies() {
         group_id,
         offer: offer.offer.clone(),
     };
-    let mut receiver = GroupFileReceiver::from_offer(&group_offer);
+    let mut receiver = GroupFileReceiver::from_offer(&group_offer).unwrap();
 
     while let Some(chunk) = sender.next_chunk() {
         receiver
@@ -336,7 +336,7 @@ fn group_file_receiver_rejects_hash_mismatch() {
         group_id,
         offer: tampered_offer.offer.clone(),
     };
-    let mut receiver = GroupFileReceiver::from_offer(&group_offer);
+    let mut receiver = GroupFileReceiver::from_offer(&group_offer).unwrap();
 
     while let Some(chunk) = sender.next_chunk() {
         receiver
@@ -362,7 +362,7 @@ fn group_file_reassembles_out_of_order_chunks() {
         group_id,
         offer: offer.offer.clone(),
     };
-    let mut receiver = GroupFileReceiver::from_offer(&group_offer);
+    let mut receiver = GroupFileReceiver::from_offer(&group_offer).unwrap();
 
     let mut chunks = Vec::new();
     while let Some(c) = sender.next_chunk() {

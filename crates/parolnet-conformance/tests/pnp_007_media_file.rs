@@ -478,13 +478,13 @@ fn file_receiver_compares_the_hash_in_constant_time() {
     while let Some(c) = sender.next() {
         chunks.push(c);
     }
-    let mut good = FileTransferReceiver::new(offer.clone());
+    let mut good = FileTransferReceiver::new(offer.clone()).unwrap();
     for (h, d) in &chunks {
         good.receive_chunk(h, d.clone()).unwrap();
     }
     assert_eq!(good.assemble().unwrap(), data);
     offer.sha256[31] ^= 1;
-    let mut bad = FileTransferReceiver::new(offer);
+    let mut bad = FileTransferReceiver::new(offer).unwrap();
     for (h, d) in &chunks {
         bad.receive_chunk(h, d.clone()).unwrap();
     }

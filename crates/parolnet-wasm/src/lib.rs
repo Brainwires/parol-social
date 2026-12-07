@@ -1178,7 +1178,7 @@ pub fn receive_file_offer(
         mime_type: None,
     };
 
-    let receiver = FileTransferReceiver::new(offer);
+    let receiver = FileTransferReceiver::new(offer).map_err(|e| JsError::new(&e.to_string()))?;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state
         .file_receivers
@@ -1780,7 +1780,10 @@ pub fn receive_group_file_offer(
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
 
-    client.group_file_manager().receive_offer(&offer);
+    client
+        .group_file_manager()
+        .receive_offer(&offer)
+        .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(())
 }
 
