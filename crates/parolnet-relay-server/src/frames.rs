@@ -13,6 +13,9 @@ pub struct IncomingMessage {
     /// Peer IDs to exclude from gossip forwarding.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// The algorithm identifier of `pubkey` (PNP-002 §12; PNP-001 §10.7 `alg`): 1 =
+    /// Ed25519, the only value; part of the signed register message.
+    pub alg: Option<u8>,
     /// Ed25519 public key (hex) for registration challenge-response.
     pub pubkey: Option<String>,
     /// Hex-encoded Ed25519 signature over the register message (PNP-001
@@ -48,11 +51,13 @@ pub struct IncomingMessage {
     pub to_device: Option<String>,
 }
 
-/// A device certificate in a `register` frame (PNP-014 §8.1): `ak` (hex), `created` (Unix
-/// seconds) and `sig` (hex). The device key is the frame's `pubkey`.
+/// A device certificate in a `register` frame (PNP-014 §8.1): `alg`, `ak` (hex), `dk_alg`,
+/// `created` (Unix seconds) and `sig` (hex). The device key is the frame's `pubkey`.
 #[derive(Deserialize)]
 pub struct CertJson {
+    pub alg: Option<u8>,
     pub ak: String,
+    pub dk_alg: Option<u8>,
     pub created: u64,
     pub sig: String,
 }

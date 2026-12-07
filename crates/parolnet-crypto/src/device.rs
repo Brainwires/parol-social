@@ -7,6 +7,7 @@
 //! device key once in a [`DeviceCertificate`]. The device key takes the identity key's place
 //! in the handshake ([`crate::x3dh::DeviceX3dhKeyAgreement`]) and signs the device's pre-keys.
 
+use crate::alg::{ED25519, check_sig_alg};
 use crate::{CryptoError, IdentityKeyPair, OneTimePreKey};
 use ed25519_dalek::{Signer, Verifier};
 use rand::rngs::OsRng;
@@ -16,10 +17,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Label of the device-id hash (PNP-014 §3.1): 20 ASCII bytes.
 pub const DEVICE_ID_LABEL: &[u8; 20] = b"PNP-014-device-id-v1";
-/// Label of the device-certificate signing input (PNP-014 §3.2): 22 ASCII bytes.
-pub const DEVICE_CERT_LABEL: &[u8; 22] = b"PNP-014-device-cert-v1";
-/// Length of [`device_certificate_input`]: label, peer_id, device_id, dk, created.
-pub const DEVICE_CERT_INPUT_LEN: usize = 22 + 32 + 32 + 32 + 8;
+/// Label of the device-certificate signing input (PNP-014 §3.2, v0.7): 22 ASCII bytes.
+pub const DEVICE_CERT_LABEL: &[u8; 22] = b"PNP-014-device-cert-v2";
+/// Length of [`device_certificate_input`]: label, alg, dk_alg, peer_id, device_id, dk,
+/// created.
+pub const DEVICE_CERT_INPUT_LEN: usize = 22 + 1 + 1 + 32 + 32 + 32 + 8;
 
 /// `device_id = SHA-256("PNP-014-device-id-v1" || DK_public)` (PNP-014-MUST-002).
 ///
@@ -99,13 +101,20 @@ impl DeviceKeyPair {
 /// The bytes a device certificate signs (PNP-014 §3.2):
 ///
 /// ```text
-/// label      22  "PNP-014-device-cert-v1"
+/// label      22  "PNP-014-device-cert-v2"
+/// alg         1  algorithm of ak, and so of sig (PNP-002 §12): 0x01 = Ed25519
+/// dk_alg      1  algorithm of dk (PNP-002 §12): 0x01 = Ed25519
 /// peer_id    32  SHA-256(AK public key)
 /// device_id  32  SHA-256("PNP-014-device-id-v1" || dk)
-/// dk         32  the device's Ed25519 public key
+/// dk         32  the device's public key
 /// created     8  Unix seconds at signing, big-endian
 /// ```
+///
+/// The two algorithm bytes are under the signature so that the same key bytes cannot be
+/// presented as a key of another algorithm (PNP-002-MUST-064).
 pub fn device_certificate_input(
+    alg: u8,
+    dk_alg: u8,
     peer_id: &[u8; 32],
     device_id: &[u8; 32],
     dk: &[u8; 32],
@@ -113,10 +122,12 @@ pub fn device_certificate_input(
 ) -> [u8; DEVICE_CERT_INPUT_LEN] {
     let mut out = [0u8; DEVICE_CERT_INPUT_LEN];
     out[..22].copy_from_slice(DEVICE_CERT_LABEL);
-    out[22..54].copy_from_slice(peer_id);
-    out[54..86].copy_from_slice(device_id);
-    out[86..118].copy_from_slice(dk);
-    out[118..].copy_from_slice(&created.to_be_bytes());
+    out[22] = alg;
+    out[23] = dk_alg;
+    out[24..56].copy_from_slice(peer_id);
+    out[56..88].copy_from_slice(device_id);
+    out[88..120].copy_from_slice(dk);
+    out[120..].copy_from_slice(&created.to_be_bytes());
     out
 }
 
@@ -124,13 +135,18 @@ pub fn device_certificate_input(
 /// device key at `created`. `peer_id` and `device_id` are derived, not carried.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceCertificate {
-    /// The account's Ed25519 public key.
+    /// `alg` (PNP-002 §12) of `ak`, and so of `sig`: [`ED25519`] in every certificate this
+    /// version makes.
+    pub alg: u8,
+    /// The account's public key.
     pub ak: [u8; 32],
-    /// The device's Ed25519 public key.
+    /// `alg` (PNP-002 §12) of `dk`: [`ED25519`] in every certificate this version makes.
+    pub dk_alg: u8,
+    /// The device's public key.
     pub dk: [u8; 32],
     /// Unix seconds at signing.
     pub created: u64,
-    /// Ed25519 signature by `ak` over [`device_certificate_input`].
+    /// Signature by `ak` over [`device_certificate_input`].
     pub sig: [u8; 64],
 }
 
@@ -138,9 +154,18 @@ impl DeviceCertificate {
     /// Sign a certificate for `dk` with the account key (PNP-014-MUST-004).
     pub fn sign(account_key: &IdentityKeyPair, dk: &[u8; 32], created: u64) -> Self {
         let ak = account_key.public_key_bytes();
-        let input = device_certificate_input(&account_key.peer_id(), &device_id(dk), dk, created);
+        let input = device_certificate_input(
+            ED25519,
+            ED25519,
+            &account_key.peer_id(),
+            &device_id(dk),
+            dk,
+            created,
+        );
         Self {
+            alg: ED25519,
             ak,
+            dk_alg: ED25519,
             dk: *dk,
             created,
             sig: account_key.signing_key.sign(&input).to_bytes(),
@@ -157,15 +182,31 @@ impl DeviceCertificate {
         device_id(&self.dk)
     }
 
-    /// The bytes the signature covers, rebuilt from the carried fields.
+    /// The bytes the signature covers, rebuilt from the carried fields (the algorithm bytes
+    /// as received, PNP-014-MUST-004).
     pub fn signing_input(&self) -> [u8; DEVICE_CERT_INPUT_LEN] {
-        device_certificate_input(&self.peer_id(), &self.device_id(), &self.dk, self.created)
+        device_certificate_input(
+            self.alg,
+            self.dk_alg,
+            &self.peer_id(),
+            &self.device_id(),
+            &self.dk,
+            self.created,
+        )
+    }
+
+    /// Refuse a certificate whose `alg` or `dk_alg` this version does not define, before
+    /// anything is computed on it (PNP-002-MUST-064).
+    pub fn check_algorithms(&self) -> Result<(), CryptoError> {
+        check_sig_alg(self.alg, "device certificate alg")?;
+        check_sig_alg(self.dk_alg, "device certificate dk_alg")
     }
 
     /// Verify the certificate for the account the verifier expected (PNP-014-MUST-004):
     /// `ak` must hash to `expected_peer_id` and `sig` must verify under `ak` over the
     /// rebuilt input.
     pub fn verify(&self, expected_peer_id: &[u8; 32]) -> Result<(), CryptoError> {
+        self.check_algorithms()?;
         if !bool::from(self.peer_id().ct_eq(expected_peer_id)) {
             return Err(CryptoError::InvalidDeviceCertificate {
                 reason: "account key does not hash to the expected PeerId".into(),
@@ -177,6 +218,7 @@ impl DeviceCertificate {
     /// Verify the certificate against the account key the verifier holds (the form a
     /// contact's device uses: it holds the AK from pairing, PNP-014-MUST-009).
     pub fn verify_under_account_key(&self, account_key: &[u8; 32]) -> Result<(), CryptoError> {
+        self.check_algorithms()?;
         if !bool::from(self.ak.ct_eq(account_key)) {
             return Err(CryptoError::InvalidDeviceCertificate {
                 reason: "certificate is not from the expected account key".into(),

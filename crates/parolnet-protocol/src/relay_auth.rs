@@ -19,8 +19,8 @@
 use crate::address::PeerId;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-/// Label of a `register` answer (PNP-001-MUST-084).
-pub const REGISTER_LABEL: &[u8; 25] = b"PNP-001-relay-register-v1";
+/// Label of a `register` answer (PNP-001-MUST-084, v0.25).
+pub const REGISTER_LABEL: &[u8; 25] = b"PNP-001-relay-register-v2";
 /// Label of an authenticated `/peers/*` request (PNP-008-MUST-100).
 pub const PEERS_REQUEST_LABEL: &[u8; 24] = b"PNP-008-peers-request-v1";
 /// Bytes in a register challenge nonce.
@@ -270,7 +270,8 @@ pub(crate) fn push_name(buf: &mut Vec<u8>, relay: &RelayName) {
 /// The bytes a client signs to answer a register challenge (PNP-001 §10.7):
 ///
 /// ```text
-/// label      25  "PNP-001-relay-register-v1"
+/// label      25  "PNP-001-relay-register-v2"
+/// alg         1  algorithm of the client's key (PNP-002 §12): 0x01 = Ed25519
 /// nonce      32  the relay's challenge
 /// pin         1  0x01 if the client pins the relay's identity key, else 0x00
 /// relay_key  32  that Ed25519 key, or 32 zero bytes when pin is 0x00
@@ -278,12 +279,14 @@ pub(crate) fn push_name(buf: &mut Vec<u8>, relay: &RelayName) {
 /// name        n  the canonical relay name the client dialed
 /// ```
 pub fn register_signable(
+    alg: u8,
     nonce: &[u8; REGISTER_NONCE_LEN],
     relay: &RelayName,
     pinned_relay_key: Option<&[u8; 32]>,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(25 + 32 + 1 + 32 + 2 + relay.as_str().len());
+    let mut buf = Vec::with_capacity(25 + 1 + 32 + 1 + 32 + 2 + relay.as_str().len());
     buf.extend_from_slice(REGISTER_LABEL);
+    buf.push(alg);
     buf.extend_from_slice(nonce);
     match pinned_relay_key {
         Some(key) => {
@@ -600,36 +603,39 @@ mod tests {
     fn register_signable_layout() {
         let nonce = [0xAB; 32];
         let relay = name("parol.social:443");
-        let m = register_signable(&nonce, &relay, None);
-        assert_eq!(m.len(), 25 + 32 + 1 + 32 + 2 + 16);
-        assert_eq!(&m[..25], b"PNP-001-relay-register-v1");
-        assert_eq!(&m[25..57], &nonce);
-        assert_eq!(m[57], 0);
-        assert_eq!(&m[58..90], &[0u8; 32]);
-        assert_eq!(&m[90..92], &[0, 16]);
-        assert_eq!(&m[92..], b"parol.social:443");
+        let m = register_signable(0x01, &nonce, &relay, None);
+        assert_eq!(m.len(), 25 + 1 + 32 + 1 + 32 + 2 + 16);
+        assert_eq!(&m[..25], b"PNP-001-relay-register-v2");
+        assert_eq!(m[25], 0x01);
+        assert_eq!(&m[26..58], &nonce);
+        assert_eq!(m[58], 0);
+        assert_eq!(&m[59..91], &[0u8; 32]);
+        assert_eq!(&m[91..93], &[0, 16]);
+        assert_eq!(&m[93..], b"parol.social:443");
 
         let key = [0x07; 32];
-        let pinned = register_signable(&nonce, &relay, Some(&key));
-        assert_eq!(pinned[57], 1);
-        assert_eq!(&pinned[58..90], &key);
+        let pinned = register_signable(0x01, &nonce, &relay, Some(&key));
+        assert_eq!(pinned[58], 1);
+        assert_eq!(&pinned[59..91], &key);
         assert_ne!(m, pinned);
         // An unpinned answer is not the answer of a client that pinned the
         // all-zero key.
-        assert_ne!(m, register_signable(&nonce, &relay, Some(&[0u8; 32])));
+        assert_ne!(m, register_signable(0x01, &nonce, &relay, Some(&[0u8; 32])));
+        // The algorithm byte is under the signature.
+        assert_ne!(m, register_signable(0x02, &nonce, &relay, None));
     }
 
     #[test]
     fn register_signable_differs_per_relay_and_nonce() {
         let nonce = [1u8; 32];
-        let a = register_signable(&nonce, &name("relay-a.example:443"), None);
-        let b = register_signable(&nonce, &name("relay-b.example:443"), None);
+        let a = register_signable(0x01, &nonce, &name("relay-a.example:443"), None);
+        let b = register_signable(0x01, &nonce, &name("relay-b.example:443"), None);
         assert_ne!(a, b);
-        let other_port = register_signable(&nonce, &name("relay-a.example:8443"), None);
+        let other_port = register_signable(0x01, &nonce, &name("relay-a.example:8443"), None);
         assert_ne!(a, other_port);
         assert_ne!(
             a,
-            register_signable(&[2u8; 32], &name("relay-a.example:443"), None)
+            register_signable(0x01, &[2u8; 32], &name("relay-a.example:443"), None)
         );
     }
 

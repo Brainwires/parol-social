@@ -52,6 +52,8 @@ export type ClientFrame =
   | {
     type: "register";
     peer_id: string;
+    /** The key's algorithm identifier (PNP-002 §12): 1 = Ed25519; signed (PNP-001 §10.7). */
+    alg?: number;
     pubkey?: string;
     signature?: string;
     nonce?: string;

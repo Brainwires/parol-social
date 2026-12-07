@@ -61,11 +61,16 @@ Deno.test("relay: connect, challenge, signed register, registered", async () => 
   assertEquals(t.states[1], { kind: "Registered", profile: "signaling-only" });
   const s = t.relay.sockets[0];
   assertEquals(s.url, "ws://relay.test/ws");
+  // The credentialed frame of PNP-001 §10.7 (v0.25): the PeerId, the key's algorithm
+  // identifier (`alg` 1 = Ed25519, PNP-002 §12), the key, the signature, the relay's nonce
+  // and the canonical name of the relay dialed. The register message the signature covers
+  // is checked against `specs/vectors/PNP-001/relay_register.json` in pure_test.ts.
   assertEquals(s.sent, [
     { type: "register", peer_id: ME },
     {
       type: "register",
       peer_id: ME,
+      alg: 1,
       pubkey: PK,
       signature: "5a".repeat(64),
       nonce: s.nonce,

@@ -476,7 +476,19 @@ export interface DtlsTransport {
 }
 
 /** The part of `RTCPeerConnection` the engine uses. */
+/** One entry of a `getStats()` report: `type`, `id` and the fields of that type. */
+export interface StatsEntry {
+  readonly type: string;
+  readonly id: string;
+  readonly [field: string]: unknown;
+}
+
 export interface PeerConnection {
+  /**
+   * The statistics report (`RTCPeerConnection.getStats`), iterated by `values()`. Optional:
+   * a connection without it reports no route.
+   */
+  getStats?(): Promise<{ values(): Iterable<StatsEntry> }>;
   /** Read live at binding time (the interop driver overrides this getter). */
   readonly localDescription: SessionDescription | null;
   readonly remoteDescription: SessionDescription | null;

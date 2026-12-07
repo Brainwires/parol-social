@@ -342,6 +342,31 @@ pub enum PathState {
     BindingFailed,
 }
 
+/// How a verified direct path runs, from the connection's selected candidate pair
+/// ([`ConnectionQuality::local_candidate`], [`ConnectionQuality::remote_candidate`]): between
+/// the two devices, or through a TURN server. A relay on our side is the user's own server
+/// (it hides this device's address from the contact); one on the contact's side is theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathRoute {
+    /// No TURN server on the path: the devices talk to each other.
+    Direct,
+    /// Through this user's TURN server.
+    OwnTurn,
+    /// Through the contact's TURN server.
+    PeerTurn,
+}
+
+impl PathRoute {
+    /// The route a quality digest shows; `None` while the candidate kinds are not known.
+    pub fn of(q: &ConnectionQuality) -> Option<PathRoute> {
+        match (q.local_candidate?, q.remote_candidate?) {
+            (CandidateKind::Relay, _) => Some(PathRoute::OwnTurn),
+            (_, CandidateKind::Relay) => Some(PathRoute::PeerTurn),
+            _ => Some(PathRoute::Direct),
+        }
+    }
+}
+
 /// A device of an account (PNP-014 §3.3), as a client shows it. `label` is text the
 /// account's user chose and is untrusted (PNP-014-MUST-008).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +492,13 @@ pub enum AppEvent {
         peer_id: String,
         state: PathState,
     },
+    /// How the contact's direct path runs, once a connection reports its selected candidate
+    /// pair (shortly after [`AppEvent::Path`] says `Direct`); `None` when no verified
+    /// connection has reported yet.
+    PathRoute {
+        peer_id: String,
+        route: Option<PathRoute>,
+    },
     Message(ChatMessage),
     MessageState {
         peer_id: String,
@@ -572,6 +604,10 @@ pub struct ContactView {
     pub contact: Contact,
     /// The best path to any of the contact's devices.
     pub path: PathState,
+    /// How that path runs when it is `Direct`: between the devices, or through a TURN server
+    /// (the best of the verified connections: a direct one before a relayed one). `None`
+    /// until a connection has reported its candidate pair.
+    pub route: Option<PathRoute>,
     /// Messages waiting for the contact (each once, however many devices still owe a copy).
     pub queued: usize,
     /// ICE restarts completed on the contact's current connections (a diagnostic: the

@@ -210,11 +210,12 @@ export class FakeRelay {
           s.deliver({ type: "challenge", nonce: s.nonce });
           return;
         }
-        // The answer names the relay the socket was opened to (PNP-001 §10.7); the
-        // signature itself is checked against the real relay in the interop runs.
+        // The answer names the relay the socket was opened to and its key's algorithm
+        // (PNP-001 §10.7, MUST-086: `alg` 1 = Ed25519, refused when missing or unknown);
+        // the signature itself is checked against the real relay in the interop runs.
         const { host, port } = relayEndpoint(s.url);
         if (
-          f.nonce !== s.nonce || typeof f.pubkey !== "string" ||
+          f.nonce !== s.nonce || f.alg !== 1 || typeof f.pubkey !== "string" ||
           f.peer_id !== s.peerId || f.relay !== `${host}:${port}`
         ) {
           s.deliver({ type: "error", code: "bad_signature", message: "" });

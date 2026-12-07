@@ -137,11 +137,15 @@ pub fn register_answer(
         .try_into()
         .map_err(|_| anyhow!("challenge nonce is not 32 bytes"))?;
     let relay = RelayName::from_url(relay_url).map_err(|e| anyhow!("relay URL: {e}"))?;
-    let sig = sign(identity, &register_signable(&nonce, &relay, None));
+    let sig = sign(
+        identity,
+        &register_signable(parolnet_crypto::ED25519, &nonce, &relay, None),
+    );
     let public_key = identity.public_key_bytes();
     Ok(serde_json::json!({
         "type": "register",
         "peer_id": hex::encode(PeerId::from_public_key(&public_key).0),
+        "alg": parolnet_crypto::ED25519,
         "pubkey": hex::encode(public_key),
         "signature": hex::encode(sig.to_bytes()),
         "nonce": nonce_hex,

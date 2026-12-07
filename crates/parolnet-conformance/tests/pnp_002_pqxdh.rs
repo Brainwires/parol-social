@@ -17,10 +17,11 @@ use parolnet_crypto::mlkem::{
     MlKemDecapsulationKey, MlKemEncapsulationKey,
 };
 use parolnet_crypto::pqxdh::{
-    DevicePqxdhKeyAgreement, DevicePreKeyBundleKind, MAX_PQOPKS_PER_BUNDLE, PQ_HANDSHAKE_AD_LEN,
-    PQOPK_INPUT_LEN, PQXDH_INFO, PREKEYS_V2_INPUT_LEN, PqDevicePreKeyBundle, PqOneTimePreKeyPair,
-    PqPolicy, PqPreKeyBundle, PqPreKeyRef, PqPreKeys, PqSignedPreKey, PqxdhKeyAgreement,
-    PreKeyBundleKind, SessionKind, handshake_ad_init, handshake_ad_response, init_key_iv,
+    AEAD_ALGO_CHACHA20_POLY1305, CLASSICAL_HANDSHAKE_AD_LEN, DevicePqxdhKeyAgreement,
+    DevicePreKeyBundleKind, MAX_PQOPKS_PER_BUNDLE, PQ_HANDSHAKE_AD_LEN, PQOPK_INPUT_LEN,
+    PQXDH_INFO, PREKEYS_V2_INPUT_LEN, PqDevicePreKeyBundle, PqOneTimePreKeyPair, PqPolicy,
+    PqPreKeyBundle, PqPreKeyRef, PqPreKeys, PqSignedPreKey, PqxdhKeyAgreement, PreKeyBundleKind,
+    SessionKind, handshake_ad_classical, handshake_ad_init, handshake_ad_response, init_key_iv,
     initiator_session_kind, pqopk_signature_input, prekeys_v1_input, prekeys_v2_input,
     responder_session_kind, sign_prekeys_v2,
 };
@@ -28,6 +29,7 @@ use parolnet_crypto::x3dh::{DeviceX3dhKeyAgreement, X3dhKeyAgreement};
 use parolnet_crypto::{
     Aead, CryptoError, IdentityKeyPair, KeyAgreement, OneTimePreKey, PreKeyBundle, SharedSecret,
 };
+use parolnet_protocol::ProtocolError;
 use parolnet_protocol::device::{DeviceEntry, DeviceList, LinkBundle};
 use parolnet_protocol::padding::select_bucket;
 use parolnet_protocol::prekey::{WireHandshakeInit, WirePreKeyBundle};
@@ -136,6 +138,7 @@ impl Fixed {
                 vec![]
             },
             pq: PqPreKeys {
+                kem_id: KEM_ID,
                 pqspk: self.pqspk.public.clone(),
                 pqspk_id: self.pqspk.id,
                 pqopks: if with_pqopk {
@@ -259,9 +262,27 @@ fn pqxdh_vectors_reproduce_sk_init_keys_ad_and_tag_in_all_four_cases() {
         assert_eq!(init_key, arr::<32>(c, &["init_key"]), "{name}: init_key");
         assert_eq!(init_iv, arr::<12>(c, &["init_iv"]), "{name}: init_iv");
         let pqpk = bundle.pq.key_for(header.pq_prekey).unwrap();
-        let ad = handshake_ad_init(&f.ik_a.public_key_bytes(), &f.ik_b.public_key_bytes(), pqpk);
+        let ad = handshake_ad_init(
+            &f.ik_a.public_key_bytes(),
+            &f.ik_b.public_key_bytes(),
+            header.kem_id,
+            pqpk,
+            AEAD_ALGO_CHACHA20_POLY1305,
+            &header.pq_ciphertext,
+        );
         assert_eq!(ad, hex_at(c, &["ad"]), "{name}: AD");
         assert_eq!(ad.len(), PQ_HANDSHAKE_AD_LEN);
+        // The layout of §11.5: the keys, the kem_id, the pre-key, the AEAD and the hash of
+        // the ciphertext (the mutant that leaves any of them out fails here and above).
+        assert_eq!(&ad[..32], &f.ik_a.public_key_bytes());
+        assert_eq!(&ad[32..64], &f.ik_b.public_key_bytes());
+        assert_eq!(ad[64], KEM_ID);
+        assert_eq!(&ad[65..65 + ML_KEM_1024_EK_LEN], pqpk.as_bytes());
+        assert_eq!(ad[65 + ML_KEM_1024_EK_LEN], AEAD_ALGO_CHACHA20_POLY1305);
+        assert_eq!(
+            &ad[66 + ML_KEM_1024_EK_LEN..],
+            &Sha256::digest(header.pq_ciphertext.as_bytes())[..]
+        );
         assert_eq!(u64_at(c, &["ad_len"]) as usize, ad.len());
         let tag = ChaCha20Poly1305Cipher::new(&init_key)
             .unwrap()
@@ -273,7 +294,10 @@ fn pqxdh_vectors_reproduce_sk_init_keys_ad_and_tag_in_all_four_cases() {
         let ad_r = handshake_ad_response(
             &f.ik_a.public_key_bytes(),
             &f.ik_b.public_key_bytes(),
+            header.kem_id,
             pqpk,
+            AEAD_ALGO_CHACHA20_POLY1305,
+            &header.pq_ciphertext,
             &rk,
         );
         assert_eq!(&ad_r[..ad.len()], &ad[..]);
@@ -375,7 +399,14 @@ fn implicit_rejection_fails_the_handshake_aead_not_the_decapsulation() {
     assert_ne!(sk_wrong.0, sk.0);
     // ... and the check is the initial payload's AEAD (§5.3 step 4).
     let pqpk = bundle.pq.key_for(header.pq_prekey).unwrap();
-    let ad = handshake_ad_init(&f.ik_a.public_key_bytes(), &f.ik_b.public_key_bytes(), pqpk);
+    let ad = handshake_ad_init(
+        &f.ik_a.public_key_bytes(),
+        &f.ik_b.public_key_bytes(),
+        header.kem_id,
+        pqpk,
+        AEAD_ALGO_CHACHA20_POLY1305,
+        &header.pq_ciphertext,
+    );
     let (k, iv) = init_key_iv(&sk).unwrap();
     let ct = ChaCha20Poly1305Cipher::new(&k)
         .unwrap()
@@ -442,7 +473,7 @@ fn prekey_signature_vectors_reproduce_both_inputs_and_signatures() {
     assert_eq!(arr::<32>(e, &["ik_b"]), f.ik_b.public_key_bytes());
     assert_eq!(arr::<32>(e, &["spk_b"]), *f.spk.public_key.as_bytes());
 
-    let v2 = prekeys_v2_input(f.spk.public_key.as_bytes(), 7, 3, &f.pqspk.public);
+    let v2 = prekeys_v2_input(f.spk.public_key.as_bytes(), 7, KEM_ID, 3, &f.pqspk.public);
     assert_eq!(v2.len(), PREKEYS_V2_INPUT_LEN);
     assert_eq!(u64_at(e, &["prekeys_v2_input_len"]) as usize, v2.len());
     assert_eq!(
@@ -466,7 +497,7 @@ fn prekey_signature_vectors_reproduce_both_inputs_and_signatures() {
         hex_at(e, &["spk_sig_v1_classical"])
     );
 
-    let o = pqopk_signature_input(11, &f.pqopk.public);
+    let o = pqopk_signature_input(KEM_ID, 11, &f.pqopk.public);
     assert_eq!(o.len(), PQOPK_INPUT_LEN);
     assert_eq!(u64_at(e, &["pqopk_input_len"]) as usize, o.len());
     assert_eq!(o[..22].to_vec(), hex_at(e, &["pqopk_input_prefix"]));
@@ -491,6 +522,170 @@ fn prekey_signature_vectors_reproduce_both_inputs_and_signatures() {
     let mut bad = bundle.clone();
     bad.pq.pqopks[0].id += 1;
     assert!(bad.verify().is_err(), "the PQOPK id is under its signature");
+}
+
+/// PNP-002-MUST-049, MUST-052, MUST-064 (v0.14): the bundle's `kem_id` is on the wire, a
+/// value this version does not define is refused before the keys are read, and the value is
+/// under both signatures (the verifier builds the inputs from the bundle's `kem_id`).
+#[clause("PNP-002-MUST-049", "PNP-002-MUST-052", "PNP-002-MUST-064")]
+#[test]
+fn a_bundle_names_its_kem_and_the_id_is_refused_when_unknown_and_signed_when_known() {
+    let f = fixed();
+    let bundle = f.bundle(true, true);
+    assert_eq!(bundle.pq.kem_id, KEM_ID);
+    bundle.verify().unwrap();
+
+    // The retired ML-KEM-768 id and an unassigned one: refused by the verifier ...
+    for id in [0x01u8, 0x03, 0xff] {
+        let mut other = bundle.clone();
+        other.pq.kem_id = id;
+        assert!(
+            matches!(
+                other.verify(),
+                Err(CryptoError::UnknownAlgorithm { what: "bundle kem_id", id: got }) if got == id
+            ),
+            "kem_id {id:#04x}"
+        );
+        // ... and by the decoder, before the keys are looked at.
+        let mut wire = WirePreKeyBundle::from_post_quantum(&other)
+            .to_cbor()
+            .unwrap();
+        let _ = &mut wire;
+        assert!(matches!(
+            WirePreKeyBundle::from_cbor(&wire).unwrap().into_kind(),
+            Err(ProtocolError::UnknownAlgorithm { what: "bundle kem_id", id: got }) if got == id
+        ));
+    }
+
+    // The id is in both signature inputs, so even a verifier of a later version that knew
+    // another id would find that this bundle's signatures were not made for it.
+    let spk = f.spk.public_key.as_bytes();
+    let under_other = prekeys_v2_input(spk, 7, 0x03, 3, &f.pqspk.public);
+    assert_ne!(
+        under_other,
+        prekeys_v2_input(spk, 7, KEM_ID, 3, &f.pqspk.public)
+    );
+    assert_eq!(
+        under_other[55], 0x03,
+        "kem_id follows label, spk and spk_id"
+    );
+    assert!(
+        f.ik_b
+            .verifying_key()
+            .verify_strict(
+                &under_other,
+                &ed25519_dalek::Signature::from_bytes(&f.spk.signature)
+            )
+            .is_err()
+    );
+    let opk_under_other = pqopk_signature_input(0x03, 11, &f.pqopk.public);
+    assert_eq!(opk_under_other[17], 0x03);
+    assert!(
+        f.ik_b
+            .verifying_key()
+            .verify_strict(
+                &opk_under_other,
+                &ed25519_dalek::Signature::from_bytes(&f.pqopk.signature)
+            )
+            .is_err()
+    );
+    // The wire bundle carries it as its own key, before pqspk.
+    let cbor = WirePreKeyBundle::from_post_quantum(&bundle)
+        .to_cbor()
+        .unwrap();
+    let map: ciborium::Value = ciborium::from_reader(&cbor[..]).unwrap();
+    let ciborium::Value::Map(entries) = map else {
+        panic!("a map")
+    };
+    let keys: Vec<&str> = entries.iter().filter_map(|(k, _)| k.as_text()).collect();
+    assert_eq!(
+        keys,
+        [
+            "ik", "spk", "spk_id", "spk_sig", "opks", "kem_id", "pqspk", "pqspk_id", "pqopks"
+        ]
+    );
+    assert_eq!(
+        entries[5].1,
+        ciborium::Value::Integer(i64::from(KEM_ID).into())
+    );
+}
+
+/// PNP-002-MUST-055 (v0.14), MUST-056: a post-quantum `HandshakeInit` carries `kem_id`, and
+/// its associated data binds `kem_id`, `aead_algo` and `pq_ct` with the keys and the pre-key:
+/// a party on the path that changes any of them makes the initial payload fail to
+/// authenticate, even when the changed value is one the responder accepts (`aead_algo`
+/// 0x00 and 0x01 are both ChaCha20-Poly1305; security review L-7).
+#[clause("PNP-002-MUST-055", "PNP-002-MUST-056", "PNP-002-MUST-064")]
+#[test]
+fn the_init_binds_its_aead_algo_kem_id_and_ciphertext_into_the_associated_data() {
+    let f = fixed();
+    let (sk, header, bundle) = run_case(&f, true, true);
+    assert_eq!(header.kem_id, KEM_ID);
+    let pqpk = bundle.pq.key_for(header.pq_prekey).unwrap();
+    let (ik_a, ik_b) = (f.ik_a.public_key_bytes(), f.ik_b.public_key_bytes());
+    let ad = |kem_id: u8, aead_algo: u8, ct: &MlKemCiphertext| {
+        handshake_ad_init(&ik_a, &ik_b, kem_id, pqpk, aead_algo, ct)
+    };
+    let genuine = ad(KEM_ID, AEAD_ALGO_CHACHA20_POLY1305, &header.pq_ciphertext);
+    let (key, iv) = init_key_iv(&sk).unwrap();
+    let cipher = ChaCha20Poly1305Cipher::new(&key).unwrap();
+    let ct = cipher.encrypt(&iv, b"", &genuine).unwrap();
+    cipher.decrypt(&iv, &ct, &genuine).unwrap();
+
+    // aead_algo rewritten to the other accepted value: another AD, no authentication.
+    let other_aead = ad(KEM_ID, 0x00, &header.pq_ciphertext);
+    assert_ne!(other_aead, genuine);
+    assert!(cipher.decrypt(&iv, &ct, &other_aead).is_err());
+    // kem_id rewritten (what a verifier of a later version with two KEMs would compute).
+    let other_kem = ad(0x03, AEAD_ALGO_CHACHA20_POLY1305, &header.pq_ciphertext);
+    assert_ne!(other_kem, genuine);
+    assert!(cipher.decrypt(&iv, &ct, &other_kem).is_err());
+    // pq_ct rewritten: its hash is in the AD, whatever the KEM makes of the ciphertext.
+    let mut other_ct = header.pq_ciphertext.clone();
+    other_ct.0[0] ^= 1;
+    let other_ct_ad = ad(KEM_ID, AEAD_ALGO_CHACHA20_POLY1305, &other_ct);
+    assert_ne!(other_ct_ad, genuine);
+    assert!(cipher.decrypt(&iv, &ct, &other_ct_ad).is_err());
+
+    // The classical AD binds aead_algo too (65 bytes).
+    let classical = handshake_ad_classical(&ik_a, &ik_b, AEAD_ALGO_CHACHA20_POLY1305);
+    assert_eq!(classical.len(), CLASSICAL_HANDSHAKE_AD_LEN);
+    assert_eq!(&classical[..32], &ik_a);
+    assert_eq!(&classical[32..64], &ik_b);
+    assert_eq!(classical[64], AEAD_ALGO_CHACHA20_POLY1305);
+    assert_ne!(classical, handshake_ad_classical(&ik_a, &ik_b, 0x00));
+
+    // On the wire the init carries kem_id before the pre-key ids, and a responder refuses
+    // an init whose kem_id it does not know before anything else (MUST-056, MUST-064).
+    let init =
+        WireHandshakeInit::post_quantum(&header, &[0u8; 16], &ct, AEAD_ALGO_CHACHA20_POLY1305);
+    let decoded = WireHandshakeInit::from_cbor(&init.to_cbor().unwrap()).unwrap();
+    let (kem_id, which, ct_back) = decoded.pq().unwrap().unwrap();
+    assert_eq!((kem_id, which), (KEM_ID, header.pq_prekey));
+    assert_eq!(ct_back, header.pq_ciphertext);
+    let map: ciborium::Value = ciborium::from_reader(&init.to_cbor().unwrap()[..]).unwrap();
+    let ciborium::Value::Map(mut entries) = map else {
+        panic!("a map")
+    };
+    let keys: Vec<&str> = entries.iter().filter_map(|(k, _)| k.as_text()).collect();
+    assert_eq!(
+        &keys[7..],
+        ["aead_algo", "kem_id", "pqspk_id_b", "pqopk_id_b", "pq_ct"]
+    );
+    for (k, v) in entries.iter_mut() {
+        if k.as_text() == Some("kem_id") {
+            *v = ciborium::Value::Integer(1.into());
+        }
+    }
+    let mut rewritten = Vec::new();
+    ciborium::into_writer(&ciborium::Value::Map(entries), &mut rewritten).unwrap();
+    assert!(matches!(
+        WireHandshakeInit::from_cbor(&rewritten).unwrap().pq(),
+        Err(ProtocolError::UnknownAlgorithm {
+            what: "HandshakeInit kem_id",
+            id: 0x01
+        })
+    ));
 }
 
 #[clause("PNP-002-MUST-052", "PNP-002-MUST-004")]
@@ -656,7 +851,8 @@ fn bundle_and_init_cbor_match_the_vector_and_land_in_the_stated_buckets() {
     let largest_cbor = WirePreKeyBundle::from_post_quantum(&largest)
         .to_cbor()
         .unwrap();
-    assert_eq!(largest_cbor.len(), 8710);
+    // PNP-002 v0.14 §11.1: 8718 bytes with the kem_id (8710 before it).
+    assert_eq!(largest_cbor.len(), 8718);
     assert!(largest_cbor.len() < 9 * 1024, "{}", largest_cbor.len());
     assert_eq!(select_bucket(largest_cbor.len()), Some(16384));
 }
@@ -687,7 +883,7 @@ fn a_bundle_with_some_of_the_pq_fields_or_too_many_pqopks_is_malformed() {
         ciborium::into_writer(&m, &mut out).unwrap();
         out
     };
-    for key in ["pqspk", "pqspk_id", "pqopks"] {
+    for key in ["kem_id", "pqspk", "pqspk_id", "pqopks"] {
         let err = WirePreKeyBundle::from_cbor(&without(key))
             .unwrap()
             .into_kind();
@@ -812,6 +1008,51 @@ fn an_init_with_both_ids_or_no_id_or_a_short_ciphertext_is_malformed() {
             .unwrap()
             .is_some()
     );
+}
+
+/// End to end through the device handshake (PNP-014 §9.2): an init whose `aead_algo` a party
+/// on the path rewrote to the other accepted value (0x00 and 0x01 both name
+/// ChaCha20-Poly1305) is refused by the responder, because the byte is under the handshake's
+/// associated data (PNP-002-MUST-055, v0.14; security review L-7). The genuine init is then
+/// still accepted: a failing init spends nothing (MUST-063). A build whose AD leaves
+/// `aead_algo` out accepts the rewritten init and fails here.
+#[clause("PNP-002-MUST-055", "PNP-002-MUST-063")]
+#[test]
+fn a_responder_refuses_an_init_whose_aead_algo_was_rewritten_on_the_path() {
+    use parolnet_core::device::{OwnDevice, handshake};
+    use parolnet_core::session::SessionKey;
+    let (alice, _) = OwnDevice::create_account(1_000, Some("alice".into())).unwrap();
+    let (mut bob, _) = OwnDevice::create_account(1_000, Some("bob".into())).unwrap();
+    let bob_ak = bob.account_key_copy().unwrap().public_key_bytes();
+    let bundle = bob.bundle();
+    assert!(bundle.is_post_quantum());
+    let to = SessionKey::device(bob.peer_id(), bob.device_id());
+    let (_pending, init) = handshake::initiate(
+        &alice,
+        to,
+        &bundle,
+        &bob_ak,
+        PqPolicy::Required,
+        Some(true),
+        1_000,
+    )
+    .unwrap();
+    let from = SessionKey::device(alice.peer_id(), alice.device_id());
+    // The path rewrites aead_algo 0x01 to 0x00 and nothing else.
+    let mut wire = WireHandshakeInit::from_cbor(&init).unwrap();
+    assert_eq!(wire.aead_algo, AEAD_ALGO_CHACHA20_POLY1305);
+    wire.aead_algo = 0x00;
+    let rewritten = wire.to_cbor().unwrap();
+    let err = match handshake::respond(&mut bob, from, &rewritten, 1_000) {
+        Ok(_) => panic!("an init whose aead_algo was rewritten on the path was accepted"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("does not verify"),
+        "refused as a failed AEAD, not as malformed: {err}"
+    );
+    // The genuine init is accepted after the failed one.
+    handshake::respond(&mut bob, from, &init, 1_000).unwrap();
 }
 
 // ── §11.6, §11.7: downgrade rules ─────────────────────────────────────────────
@@ -1000,6 +1241,7 @@ impl DeviceSide {
                 vec![]
             },
             pq: PqPreKeys {
+                kem_id: KEM_ID,
                 pqspk: self.pqspk.public.clone(),
                 pqspk_id: 3,
                 pqopks: if with_pqopk {
@@ -1077,11 +1319,14 @@ fn devices_agree_through_the_certificate_chain_in_all_four_cases_and_the_vector_
                 .initiate(&bundle, &impostor.public_key_bytes())
                 .is_err()
         );
-        // AD under PNP-014 is DK_a || DK_b || kem_id || PQPK_b.
+        // AD under PNP-014 is DK_a || DK_b || kem_id || PQPK_b || aead_algo || H(pq_ct).
         let ad = handshake_ad_init(
             &alice_dev.public_key_bytes(),
             &bob_dev.public_key_bytes(),
+            header.kem_id,
             bundle.pq.key_for(header.pq_prekey).unwrap(),
+            AEAD_ALGO_CHACHA20_POLY1305,
+            &header.pq_ciphertext,
         );
         assert_eq!(ad, hex_at(c, &["ad"]));
     }
@@ -1169,7 +1414,8 @@ fn a_stripped_device_bundle_is_refused_on_both_the_crypto_and_the_wire_path() {
     assert_eq!(
         keys,
         [
-            "dk", "spk", "spk_id", "spk_sig", "opks", "pqspk", "pqspk_id", "pqopks", "cert"
+            "dk", "spk", "spk_id", "spk_sig", "opks", "kem_id", "pqspk", "pqspk_id", "pqopks",
+            "cert"
         ]
     );
     let mut stripped_link = link.clone();
@@ -1269,6 +1515,7 @@ proptest! {
             signed_prekey_sig: spk_key.signature,
             one_time_prekeys: opk.iter().map(|o| OneTimePreKey { id: o.id, key: *o.public_key.as_bytes() }).collect(),
             pq: PqPreKeys {
+                kem_id: KEM_ID,
                 pqspk: pqspk.public.clone(),
                 pqspk_id: 1,
                 pqopks: pqopk_pairs.iter().map(|p| p.published()).collect(),
@@ -1276,9 +1523,18 @@ proptest! {
         };
         let alice = PqxdhKeyAgreement { identity: alice_id };
         let (sk_a, header) = alice.initiate(&bundle).unwrap();
-        let expected = if pqopks > 0 { PqPreKeyRef::OneTime(10) } else { PqPreKeyRef::LastResort(1) };
-        prop_assert_eq!(header.pq_prekey, expected);
-        let pq_secret = if pqopks > 0 { &pqopk_pairs[0].secret } else { &pqspk.secret };
+        // A one-time key when there is one, any of those offered (security review I-5), else
+        // the last-resort key; Bob decapsulates with the key the init names.
+        let pq_secret = match header.pq_prekey {
+            PqPreKeyRef::OneTime(id) => {
+                prop_assert!(pqopks > 0);
+                &pqopk_pairs.iter().find(|p| p.id == id).expect("a published key").secret
+            }
+            PqPreKeyRef::LastResort(id) => {
+                prop_assert_eq!((pqopks, id), (0, 1));
+                &pqspk.secret
+            }
+        };
         let bob = PqxdhKeyAgreement { identity: bob_id };
         let sk_b = bob.respond(&header, &spk_key.private_key, opk.as_ref().map(|o| &o.private_key), pq_secret).unwrap();
         prop_assert_eq!(sk_a.0, sk_b.0);

@@ -30,6 +30,16 @@ pub const KEM_ID: u8 = 0x02;
 /// `kem_id` of ML-KEM-768 under PNP-002 v0.9 to v0.11; retired. Kept only so that state
 /// written under it can be recognised and refused.
 pub const RETIRED_KEM_ID_ML_KEM_768: u8 = 0x01;
+/// Refuse a KEM identifier this version does not define (PNP-002 §12, PNP-002-MUST-064):
+/// anything but [`KEM_ID`], the retired ML-KEM-768 id included. `what` names the field.
+pub fn check_kem_id(kem_id: u8, what: &'static str) -> Result<(), CryptoError> {
+    if kem_id == KEM_ID {
+        Ok(())
+    } else {
+        Err(CryptoError::UnknownAlgorithm { what, id: kem_id })
+    }
+}
+
 /// Length of an ML-KEM-1024 encapsulation key (FIPS 203 Table 3).
 pub const ML_KEM_1024_EK_LEN: usize = 1568;
 /// Length of an ML-KEM-1024 ciphertext (FIPS 203 Table 3).

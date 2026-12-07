@@ -7,8 +7,8 @@
 
 #![allow(dead_code)]
 
-use parolnet_crypto::IdentityKeyPair;
 use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair};
+use parolnet_crypto::{ED25519, IdentityKeyPair};
 use parolnet_protocol::device::{sign_device_register, sign_device_revoke};
 use parolnet_protocol::relay_auth::{RelayName, register_signable};
 
@@ -212,11 +212,13 @@ async fn register_legacy(ws: &mut Ws, id: &Identity) -> Value {
         .unwrap();
     let relay = dialed(ws);
     use ed25519_dalek::Signer as _;
-    let sig = id.key.sign(&register_signable(&nonce, &relay, None));
+    let sig = id
+        .key
+        .sign(&register_signable(ED25519, &nonce, &relay, None));
     send(
         ws,
         json!({
-            "type": "register", "peer_id": id.peer_id,
+            "type": "register", "peer_id": id.peer_id, "alg": ED25519,
             "pubkey": hex::encode(id.key.verifying_key().to_bytes()),
             "signature": hex::encode(sig.to_bytes()), "nonce": hex::encode(nonce),
             "relay": relay.as_str(),
@@ -282,7 +284,7 @@ async fn register_device_with(ws: &mut Ws, a: &Account, d: &Device, cert: Value)
     send(
         ws,
         json!({
-            "type": "register", "peer_id": a.peer_id, "device_id": d.id(),
+            "type": "register", "peer_id": a.peer_id, "device_id": d.id(), "alg": ED25519,
             "pubkey": hex::encode(d.dk.public_key_bytes()),
             "signature": hex::encode(sig), "nonce": hex::encode(nonce),
             "relay": relay.as_str(), "cert": cert,
@@ -294,7 +296,8 @@ async fn register_device_with(ws: &mut Ws, a: &Account, d: &Device, cert: Value)
 
 async fn register_device(ws: &mut Ws, a: &Account, d: &Device) -> Value {
     let cert = json!({
-        "ak": hex::encode(d.cert.ak), "created": d.cert.created, "sig": hex::encode(d.cert.sig),
+        "alg": d.cert.alg, "ak": hex::encode(d.cert.ak), "dk_alg": d.cert.dk_alg,
+        "created": d.cert.created, "sig": hex::encode(d.cert.sig),
     });
     register_device_with(ws, a, d, cert).await
 }
@@ -363,7 +366,7 @@ async fn bad_certificates_are_refused_and_legacy_register_still_works() {
         &mut ws,
         &a,
         &d,
-        json!({"ak": hex::encode(d.cert.ak), "created": d.cert.created, "sig": hex::encode(sig)}),
+        json!({"alg": 1, "ak": hex::encode(d.cert.ak), "dk_alg": 1, "created": d.cert.created, "sig": hex::encode(sig)}),
     )
     .await;
     assert_eq!(r["code"], "register_failed", "{r}");
@@ -375,7 +378,7 @@ async fn bad_certificates_are_refused_and_legacy_register_still_works() {
         &mut ws,
         &a,
         &d,
-        json!({"ak": hex::encode(c.ak), "created": c.created, "sig": hex::encode(c.sig)}),
+        json!({"alg": c.alg, "ak": hex::encode(c.ak), "dk_alg": c.dk_alg, "created": c.created, "sig": hex::encode(c.sig)}),
     )
     .await;
     assert_eq!(r["code"], "register_failed", "{r}");

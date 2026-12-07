@@ -281,6 +281,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     AppEvent::Path { peer_id, state } => {
                         out(json!({"event": "path", "peer_id": peer_id, "state": format!("{state:?}")}))
                     }
+                    AppEvent::PathRoute { peer_id, route } => {
+                        out(json!({"event": "path_route", "peer_id": peer_id, "route": route.map(|r| format!("{r:?}"))}))
+                    }
                     AppEvent::Message(m) if m.direction == Direction::Received => {
                         out(json!({"event": "message", "from": m.peer_id, "text": m.text}));
                         if echo {

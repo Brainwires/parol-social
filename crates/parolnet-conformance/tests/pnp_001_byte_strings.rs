@@ -265,6 +265,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
     check(
         "IdentityRotationPayload",
         &IdentityRotationPayload {
+            alg: 1,
             old_peer_id: [0x81; 32],
             new_peer_id: [0x82; 32],
             new_ed25519_pub: [0x83; 32],

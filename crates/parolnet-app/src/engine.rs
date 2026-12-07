@@ -55,7 +55,7 @@ use crate::wire::{
 };
 use crate::{
     AppConfig, AppError, AppEvent, AppHandle, ChatMessage, Command, Contact, ContactView,
-    DeliveryState, Direction, PathState, RelayState, Snapshot, TurnSettings, now_ms,
+    DeliveryState, Direction, PathRoute, PathState, RelayState, Snapshot, TurnSettings, now_ms,
 };
 
 /// What a data connection goes to (PNP-014 §9.1): a device of an account, or the one unnamed
@@ -350,6 +350,8 @@ struct Conn {
     /// Our local description and the remote one we applied (for the channel binding).
     local_sdp: Option<String>,
     remote_sdp: Option<String>,
+    /// How the connection runs, from its first quality digest (the selected candidate pair).
+    route: Option<PathRoute>,
     /// Our CHANNEL_BINDING went out on this connection.
     binding_sent: bool,
     /// The peer's CHANNEL_BINDING verified (PNP-001 §10.5.1): only now is the path direct.
@@ -952,6 +954,34 @@ impl Engine {
         best
     }
 
+    /// How the path to a contact runs: the best of its verified connections' routes (a direct
+    /// one before one through our TURN server before one through theirs); `None` when none
+    /// has reported its candidate pair.
+    fn aggregate_route(&self, peer: &str) -> Option<PathRoute> {
+        let rank = |r: PathRoute| match r {
+            PathRoute::Direct => 3,
+            PathRoute::OwnTurn => 2,
+            PathRoute::PeerTurn => 1,
+        };
+        self.peers
+            .iter()
+            .filter(|(route, st)| route.peer == peer && st.path == PathState::Direct)
+            .filter_map(|(_, st)| st.conn.as_ref().and_then(|c| c.route))
+            .max_by_key(|r| rank(*r))
+    }
+
+    /// Tell the client how the contact's path runs (after a connection's first digest).
+    fn emit_route(&mut self, route: &Route) {
+        let peer = route.peer.clone();
+        if peer != self.me && !self.link_channel(route) {
+            let agg = self.aggregate_route(&peer);
+            self.emit(AppEvent::PathRoute {
+                peer_id: peer,
+                route: agg,
+            });
+        }
+    }
+
     fn set_path(&mut self, route: &Route, path: PathState) {
         let st = self.peer_mut(route);
         if st.path != path {
@@ -1172,6 +1202,7 @@ impl Engine {
                 .map(|c| ContactView {
                     contact: c.clone(),
                     path: self.aggregate_path(&c.peer_id),
+                    route: self.aggregate_route(&c.peer_id),
                     queued: self.state.queued_for(&c.peer_id),
                     ice_restarts: self
                         .peers
@@ -2350,6 +2381,7 @@ impl Engine {
             ever_connected: false,
             local_sdp: None,
             remote_sdp: None,
+            route: None,
             binding_sent: false,
             verified: false,
             described: false,
@@ -2675,8 +2707,17 @@ impl Engine {
             | RtcEvent::RemoteOpusParameters { .. }
             | RtcEvent::LocalMedia { .. }
             | RtcEvent::TargetBitrate { .. }
-            | RtcEvent::Quality(_)
             | RtcEvent::RemoteOfferIgnored => {}
+            RtcEvent::Quality(quality) => {
+                // The first digest comes right after `Connected`: the selected candidate pair
+                // says whether the path runs through a TURN server.
+                let known = PathRoute::of(&quality);
+                if conn.route != known {
+                    conn.route = known;
+                    let route = peer.clone();
+                    self.emit_route(&route);
+                }
+            }
         }
     }
 

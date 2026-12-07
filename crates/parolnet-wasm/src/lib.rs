@@ -457,7 +457,12 @@ pub fn sign_relay_register(nonce_hex: &str, relay_name: &str) -> Result<String, 
         .try_into()
         .map_err(|_| JsError::new("the challenge nonce must be 32 bytes"))?;
     let relay = RelayName::parse(relay_name).map_err(|e| JsError::new(&e.to_string()))?;
-    let signature = sign_with_identity(&register_signable(&nonce, &relay, None))?;
+    let signature = sign_with_identity(&register_signable(
+        parolnet_crypto::ED25519,
+        &nonce,
+        &relay,
+        None,
+    ))?;
     Ok(hex::encode(signature))
 }
 

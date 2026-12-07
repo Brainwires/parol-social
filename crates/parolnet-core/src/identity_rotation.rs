@@ -105,6 +105,8 @@ pub fn rotate_identity_for_peers(
 /// signature) so the JS side doesn't need a base64 or CBOR decoder.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct PayloadJson {
+    /// `alg` of the new key (PNP-002 §8.2, §12).
+    pub alg: u8,
     pub old_peer_id: String,
     pub new_peer_id: String,
     pub new_ed25519_pub: String,
@@ -116,6 +118,7 @@ pub struct PayloadJson {
 impl From<&IdentityRotationPayload> for PayloadJson {
     fn from(p: &IdentityRotationPayload) -> Self {
         Self {
+            alg: p.alg,
             old_peer_id: hex::encode(p.old_peer_id),
             new_peer_id: hex::encode(p.new_peer_id),
             new_ed25519_pub: hex::encode(p.new_ed25519_pub),
@@ -140,6 +143,7 @@ impl TryFrom<&PayloadJson> for IdentityRotationPayload {
             Ok(a)
         }
         Ok(IdentityRotationPayload {
+            alg: p.alg,
             old_peer_id: decode_32(&p.old_peer_id)?,
             new_peer_id: decode_32(&p.new_peer_id)?,
             new_ed25519_pub: decode_32(&p.new_ed25519_pub)?,

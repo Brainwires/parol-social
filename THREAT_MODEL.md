@@ -264,7 +264,18 @@ them is future work, needed before that computer exists, not before it is used o
   certificates, device lists, pre-key signatures, safety numbers and the SAS rest on Ed25519,
   which stays classical. That does not expose recordings (a signature checked today cannot be
   forged into the past, and `SK` does not come from the signatures), but an adversary with the
-  quantum computer could impersonate from then on. ML-DSA is future work.
+  quantum computer could impersonate from then on. ML-DSA is future work. What is in place for
+  it (PNP-002 §12, December 2026): every signed format of PNP-002, PNP-014 and PNP-001 §10.7
+  (the device certificate, the device list, the register messages, the identity rotation
+  payload) names the algorithm of the keys it carries with a one-byte `alg`, and every
+  post-quantum bundle and handshake names its KEM with `kem_id`, each under the signature or
+  the associated data of its object; a verifier refuses a value it does not know before any
+  cryptographic operation, and nothing is negotiated. Adding ML-DSA, SLH-DSA or a non-lattice
+  KEM is a new value and the verifiers that know it, not a new format per object. The
+  identifiers are not a downgrade surface: changing one changes signed or authenticated bytes.
+  The PNP-008 federation and descriptor signatures and the PNP-009 sender-key and group formats
+  do not carry `alg` yet; the relay and authority keys are the longest-lived roots and the
+  first that should move, with a dual (ML-DSA plus SLH-DSA) form still to be specified.
 - **Calls and media with a browser peer.** The SRTP keys of a call come from the call
   connection's DTLS handshake, not from the session. Between two native clients that handshake
   is post-quantum (the call media row below); with a browser peer (the web app) it is whatever
@@ -301,7 +312,7 @@ policy override of PNP-002-MAY-005 is not):**
 | Groups (PNP-009 sender keys today; PNP-012 MLS, PNP-013 SFrame, not built) | **No** today; MLS's post-quantum ciphersuites are separate work | Sender keys are distributed in pairwise sessions, so a group's keys are as protected as the weakest session that carried them, and the sender-key ratchet itself adds no post-quantum freshness. |
 | Bootstrap (PNP-003) | The bootstrap secret is from a QR / passphrase, symmetric: post-quantum by nature; the bundle it carries is post-quantum under PNP-002 §11.8, made for that pairing alone and erased when it ends | — |
 | Backup (web app, format 2) | No session in it, so nothing of one to break; the identity secret in it is an Ed25519 key (above) | `docs/web-port/backup.md`; PNP-015-MUST-023, PNP-014-MUST-084. |
-| Identity, device certificates, device lists, pre-key signatures, safety numbers | **Classical signatures (Ed25519)**; not retroactively breakable; ML-DSA is future work | — |
+| Identity, device certificates, device lists, pre-key signatures, safety numbers | **Classical signatures (Ed25519)**; not retroactively breakable; ML-DSA is future work | Every one of these formats (and the relay register message and the rotation payload) carries the key's algorithm identifier under the signature (PNP-002 §12, PNP-002-MUST-064), so the move needs no flag day per format. |
 | At-rest storage (SQLCipher, WebCrypto AES-GCM) | Symmetric, 256-bit: unaffected | — |
 
 **Cost and what the path sees.** A post-quantum bundle is about 3.2 KB larger, a handshake init

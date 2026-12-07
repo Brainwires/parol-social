@@ -278,9 +278,12 @@ export class RelayClient {
           this.down(s, "could not sign the challenge");
           return;
         }
+        // `alg` 1 is Ed25519 (PNP-002 §12), the key's algorithm; it is under the signature
+        // (PNP-001 §10.7 v0.25).
         this.raw(s, {
           type: "register",
           peer_id: opts.peerId,
+          alg: 1,
           pubkey: opts.publicKey,
           signature,
           nonce: frame.nonce,

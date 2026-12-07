@@ -352,7 +352,7 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
         >
           <bdi>{name}</bdi>
         </h1>
-        <Line state={line} name={name} />
+        <Line state={line} name={name} route={view.route} />
         {callButton(false)}
         {callButton(true)}
       </header>

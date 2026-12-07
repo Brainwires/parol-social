@@ -35,6 +35,7 @@ Files in `ops/fail2ban/` (the versions running on biscuits):
 
 ```
 sudo mkdir -p /var/log/parolnet /etc/parolnet/banned
+sudo chown 101:101 /var/log/parolnet   # nginx writes the log as the container's uid 101
 sudo install -m 0644 ops/fail2ban/parolnet.conf /etc/fail2ban/filter.d/parolnet.conf
 sudo install -m 0644 ops/fail2ban/parolnet-nginx-deny.conf /etc/fail2ban/action.d/parolnet-nginx-deny.conf
 sudo install -m 0644 ops/fail2ban/jail-parolnet.conf /etc/fail2ban/jail.d/parolnet.conf

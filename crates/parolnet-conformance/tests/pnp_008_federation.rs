@@ -2210,16 +2210,123 @@ fn reputation_persisted_every_10_minutes() {
     assert!(!r.persist_due(REPUTATION_PERSIST_INTERVAL_SECS + 1));
 }
 
+/// MUST-037: what leaves a node is the descriptor (gossiped, synced and endorsed as its
+/// deterministic CBOR), the `FederationSync` and the `FederationHeartbeat` (with its
+/// `LoadHint`). Each is decoded here as a CBOR map and its key set compared with the
+/// specification's (§3, §4.1, §4.2): none has a key for the reputation state
+/// (`RelayReputation`: score, successes, failures, malformed_contrib, flags, last update).
 #[clause("PNP-008-MUST-037")]
 #[test]
 fn reputation_never_exported_or_synced() {
-    // Architectural — no FederationSync payload carries reputation scores.
-    // Pin by compile-time absence: reputation lives in `parolnet_relay::health`
-    // (a private local signal) while on-the-wire descriptor types are in
-    // `parolnet_relay::directory` and `parolnet_relay::authority`. Importing
-    // RelayReputation through the directory schema is not a valid path.
-    use parolnet_relay::directory::RelayDescriptor;
-    let _: fn(&RelayDescriptor) -> Option<parolnet_relay::health::RelayReputation> = |_| None;
+    use ciborium::Value;
+    use parolnet_protocol::federation::{
+        FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, SyncScope,
+    };
+    fn keys(bytes: &[u8]) -> Vec<String> {
+        let v: Value = ciborium::from_reader(bytes).unwrap();
+        let Value::Map(m) = v else { panic!("a map") };
+        let mut keys: Vec<String> = m
+            .iter()
+            .map(|(k, _)| k.as_text().expect("text keys").to_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+    const REPUTATION: [&str; 8] = [
+        "score",
+        "successes",
+        "failures",
+        "malformed_contrib",
+        "flags_set",
+        "reputation",
+        "last_update",
+        "ewma",
+    ];
+    let relay = sk(7);
+    let d = signed_descriptor(&relay, "203.0.113.1:443", now_secs());
+    let descriptor_keys = keys(&d.endorsement_signable_bytes());
+    assert_eq!(
+        descriptor_keys,
+        [
+            "addr",
+            "bandwidth_class",
+            "bandwidth_estimate",
+            "identity_key",
+            "next_pubkey",
+            "peer_id",
+            "signature",
+            "timestamp",
+            "uptime_secs",
+            "x25519_key",
+        ]
+    );
+    let mut sync = FederationSync {
+        sync_id: [1; 16],
+        since_timestamp: 0,
+        iblt: vec![],
+        scope: SyncScope::DescriptorsOnly,
+        requested_digests: None,
+        response_descriptors: None,
+        timestamp: now_secs(),
+        signature: [0; 64],
+    };
+    sync.sign(&relay).unwrap();
+    let sync_keys = keys(&sync.to_cbor().unwrap());
+    assert_eq!(
+        sync_keys,
+        [
+            "iblt",
+            "requested_digests",
+            "response_descriptors",
+            "scope",
+            "signature",
+            "since_timestamp",
+            "sync_id",
+            "timestamp",
+        ]
+    );
+    let mut hb = FederationHeartbeat {
+        counter: 1,
+        load_hint: LoadHint {
+            circuits: 3,
+            bandwidth_bps: 1000,
+        },
+        flags: HeartbeatFlags::empty(),
+        timestamp: now_secs(),
+        signature: [0; 64],
+    };
+    hb.sign(&relay).unwrap();
+    let hb_cbor = hb.to_cbor().unwrap();
+    assert_eq!(
+        keys(&hb_cbor),
+        ["counter", "flags", "load_hint", "signature", "timestamp"]
+    );
+    // The load hint is the circuits count and the bandwidth, nothing of the score.
+    let v: Value = ciborium::from_reader(&hb_cbor[..]).unwrap();
+    let Value::Map(m) = v else { panic!("a map") };
+    let (_, load) = m
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("load_hint"))
+        .unwrap();
+    let Value::Map(load) = load else {
+        panic!("load_hint is a map")
+    };
+    let mut load_keys: Vec<&str> = load.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+    load_keys.sort();
+    assert_eq!(load_keys, ["bandwidth_bps", "circuits"]);
+    for set in [&descriptor_keys, &sync_keys] {
+        for r in REPUTATION {
+            assert!(!set.iter().any(|k| k == r), "{r} on the wire");
+        }
+    }
+    // And the reputation type itself has the fields that stay home.
+    let rep = parolnet_relay::health::RelayReputation::new(0);
+    let _ = (
+        rep.score,
+        rep.successes,
+        rep.failures,
+        rep.malformed_contrib,
+    );
 }
 
 // -- §8 Bootstrap channels ----------------------------------------------------
@@ -2516,18 +2623,66 @@ fn pluggable_transport_selection_is_uniform_per_session() {
 
 // -- §9 Bridges (private distribution) ----------------------------------------
 
+/// MUST-051: a `BridgeDescriptor` is not something a `FederationSync` can carry or a relay
+/// directory can hold. Its deterministic CBOR, offered as a `response_descriptors` entry, is
+/// refused by the receiver's entry check (MUST-109: it is not a relay descriptor), the
+/// directory's descriptor decoder refuses it (MUST-112: unknown keys), and the mesh's gossip
+/// payload registry has no code for it (0x01 to 0x05 are the PNP-005 types; the bridge
+/// announcement 0x08 of §4.3 is a private disclosure to one recipient, not a gossip type).
 #[clause("PNP-008-MUST-051")]
 #[test]
 fn bridge_descriptor_not_gossiped_or_synced() {
-    // Architectural — bridges distribute out-of-band only. Pin via gossip
-    // payload type registry excluding a "BridgeDescriptor" value.
+    use parolnet_protocol::federation::{
+        BridgeDescriptor, PluggableTransport, PublicKeyBundle, ResponseDescriptor,
+    };
     use parolnet_protocol::gossip::GossipPayloadType;
-    for code in 0x01u8..=0x05 {
-        if let Some(t) = GossipPayloadType::from_u8(code) {
-            // None of these are BridgeDescriptor.
-            let _ = t;
-        }
-    }
+    use parolnet_relay::authority::ResponseEntryError;
+    use sha2::{Digest, Sha256};
+    let bridge_key = sk(9);
+    let identity_key = bridge_key.verifying_key().to_bytes();
+    let mut bridge = BridgeDescriptor {
+        peer_id: Sha256::digest(identity_key).into(),
+        transports: vec![PluggableTransport {
+            id: "direct_tls".into(),
+            args: [("endpoint".to_owned(), "203.0.113.9:443".to_owned())]
+                .into_iter()
+                .collect(),
+        }],
+        public_keys: PublicKeyBundle {
+            identity_key,
+            x25519_key: [0xCC; 32],
+        },
+        capabilities: 0,
+        issued_at: now_secs(),
+        signature: [0; 64],
+    };
+    bridge.sign(&bridge_key).unwrap();
+    assert!(bridge.verify());
+    let bytes = parolnet_protocol::det_cbor::to_deterministic_cbor(&bridge).unwrap();
+    // As a sync entry: not a relay descriptor, dropped.
+    let authority = sk(1);
+    let entry = ResponseDescriptor {
+        descriptor: bytes.clone(),
+        endorsements: vec![],
+    };
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(
+            &entry,
+            &[authority.verifying_key().to_bytes()],
+            1,
+            now_secs()
+        ),
+        Err(ResponseEntryError::Undecodable(_))
+    ));
+    // The directory's decoder refuses it outright.
+    assert!(ciborium::from_reader::<RelayDescriptor, _>(&bytes[..]).is_err());
+    // No gossip payload type names a bridge descriptor.
+    assert!(GossipPayloadType::from_u8(0x08).is_none());
+    assert!((0x01u8..=0x05).all(|c| {
+        !format!("{:?}", GossipPayloadType::from_u8(c).unwrap())
+            .to_lowercase()
+            .contains("bridge")
+    }));
 }
 
 #[clause("PNP-008-MUST-052")]
@@ -3216,4 +3371,74 @@ fn unknown_or_missing_map_keys_are_refused() {
     assert!(FederationHeartbeat::from_cbor(&hb).is_ok());
     assert!(FederationHeartbeat::from_cbor(&edit(&hb, add)).is_err());
     assert!(FederationHeartbeat::from_cbor(&edit(&hb, drop_key("flags"))).is_err());
+}
+
+// -- §4.1.1 response entries: deterministic bytes or nothing (testing audit P1.2) ----------
+
+/// MUST-109 / MUST-103: a `response_descriptors` entry whose `descriptor` bytes are not the
+/// deterministic CBOR of the descriptor they decode to is refused, however valid the
+/// descriptor and its endorsement are. Three non-canonical encodings of one valid descriptor:
+/// the map in declaration order (what a plain serializer writes), the map with an indefinite
+/// length, and a non-minimal integer; the canonical bytes themselves are accepted.
+#[clause("PNP-008-MUST-109", "PNP-008-MUST-103", "PNP-008-MUST-002")]
+#[test]
+fn a_response_entry_in_non_canonical_cbor_is_refused() {
+    use parolnet_protocol::federation::ResponseDescriptor;
+    use parolnet_relay::authority::ResponseEntryError;
+    let authority = sk(1);
+    let relay = sk(7);
+    let now = now_secs();
+    let d = signed_descriptor(&relay, "203.0.113.7:443", now);
+    let endorsement = make_endorsement(&authority, &d);
+    let trusted = [authority.verifying_key().to_bytes()];
+    let canonical = d.endorsement_signable_bytes();
+    let entry = |bytes: Vec<u8>| ResponseDescriptor {
+        descriptor: bytes,
+        endorsements: vec![(&endorsement).into()],
+    };
+    EndorsedDescriptor::from_response_entry(&entry(canonical.clone()), &trusted, 1, now)
+        .expect("the canonical bytes are accepted");
+
+    // (a) Declaration order: a plain ciborium serialization of the same descriptor.
+    let mut declared = Vec::new();
+    ciborium::into_writer(&d, &mut declared).unwrap();
+    assert_ne!(
+        declared, canonical,
+        "the declaration order is not the canonical one"
+    );
+    let back: RelayDescriptor = ciborium::from_reader(&declared[..]).unwrap();
+    assert_eq!(
+        back.endorsement_signable_bytes(),
+        canonical,
+        "the same descriptor"
+    );
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(declared), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
+    // (b) The canonical map with an indefinite length (0xbf ... 0xff).
+    assert_eq!(canonical[0], 0xaa, "ten keys");
+    let mut indefinite = canonical.clone();
+    indefinite[0] = 0xbf;
+    indefinite.push(0xff);
+    let back: RelayDescriptor = ciborium::from_reader(&indefinite[..]).unwrap();
+    assert_eq!(back.endorsement_signable_bytes(), canonical);
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(indefinite), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
+    // (c) A non-minimal integer: bandwidth_class 1 written as 0x18 0x01.
+    let key = b"\x6fbandwidth_class\x01";
+    let at = canonical
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("bandwidth_class 1 in the canonical bytes");
+    let mut non_minimal = canonical.clone();
+    non_minimal.splice(at + key.len() - 1..at + key.len(), [0x18, 0x01]);
+    let back: RelayDescriptor = ciborium::from_reader(&non_minimal[..]).unwrap();
+    assert_eq!(back.endorsement_signable_bytes(), canonical);
+    assert!(matches!(
+        EndorsedDescriptor::from_response_entry(&entry(non_minimal), &trusted, 1, now),
+        Err(ResponseEntryError::NotDeterministic)
+    ));
 }

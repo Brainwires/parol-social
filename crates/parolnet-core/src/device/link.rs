@@ -506,13 +506,13 @@ impl NewDeviceLink {
         if init.kind != LinkHandshakeType::LinkInit {
             return Err(LinkError::Malformed);
         }
-        if !nonces.check_and_record(&init.nonce, now_secs) {
-            return Err(LinkError::Replay);
-        }
         let my_dk = self.device.public_key_bytes();
         let seed = self.seed.as_ref().ok_or(LinkError::WrongState)?;
         let ls = derive_link_secret(seed, &my_dk, &init.dk).map_err(|_| LinkError::Malformed)?;
         // PNP-014-MUST-034: the linker's proof, with its role byte, before anything else.
+        // The proof is checked before the nonce is recorded (security review L-10): a copy of
+        // the genuine LINK_INIT with a corrupted proof, delivered first, would otherwise
+        // record the nonce and make the genuine one fail as a replay.
         if !verify_link_proof(
             &ls,
             LinkRole::Linker,
@@ -522,6 +522,9 @@ impl NewDeviceLink {
             &init.proof,
         ) {
             return Err(LinkError::ProofFailed);
+        }
+        if !nonces.check_and_record(&init.nonce, now_secs) {
+            return Err(LinkError::Replay);
         }
         // MUST-098: one authenticating LINK_INIT per `ls`; the code is spent.
         self.seed = None;

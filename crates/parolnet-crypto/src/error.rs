@@ -24,6 +24,11 @@ pub enum CryptoError {
     #[error("invalid pre-key bundle: {reason}")]
     InvalidPreKeyBundle { reason: String },
 
+    /// An algorithm identifier (`alg`, `kem_id`; PNP-002 §12) this version does not define.
+    /// Refused before any cryptographic operation (PNP-002-MUST-064).
+    #[error("unknown algorithm identifier {id:#04x} in {what}")]
+    UnknownAlgorithm { what: &'static str, id: u8 },
+
     /// A device certificate (PNP-014 §3.2) did not verify, or is not from the account the
     /// verifier expected (PNP-014-MUST-004).
     #[error("invalid device certificate: {reason}")]

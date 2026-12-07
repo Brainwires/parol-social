@@ -33,14 +33,18 @@ pub use register::{
 };
 
 use crate::ProtocolError;
+use parolnet_crypto::alg::check_sig_alg;
 use parolnet_crypto::device::DeviceCertificate;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
-/// The wire form of a [`DeviceCertificate`] (PNP-014 §3.2): keys `ak`, `dk`, `created`, `sig`.
+/// The wire form of a [`DeviceCertificate`] (PNP-014 §3.2): keys `alg`, `ak`, `dk_alg`, `dk`,
+/// `created`, `sig`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireDeviceCertificate {
+    alg: u8,
     ak: ByteBuf,
+    dk_alg: u8,
     dk: ByteBuf,
     created: u64,
     sig: ByteBuf,
@@ -49,7 +53,9 @@ pub(crate) struct WireDeviceCertificate {
 impl From<&DeviceCertificate> for WireDeviceCertificate {
     fn from(c: &DeviceCertificate) -> Self {
         Self {
+            alg: c.alg,
             ak: ByteBuf::from(c.ak.to_vec()),
+            dk_alg: c.dk_alg,
             dk: ByteBuf::from(c.dk.to_vec()),
             created: c.created,
             sig: ByteBuf::from(c.sig.to_vec()),
@@ -60,8 +66,20 @@ impl From<&DeviceCertificate> for WireDeviceCertificate {
 impl TryFrom<WireDeviceCertificate> for DeviceCertificate {
     type Error = ProtocolError;
     fn try_from(w: WireDeviceCertificate) -> Result<Self, ProtocolError> {
+        // PNP-002-MUST-064: an algorithm this version does not define is refused before the
+        // keys are read.
+        check_sig_alg(w.alg, "cert.alg").map_err(|_| ProtocolError::UnknownAlgorithm {
+            what: "cert.alg",
+            id: w.alg,
+        })?;
+        check_sig_alg(w.dk_alg, "cert.dk_alg").map_err(|_| ProtocolError::UnknownAlgorithm {
+            what: "cert.dk_alg",
+            id: w.dk_alg,
+        })?;
         Ok(Self {
+            alg: w.alg,
             ak: fixed::<32>(&w.ak, "cert.ak")?,
+            dk_alg: w.dk_alg,
             dk: fixed::<32>(&w.dk, "cert.dk")?,
             created: w.created,
             sig: fixed::<64>(&w.sig, "cert.sig")?,
@@ -107,16 +125,28 @@ mod tests {
         let dk = DeviceKeyPair::from_secret_bytes(&[2; 32]);
         let cert = DeviceCertificate::sign(&ak, &dk.public_key_bytes(), 1_796_342_400);
         let bytes = encode_device_certificate(&cert).unwrap();
-        // {"ak": h'..', "dk": h'..', "created": .., "sig": h'..'}
-        assert_eq!(bytes[0], 0xa4);
-        assert_eq!(&bytes[1..4], b"\x62ak");
+        // {"alg": 1, "ak": h'..', "dk_alg": 1, "dk": h'..', "created": .., "sig": h'..'}
+        assert_eq!(bytes[0], 0xa6);
+        assert_eq!(&bytes[1..6], b"\x63alg\x01");
+        assert_eq!(&bytes[6..9], b"\x62ak");
         let back = decode_device_certificate(&bytes).unwrap();
         assert_eq!(back, cert);
         back.verify(&ak.peer_id()).unwrap();
         // Wrong lengths are refused at decode time.
         let mut short = bytes.clone();
-        short[3 + 1] = 0x58;
-        short[3 + 2] = 0x1f;
+        short[8 + 1] = 0x58;
+        short[8 + 2] = 0x1f;
         assert!(decode_device_certificate(&short).is_err());
+        // An algorithm this version does not define is refused at decode time
+        // (PNP-002-MUST-064), for either key.
+        let mut other_alg = bytes.clone();
+        other_alg[5] = 0x02;
+        assert!(matches!(
+            decode_device_certificate(&other_alg),
+            Err(ProtocolError::UnknownAlgorithm {
+                what: "cert.alg",
+                id: 0x02
+            })
+        ));
     }
 }

@@ -3,13 +3,14 @@
 
 use crate::relay_auth::{REGISTER_NONCE_LEN, RelayName, push_name};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use parolnet_crypto::device::device_id;
 use parolnet_crypto::{DeviceKeyPair, IdentityKeyPair};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-/// Label of a per-device register answer (PNP-014-MUST-053): 26 ASCII bytes.
-pub const DEVICE_REGISTER_LABEL: &[u8; 26] = b"PNP-014-device-register-v1";
+/// Label of a per-device register answer (PNP-014-MUST-053, v0.7): 26 ASCII bytes.
+pub const DEVICE_REGISTER_LABEL: &[u8; 26] = b"PNP-014-device-register-v2";
 /// Label of a device revocation (PNP-014 §8.4): 24 ASCII bytes.
 pub const DEVICE_REVOKE_LABEL: &[u8; 24] = b"PNP-014-device-revoke-v1";
 /// Length of [`device_revoke_signable`]: label, peer_id, device_id.
@@ -30,12 +31,16 @@ pub enum RegisterError {
     /// The signature does not verify over the rebuilt message.
     #[error("signature does not verify")]
     BadSignature,
+    /// `alg` is not an algorithm this version defines (PNP-002 §12, PNP-002-MUST-064).
+    #[error("unknown algorithm identifier {0:#04x}")]
+    UnknownAlgorithm(u8),
 }
 
 /// The bytes a device signs to answer a register challenge (PNP-014 §8.1):
 ///
 /// ```text
-/// label      26  "PNP-014-device-register-v1"
+/// label      26  "PNP-014-device-register-v2"
+/// alg         1  algorithm of the device key (PNP-002 §12): 0x01 = Ed25519
 /// peer_id    32
 /// device_id  32
 /// nonce      32  the relay's challenge
@@ -45,14 +50,16 @@ pub enum RegisterError {
 /// name        n  the canonical relay name the client dialed
 /// ```
 pub fn device_register_signable(
+    alg: u8,
     peer_id: &[u8; 32],
     device_id: &[u8; 32],
     nonce: &[u8; REGISTER_NONCE_LEN],
     relay: &RelayName,
     pinned_relay_key: Option<&[u8; 32]>,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(26 + 32 * 3 + 1 + 32 + 2 + relay.as_str().len());
+    let mut buf = Vec::with_capacity(26 + 1 + 32 * 3 + 1 + 32 + 2 + relay.as_str().len());
     buf.extend_from_slice(DEVICE_REGISTER_LABEL);
+    buf.push(alg);
     buf.extend_from_slice(peer_id);
     buf.extend_from_slice(device_id);
     buf.extend_from_slice(nonce);
@@ -80,6 +87,7 @@ pub fn sign_device_register(
     pinned_relay_key: Option<&[u8; 32]>,
 ) -> [u8; 64] {
     device_key.sign(&device_register_signable(
+        ED25519,
         peer_id,
         &device_key.device_id(),
         nonce,
@@ -89,10 +97,13 @@ pub fn sign_device_register(
 }
 
 /// What a relay checks of the signature on a per-device `register` (PNP-014-MUST-054, the
-/// parts about the device key): `device_id` is the hash of `pubkey`, and `signature`
-/// verifies under `pubkey` over the message rebuilt from the relay's own nonce and name.
-/// The certificate check is [`parolnet_crypto::DeviceCertificate::verify`].
+/// parts about the device key): `alg` is one this version defines (first, PNP-002-MUST-064),
+/// `device_id` is the hash of `pubkey`, and `signature` verifies under `pubkey` over the
+/// message rebuilt from `alg` as received and the relay's own nonce and name. The
+/// certificate check is [`parolnet_crypto::DeviceCertificate::verify`].
+#[allow(clippy::too_many_arguments)]
 pub fn verify_device_register(
+    alg: u8,
     pubkey: &[u8; 32],
     peer_id: &[u8; 32],
     device_id_claimed: &[u8; 32],
@@ -101,12 +112,19 @@ pub fn verify_device_register(
     pinned_relay_key: Option<&[u8; 32]>,
     signature: &[u8; 64],
 ) -> Result<(), RegisterError> {
+    check_sig_alg(alg, "register alg").map_err(|_| RegisterError::UnknownAlgorithm(alg))?;
     if !bool::from(device_id(pubkey).ct_eq(device_id_claimed)) {
         return Err(RegisterError::DeviceId);
     }
     let key = VerifyingKey::from_bytes(pubkey).map_err(|_| RegisterError::BadKey)?;
-    let message =
-        device_register_signable(peer_id, device_id_claimed, nonce, relay, pinned_relay_key);
+    let message = device_register_signable(
+        alg,
+        peer_id,
+        device_id_claimed,
+        nonce,
+        relay,
+        pinned_relay_key,
+    );
     key.verify(&message, &Signature::from_bytes(signature))
         .map_err(|_| RegisterError::BadSignature)
 }
@@ -162,6 +180,7 @@ mod tests {
         let nonce = [0x5a; 32];
         let sig = sign_device_register(&dk, &ak.peer_id(), &nonce, &relay, None);
         verify_device_register(
+            ED25519,
             &dk.public_key_bytes(),
             &ak.peer_id(),
             &dk.device_id(),
@@ -176,6 +195,7 @@ mod tests {
         let other = RelayName::parse("other.example:443").unwrap();
         let v = |relay, pinned, nonce: [u8; 32], id| {
             verify_device_register(
+                ED25519,
                 &dk.public_key_bytes(),
                 &ak.peer_id(),
                 &id,
@@ -201,6 +221,37 @@ mod tests {
             v(&relay, None, nonce, dk.provisional_peer_id()),
             Err(RegisterError::DeviceId)
         );
+        // An algorithm this version does not define is refused before anything else
+        // (PNP-002-MUST-064), and a known one the signer did not sign for fails the
+        // signature: the byte is under it.
+        assert_eq!(
+            verify_device_register(
+                0x02,
+                &dk.public_key_bytes(),
+                &ak.peer_id(),
+                &dk.device_id(),
+                &nonce,
+                &relay,
+                None,
+                &sig,
+            ),
+            Err(RegisterError::UnknownAlgorithm(0x02))
+        );
+        let other_alg =
+            device_register_signable(0x02, &ak.peer_id(), &dk.device_id(), &nonce, &relay, None);
+        assert_ne!(
+            other_alg,
+            device_register_signable(
+                ED25519,
+                &ak.peer_id(),
+                &dk.device_id(),
+                &nonce,
+                &relay,
+                None
+            )
+        );
+        assert_eq!(&other_alg[..26], b"PNP-014-device-register-v2");
+        assert_eq!(other_alg[26], 0x02);
     }
 
     #[test]

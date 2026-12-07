@@ -23,6 +23,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
 pub mod aead;
+pub mod alg;
 pub mod deniable;
 pub mod device;
 pub mod double_ratchet;
@@ -39,8 +40,10 @@ pub mod sender_key;
 pub mod wipe;
 pub mod x3dh;
 
+pub use alg::ED25519;
 pub use device::{DeviceCertificate, DeviceKeyPair, DevicePreKeyBundle};
 pub use error::CryptoError;
+pub use mlkem::KEM_ID;
 pub use mlkem::{KemSharedSecret, MlKemCiphertext, MlKemDecapsulationKey, MlKemEncapsulationKey};
 pub use pq_ratchet::{PqHeader, PqRatchetSession};
 pub use pqxdh::{PqPreKeyBundle, PqPreKeys, PqxdhHeader, SessionKind};

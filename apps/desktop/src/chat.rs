@@ -23,7 +23,7 @@ use gpui_component::progress::Progress;
 use parolnet_app::KeyStorage;
 use parolnet_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
-    DeliveryState, Direction, PathState, RelayState, TransferInfo, pairing_code_text,
+    DeliveryState, Direction, PathRoute, PathState, RelayState, TransferInfo, pairing_code_text,
 };
 
 use crate::call::{CallSession, DeviceLists, MediaOptions};
@@ -100,15 +100,28 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from("parolnet-data")
 }
 
-/// The line under a contact's name in the chat header.
-pub fn path_text(path: PathState, name: &str, queued: usize) -> String {
+/// The line under a contact's name in the chat header. `route` is how a `Direct` path runs,
+/// once the connection has reported its candidate pair: the words say when it goes through a
+/// TURN server instead of between the devices.
+pub fn path_text(path: PathState, route: Option<PathRoute>, name: &str, queued: usize) -> String {
     let waiting = match queued {
         0 => String::new(),
         1 => " (1 message waiting)".to_owned(),
         n => format!(" ({n} messages waiting)"),
     };
     match path {
-        PathState::Direct => "Direct connection, end-to-end encrypted and verified".to_owned(),
+        PathState::Direct => match route {
+            Some(PathRoute::OwnTurn) => {
+                "Connected through your TURN server, end-to-end encrypted and verified".to_owned()
+            }
+            Some(PathRoute::PeerTurn) => {
+                "Connected through their TURN server, end-to-end encrypted and verified"
+                    .to_owned()
+            }
+            Some(PathRoute::Direct) | None => {
+                "Direct connection, end-to-end encrypted and verified".to_owned()
+            }
+        },
         PathState::Connecting => format!("Connecting to {name}…{waiting}"),
         PathState::Offline => format!("Waiting for {name} to come online{waiting}"),
         PathState::Unknown => format!("Not connected{waiting}"),
@@ -289,6 +302,8 @@ enum DeviceKind {
 struct ContactRow {
     contact: Contact,
     path: PathState,
+    /// How a `Direct` path runs (through a TURN server or not), once reported.
+    route: Option<PathRoute>,
     /// A session with one of the contact's devices is classical, not post-quantum
     /// (PNP-002-MUST-060, SHOULD-015): the conversation says so.
     classical: bool,
@@ -427,6 +442,7 @@ impl ChatView {
                         classical: c.classical_session,
                         contact: c.contact,
                         path: c.path,
+                        route: c.route,
                     })
                     .collect();
                 view.messages = loaded;
@@ -483,6 +499,7 @@ impl ChatView {
                         self.contacts.push(ContactRow {
                             contact: c,
                             path: PathState::Unknown,
+                            route: None,
                             classical: false,
                         });
                         // A contact who just scanned our code: open the chat.
@@ -493,6 +510,16 @@ impl ChatView {
                     }
                 }
             }
+            AppEvent::PathRoute { peer_id, route } => {
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.route = route;
+                }
+                cx.notify();
+            }
             AppEvent::Path { peer_id, state } => {
                 if let Some(row) = self
                     .contacts
@@ -500,6 +527,9 @@ impl ChatView {
                     .find(|r| r.contact.peer_id == peer_id)
                 {
                     row.path = state;
+                    if state != PathState::Direct {
+                        row.route = None;
+                    }
                 }
                 // A new connection may come with a new session (PNP-002-SHOULD-014 replaces a
                 // classical one when the device's bundle turned post-quantum).
@@ -1610,8 +1640,9 @@ impl ChatView {
             .map(|r| r.contact.name.clone())
             .unwrap_or_else(|| parolnet_app::short_id(peer));
         let path = row.map(|r| r.path).unwrap_or(PathState::Unknown);
+        let route = row.and_then(|r| r.route);
         let classical = row.is_some_and(|r| r.classical);
-        let status = path_text(path, &name, self.queued(peer));
+        let status = path_text(path, route, &name, self.queued(peer));
         let peer_owned = peer.to_owned();
 
         let mut header = div()
@@ -2079,20 +2110,33 @@ mod tests {
     #[test]
     fn status_lines() {
         assert_eq!(
-            path_text(PathState::Offline, "Pat", 2),
+            path_text(PathState::Offline, None, "Pat", 2),
             "Waiting for Pat to come online (2 messages waiting)"
         );
         assert_eq!(
-            path_text(PathState::NoDirectPath, "Pat", 0),
+            path_text(PathState::NoDirectPath, None, "Pat", 0),
             "No direct path to Pat. Either side can add a TURN server in Settings."
         );
         assert_eq!(
-            path_text(PathState::Connecting, "Pat", 1),
+            path_text(PathState::Connecting, None, "Pat", 1),
             "Connecting to Pat… (1 message waiting)"
         );
-        assert!(path_text(PathState::Direct, "Pat", 0).starts_with("Direct"));
+        assert!(path_text(PathState::Direct, None, "Pat", 0).starts_with("Direct"));
+        assert!(
+            path_text(PathState::Direct, Some(PathRoute::Direct), "Pat", 0).starts_with("Direct")
+        );
+        // A relayed path is never called direct (the header said "Direct connection" for a
+        // connection through a TURN server before).
+        assert_eq!(
+            path_text(PathState::Direct, Some(PathRoute::OwnTurn), "Pat", 0),
+            "Connected through your TURN server, end-to-end encrypted and verified"
+        );
+        assert!(
+            path_text(PathState::Direct, Some(PathRoute::PeerTurn), "Pat", 0)
+                .starts_with("Connected through their TURN server")
+        );
         assert_eq!(path_badge(PathState::NoDirectPath).0, "no path");
-        assert!(path_text(PathState::BindingFailed, "Pat", 0).contains("end-to-end check"));
+        assert!(path_text(PathState::BindingFailed, None, "Pat", 0).contains("end-to-end check"));
         assert_eq!(path_badge(PathState::BindingFailed).0, "check failed");
     }
 

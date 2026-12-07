@@ -409,6 +409,13 @@ fn a_forged_proof_aborts_the_attempt() {
     );
     assert_eq!(run.new.state(), NewDeviceState::Aborted);
     assert!(run.new.code().is_err(), "the code is gone with the attempt");
+    // The nonce of a LINK_INIT whose proof failed is not recorded (security review L-10):
+    // the proof is checked first, so a corrupted copy delivered ahead of the genuine frame
+    // does not make the genuine one a replay.
+    assert!(
+        run.nonces_new.check_and_record(&init.nonce, NOW),
+        "the forged frame's nonce was not recorded"
+    );
 
     // And on the linker's side, a LINK_RESP whose proof fails.
     let mut run = scanned();
@@ -488,22 +495,38 @@ fn one_answer_per_code_from_the_device_in_the_code() {
     );
 }
 
-// MUST-036: a nonce seen in the last 60 minutes is refused.
-#[clause("PNP-014-MUST-036")]
+// MUST-036: a nonce seen in the last 60 minutes is refused. The proof is checked before the
+// nonce is recorded (security review L-10), so an accepted LINK_INIT spends its nonce in the
+// device's tracker, and the same frame shown to another attempt fails on its proof (it was
+// made for another link secret) before the nonce is even looked at; a replay to the attempt
+// that accepted it is refused by its state (MUST-098: one authenticating LINK_INIT per code).
+#[clause("PNP-014-MUST-036", "PNP-014-MUST-098")]
 #[test]
 fn a_replayed_link_handshake_is_refused() {
     let mut run = scanned();
     run.new
         .on_message(&run.init, &mut run.nonces_new, NOW, NOW_MS)
         .unwrap();
+    let init = LinkHandshake::from_cbor(&run.init).unwrap();
+    assert!(
+        !run.nonces_new.check_and_record(&init.nonce, NOW),
+        "the accepted frame's nonce is spent"
+    );
+    assert_eq!(
+        run.new
+            .on_message(&run.init, &mut run.nonces_new, NOW, NOW_MS)
+            .err(),
+        Some(LinkError::WrongState)
+    );
     // The same LINK_INIT shown to another attempt of the same device's window.
     let mut again = NewDeviceLink::start(None, 0x01, PqPolicy::Required, NOW, NOW_MS).unwrap();
     assert_eq!(
         again
             .on_message(&run.init, &mut run.nonces_new, NOW, NOW_MS)
             .err(),
-        Some(LinkError::Replay)
+        Some(LinkError::ProofFailed)
     );
+    assert_eq!(again.state(), NewDeviceState::Aborted);
 }
 
 // MUST-039: a SAS confirmation that does not verify aborts; MUST-040: so does the user's

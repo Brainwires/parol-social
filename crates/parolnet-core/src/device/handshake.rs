@@ -10,8 +10,8 @@
 //! `HandshakeResponse` the responder's ratchet key. The messages are the same CBOR maps
 //! PNP-003 pairing uses for the single-device handshake
 //! ([`crate::bootstrap::pairing::HandshakeInit`], [`HandshakeResponse`]), with the AAD of the
-//! handshake ciphertexts being `DK_a || DK_b` where it was `IK_a || IK_b` (and
-//! `AD_init` / `AD_response` of PNP-002 §11.5 in a post-quantum handshake).
+//! handshake ciphertexts being `DK_a || DK_b || aead_algo` where it was `IK_a || IK_b ||
+//! aead_algo` (and `AD_init` / `AD_response` of PNP-002 §11.5 in a post-quantum handshake).
 //!
 //! Whether the other device is on its account's newest list (PNP-014-MUST-067, §5.5) is the
 //! engine's check, made before anything here runs; what that list says of the device's `pq`
@@ -23,8 +23,9 @@ use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_crypto::kdf::hkdf_sha256;
 use parolnet_crypto::pq_ratchet::PqRatchetSession;
 use parolnet_crypto::pqxdh::{
-    DevicePqxdhKeyAgreement, DevicePreKeyBundleKind, PqPolicy, PqPreKeyRef, PqxdhHeader,
-    handshake_ad_init, handshake_ad_response, initiator_session_kind, responder_session_kind,
+    AEAD_ALGO_CHACHA20_POLY1305, DevicePqxdhKeyAgreement, DevicePreKeyBundleKind, PqPolicy,
+    PqPreKeyRef, PqxdhHeader, handshake_ad_classical, handshake_ad_init, handshake_ad_response,
+    initiator_session_kind, responder_session_kind,
 };
 use parolnet_crypto::x3dh::DeviceX3dhKeyAgreement;
 use parolnet_crypto::{Aead as _, MlKemDecapsulationKey, SessionKind, SharedSecret};
@@ -75,11 +76,10 @@ fn key_iv(sk: &[u8; 32], key_label: &[u8], iv_label: &[u8]) -> Result<(Secret, S
     ))
 }
 
-/// AAD of the classical handshake ciphertexts: `DK_a || DK_b`, then `extra`.
-fn aad(dk_a: &[u8; 32], dk_b: &[u8; 32], extra: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + extra.len());
-    out.extend_from_slice(dk_a);
-    out.extend_from_slice(dk_b);
+/// AAD of the classical handshake ciphertexts (PNP-002 §11.5): `DK_a || DK_b || aead_algo`,
+/// then `extra`.
+fn aad(dk_a: &[u8; 32], dk_b: &[u8; 32], aead_algo: u8, extra: &[u8]) -> Vec<u8> {
+    let mut out = handshake_ad_classical(dk_a, dk_b, aead_algo).to_vec();
     out.extend_from_slice(extra);
     out
 }
@@ -100,8 +100,8 @@ pub struct PendingDeviceHandshake {
     sk: [u8; 32],
     our_dk: [u8; 32],
     their_dk: [u8; 32],
-    /// `AD_init` of a post-quantum handshake (PNP-002 §11.5); `None` for a classical one.
-    pq_ad: Option<Vec<u8>>,
+    /// `AD_init` of the handshake (PNP-002 §11.5), classical or post-quantum.
+    ad_init: Vec<u8>,
     #[zeroize(skip)]
     kind: SessionKind,
     /// When the handshake started (Unix seconds): epoch 0 of the PNP-015 ratchet begins then.
@@ -180,7 +180,7 @@ pub fn initiate_with_key(
     let our_dk = device.public_key_bytes();
     let their_dk = *bundle.device_key();
     let nonce: [u8; 16] = random();
-    let (sk, pq_ad, init) = match bundle {
+    let (sk, ad_init, init) = match bundle {
         DevicePreKeyBundleKind::Classical(bundle) => {
             let agreement = DeviceX3dhKeyAgreement {
                 device: clone_device(device),
@@ -188,15 +188,16 @@ pub fn initiate_with_key(
             let (sk, header) = agreement
                 .initiate(bundle, account_key)
                 .map_err(CoreError::Crypto)?;
+            let ad = aad(&our_dk, &their_dk, AEAD_ALGO_CHACHA20_POLY1305, &[]);
             let (key, iv) = key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
             let ciphertext = ChaCha20Poly1305Cipher::new(&key)
                 .map_err(CoreError::Crypto)?
-                .encrypt(&iv, b"", &aad(&our_dk, &their_dk, &[]))
+                .encrypt(&iv, b"", &ad)
                 .map_err(CoreError::Crypto)?;
             (
                 sk,
-                None,
-                HandshakeInit::classical(&header, &nonce, &ciphertext, 0x01),
+                ad,
+                HandshakeInit::classical(&header, &nonce, &ciphertext, AEAD_ALGO_CHACHA20_POLY1305),
             )
         }
         DevicePreKeyBundleKind::PostQuantum(bundle) => {
@@ -206,12 +207,20 @@ pub fn initiate_with_key(
             let (sk, header) = agreement
                 .initiate(bundle, account_key)
                 .map_err(CoreError::Crypto)?;
-            // PNP-002-MUST-055: AD_init binds the PQ pre-key encapsulated to.
+            // PNP-002-MUST-055: AD_init binds the KEM, the PQ pre-key encapsulated to, the
+            // AEAD named and the ciphertext sent.
             let pqpk = bundle
                 .pq
                 .key_for(header.pq_prekey)
                 .ok_or_else(|| CoreError::SessionError("PQ pre-key not in the bundle".into()))?;
-            let ad = handshake_ad_init(&our_dk, &their_dk, pqpk);
+            let ad = handshake_ad_init(
+                &our_dk,
+                &their_dk,
+                header.kem_id,
+                pqpk,
+                AEAD_ALGO_CHACHA20_POLY1305,
+                &header.pq_ciphertext,
+            );
             let (key, iv) = key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
             let ciphertext = ChaCha20Poly1305Cipher::new(&key)
                 .map_err(CoreError::Crypto)?
@@ -219,8 +228,13 @@ pub fn initiate_with_key(
                 .map_err(CoreError::Crypto)?;
             (
                 sk,
-                Some(ad),
-                HandshakeInit::post_quantum(&header, &nonce, &ciphertext, 0x01),
+                ad,
+                HandshakeInit::post_quantum(
+                    &header,
+                    &nonce,
+                    &ciphertext,
+                    AEAD_ALGO_CHACHA20_POLY1305,
+                ),
             )
         }
     };
@@ -231,7 +245,7 @@ pub fn initiate_with_key(
             sk: sk.0,
             our_dk,
             their_dk,
-            pq_ad,
+            ad_init,
             kind,
             started_secs: now_secs,
         },
@@ -287,14 +301,14 @@ pub fn respond(
         ),
     };
     let pq_opk_id = match pq {
-        Some((PqPreKeyRef::OneTime(id), _)) => Some(id),
+        Some((_, PqPreKeyRef::OneTime(id), _)) => Some(id),
         _ => None,
     };
     // PNP-002-MUST-057: the PQ pre-key named is ours; a one-time one is deleted with its use,
     // a last-resort one is the named generation's.
     let pq_secret = match pq {
         None => None,
-        Some((PqPreKeyRef::OneTime(id), _)) => {
+        Some((_, PqPreKeyRef::OneTime(id), _)) => {
             let key = own
                 .pq_one_time_prekey(id)
                 .ok_or_else(|| bad("unknown one-time PQ pre-key"))?;
@@ -303,7 +317,7 @@ pub fn respond(
                 key.public.clone(),
             ))
         }
-        Some((PqPreKeyRef::LastResort(id), _)) => {
+        Some((_, PqPreKeyRef::LastResort(id), _)) => {
             let key = generation
                 .pqspk
                 .as_ref()
@@ -316,7 +330,13 @@ pub fn respond(
         }
     };
     let our_dk = own.device_key().public_key_bytes();
-    let sk = match (pq, &pq_secret) {
+    let header = pq.map(|(kem_id, pq_prekey, pq_ciphertext)| PqxdhHeader {
+        x3dh: x3dh.clone(),
+        kem_id,
+        pq_prekey,
+        pq_ciphertext,
+    });
+    let sk = match (&header, &pq_secret) {
         (None, None) => {
             let agreement = DeviceX3dhKeyAgreement {
                 device: clone_device(own.device_key()),
@@ -325,17 +345,13 @@ pub fn respond(
                 .respond(&x3dh, &generation.spk_secret, opk.map(|o| &o.private_key))
                 .map_err(CoreError::Crypto)?
         }
-        (Some((pq_prekey, pq_ciphertext)), Some((dk, _))) => {
+        (Some(header), Some((dk, _))) => {
             let agreement = DevicePqxdhKeyAgreement {
                 device: clone_device(own.device_key()),
             };
             agreement
                 .respond(
-                    &PqxdhHeader {
-                        x3dh: x3dh.clone(),
-                        pq_prekey,
-                        pq_ciphertext,
-                    },
+                    header,
                     &generation.spk_secret,
                     opk.map(|o| &o.private_key),
                     dk,
@@ -344,9 +360,19 @@ pub fn respond(
         }
         _ => return Err(bad("inconsistent post-quantum fields")),
     };
-    let ad_init = match &pq_secret {
-        Some((_, pqpk)) => handshake_ad_init(&their_dk, &our_dk, pqpk),
-        None => aad(&their_dk, &our_dk, &[]),
+    // PNP-002-MUST-055: the associated data is built from the init as received (its
+    // `aead_algo`, `kem_id` and `pq_ct`), so an init a party on the path changed does not
+    // verify.
+    let ad_init = match (&pq_secret, &header) {
+        (Some((_, pqpk)), Some(h)) => handshake_ad_init(
+            &their_dk,
+            &our_dk,
+            h.kem_id,
+            pqpk,
+            msg.aead_algo,
+            &h.pq_ciphertext,
+        ),
+        _ => aad(&their_dk, &our_dk, msg.aead_algo, &[]),
     };
     let (key, iv) = key_iv(&sk.0, b"ParolNet_init_key", b"ParolNet_init_iv")?;
     ChaCha20Poly1305Cipher::new(&key)
@@ -363,9 +389,17 @@ pub fn respond(
 
     let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();
-    let ad_response = match &pq_secret {
-        Some((_, pqpk)) => handshake_ad_response(&their_dk, &our_dk, pqpk, &ratchet_key),
-        None => aad(&their_dk, &our_dk, &ratchet_key),
+    let ad_response = match (&pq_secret, &header) {
+        (Some((_, pqpk)), Some(h)) => handshake_ad_response(
+            &their_dk,
+            &our_dk,
+            h.kem_id,
+            pqpk,
+            msg.aead_algo,
+            &h.pq_ciphertext,
+            &ratchet_key,
+        ),
+        _ => aad(&their_dk, &our_dk, msg.aead_algo, &ratchet_key),
     };
     let (key, iv) = key_iv(&sk.0, b"ParolNet_resp_key", b"ParolNet_resp_iv")?;
     let ciphertext = ChaCha20Poly1305Cipher::new(&key)
@@ -415,15 +449,9 @@ pub fn complete(
     if ik_b != pending.their_dk {
         return Err(bad("HandshakeResponse from another device"));
     }
-    // PNP-002-MUST-055: AD_response = AD_init || ratchet_key in a post-quantum handshake.
-    let ad = match &pending.pq_ad {
-        Some(ad_init) => {
-            let mut ad = ad_init.clone();
-            ad.extend_from_slice(&ratchet_key);
-            ad
-        }
-        None => aad(&pending.our_dk, &pending.their_dk, &ratchet_key),
-    };
+    // PNP-002-MUST-055: AD_response = AD_init || ratchet_key.
+    let mut ad = pending.ad_init.clone();
+    ad.extend_from_slice(&ratchet_key);
     let (key, iv) = key_iv(&pending.sk, b"ParolNet_resp_key", b"ParolNet_resp_iv")?;
     ChaCha20Poly1305Cipher::new(&key)
         .map_err(CoreError::Crypto)?

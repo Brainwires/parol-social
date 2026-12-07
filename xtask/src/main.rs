@@ -15,6 +15,8 @@
 //!   * `pq-vectors` (only with `--features pq-vectors`) — regenerate the post-quantum vectors
 //!     of PNP-002 §11 and PNP-015 from parolnet-crypto's deterministic hooks and print the
 //!     PNP-001 §3.6 bucket of each message kind the post-quantum material touches.
+//!   * `spec-vectors` (only with `--features spec-vectors`) — regenerate the PNP-014
+//!     certificate, list and register vectors and PNP-001's register vector.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,6 +27,8 @@ use walkdir::WalkDir;
 
 #[cfg(feature = "pq-vectors")]
 mod pq_vectors;
+#[cfg(feature = "spec-vectors")]
+mod spec_vectors;
 
 #[derive(Parser)]
 #[command(about = "ParolNet workspace tooling", version)]
@@ -56,6 +60,10 @@ enum Cmd {
     /// Regenerate the PNP-002 §11 / PNP-015 vectors (needs `--features pq-vectors`).
     #[cfg(feature = "pq-vectors")]
     PqVectors,
+    /// Regenerate the PNP-014 certificate, list and register vectors and the PNP-001 register
+    /// vector (needs `--features spec-vectors`).
+    #[cfg(feature = "spec-vectors")]
+    SpecVectors,
 }
 
 fn workspace_root() -> PathBuf {
@@ -83,6 +91,8 @@ fn main() -> Result<()> {
         Cmd::Vectors { validate } => run_vectors(validate),
         #[cfg(feature = "pq-vectors")]
         Cmd::PqVectors => pq_vectors::run(&workspace_root()),
+        #[cfg(feature = "spec-vectors")]
+        Cmd::SpecVectors => spec_vectors::run(&workspace_root()),
     }
 }
 

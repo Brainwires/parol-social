@@ -93,10 +93,19 @@ export interface ChatMessage {
   readonly editedMs?: number;
 }
 
+/**
+ * How a `Direct` path runs (`PathRoute` in the native core), from the connection's selected
+ * candidate pair: between the two devices, through this user's TURN server (a relay candidate
+ * on our side), or through the contact's.
+ */
+export type PathRoute = "Direct" | "OwnTurn" | "PeerTurn";
+
 /** A contact with its live state (`ContactView`). */
 export interface ContactView {
   readonly contact: Contact;
   readonly path: PathState;
+  /** How the path runs while it is `Direct`; absent until the connection reported it. */
+  readonly route?: PathRoute;
   /** Messages for this contact still waiting on this device. */
   readonly queued: number;
   readonly unread: number;
@@ -265,7 +274,7 @@ export type AppEvent =
   | { kind: "Relay"; state: RelayState }
   | { kind: "ContactAdded"; contact: Contact }
   | { kind: "ContactUpdated"; contact: Contact }
-  | { kind: "Path"; peerId: string; state: PathState }
+  | { kind: "Path"; peerId: string; state: PathState; route?: PathRoute }
   | { kind: "Message"; message: ChatMessage }
   | { kind: "MessageState"; peerId: string; id: number; state: DeliveryState }
   /** Web-only: a queued message's text was changed (`editQueued`). */

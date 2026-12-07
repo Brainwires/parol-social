@@ -2882,6 +2882,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                         None => verify_register(
                             RegisterAnswer {
                                 peer_id: &peer_id,
+                                alg: incoming.alg,
                                 pubkey_hex,
                                 signature_hex: sig_hex,
                                 relay: incoming.relay.as_deref(),
@@ -2897,12 +2898,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                             DeviceRegisterAnswer {
                                 peer_id: &peer_id,
                                 device_id,
+                                alg: incoming.alg,
                                 pubkey_hex,
                                 signature_hex: sig_hex,
                                 relay: incoming.relay.as_deref(),
                                 relay_key_hex: incoming.relay_key.as_deref(),
                                 cert: incoming.cert.as_ref().map(|c| CertAnswer {
+                                    alg: c.alg,
                                     ak_hex: &c.ak,
+                                    dk_alg: c.dk_alg,
                                     created: c.created,
                                     sig_hex: &c.sig,
                                 }),

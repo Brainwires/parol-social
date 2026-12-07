@@ -67,7 +67,9 @@ impl Device {
 
     fn cert_json(&self) -> Value {
         json!({
+            "alg": self.cert.alg,
             "ak": hex::encode(self.cert.ak),
+            "dk_alg": self.cert.dk_alg,
             "created": self.cert.created,
             "sig": hex::encode(self.cert.sig),
         })
@@ -121,6 +123,7 @@ async fn register_device(ws: &mut Ws, account: &Account, device: &Device) -> Val
             "type": "register",
             "peer_id": account.peer_id,
             "device_id": device.id(),
+            "alg": parolnet_crypto::ED25519,
             "pubkey": hex::encode(device.dk.public_key_bytes()),
             "signature": hex::encode(sig),
             "nonce": hex::encode(nonce),
@@ -218,7 +221,7 @@ async fn a_registration_that_fails_any_check_is_refused() {
             device.dk.public_key_bytes(),
             {
                 let c = DeviceCertificate::sign(&other.ak, &device.dk.public_key_bytes(), 1);
-                json!({"ak": hex::encode(c.ak), "created": c.created, "sig": hex::encode(c.sig)})
+                json!({"alg": c.alg, "ak": hex::encode(c.ak), "dk_alg": c.dk_alg, "created": c.created, "sig": hex::encode(c.sig)})
             },
             Signer::Good,
         ),
@@ -283,6 +286,7 @@ async fn a_registration_that_fails_any_check_is_refused() {
             Signer::Good => {
                 // Signed by the device key over the claimed ids.
                 let msg = parolnet_protocol::device::device_register_signable(
+                    parolnet_crypto::ED25519,
                     &peer_bytes,
                     &hex::decode(&device_id).unwrap().try_into().unwrap(),
                     &nonce,
@@ -306,6 +310,7 @@ async fn a_registration_that_fails_any_check_is_refused() {
             "type": "register",
             "peer_id": peer_id,
             "device_id": device_id,
+            "alg": parolnet_crypto::ED25519,
             "pubkey": hex::encode(pubkey),
             "signature": hex::encode(sig),
             "nonce": hex::encode(nonce),

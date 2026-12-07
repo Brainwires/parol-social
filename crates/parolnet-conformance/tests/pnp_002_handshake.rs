@@ -611,16 +611,90 @@ fn spks_older_than_two_rotation_periods_deletable() {
     // Zeroize-on-drop verified at the parolnet-crypto unit-test level.
 }
 
+/// MUST-032: the implementation's X3DH is the computation on the keys converted by the
+/// audited library (curve25519-dalek's birational map for the public key, RFC 8032's
+/// SHA-512 clamping for the secret). Bob's `SK` is recomputed here from his secrets and the
+/// init's public values with that conversion and HKDF, and must equal what `respond` and
+/// `initiate` derived; an implementation that converted differently, or used another curve
+/// point, would disagree.
 #[clause("PNP-002-MUST-032")]
 #[test]
 fn ed25519_to_x25519_conversion_uses_audited_library() {
-    // Architectural pin: respond() uses ed25519_dalek::VerifyingKey and
-    // x25519_dalek::StaticSecret — the dalek-cryptography audited libs.
-    // Compilation of this test proves both libs are present.
-    use ed25519_dalek::VerifyingKey;
-    use x25519_dalek::StaticSecret;
-    let _ = VerifyingKey::from_bytes(&[0u8; 32]);
-    let _ = StaticSecret::from([0u8; 32]);
+    use curve25519_dalek::edwards::CompressedEdwardsY;
+    use parolnet_crypto::kdf::hkdf_sha256_fixed;
+    use sha2::{Digest, Sha512};
+    use x25519_dalek::{PublicKey as XPub, StaticSecret};
+
+    fn to_x25519_secret(seed: &[u8; 32]) -> StaticSecret {
+        let h = Sha512::digest(seed);
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&h[..32]);
+        k[0] &= 248;
+        k[31] &= 127;
+        k[31] |= 64;
+        StaticSecret::from(k)
+    }
+    fn to_x25519_public(pk: &[u8; 32]) -> XPub {
+        XPub::from(
+            CompressedEdwardsY(*pk)
+                .decompress()
+                .expect("an Ed25519 public key is a curve point")
+                .to_montgomery()
+                .to_bytes(),
+        )
+    }
+
+    let alice = IdentityKeyPair::from_secret_bytes(&[0x41; 32]);
+    let bob = IdentityKeyPair::from_secret_bytes(&[0x42; 32]);
+    let (bundle, spk, opk) = bundle_for(&bob, true);
+    let opk = opk.unwrap();
+    let a_agreement = X3dhKeyAgreement {
+        identity: IdentityKeyPair::from_secret_bytes(&alice.secret_bytes()),
+    };
+    let (sk_a, header) = a_agreement.initiate(&bundle).unwrap();
+    let b_agreement = X3dhKeyAgreement {
+        identity: IdentityKeyPair::from_secret_bytes(&bob.secret_bytes()),
+    };
+    let sk_b = b_agreement
+        .respond(&header, &spk.private_key, Some(&opk.private_key))
+        .unwrap();
+    assert_eq!(sk_a.0, sk_b.0);
+
+    // Bob's side by hand: DH1 = SPK_b · IK_a, DH2 = IK_b · EK_a, DH3 = SPK_b · EK_a,
+    // DH4 = OPK_b · EK_a, with IK_a and IK_b converted by the library's map.
+    let ik_a_x = to_x25519_public(&alice.public_key_bytes());
+    let ik_b_x = to_x25519_secret(&[0x42; 32]);
+    assert_eq!(
+        XPub::from(&ik_b_x).as_bytes(),
+        to_x25519_public(&bob.public_key_bytes()).as_bytes(),
+        "the secret-side clamping and the public-side map agree on IK_b"
+    );
+    let ek_a = XPub::from(header.ephemeral_key);
+    let mut ikm = vec![0xFFu8; 32];
+    ikm.extend_from_slice(spk.private_key.diffie_hellman(&ik_a_x).as_bytes());
+    ikm.extend_from_slice(ik_b_x.diffie_hellman(&ek_a).as_bytes());
+    ikm.extend_from_slice(spk.private_key.diffie_hellman(&ek_a).as_bytes());
+    ikm.extend_from_slice(opk.private_key.diffie_hellman(&ek_a).as_bytes());
+    let by_hand = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1").unwrap();
+    assert_eq!(by_hand, sk_b.0, "SK from the library's conversion");
+    // The map u = (1 + y) / (1 - y) depends on y alone: the encoding with the sign bit of x
+    // flipped is the point (-x, y) and gives the same u, and a key with another y is another
+    // point with another u (or no point at all).
+    let mut negated = alice.public_key_bytes();
+    negated[31] ^= 0x80;
+    assert_eq!(
+        CompressedEdwardsY(negated)
+            .decompress()
+            .map(|p| p.to_montgomery().to_bytes()),
+        Some(*ik_a_x.as_bytes())
+    );
+    let mut other_y = alice.public_key_bytes();
+    other_y[0] ^= 0x01;
+    assert!(
+        CompressedEdwardsY(other_y)
+            .decompress()
+            .is_none_or(|p| p.to_montgomery().to_bytes() != *ik_a_x.as_bytes())
+    );
 }
 
 // -- §5.7 Concurrent pending handshakes ---------------------------------------

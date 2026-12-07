@@ -92,6 +92,36 @@ fn initiate_core(
 /// `0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]`, zeroized when dropped, and the X3DH header.
 /// X3DH (§5.1) derives `SK` from it under `ParolNet_X3DH_v1`; PQXDH (§11.4) appends the
 /// ML-KEM shared secret first and uses `ParolNet_PQXDH_v1` (PNP-002-MUST-053).
+/// The one-time pre-key an initiator takes from a bundle that offers several: one at random
+/// (security review I-5). Two initiators that hold the same bundle snapshot (the `identity`
+/// frame a device sent both, a bundle published through a relay) would otherwise both name the
+/// first key, and the second handshake would fail at the responder as "unknown one-time
+/// pre-key". Which key is used does not matter to the protocol; that it is used once does.
+pub(crate) fn pick_one_time_prekey(opks: &[OneTimePreKey]) -> Option<&OneTimePreKey> {
+    use rand::Rng as _;
+    if opks.is_empty() {
+        return None;
+    }
+    opks.get(rand::rngs::OsRng.gen_range(0..opks.len()))
+}
+
+/// An X25519 output that is not all zeros (security review I-4): a peer that presents a
+/// low-order point (the identity, or one of the other seven small-order points) makes every
+/// scalar multiplication give zero, and so a shared secret it did not have to contribute to.
+/// No exploit follows in X3DH (the AEAD under the resulting key still has to verify, and the
+/// peer only learns a key it chose), but the check is the standard one and costs nothing.
+pub(crate) fn contributory(
+    shared: x25519_dalek::SharedSecret,
+) -> Result<x25519_dalek::SharedSecret, CryptoError> {
+    if shared.was_contributory() {
+        Ok(shared)
+    } else {
+        Err(CryptoError::KeyAgreementFailed {
+            reason: "X25519 output is all zeros: the peer's point is of low order".into(),
+        })
+    }
+}
+
 pub(crate) fn initiator_dh_ikm(
     our_key: &ed25519_dalek::SigningKey,
     their_key: &ed25519_dalek::VerifyingKey,
@@ -107,9 +137,9 @@ pub(crate) fn initiator_dh_ikm(
     let ek_a_public = X25519Public::from(&ek_a);
 
     // Compute DH values
-    let dh1 = ours_x25519.diffie_hellman(&spk_b);
-    let dh2 = ek_a.diffie_hellman(&theirs_x25519);
-    let dh3 = ek_a.diffie_hellman(&spk_b);
+    let dh1 = contributory(ours_x25519.diffie_hellman(&spk_b))?;
+    let dh2 = contributory(ek_a.diffie_hellman(&theirs_x25519))?;
+    let dh3 = contributory(ek_a.diffie_hellman(&spk_b))?;
 
     // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
     let mut ikm = Zeroizing::new(Vec::with_capacity(32 + 32 * 5));
@@ -122,7 +152,7 @@ pub(crate) fn initiator_dh_ikm(
 
     if let Some(opk) = one_time_prekey {
         let opk_pub = X25519Public::from(opk.key);
-        let dh4 = ek_a.diffie_hellman(&opk_pub);
+        let dh4 = contributory(ek_a.diffie_hellman(&opk_pub))?;
         ikm.extend_from_slice(dh4.as_bytes());
         opk_id_used = Some(opk.id);
     }
@@ -181,9 +211,9 @@ pub(crate) fn responder_dh_ikm(
     let ours_x25519 = ed25519_signing_to_x25519(our_key);
 
     // Compute DH values (symmetric to the initiator's computation)
-    let dh1 = spk_secret.diffie_hellman(&theirs_x25519);
-    let dh2 = ours_x25519.diffie_hellman(&ek_a);
-    let dh3 = spk_secret.diffie_hellman(&ek_a);
+    let dh1 = contributory(spk_secret.diffie_hellman(&theirs_x25519))?;
+    let dh2 = contributory(ours_x25519.diffie_hellman(&ek_a))?;
+    let dh3 = contributory(spk_secret.diffie_hellman(&ek_a))?;
 
     // Build IKM: 0xFF * 32 || DH1 || DH2 || DH3 [|| DH4]
     let mut ikm = Zeroizing::new(Vec::with_capacity(32 + 32 * 5));
@@ -193,7 +223,7 @@ pub(crate) fn responder_dh_ikm(
     ikm.extend_from_slice(dh3.as_bytes());
 
     if let Some(opk) = opk_secret {
-        let dh4 = opk.diffie_hellman(&ek_a);
+        let dh4 = contributory(opk.diffie_hellman(&ek_a))?;
         ikm.extend_from_slice(dh4.as_bytes());
     }
 
@@ -237,7 +267,7 @@ impl KeyAgreement for X3dhKeyAgreement {
             &bob_ik,
             &recipient_bundle.signed_prekey,
             recipient_bundle.signed_prekey_id,
-            recipient_bundle.one_time_prekeys.first(),
+            pick_one_time_prekey(&recipient_bundle.one_time_prekeys),
         )
     }
 
@@ -292,7 +322,7 @@ impl DeviceX3dhKeyAgreement {
             &their_dk,
             &bundle.signed_prekey,
             bundle.signed_prekey_id,
-            bundle.one_time_prekeys.first(),
+            pick_one_time_prekey(&bundle.one_time_prekeys),
         )
     }
 
@@ -566,5 +596,64 @@ mod tests {
         };
         let sk_dev = bob_dev.respond(&header, &spk.private_key, None).unwrap();
         assert_eq!(sk_legacy.0, sk_dev.0);
+    }
+
+    /// Security review I-4: an X25519 output of all zeros (the peer's point is of low order)
+    /// is refused, on both sides. The SPK here is the identity point, signed by Bob as a
+    /// bundle of his own would be.
+    #[test]
+    fn a_low_order_prekey_is_refused_before_any_key_is_derived() {
+        use ed25519_dalek::Signer as _;
+        let alice = IdentityKeyPair::generate();
+        let bob = IdentityKeyPair::generate();
+        let zero = [0u8; 32];
+        let sig = bob
+            .signing_key
+            .sign(&crate::pqxdh::prekeys_v1_input(&zero, 1))
+            .to_bytes()
+            .to_vec();
+        let bundle = PreKeyBundle {
+            identity_key: bob.public_key_bytes(),
+            signed_prekey: zero,
+            signed_prekey_id: 1,
+            signed_prekey_sig: sig,
+            one_time_prekeys: vec![],
+        };
+        let agreement = X3dhKeyAgreement { identity: alice };
+        assert!(matches!(
+            agreement.initiate(&bundle),
+            Err(CryptoError::KeyAgreementFailed { .. })
+        ));
+        // The responder's side: an ephemeral key of low order.
+        let (good_bundle, spk, _opk) = make_bob_bundle(&bob);
+        let alice2 = X3dhKeyAgreement {
+            identity: IdentityKeyPair::generate(),
+        };
+        let (_, mut header) = alice2.initiate(&good_bundle).unwrap();
+        header.ephemeral_key = zero;
+        let bob_agreement = X3dhKeyAgreement { identity: bob };
+        assert!(matches!(
+            bob_agreement.respond(&header, &spk.private_key, None),
+            Err(CryptoError::KeyAgreementFailed { .. })
+        ));
+    }
+
+    /// Security review I-5: with several one-time pre-keys on offer, the initiator does not
+    /// always take the first (64 draws among 4 keys all landing on one key has probability
+    /// 4^-63).
+    #[test]
+    fn the_one_time_prekey_is_chosen_at_random() {
+        let opks: Vec<OneTimePreKey> = (0..4u32)
+            .map(|id| OneTimePreKey {
+                id,
+                key: [id as u8 + 1; 32],
+            })
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            seen.insert(pick_one_time_prekey(&opks).unwrap().id);
+        }
+        assert!(seen.len() > 1, "always the same key: {seen:?}");
+        assert!(pick_one_time_prekey(&[]).is_none());
     }
 }

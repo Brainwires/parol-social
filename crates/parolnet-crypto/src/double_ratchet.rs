@@ -95,6 +95,24 @@ pub struct DoubleRatchetSession {
     skipped_keys: VecDeque<SkippedKey>,
 }
 
+/// A ratchet DH output that is not all zeros (security review I-4): a peer whose ratchet key
+/// is a low-order point would make the next root key depend on nothing of ours. Refused as a
+/// ratchet error; the message that carried the key is then not decrypted and no state changes
+/// (PNP-002-MUST-041).
+fn ratchet_dh(
+    dh_self: &StaticSecret,
+    dh_remote: &PublicKey,
+) -> Result<x25519_dalek::SharedSecret, CryptoError> {
+    let shared = dh_self.diffie_hellman(dh_remote);
+    if shared.was_contributory() {
+        Ok(shared)
+    } else {
+        Err(CryptoError::RatchetError {
+            reason: "ratchet key is a low-order point (X25519 output is all zeros)".into(),
+        })
+    }
+}
+
 impl DoubleRatchetSession {
     /// Initialize as the initiator (Alice) after X3DH.
     ///
@@ -110,7 +128,7 @@ impl DoubleRatchetSession {
         let dh_remote = PublicKey::from(*remote_ratchet_key);
 
         // Perform initial DH ratchet
-        let dh_output = dh_self.diffie_hellman(&dh_remote);
+        let dh_output = ratchet_dh(&dh_self, &dh_remote)?;
         let kdf_out = hkdf_sha256(
             &shared_secret,
             dh_output.as_bytes(),
@@ -482,7 +500,7 @@ impl ReceiveAttempt {
 
         // Derive receiving chain key from current DH
         if let Some(dh_self) = dh_self {
-            let dh_output = dh_self.diffie_hellman(&dh_remote);
+            let dh_output = ratchet_dh(dh_self, &dh_remote)?;
             let kdf_out = hkdf_sha256(
                 &self.root_key,
                 dh_output.as_bytes(),
@@ -500,7 +518,7 @@ impl ReceiveAttempt {
 
         // Generate new DH keypair for sending
         let new_dh_self = StaticSecret::random_from_rng(OsRng);
-        let dh_output = new_dh_self.diffie_hellman(&dh_remote);
+        let dh_output = ratchet_dh(&new_dh_self, &dh_remote)?;
         let kdf_out = hkdf_sha256(
             &self.root_key,
             dh_output.as_bytes(),
@@ -1767,5 +1785,41 @@ mod tests {
             edge[at..at + 4].copy_from_slice(&MAX_CHAIN_LENGTH.to_be_bytes());
             assert!(DoubleRatchetSession::import_bytes(&edge).is_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod contributory_tests {
+    use super::*;
+
+    /// Security review I-4: a ratchet key of low order (an all-zero DH output) is refused at
+    /// initialisation and at a DH ratchet step, and the step changes nothing (PNP-002-MUST-041).
+    #[test]
+    fn a_low_order_ratchet_key_is_refused() {
+        let zero = [0u8; 32];
+        assert!(matches!(
+            DoubleRatchetSession::initialize_initiator([7u8; 32], &zero),
+            Err(CryptoError::RatchetError { .. })
+        ));
+        // A message whose header names a low-order ratchet key: the DH step is refused
+        // before the AEAD is tried, and the receiving session is as it was.
+        let bob_secret = StaticSecret::random_from_rng(OsRng);
+        let bob_pub = *PublicKey::from(&bob_secret).as_bytes();
+        let mut alice = DoubleRatchetSession::initialize_initiator([7u8; 32], &bob_pub).unwrap();
+        let mut bob = DoubleRatchetSession::initialize_responder([7u8; 32], bob_secret).unwrap();
+        let (h, c) = alice.encrypt(b"hello", &[]).unwrap();
+        bob.decrypt(&h, &c, &[]).unwrap();
+        let (mut h2, c2) = bob.encrypt(b"back", &[]).unwrap();
+        h2.ratchet_key = zero;
+        let before = alice.export_bytes();
+        assert!(matches!(
+            alice.decrypt(&h2, &c2, &[]),
+            Err(CryptoError::RatchetError { .. })
+        ));
+        assert_eq!(
+            &*alice.export_bytes(),
+            &*before,
+            "a refused step leaves the session as it was"
+        );
     }
 }
