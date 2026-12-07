@@ -1,6 +1,6 @@
 # Contributing to ParolNet
 
-Thank you for your interest in ParolNet. This project exists to protect the right to private communication for people living under surveillance and censorship. Every contribution matters.
+Thank you for your interest in ParolNet: calls, messages, files and data between people and apps, end-to-end encrypted, on servers anyone can run, with no account. Every contribution matters.
 
 We welcome contributors from all backgrounds, especially those from communities this software is designed to serve. Whether you are a developer, a translator, a security researcher, or someone with lived experience of digital repression, your perspective is valuable.
 
@@ -14,7 +14,7 @@ We welcome contributors from all backgrounds, especially those from communities 
 
 ### Repository Structure
 
-ParolNet is a Cargo workspace with 9 crates and a web app:
+ParolNet is a Cargo workspace with 18 crates (plus `xtask`), a desktop app with its own workspace and a web app:
 
 ```
 crates/
@@ -23,12 +23,23 @@ crates/
   parolnet-transport    TLS, WebSocket, traffic shaping (native only)
   parolnet-mesh         Gossip protocol, store-and-forward
   parolnet-relay        Onion routing, circuits
-  parolnet-core         Public API: bootstrap, send, recv, panic wipe
+  parolnet-core         Client library: bootstrap, sessions, groups, files, devices
   parolnet-wasm         Browser bindings via wasm-bindgen
   parolnet-relay-server Axum WebSocket relay server
   parolnet-authority-cli Authority key and relay endorsement CLI
+  parolnet-cli          Headless test client
+  parolnet-rtc          Async façade over the rtci WebRTC engine (native only)
+  parolnet-store        Encrypted native persistence (SQLCipher)
+  parolnet-app          Headless native client core: pairing, chat, calls, files, devices
+  parolnet-media        Call media (Opus, AEC3; VP8, audio and camera opt-in)
+  parolnet-transfer     PNP-010 file transfer, sans-I/O (WASM-compatible)
+  parolnet-simnet       Test-only in-memory network for parolnet-rtc
+  parolnet-clause       The #[clause] attribute for spec-clause tests
+  parolnet-conformance  The spec-clause conformance suite
+xtask/                  cargo xtask clauses / vectors
+apps/desktop/           GPUI desktop client (its own Cargo workspace)
 web/                    The web app (Denext, TypeScript), served at /pwa/
-specs/                  Protocol specifications PNP-001 through PNP-009
+specs/                  Protocol specifications PNP-001 through PNP-011, PNP-014, PNP-015
 ```
 
 ### Crate Dependency Order

@@ -1,8 +1,6 @@
 # Getting Started with ParolNet
 
-ParolNet is a secure, private communication app prototype designed for people who need to speak freely without being tracked. The current code supports encrypted sessions and a web app (the PWA served at `/pwa/`), but it is not yet a production-ready safety tool. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for what is implemented today.
-
-The app disguises itself as a calculator. To anyone looking at your phone, it appears to be a simple calculator app. Only you know the secret code that opens the real messenger inside.
+ParolNet: calls, messages, files and data between people and apps, end-to-end encrypted, on servers anyone can run, with no account. The current code has a desktop client and a web app (served at `/pwa/`); it is pre-release and unaudited. See [README.md](README.md) for its status and [THREAT_MODEL.md](THREAT_MODEL.md) for what it protects.
 
 This guide covers two things:
 - **For Users** -- how to install and use ParolNet, even if you are not a technical person
@@ -283,40 +281,44 @@ The Service Worker will not register on non-localhost HTTP connections. To test 
 
 ```
 parolnet/
-├── crates/                        # Rust workspace (9 crates)
-│   ├── parolnet-crypto/           # Cryptographic primitives (X3DH, Double Ratchet,
-│   │                              #   ChaCha20-Poly1305, HKDF). WASM-compatible.
-│   ├── parolnet-protocol/         # Wire format, CBOR serialization, envelope
-│   │                              #   encoding. WASM-compatible.
-│   ├── parolnet-transport/        # TLS streams, WebSocket, DPI evasion, traffic
+├── crates/                        # Rust workspace (18 crates, plus xtask/)
+│   ├── parolnet-crypto/           # Ed25519, X3DH / PQXDH (ML-KEM-1024), Double Ratchet,
+│   │                              #   the PNP-015 ratchet, AEAD, KDF. WASM-compatible.
+│   ├── parolnet-protocol/         # Wire format, CBOR, envelopes and padding, the PNP-006
+│   │                              #   send scheduler. WASM-compatible.
+│   ├── parolnet-transport/        # TLS (HTTP/2-framed) and WebSocket transports, traffic
 │   │                              #   shaping. Native only (uses tokio).
-│   ├── parolnet-mesh/             # Gossip protocol, bloom filters, PoW anti-spam,
-│   │                              #   store-and-forward for offline delivery.
-│   ├── parolnet-relay/            # Onion routing, 3-hop circuits, relay node,
-│   │                              #   directory service.
-│   ├── parolnet-core/             # Public client API: bootstrap, sessions, send/recv,
-│   │                              #   panic wipe, calls, file transfer.
-│   ├── parolnet-wasm/             # Browser WASM bindings via wasm-bindgen.
-│   ├── parolnet-relay-server/     # Axum WebSocket relay server.
-│   └── parolnet-authority-cli/    # Authority key and relay endorsement CLI.
+│   ├── parolnet-mesh/             # Gossip, store-and-forward, mDNS and UDP discovery.
+│   ├── parolnet-relay/            # Onion circuits, relay node, directory, federation.
+│   ├── parolnet-core/             # Client library: bootstrap, sessions, groups, files,
+│   │                              #   the PNP-014 device layer.
+│   ├── parolnet-wasm/             # Browser bindings via wasm-bindgen (the web app's core).
+│   ├── parolnet-relay-server/     # Axum relay (signaling-only by default).
+│   ├── parolnet-authority-cli/    # Authority key and relay endorsement CLI.
+│   ├── parolnet-cli/              # Headless test client.
+│   ├── parolnet-rtc/              # Async façade over the rtci WebRTC engine (native).
+│   ├── parolnet-store/            # Encrypted native persistence (SQLCipher).
+│   ├── parolnet-app/              # Headless native client core (pairing, chat, calls,
+│   │                              #   files, devices).
+│   ├── parolnet-media/            # Call media: Opus, AEC3, VP8 / audio / camera opt-in.
+│   ├── parolnet-transfer/         # PNP-010 file transfer, sans-I/O. WASM-compatible.
+│   ├── parolnet-simnet/           # Test-only in-memory network for parolnet-rtc.
+│   ├── parolnet-clause/           # The #[clause] attribute for spec-clause tests.
+│   └── parolnet-conformance/      # The spec-clause conformance suite.
+├── xtask/                         # cargo xtask clauses / vectors
+├── apps/desktop/                  # GPUI desktop client (its own Cargo workspace)
 ├── web/                           # The web app (Denext, TypeScript), served at /pwa/;
 │                                  #   see web/README.md
-├── specs/                         # Protocol specifications (design target)
-│   ├── PNP-001-wire-protocol.md
-│   ├── PNP-002-handshake-protocol.md
-│   ├── PNP-003-bootstrap-protocol.md
-│   ├── PNP-004-relay-circuit.md
-│   ├── PNP-005-gossip-mesh.md
-│   ├── PNP-006-traffic-shaping.md
-│   ├── PNP-007-media-file-transfer.md
-│   ├── PNP-008-relay-federation.md
-│   └── PNP-009-group-communication.md
+├── specs/                         # Protocol specifications PNP-001 to PNP-011, PNP-014,
+│                                  #   PNP-015, and SPEC-INDEX.md
 ├── Cargo.toml                     # Workspace configuration
-├── rust-toolchain.toml            # Rust toolchain (stable channel)
+├── rust-toolchain.toml            # Rust toolchain (pinned: 1.92.0)
 ├── CLAUDE.md                      # AI assistant instructions
 ├── CONTRIBUTING.md                # Contributor guide
 ├── THREAT_MODEL.md                # Threat model 1.0
-├── docs/                          # Milestone notes (m0-spike.md) and archive/
+├── TURN-SELF-HOST.md              # Your own TURN server (coturn, the apps' settings)
+├── docs/                          # Milestone notes (m0-spike.md, m1-desktop.md), web-port/,
+│                                  #   ux/, conformance-audit/ and archive/
 ├── CHANGELOG.md                   # Version history
 ├── IMPLEMENTATION_STATUS.md       # Current code vs protocol design target
 └── README.md                      # Project overview
@@ -507,4 +509,4 @@ If you are contributing code, these rules are non-negotiable. Every pull request
 - [docs/m0-spike.md](docs/m0-spike.md) -- M0 spike findings and go / no-go notes
 - [docs/archive/](docs/archive/) -- The earlier strategy, roadmap and threat model (0.2)
 - [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) -- What the current code actually implements
-- [specs/](specs/) -- Protocol specifications (PNP-001 through PNP-009), the design target for wire formats and behavior
+- [specs/](specs/) -- Protocol specifications (PNP-001 through PNP-011, PNP-014, PNP-015; [SPEC-INDEX.md](specs/SPEC-INDEX.md)), the source of truth for wire formats and behavior
