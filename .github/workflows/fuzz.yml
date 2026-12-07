@@ -53,6 +53,10 @@ env:
   # `cargo +<new> fuzz build` works. The repository's rust-toolchain.toml pins stable; this
   # variable overrides it for every cargo and rustc call in the job.
   RUSTUP_TOOLCHAIN: nightly-2026-08-21
+  # Link with the system linker: the nightly's default on x86_64 Linux, its bundled rust-lld,
+  # leaves the sanitizer-coverage symbols (__sancov_gen_*) undefined. cargo-fuzz keeps
+  # RUSTFLAGS and appends its own.
+  RUSTFLAGS: -Clinker-features=-lld
 
 jobs:
   fuzz:
