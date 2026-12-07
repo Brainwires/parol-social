@@ -1481,6 +1481,7 @@ pub fn recv_group_text(
     sender_peer_id_hex: &str,
     chain_index: u32,
     ciphertext_hex: &str,
+    alg: u8,
     signature_hex: &str,
 ) -> Result<String, JsError> {
     let group_id_bytes = decode_32(group_id_hex)?;
@@ -1497,6 +1498,7 @@ pub fn recv_group_text(
     let msg = parolnet_crypto::sender_key::SenderKeyMessage {
         chain_index,
         ciphertext,
+        alg,
         signature,
     };
 
@@ -1523,6 +1525,7 @@ pub fn process_sender_key(
     sender_peer_id_hex: &str,
     chain_key_hex: &str,
     chain_index: u32,
+    alg: u8,
     signing_public_key_hex: &str,
 ) -> Result<(), JsError> {
     let group_id_bytes = decode_32(group_id_hex)?;
@@ -1537,6 +1540,7 @@ pub fn process_sender_key(
         sender_peer_id: sender_bytes,
         chain_key,
         chain_index,
+        alg,
         signing_public_key,
     };
 
@@ -1577,12 +1581,14 @@ pub fn get_sender_key_distribution(group_id_hex: &str) -> Result<JsValue, JsErro
     struct DistJs {
         chain_key_hex: String,
         chain_index: u32,
+        alg: u8,
         signing_public_key_hex: String,
     }
 
     let result = DistJs {
         chain_key_hex: hex::encode(dist.chain_key),
         chain_index: dist.chain_index,
+        alg: dist.alg,
         signing_public_key_hex: hex::encode(dist.signing_public_key),
     };
 
@@ -2015,18 +2021,27 @@ pub fn get_authority_threshold() -> usize {
 }
 
 /// The bytes an authority signs to endorse a relay descriptor
-/// (PNP-008-MUST-002), as hex: the deterministic CBOR encoding of the
-/// descriptor, the relay's own signature included.
+/// (PNP-008-MUST-002), as hex: the label `PNP-008-endorsement-v1`, then the
+/// deterministic CBOR of `{alg, authority_pubkey, descriptor}`, where
+/// `descriptor` is the descriptor's deterministic CBOR, the relay's own
+/// signature included.
 ///
 /// `descriptor` is an object with the descriptor's fields: `peer_id`,
 /// `identity_key`, `x25519_key` and `signature` as hex strings, `addr` as
 /// `"ip:port"`, `next_pubkey` as a hex string or null, and the numeric
-/// fields as numbers. Pair the result with [`verify_authority_signature`].
+/// fields (`alg` among them) as numbers. `endorsement_alg` and
+/// `authority_pubkey_hex` are the endorsement's own `alg` and key. Pair the
+/// result with [`verify_authority_signature`].
 #[wasm_bindgen]
-pub fn descriptor_endorsement_message(descriptor: JsValue) -> Result<String, JsError> {
+pub fn descriptor_endorsement_message(
+    descriptor: JsValue,
+    endorsement_alg: u8,
+    authority_pubkey_hex: &str,
+) -> Result<String, JsError> {
     #[derive(serde::Deserialize)]
     struct Fields {
         peer_id: String,
+        alg: u8,
         identity_key: String,
         x25519_key: String,
         addr: String,
@@ -2047,6 +2062,7 @@ pub fn descriptor_endorsement_message(descriptor: JsValue) -> Result<String, JsE
         .map_err(|e| JsError::new(&format!("invalid descriptor: {e}")))?;
     let descriptor = federation::RelayDescriptor {
         peer_id: parolnet_protocol::address::PeerId(bytes("peer_id", &f.peer_id)?),
+        alg: f.alg,
         identity_key: bytes("identity_key", &f.identity_key)?,
         x25519_key: bytes("x25519_key", &f.x25519_key)?,
         addr: f
@@ -2064,7 +2080,14 @@ pub fn descriptor_endorsement_message(descriptor: JsValue) -> Result<String, JsE
             .map(|k| bytes("next_pubkey", k))
             .transpose()?,
     };
-    Ok(hex::encode(descriptor.endorsement_signable_bytes()))
+    let authority_pubkey: [u8; 32] = bytes("authority_pubkey", authority_pubkey_hex)?;
+    Ok(hex::encode(
+        parolnet_protocol::federation::endorsement_signing_input(
+            endorsement_alg,
+            &authority_pubkey,
+            &descriptor.descriptor_cbor(),
+        ),
+    ))
 }
 
 /// Verify a raw Ed25519 signature against an authority public key.

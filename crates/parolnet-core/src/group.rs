@@ -354,6 +354,7 @@ impl GroupManager {
             op: GroupOpType::AddMember {
                 peer_id: new_member,
             },
+            alg: parolnet_crypto::ED25519,
             admin_peer_id: *admin_peer_id,
             signature: Vec::new(), // filled by caller
             timestamp: now_secs,
@@ -405,6 +406,7 @@ impl GroupManager {
             group_id: *group_id,
             version: group.metadata.version,
             op: GroupOpType::RemoveMember { peer_id: *target },
+            alg: parolnet_crypto::ED25519,
             admin_peer_id: *admin_peer_id,
             signature: Vec::new(), // filled by caller
             timestamp: now_secs,

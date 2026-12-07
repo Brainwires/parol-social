@@ -113,6 +113,15 @@ const MIGRATIONS: &[Step] = &[
     ALTER TABLE queue ADD COLUMN carrier INTEGER NOT NULL DEFAULT 0;
     ",
     ),
+    // 5 → 6: `pq_seen` on a contact: a post-quantum bundle or session of the contact's
+    // was seen once, so a classical bundle of theirs is refused afterwards whatever the
+    // policy says (security review L-8; PNP-002-MUST-061's rule for a listed device,
+    // kept per peer). Every row so far: not yet.
+    Step::Sql(
+        "
+    ALTER TABLE contacts ADD COLUMN pq_seen INTEGER NOT NULL DEFAULT 0;
+    ",
+    ),
 ];
 
 /// Step 4: `data = 0xA0 || data` for every session row, byte for byte, as a BLOB. Not done

@@ -110,6 +110,11 @@ impl FederationPeers {
         self.keys.contains(key)
     }
 
+    /// The configured keys, in configuration order.
+    pub fn keys(&self) -> &[[u8; 32]] {
+        &self.keys
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }

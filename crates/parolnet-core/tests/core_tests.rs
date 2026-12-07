@@ -90,8 +90,10 @@ fn test_bootstrap_proof_roundtrip() {
     let ek = [2u8; 32];
     let nonce = [3u8; 16];
 
-    let proof = bootstrap::compute_bootstrap_proof(&bs, &ik, &ek, &nonce).unwrap();
-    assert!(bootstrap::verify_bootstrap_proof(&bs, &ik, &ek, &nonce, &proof).unwrap());
+    let proof = bootstrap::compute_bootstrap_proof(&bs, &ik, &ek, &nonce, false).unwrap();
+    assert!(bootstrap::verify_bootstrap_proof(&bs, &ik, &ek, &nonce, false, &proof).unwrap());
+    // The SAS request flag is under the proof (PNP-003 v0.7, L-9).
+    assert!(!bootstrap::verify_bootstrap_proof(&bs, &ik, &ek, &nonce, true, &proof).unwrap());
 }
 
 #[test]
@@ -101,9 +103,11 @@ fn test_bootstrap_proof_wrong_secret_fails() {
     let ek = [2u8; 32];
     let nonce = [3u8; 16];
 
-    let proof = bootstrap::compute_bootstrap_proof(&bs, &ik, &ek, &nonce).unwrap();
+    let proof = bootstrap::compute_bootstrap_proof(&bs, &ik, &ek, &nonce, false).unwrap();
     let wrong_bs = [0xCD; 32];
-    assert!(!bootstrap::verify_bootstrap_proof(&wrong_bs, &ik, &ek, &nonce, &proof).unwrap());
+    assert!(
+        !bootstrap::verify_bootstrap_proof(&wrong_bs, &ik, &ek, &nonce, false, &proof).unwrap()
+    );
 }
 
 #[test]

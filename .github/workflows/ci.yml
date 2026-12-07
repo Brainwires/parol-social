@@ -359,6 +359,11 @@ jobs:
               exit 0
             fi
             echo "::warning::playwright install attempt $attempt failed or took over 10 minutes"
+            # timeout stops npx but not the apt-get it started under sudo: that one keeps the
+            # dpkg lock and the next attempt fails on it. Stop it and repair dpkg first.
+            sudo pkill -f 'apt-get|dpkg' || true
+            for _ in $(seq 1 30); do sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 2; done
+            sudo dpkg --configure -a || true
             sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
               /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
           done

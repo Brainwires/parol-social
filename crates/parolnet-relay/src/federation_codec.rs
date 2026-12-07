@@ -164,6 +164,7 @@ mod tests {
             load_hint: LoadHint::default(),
             flags: HeartbeatFlags::empty(),
             timestamp: 1_700_000_000,
+            alg: parolnet_crypto::ED25519,
             signature: [0u8; 64],
         }
     }

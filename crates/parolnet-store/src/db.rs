@@ -269,7 +269,7 @@ impl Database {
     /// Every contact.
     pub fn contacts(&self) -> Result<Vec<ContactRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT peer_id, name, identity_key, added_ms, sas_verified, pairing
+            "SELECT peer_id, name, identity_key, added_ms, sas_verified, pairing, pq_seen
              FROM contacts ORDER BY added_ms, peer_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -280,6 +280,7 @@ impl Database {
                 added_ms: from_db(r.get(3)?),
                 sas_verified: r.get(4)?,
                 pairing: r.get(5)?,
+                pq_seen: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -633,8 +634,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             Op::PutContact(c) => {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO contacts
-                         (peer_id, name, identity_key, added_ms, sas_verified, pairing)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                         (peer_id, name, identity_key, added_ms, sas_verified, pairing, pq_seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?
                 .execute(params![
                     c.peer_id,
@@ -642,7 +643,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                     c.identity_key,
                     to_db(c.added_ms),
                     c.sas_verified,
-                    c.pairing
+                    c.pairing,
+                    c.pq_seen
                 ])?;
             }
             Op::DeleteContact { peer_id } => {

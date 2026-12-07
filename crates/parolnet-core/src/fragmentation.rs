@@ -16,9 +16,14 @@
 //! - [`Fragmenter::split`] produces fragments satisfying MUST-053, MUST-054,
 //!   MUST-055, MUST-056.
 //! - [`Reassembler::push`] enforces MUST-058 (ordered reassembly), MUST-060
-//!   (caps), MUST-061 (duplicate handling), and MUST-062 (metadata
-//!   consistency — caller supplies metadata alongside).
+//!   (caps) and MUST-061 (duplicate handling); [`Reassembler::push_with_header`]
+//!   also MUST-062 (the cleartext-header fields of every fragment of a message
+//!   agree; a message whose fragments disagree is dropped), and
+//!   [`Reassembler::drop_on_aead_failure`] the second half of MUST-061 (a
+//!   duplicate whose AEAD failed drops the buffer).
 //! - [`Reassembler::tick`] enforces MUST-059 (30-second timeout).
+//!
+//! The AEAD binding of MUST-057 is `parolnet_protocol::codec::fragment_extra_aad`.
 
 use parolnet_protocol::address::PeerId;
 use rand_core::RngCore;
@@ -36,6 +41,16 @@ pub const MAX_INFLIGHT_PER_SENDER: usize = 8;
 
 /// Per-message cap on fragment count (PNP-001-MUST-060).
 pub const MAX_FRAGMENTS_PER_MESSAGE: usize = 256;
+
+/// The cleartext-header fields every fragment of one message has to agree on
+/// (PNP-001-MUST-062): the reassembled message inherits them from the fragment
+/// with `fragment_seq = 0`, and a message whose fragments disagree is rejected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FragmentHeader {
+    pub msg_type: u8,
+    pub dest_peer_id: [u8; 32],
+    pub source_hint: Option<[u8; 32]>,
+}
 
 /// One fragment of a larger message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +128,11 @@ pub enum FragmentError {
     TooLarge { fragments_needed: usize, cap: usize },
     #[error("fragment_id length invalid: got {0} expected 16")]
     FragmentIdLength(usize),
+    /// MUST-062: a fragment's `msg_type`, `dest_peer_id` or `source_hint`
+    /// differs from the other fragments' of the same message. The message's
+    /// buffer is dropped.
+    #[error("MUST-062: fragment cleartext header differs from the message's")]
+    InconsistentHeader,
 }
 
 #[derive(Debug)]
@@ -121,6 +141,9 @@ struct ReassemblyBuffer {
     final_seq: Option<u32>,
     /// Unix seconds — arrival of the first fragment in this buffer.
     created_at: u64,
+    /// The cleartext-header fields of the first fragment seen (MUST-062), when
+    /// the caller supplies them.
+    header: Option<FragmentHeader>,
 }
 
 impl ReassemblyBuffer {
@@ -129,6 +152,7 @@ impl ReassemblyBuffer {
             fragments: BTreeMap::new(),
             final_seq: None,
             created_at: now,
+            header: None,
         }
     }
 
@@ -197,8 +221,35 @@ impl Reassembler {
     }
 
     /// Feed a fragment. Returns the reassembled body if this completes a
-    /// message.
+    /// message. Without the cleartext-header fields; a caller that has them
+    /// uses [`Self::push_with_header`] so that MUST-062 is checked.
     pub fn push(&mut self, sender: PeerId, frag: FragmentPiece, now: u64) -> ReassemblyResult {
+        self.push_with_header(sender, frag, None, now)
+    }
+
+    /// The buffer of `(sender, fragment_id)` is dropped: a duplicate of one of
+    /// its fragments arrived whose AEAD verification failed, which MUST-061
+    /// treats as an attempted content substitution. Returns whether a buffer
+    /// was held.
+    pub fn drop_on_aead_failure(
+        &mut self,
+        sender: &PeerId,
+        fragment_id: &[u8; FRAGMENT_ID_BYTES],
+    ) -> bool {
+        self.buffers.remove(&(*sender, *fragment_id)).is_some()
+    }
+
+    /// Feed a fragment with the cleartext-header fields its envelope carried
+    /// (`None` when the caller has none). Every fragment of a message has to
+    /// agree with the first one's (MUST-062): one that differs is rejected as
+    /// `InconsistentHeader` and the whole message is dropped.
+    pub fn push_with_header(
+        &mut self,
+        sender: PeerId,
+        frag: FragmentPiece,
+        header: Option<&FragmentHeader>,
+        now: u64,
+    ) -> ReassemblyResult {
         if (frag.fragment_seq as usize) >= self.max_fragments_per_message {
             return ReassemblyResult::Rejected(FragmentError::FragmentSeqOutOfRange {
                 seq: frag.fragment_seq,
@@ -219,6 +270,18 @@ impl Reassembler {
             .buffers
             .entry(key)
             .or_insert_with(|| ReassemblyBuffer::new(now));
+
+        // MUST-062: the header fields of every fragment agree with the first one's.
+        if let Some(h) = header {
+            match &buffer.header {
+                Some(first) if first != h => {
+                    self.buffers.remove(&key);
+                    return ReassemblyResult::Rejected(FragmentError::InconsistentHeader);
+                }
+                Some(_) => {}
+                None => buffer.header = Some(h.clone()),
+            }
+        }
 
         // MUST-061: duplicates silently discarded; first-writer wins.
         if buffer.fragments.contains_key(&frag.fragment_seq) {
@@ -614,6 +677,67 @@ mod tests {
     }
 
     // -- Round trip --------------------------------------------------------
+
+    /// PNP-001-MUST-062: a fragment whose header fields differ from the message's first
+    /// fragment's drops the whole message; MUST-061: so does a duplicate whose AEAD failed.
+    #[test]
+    fn inconsistent_header_or_failed_duplicate_drops_the_message() {
+        let mut r = Reassembler::new();
+        let sender = peer(1);
+        let fid = [7u8; FRAGMENT_ID_BYTES];
+        let header = FragmentHeader {
+            msg_type: 0x01,
+            dest_peer_id: [9u8; 32],
+            source_hint: None,
+        };
+        let piece = |seq: u32, is_final: bool| FragmentPiece {
+            fragment_id: fid,
+            fragment_seq: seq,
+            is_final,
+            body: vec![seq as u8],
+        };
+        assert_eq!(
+            r.push_with_header(sender, piece(0, false), Some(&header), 0),
+            ReassemblyResult::Buffered
+        );
+        let other_type = FragmentHeader {
+            msg_type: 0x02,
+            ..header.clone()
+        };
+        assert_eq!(
+            r.push_with_header(sender, piece(1, true), Some(&other_type), 0),
+            ReassemblyResult::Rejected(FragmentError::InconsistentHeader)
+        );
+        assert_eq!(r.inflight_for(&sender), 0, "the message is dropped");
+        // Consistent fragments reassemble; the header is compared field by field.
+        assert_eq!(
+            r.push_with_header(sender, piece(0, false), Some(&header), 0),
+            ReassemblyResult::Buffered
+        );
+        let other_hint = FragmentHeader {
+            source_hint: Some([3u8; 32]),
+            ..header.clone()
+        };
+        assert_eq!(
+            r.push_with_header(sender, piece(1, true), Some(&other_hint), 0),
+            ReassemblyResult::Rejected(FragmentError::InconsistentHeader)
+        );
+        assert_eq!(
+            r.push_with_header(sender, piece(0, false), Some(&header), 0),
+            ReassemblyResult::Buffered
+        );
+        assert!(r.drop_on_aead_failure(&sender, &fid));
+        assert_eq!(r.inflight_for(&sender), 0);
+        assert!(!r.drop_on_aead_failure(&sender, &fid));
+        assert_eq!(
+            r.push_with_header(sender, piece(0, false), Some(&header), 0),
+            ReassemblyResult::Buffered
+        );
+        assert_eq!(
+            r.push_with_header(sender, piece(1, true), Some(&header), 0),
+            ReassemblyResult::Complete(vec![0, 1])
+        );
+    }
 
     #[test]
     fn split_then_reassemble_round_trip() {

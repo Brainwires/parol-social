@@ -1054,6 +1054,7 @@ impl Engine {
             added_ms: now_ms(),
             sas_verified: false,
             pairing: None,
+            pq_seen: false,
         };
         self.state.contacts.push(contact.clone());
         (contact, true)

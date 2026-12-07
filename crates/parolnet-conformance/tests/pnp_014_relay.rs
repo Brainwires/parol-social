@@ -994,3 +994,49 @@ async fn the_default_log_names_no_device() {
         assert!(!log.contains(&id), "the log names {id}:\n{log}");
     }
 }
+
+/// PNP-014-MUST-099: the signaling caps of PNP-001-MUST-074 are per account and a
+/// frame is admitted once, before it is fanned out to the recipient's devices, so a
+/// fan-out costs the sender what one frame costs. The relay admits a signal with
+/// `RelayPolicy::admit_signal`, which knows only that the recipient has a device
+/// online, not how many: sixty frames pass whatever the fan-out, the sixty-first is
+/// refused. The binary is exercised the same way in
+/// `crates/parolnet-relay-server/tests/multi_device.rs`
+/// (`a_fanned_out_signal_counts_once_against_the_senders_budgets`).
+#[clause("PNP-014-MUST-099", "PNP-001-MUST-074")]
+#[test]
+fn a_fanned_out_signal_is_admitted_once_against_the_senders_budgets() {
+    use parolnet_relay_server::policy::{
+        RelayPolicy, SIGNAL_PER_MINUTE, SignalReject, SignalingLimiter,
+    };
+    let policy = RelayPolicy::from_lookup(|_| None).unwrap();
+    assert_eq!(policy.signal_per_minute, SIGNAL_PER_MINUTE);
+    assert_eq!(SIGNAL_PER_MINUTE, 60);
+    let limiter = SignalingLimiter::new(&policy);
+    let sender = "aa".repeat(32);
+    let recipient = "bb".repeat(32);
+    // Each call is one frame of the sender's, whatever number of the recipient's devices
+    // the relay copies it to afterwards.
+    for i in 0..SIGNAL_PER_MINUTE {
+        assert_eq!(
+            policy.admit_signal(&limiter, &sender, &recipient, true, "rtc_offer", "sdp"),
+            Ok(()),
+            "frame {i}"
+        );
+    }
+    assert_eq!(
+        policy.admit_signal(&limiter, &sender, &recipient, true, "rtc_offer", "sdp"),
+        Err(SignalReject::RateLimited)
+    );
+    // The budget is the sender account's: another account is not affected, and the
+    // sender's frames to another recipient are (the per-minute budget is per sender).
+    let other = "cc".repeat(32);
+    assert_eq!(
+        policy.admit_signal(&limiter, &other, &recipient, true, "rtc_offer", "sdp"),
+        Ok(())
+    );
+    assert_eq!(
+        policy.admit_signal(&limiter, &sender, &other, true, "rtc_offer", "sdp"),
+        Err(SignalReject::RateLimited)
+    );
+}

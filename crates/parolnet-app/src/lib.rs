@@ -291,6 +291,12 @@ pub struct Contact {
     /// found with this mark at start is cleaned up (see `State::forget_unfinished_pairings`).
     #[serde(default)]
     pub pairing: Option<PairingMark>,
+    /// A post-quantum bundle or session of this contact's was seen once. From then on a
+    /// classical bundle of theirs is refused whatever `pq_policy` says (security review
+    /// L-8): a relay that stored an old, genuinely signed classical bundle cannot serve it
+    /// to make a session that is not post-quantum.
+    #[serde(default)]
+    pub pq_seen: bool,
 }
 
 /// What a pairing under way means for its contact if it does not complete.

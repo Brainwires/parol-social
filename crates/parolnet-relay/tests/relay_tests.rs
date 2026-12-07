@@ -107,6 +107,7 @@ fn make_descriptor(id: u8, uptime_days: u64) -> RelayDescriptor {
     let peer_id = PeerId([id; 32]);
     RelayDescriptor {
         peer_id,
+        alg: parolnet_crypto::ED25519,
         identity_key: [id; 32],
         x25519_key: [id; 32],
         // One /16 per relay: no two hops of a path may share one.

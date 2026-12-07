@@ -578,6 +578,7 @@ async fn a_single_device_store_becomes_the_first_device_and_keeps_its_legacy_con
                 added_ms: 1,
                 sas_verified: false,
                 pairing: 0,
+                pq_seen: false,
             }),
             Op::PutSession(SessionRecord {
                 peer_id: legacy.peer_id.clone(),

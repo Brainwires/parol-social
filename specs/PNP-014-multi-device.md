@@ -1,12 +1,14 @@
 # PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
-### Version: 0.7
+### Version: 0.8
 ### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.8 (2026-12-07) — No clause added.** §9.2 (**PNP-014-MUST-103** restated, same clause ID): a handshake frame on a channel whose peer's `identity` frame did not verify, or that arrives before any `identity` frame, or that arrives after a session with that device exists, is ignored — with the one exception the specifications already require: a post-quantum `HandshakeInit` received while the session held with the device is classical replaces it (PNP-002-SHOULD-014, PNP-015-MUST-021: a classical session is never upgraded in place, it is closed and a post-quantum one made). The reference implementation stashed an early handshake and answered a `HandshakeInit` whatever session it held.
 
 **v0.7 (2026-12-07) — Algorithm identifiers in the certificate, the list and the register message (wire-incompatible)**
 
@@ -698,7 +700,7 @@ With a post-quantum bundle the handshake is PQXDH (PNP-002 §11.8): the device e
 
 A device obtains a bundle from the `identity` frame of the direct channel (MUST-013), from a bootstrap handshake (PNP-003 §3.3, whose `prekey_bundle` is a DevicePreKeyBundle under this specification), or by any path PNP-002 §5.1 allows. The HandshakeInit (PNP-002 §3.2) carries the device key in `ik_a` and the session is keyed as section 9.1 says.
 
-**Carrying the handshake.** PNP-002-MUST-009 puts the HandshakeInit in a PNP-001 envelope with `msg_type` 0x05, which presumes a way to encrypt an envelope to a peer one has no session with; the bootstrap solves it with a secret from the QR (PNP-001 §5.3.1) and this specification has to solve it for every new device pair. A HandshakeInit or HandshakeResponse between two devices that have no session yet MUST be carried: on a direct data channel, as the plaintext frame `{"type":"handshake","payload":<hex of its CBOR>}` (section 4.5), sent after the `identity` frames and before any envelope, with the responder's HandshakeResponse on the same channel; over a relay (a `message` frame in the relay profile, or a store-and-forward delivery), as a HANDSHAKE (0x05) envelope with `dest_device_id` set and `source_hint` carrying the sender's device key, processed as PNP-001 §5.3.1 processes a bootstrap-completing envelope with the X3DH shared secret `SK` in the place of `BS`. In both forms the receiver MUST verify the initiator's bundle and certificate (MUST-067) before it computes anything, and a handshake frame on a channel whose peer's `identity` frame did not verify, or that arrives after a session exists, MUST be ignored. **PNP-014-MUST-103** The handshake messages are self-protecting (their `ciphertext` is under the X3DH-derived key, PNP-002-MUST-007), so the plaintext frame exposes only what the envelope's cleartext would: that a handshake happens, and the public keys in it.
+**Carrying the handshake.** PNP-002-MUST-009 puts the HandshakeInit in a PNP-001 envelope with `msg_type` 0x05, which presumes a way to encrypt an envelope to a peer one has no session with; the bootstrap solves it with a secret from the QR (PNP-001 §5.3.1) and this specification has to solve it for every new device pair. A HandshakeInit or HandshakeResponse between two devices that have no session yet MUST be carried: on a direct data channel, as the plaintext frame `{"type":"handshake","payload":<hex of its CBOR>}` (section 4.5), sent after the `identity` frames and before any envelope, with the responder's HandshakeResponse on the same channel; over a relay (a `message` frame in the relay profile, or a store-and-forward delivery), as a HANDSHAKE (0x05) envelope with `dest_device_id` set and `source_hint` carrying the sender's device key, processed as PNP-001 §5.3.1 processes a bootstrap-completing envelope with the X3DH shared secret `SK` in the place of `BS`. In both forms the receiver MUST verify the initiator's bundle and certificate (MUST-067) before it computes anything, and a handshake frame on a channel whose peer's `identity` frame did not verify, or that arrives before any `identity` frame on that channel, or that arrives after a session with that device exists, MUST be ignored, except that a post-quantum `HandshakeInit` received while the session held with the device is classical MUST be answered and the classical session closed (PNP-002-SHOULD-014, PNP-015-MUST-021). **PNP-014-MUST-103** The handshake messages are self-protecting (their `ciphertext` is under the X3DH-derived key, PNP-002-MUST-007), so the plaintext frame exposes only what the envelope's cleartext would: that a handshake happens, and the public keys in it.
 
 ### 9.3 Fan-out to a contact
 

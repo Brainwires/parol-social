@@ -183,6 +183,7 @@ fn recipient_rejects_a_distribution_past_the_limit() {
         sender_peer_id: good.sender_peer_id,
         chain_key: good.chain_key,
         chain_index,
+        alg: parolnet_crypto::ED25519,
         signing_public_key: good.signing_public_key,
     };
     // The last index a chain can start at.
@@ -239,6 +240,7 @@ fn a_rejected_distribution_keeps_the_state_the_recipient_had() {
         sender_peer_id: admin.0,
         chain_key: [0x99; 32],
         chain_index: MAX_SENDER_CHAIN_LENGTH,
+        alg: parolnet_crypto::ED25519,
         signing_public_key: admin_dist.signing_public_key,
     };
     assert!(matches!(
@@ -546,6 +548,7 @@ fn counter_limits_match_the_published_vector() {
         sender_peer_id: good.sender_peer_id,
         chain_key: good.chain_key,
         chain_index,
+        alg: parolnet_crypto::ED25519,
         signing_public_key: good.signing_public_key,
     };
     for index in u32s("accepted_chain_indexes") {

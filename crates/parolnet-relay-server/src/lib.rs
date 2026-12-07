@@ -7,6 +7,7 @@ pub mod authority_keys;
 pub mod challenge;
 pub mod client_ip;
 pub mod devices;
+pub mod federation;
 pub mod frames;
 pub mod identity;
 pub mod outbound;
