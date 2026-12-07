@@ -8,6 +8,7 @@
 //! account's own other devices (`devices.rs` carries out what the engine decides).
 
 mod devices;
+mod link;
 mod transfers;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -557,6 +558,8 @@ struct Engine {
     xfer: transfers::Transfers,
     /// A `Timer::PqMaintenance` is under way.
     pq_timer_armed: bool,
+    /// The device link under way, in either role (PNP-014 §6, MUST-046: at most one).
+    link: Option<link::LinkSlot>,
 }
 
 pub(crate) async fn start(
@@ -744,6 +747,7 @@ pub(crate) async fn start(
         turn_notice_at: None,
         xfer,
         pq_timer_armed: false,
+        link: None,
     };
     // Messages queued in an earlier run show as queued again.
     let queued: Vec<(String, u64)> = engine
@@ -948,8 +952,9 @@ impl Engine {
         let agg = self.aggregate_path(&peer);
         if self.contact_path.get(&peer) != Some(&agg) {
             self.contact_path.insert(peer.clone(), agg);
-            // The account's own devices have no conversation to show a path in.
-            if peer != self.me {
+            // The account's own devices have no conversation to show a path in, nor has the
+            // other device of a link exchange.
+            if peer != self.me && !self.link_channel(route) {
                 self.emit(AppEvent::Path {
                     peer_id: peer,
                     state: agg,
@@ -1117,6 +1122,16 @@ impl Engine {
             Command::RotateAccount(reply) => {
                 let _ = reply.send(self.rotate_account());
             }
+            Command::StartDeviceLink(reply) => {
+                let _ = reply.send(self.start_device_link());
+            }
+            Command::LinkDevice(code, reply) => {
+                let _ = reply.send(self.link_device(&code));
+            }
+            Command::ConfirmLinkSas(label, link_capable, reply) => {
+                let _ = reply.send(self.confirm_link_sas(label, link_capable));
+            }
+            Command::CancelLink(reason) => self.cancel_link(&reason),
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -1690,6 +1705,9 @@ impl Engine {
     /// bootstrap under way (PNP-001 §5.3.1: keyed by the scanner's PeerId until the bundle
     /// gives the device).
     fn session_key_of(&self, route: &Route) -> Option<SessionKey> {
+        if let Some(key) = self.link_session_for(route) {
+            return Some(key);
+        }
         let pid = peer_id_of(&route.peer)?;
         let legacy = SessionKey::legacy(pid);
         let conn_legacy = self
@@ -1846,6 +1864,10 @@ impl Engine {
                 // out then, and the presenter, who does not know us yet, never offers.
                 for p in self.scanner_pairings_waiting() {
                     self.connect(&Route::legacy(&p), true);
+                }
+                // Likewise a link code taken while the socket was away (PNP-014 §6.2).
+                if let Some(route) = self.linker_route_waiting() {
+                    self.connect(&route, true);
                 }
                 self.flush_unsent_descriptions();
                 self.run_probes();
@@ -2005,6 +2027,7 @@ impl Engine {
         self.is_known(&from.peer)
             || self.peers.get(from).is_some_and(|p| p.conn.is_some())
             || self.pairing_open()
+            || self.linking_as_new().is_some()
     }
 
     /// A signaling frame from `from` (its device `from_device`, as the relay registered it;
@@ -2563,7 +2586,12 @@ impl Engine {
                 conn.dc = Some(id);
                 // PNP-014-MUST-013: the identity frame names this device and carries its
                 // bundle and its account's newest list.
-                let identity = devices::identity_frame(&self.devices);
+                // A device being linked is no device yet: its frame names its provisional
+                // PeerId and no device (PNP-014-MUST-033).
+                let (me, identity) = match self.linking_as_new() {
+                    Some(provisional) => (provisional, None),
+                    None => (me, devices::identity_frame(&self.devices)),
+                };
                 self.send_frame(
                     peer,
                     Outgoing::Frame(DcFrame::identity(&me, renegotiation, identity.as_ref())),
@@ -2573,6 +2601,7 @@ impl Engine {
                 // PNP-001 §10.5.1: the bootstrap-completing envelope first (we scanned the
                 // peer's code), then our binding. Everything else waits for the peer's binding.
                 self.flush_pairing(peer);
+                self.flush_link(peer);
                 self.send_binding(peer);
                 self.after(
                     BINDING_TIMEOUT,
@@ -2744,6 +2773,10 @@ impl Engine {
             .is_some_and(|slot| slot.lost_with(epoch))
         {
             self.abort_pairing(&peer, "the connection was lost during pairing");
+        }
+        // So is a link exchange whose channel this was.
+        if was_open {
+            self.link_channel_lost(route);
         }
         tracing::info!(peer = %route, ?reason, was_open, "connection ended");
         let st = self.peer_mut(route);
@@ -2948,7 +2981,11 @@ impl Engine {
                 }
             }
             Timer::BindingTimeout { route, epoch } => {
+                // A link exchange's channel is bound once its own-device session exists,
+                // after the user compared the SAS (PNP-014-MUST-112); the exchange's own
+                // timeouts govern it until then.
                 if let Some(route) = self.route_of_epoch(&route, epoch)
+                    && !self.link_channel(&route)
                     && self.conn_mut(&route, epoch).is_some_and(|c| !c.verified)
                 {
                     tracing::info!(peer = %route, "no channel binding; closing");
@@ -3058,6 +3095,7 @@ impl Engine {
             self.close_pairing_code();
         }
         self.tick_pairings();
+        self.tick_link();
         self.expire_transfers();
         self.pq_maintenance();
         self.rotate_prekeys();
@@ -3135,6 +3173,7 @@ impl Engine {
             }
             DcFrame::DeviceList { list } => self.on_device_list_frame(route, &list),
             DcFrame::Handshake { payload } => self.on_handshake_frame(route, &payload),
+            DcFrame::Link { payload } => self.on_link_frame(route, &payload),
             DcFrame::Envelope { hex: h } => match hex::decode(&h) {
                 Ok(bytes) => self.on_envelope(route, &bytes),
                 Err(_) => tracing::debug!("non-hex envelope"),
@@ -3144,6 +3183,11 @@ impl Engine {
     }
 
     fn on_envelope(&mut self, route: &Route, bytes: &[u8]) {
+        // PNP-014-MUST-112: on a link exchange's channel only its own-device session counts.
+        if self.link_channel(route) {
+            self.on_link_envelope(route, bytes);
+            return;
+        }
         let peer = route.peer.as_str();
         let Some(pid) = peer_id_of(peer) else {
             return;

@@ -1,9 +1,10 @@
 //! PNP-014 conformance: the device layer in the native client (`parolnet-app`), end to end
 //! on the real relay (phase 4a).
 //!
-//! An account of two devices runs as two clients on two stores seeded for it (linking a
-//! device is phase 4b, so the second device is issued directly through the core's APIs); a
-//! contact is a third client, or a scripted device ([`RawPeer`]). What is checked is what the
+//! An account of two devices runs as two clients on two stores seeded for it (the second
+//! device issued directly through the core's APIs), or, since phase 4b, as an account's
+//! device and a fresh client it links for real (`a_new_device_is_linked_...`); a contact is
+//! a third client, or a scripted device ([`RawPeer`]). What is checked is what the
 //! clients show their users: a contact's message on both devices, a message sent from one
 //! device shown as sent on the other, the relay's registration per device, and a store
 //! written before PNP-014 going on as the first device of its account with a client of an
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use common::{App, Identity, RawPeer, Relay, unique_dir, ws_recv_type, ws_send};
 use parolnet_app::store::KeyStorage;
-use parolnet_app::{AppEvent, DeliveryState, Direction, PathState};
+use parolnet_app::{AppEvent, DeliveryState, Direction, PathState, RelayState};
 use parolnet_clause::clause;
 use parolnet_core::device::{DeviceEngine, OwnDevice};
 use parolnet_crypto::IdentityKeyPair;
@@ -648,4 +649,198 @@ async fn a_single_device_store_becomes_the_first_device_and_keeps_its_legacy_con
     assert_eq!(again.device_id, snap.device_id);
     assert_eq!(again.devices, snap.devices);
     app.handle.shutdown().await;
+}
+
+// Phase 4b: an account's device links a new device for real (no seeded store). A fresh
+// client shows its link code; the account's first device, already paired with a contact,
+// takes it; both users compare the SAS; the grant and the account state travel in the
+// own-device session the new device opened on the linker's certified bundle. The new device
+// then is a device of the account, knows the contact, and talks with it both ways; the
+// contact is told of the new device and holds the account's list of two.
+#[clause(
+    "PNP-014-MUST-020",
+    "PNP-014-MUST-025",
+    "PNP-014-MUST-031",
+    "PNP-014-MUST-033",
+    "PNP-014-MUST-038",
+    "PNP-014-MUST-041",
+    "PNP-014-MUST-044",
+    "PNP-014-MUST-045",
+    "PNP-014-MUST-112"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_is_linked_and_talks_with_the_accounts_contact() {
+    let relay = Relay::start(&[]).await;
+    let mut one = App::start(&relay).await;
+    let account = one.handle.peer_id().to_owned();
+    let mut contact = App::start(&relay).await;
+    let contact_id = contact.handle.peer_id().to_owned();
+    let code = one.handle.create_pairing_code().await.unwrap();
+    contact.handle.pair_with_code(&code).await.unwrap();
+    one.wait("the pairing on device one", 30, |e| {
+        matches!(e, AppEvent::PairingComplete { .. })
+    })
+    .await;
+    contact
+        .wait("the pairing on the contact", 30, |e| {
+            matches!(e, AppEvent::PairingComplete { .. })
+        })
+        .await;
+
+    // A fresh install shows a link code: `pnlink:` and base45, its own provisional
+    // registration at the relay (MUST-031).
+    let mut two = App::start(&relay).await;
+    let throwaway = two.handle.peer_id().to_owned();
+    let link_code = two.handle.start_device_link().await.unwrap();
+    assert!(link_code.starts_with("pnlink:"));
+    two.wait("the provisional registration", 20, |e| {
+        matches!(e, AppEvent::Relay(RelayState::Registered { .. }))
+    })
+    .await;
+    // A contact flow refuses it, and a link flow refuses a contact code (MUST-028).
+    assert!(contact.handle.pair_with_code(&link_code).await.is_err());
+    let contact_code = contact.handle.create_pairing_code().await.unwrap();
+    assert!(one.handle.link_device(&contact_code).await.is_err());
+    contact.handle.cancel_pairing_code();
+    // Only one link at a time on the new device (MUST-046).
+    assert!(two.handle.start_device_link().await.is_err());
+
+    one.handle.link_device(&link_code).await.unwrap();
+    let ev = one
+        .wait("the SAS on the linker", 60, |e| {
+            matches!(e, AppEvent::LinkSas { .. })
+        })
+        .await;
+    let AppEvent::LinkSas { digits: on_one, .. } = ev else {
+        unreachable!()
+    };
+    let ev = two
+        .wait("the SAS on the new device", 60, |e| {
+            matches!(e, AppEvent::LinkSas { .. })
+        })
+        .await;
+    let AppEvent::LinkSas { digits: on_two, .. } = ev else {
+        unreachable!()
+    };
+    // MUST-038: the same string on both screens; the user confirms on both.
+    assert_eq!(on_one, on_two);
+    two.handle.confirm_link_sas(None, false).await.unwrap();
+    one.handle
+        .confirm_link_sas(Some("two".into()), false)
+        .await
+        .unwrap();
+
+    // MUST-044 / §6.6: the grant verified and installed; the new device is the account's.
+    let ev = two
+        .wait("the new device linked", 60, |e| {
+            matches!(e, AppEvent::DeviceLinked { .. })
+        })
+        .await;
+    let AppEvent::DeviceLinked {
+        peer_id,
+        device_id: two_device,
+        link_capable,
+    } = ev
+    else {
+        unreachable!()
+    };
+    assert_eq!(peer_id, account);
+    assert!(!link_capable);
+    // MUST-045: Done reached the linker, which pushed the list.
+    one.wait("the link complete on the linker", 60, |e| {
+        matches!(e, AppEvent::LinkComplete { confirmed: true, device_id } if *device_id == two_device)
+    })
+    .await;
+    let snap = two.handle.snapshot().await.unwrap();
+    assert_eq!(snap.peer_id, account);
+    assert_ne!(
+        snap.peer_id, throwaway,
+        "the account made at first start is gone"
+    );
+    assert_eq!(snap.device_id, two_device);
+    assert_eq!(snap.devices.len(), 2);
+    assert!(
+        snap.devices
+            .iter()
+            .any(|d| d.this_device && d.label.as_deref() == Some("two") && !d.link_capable)
+    );
+    assert_eq!(snap.contacts.len(), 1, "the contact came with the grant");
+    assert_eq!(snap.contacts[0].contact.peer_id, contact_id);
+    assert_eq!(one.handle.snapshot().await.unwrap().devices.len(), 2);
+
+    // MUST-020: the contact is told, in its conversation with the account, of the new device.
+    contact
+        .wait("the new device announced to the contact", 120, |e| {
+            matches!(e, AppEvent::ContactDeviceAdded { peer_id, device }
+                if *peer_id == account && device.device_id == two_device)
+        })
+        .await;
+    let csnap = contact.handle.snapshot().await.unwrap();
+    assert_eq!(csnap.contacts[0].devices.len(), 2);
+
+    // The contact's message reaches the new device (and the first).
+    contact
+        .handle
+        .send_text(&account, "to the new one too")
+        .await
+        .unwrap();
+    two.wait("the contact's message on the new device", 120, |e| {
+        is_text(e, "to the new one too")
+    })
+    .await;
+    one.wait("the contact's message on device one", 60, |e| {
+        is_text(e, "to the new one too")
+    })
+    .await;
+    // The new device writes to the contact (MUST-025 on the contact's side: the device is on
+    // the list it accepted), and device one shows it as sent.
+    two.handle
+        .send_text(&contact_id, "from the new device")
+        .await
+        .unwrap();
+    contact
+        .wait("the new device's message", 120, |e| {
+            is_text(e, "from the new device")
+        })
+        .await;
+    let ev = one
+        .wait("the synced message on device one", 60, |e| {
+            is_text(e, "from the new device")
+        })
+        .await;
+    assert!(matches!(ev, AppEvent::Message(m) if m.direction == Direction::Sent));
+    one.handle.shutdown().await;
+    two.handle.shutdown().await;
+    contact.handle.shutdown().await;
+}
+
+// §6.6: a client whose account already has a contact is not linked (installing a grant would
+// discard it), and a device without the account key cannot link one (MUST-015).
+#[clause("PNP-014-MUST-046")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_in_use_is_not_linked_and_a_plain_device_does_not_link() {
+    let relay = Relay::start(&[]).await;
+    let (_, seeds) = two_device_account(false);
+    let first = seeds[0].0.start(&relay).await;
+    let plain = seeds[1].0.start(&relay).await;
+    let mut fresh = App::start(&relay).await;
+    let code = fresh.handle.start_device_link().await.unwrap();
+    assert!(matches!(
+        plain.handle.link_device(&code).await,
+        Err(parolnet_app::AppError::NotLinkCapable)
+    ));
+    // The account's first device has a sibling: it is not linked anywhere.
+    assert!(matches!(
+        first.handle.start_device_link().await,
+        Err(parolnet_app::AppError::Link(_))
+    ));
+    fresh.handle.cancel_link();
+    fresh
+        .wait("the link cancelled", 20, |e| {
+            matches!(e, AppEvent::LinkFailed { .. })
+        })
+        .await;
+    first.handle.shutdown().await;
+    plain.handle.shutdown().await;
+    fresh.handle.shutdown().await;
 }
