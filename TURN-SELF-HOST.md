@@ -92,7 +92,10 @@ not supported yet; use turn:host:port over UDP"* (`turn_server.rs:63`), and the 
 configured with TURN over TCP and TLS off (`SettingEngineBuilder::with_turn_over_streams(false)`,
 `crates/parolnet-rtc/src/lib.rs`). The coturn setup below still listens with TLS on 5349 with a
 real certificate, for other WebRTC software you may point at the same server and for when the
-apps add `turns:`; ParolNet itself uses UDP 3478 (and the web app, optionally, TCP 3478).
+apps add `turns:`; ParolNet itself uses UDP 3478 (and the web app, optionally, TCP 3478). When
+`turns:` arrives, note that a native callee that requires the post-quantum key exchange (PNP-011
+section 5.2) applies it to TURN over TLS too (rtci 0.6.10): its TLS must offer X25519MLKEM768 or
+SecP384r1MLKEM1024, which needs coturn built against OpenSSL 3.5 or later.
 Nothing is lost by this: the TURN server only ever carries traffic that is already encrypted end
 to end (section 7).
 

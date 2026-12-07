@@ -25,11 +25,16 @@ WORKDIR /build
 COPY . .
 
 # Ensure lockfile is used (no network dependency resolution)
+# Each binary is built with `-p` so cargo resolves features for that package alone, as the
+# Dockerfile does. Without it, `--bin` alone unifies features across the whole workspace:
+# parolnet-cli's `native-tls` reached the relay's reqwest and linked OpenSSL (vendored, through
+# parolnet-store's SQLCipher), whose libcrypto embeds its build time ("built on: ..."), so no two
+# builds of the relay were identical.
 # Build relay server
-RUN cargo build --release --locked --bin parolnet-relay
+RUN cargo build --release --locked -p parolnet-relay-server --bin parolnet-relay
 
 # Build authority CLI
-RUN cargo build --release --locked --bin parolnet-authority
+RUN cargo build --release --locked -p parolnet-authority-cli --bin parolnet-authority
 
 # Build the web app: the wasm core (wasm-pack, into web/.wasm-pkg and, content-hashed,
 # web/public/wasm), then the production export in web/out. This is what the relay image serves
