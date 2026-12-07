@@ -1,12 +1,18 @@
 # PNP-014: Multi-Device Accounts
 
 ### Status: DRAFT
-### Version: 0.4
-### Date: 2026-12-05
+### Version: 0.5
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.5 (2026-12-07) — How the link exchange travels and which session the grant rides (phase-4b implementation)**
+
+- §6.3 said that L's first envelope to N is processed "exactly as PNP-001 §5.3.1 processes a bootstrap-completing envelope, with `ls` in the place of `seed`". That cannot be done: step 4 of PNP-001 §5.3.1 builds the candidate responder session from BS **and the presenter's `ratchet_secret`**, whose public half PNP-003's QR payload carries as `rk`; the LinkPayload (§6.1) has no ratchet key, so the new device has nothing to build the session from. Nor would a session derived from `ls` alone protect what follows it: whoever saw the code and sits on the path can run one such session with each side and pass the LinkHandshakes and confirmations through unchanged (the proofs bind `dk`, `ek` and the nonce, not the session's ratchet keys), the SAS matches on both screens, and the `Grant` — which carries the account secret when N is link-capable (MUST-042) — would be read in the middle. **PNP-014-MUST-033** is restated (same identifier): on the direct channel the link messages travel as `link` frames (new in §4.5), outside any envelope, as the device handshake of §9.2 already does (MUST-103); they carry only public keys, nonces and MACs under LS. New clause **PNP-014-MUST-112** (§6.5): once both confirmations have verified, N opens the own-device session as the initiator of the §9.2 handshake on the certified bundle L sent in LINK_INIT, so that the session is keyed by the device keys the SAS authenticated; L sends `Grant` and `State` only in that session, and only after the channel binding of PNP-001 §10.5.1 has verified in it. The sentence of §6.5 that called the grant's session "the PNP-002 session the link handshake produced (MUST-033)" now says this. Linking in the relay profile, which has no direct channel, is not specified by this version (§6.3).
+- §6.7: the row "SHOWING, an envelope that does not authenticate: drop it, keep the pending link" contradicted MUST-034 (a proof that fails aborts the attempt and erases LS and `ls`); with link frames a LINK_INIT authenticates by its proof alone, so the row now follows MUST-034. The new device's state machine gains OPENING (its HandshakeInit sent) between SAS_PENDING and AWAITING_GRANT, and the linker's SESSION between SAS_PENDING and GRANTING. §6.6 says what a client that made an account at its first start (MUST-016) does when the user links it instead: it may be linked only while that account has no contact and no other device, and the account it made is discarded when the grant is installed.
+- MUST count: 112.
 
 **v0.4 (2026-12-05) — ML-KEM-1024 pre-keys (PNP-002 v0.12)**
 
@@ -36,7 +42,7 @@
 
 ## Implementation Note
 
-Partly implemented. The cryptographic and data-type layer (`parolnet-crypto`, `parolnet-protocol`), the session layer (`parolnet-core::device`), the reference relay (per-device registration, section 8) and the device layer of the native client (`parolnet-app`: one device of its account, sessions per pair of devices, pairing between devices, identity rotation, post-quantum bundles per device with their `pq` list flag and signed pre-key rotation per PNP-002 §6.4 and §11.9) follow this document; linking a new device (section 6) and the user interfaces of the device layer are not done yet. The web app is a client of the single-device kind (section 9.7); its backup (`docs/web-port/backup.md`, format 2) carries no session, and the sessions of a format 1 file are dropped on import (section 12, MUST-084). Where this document changes what another specification says, that specification carries a forward reference to the section here; the clause identifiers there are unchanged.
+Partly implemented. The cryptographic and data-type layer (`parolnet-crypto`, `parolnet-protocol`), the session layer (`parolnet-core::device`), the reference relay (per-device registration, section 8) and the device layer of the native client (`parolnet-app`: one device of its account, sessions per pair of devices, pairing between devices, identity rotation, post-quantum bundles per device with their `pq` list flag and signed pre-key rotation per PNP-002 §6.4 and §11.9) and linking a new device on a direct channel (section 6: `parolnet-core::device::link` and the native client's link flow) follow this document; the user interfaces of the device layer are not done yet. The web app is a client of the single-device kind (section 9.7); its backup (`docs/web-port/backup.md`, format 2) carries no session, and the sessions of a format 1 file are dropped on import (section 12, MUST-084). Where this document changes what another specification says, that specification carries a forward reference to the section here; the clause identifiers there are unchanged.
 
 ---
 
@@ -216,7 +222,7 @@ This specification allocates, in the PNP-001 §3.4 registry:
 | 0x17 | DEVICE_LINK | Linking and unlinking between devices of one account (section 4.3) |
 | 0x18 | DEVICE_SYNC | A copy, for the sender's own devices, of a message the sender sent (section 4.4) |
 
-In the HANDSHAKE (`0x05`) payload, whose `type` field PNP-002 uses for `0x01`–`0x04` and PNP-003 for `0x10`–`0x12`, it allocates `0x20 LINK_INIT`, `0x21 LINK_RESP` and `0x22 LINK_SAS_CONFIRM` (section 6.3, 6.4).
+In the HANDSHAKE (`0x05`) payload, whose `type` field PNP-002 uses for `0x01`–`0x04` and PNP-003 for `0x10`–`0x12`, it allocates `0x20 LINK_INIT`, `0x21 LINK_RESP` and `0x22 LINK_SAS_CONFIRM` (section 6.3, 6.4); on a direct channel these payloads travel in `link` frames (section 4.5, MUST-033), and the `type` values keep them apart from every other handshake payload.
 
 In PNP-011 §3.2 it allocates the call signals `answeredElsewhere`, `startedElsewhere` and `endedElsewhere` (section 10). In PNP-010 §4.4 it allocates the cancel reason `5 elsewhere` (section 11).
 
@@ -281,6 +287,12 @@ A handshake that opens a session between two devices that have none travels, on 
 
 ```
 {"type":"handshake", "payload":<hex of CBOR HandshakeInit or HandshakeResponse (PNP-002 §3.2, §3.3)>}
+```
+
+The messages of a link exchange (section 6.3) travel on the channel L opens to N's provisional PeerId as their own frame:
+
+```
+{"type":"link", "payload":<hex of CBOR LinkHandshake, LinkSasConfirm, HandshakeInit or HandshakeResponse>}
 ```
 
 A device MUST send `deviceId`, `bundle` (its current bundle) and `list` (its account's newest list) in every `identity` frame, and MUST treat an `identity` frame without them as coming from a client that does not implement this specification (section 9.7). **PNP-014-MUST-013** Both the bundle and the list are signed by the account key or by a key it certified, so carrying them in the clear on the channel (which only the two devices read; the relay is not on it) gives an attacker nothing to forge and a receiver everything it needs to verify (section 5.2, 9.2).
@@ -407,7 +419,7 @@ LS = HKDF-SHA-256(
   len  = 32)
 ```
 
-L sends `LINK_INIT`, N answers `LINK_RESP`, both HANDSHAKE (`0x05`) envelopes whose payload is
+L sends `LINK_INIT`, N answers `LINK_RESP`, both `link` frames (section 4.5) whose payload is
 
 ```
 LinkHandshake = CBOR Map:
@@ -423,7 +435,7 @@ LinkHandshake = CBOR Map:
 
 `role` is one byte: `0x01` for the new device, `0x02` for the linker.
 
-1. L's first envelope to N carries L's device public key in `source_hint` (as PNP-001-MUST-063 carries the scanner's identity key), and N processes it exactly as PNP-001 §5.3.1 processes a bootstrap-completing envelope, with `ls` in the place of `seed`, LS in the place of BS and the candidate key read from `source_hint` being a device key: a candidate session is committed only if the envelope authenticates under it. **PNP-014-MUST-033** The same text, the same code path; only the labels differ, so a link exchange and a contact pairing can never produce the same secret from the same bytes.
+1. L opens a direct data channel to N's provisional PeerId (section 6.2); N's `identity` frame on it has no `deviceId` (N is not a device yet), L's is a device's (MUST-013). On that channel `LINK_INIT`, `LINK_RESP`, both `LINK_SAS_CONFIRM` and the PNP-002 HandshakeInit and HandshakeResponse of MUST-112 MUST travel as `link` frames, in that order, outside any envelope, and nothing else of the link exchange may: a device MUST ignore a `link` frame on a channel that is not the one of the link exchange it is running, and MUST NOT send anything secret before the own-device session of MUST-112 exists. **PNP-014-MUST-033** No session exists to carry an envelope before then (PNP-001 §5.3.1 cannot be applied: its candidate session needs a ratchet key the LinkPayload does not carry, and one derived from `ls` alone would be readable by anyone who saw the code), and none is needed: every frame carries only public keys, nonces and MACs under LS, each authenticated by its own MAC, as the `handshake` frame of MUST-103 carries only what is self-protecting. LS is derived with labels of its own, so a link exchange and a contact pairing can never produce the same secret from the same bytes. In the relay profile, which has no direct channel, linking is not specified by this version.
 2. Each side MUST compute `proof` exactly as shown, with its own role byte, and MUST verify the peer's proof with the peer's role byte before anything else; a proof that fails MUST abort the attempt and erase LS and `ls`. **PNP-014-MUST-034** The role byte keeps a LINK_INIT from being replayed to its sender as a LINK_RESP.
 3. L MUST abort if `dk` in LINK_RESP is not the `dk` it scanned, and MUST accept at most one LINK_RESP per `ls`. **PNP-014-MUST-035**
 4. A device MUST reject a LinkHandshake whose `nonce` it has seen in the last 60 minutes. **PNP-014-MUST-036**
@@ -442,14 +454,16 @@ sas_emoji    = the 5 bytes as indices into the emoji table of PNP-003-MUST-027
 ```
 
 1. Both devices MUST compute and display the SAS exactly this way, in digits and as emoji, once both proofs have verified, and MUST NOT proceed until the user confirms on **both** screens that the two match. **PNP-014-MUST-038** Unlike PNP-003's SAS this one is not optional: the screens are in the same hands, so the comparison costs nothing, and it is the one step that defeats a linker that was tricked into scanning an attacker's payload shown on another screen (section 15).
-2. On confirmation each side MUST send `LINK_SAS_CONFIRM`, a HANDSHAKE (`0x05`) envelope whose payload is the CBOR map `{ "type": 0x22, "sas_mac": bstr(32), "nonce": bstr(16) }` (the keys and order of PNP-003 §3.4's `SASVerify`), with `sas_mac = HMAC-SHA-256(LS, "PNP-014-link-sas-confirm-v1" || role || sas_digits)` (the six ASCII digits) and `nonce` 16 random bytes, and MUST verify the peer's `sas_mac` with the peer's role byte before going on. **PNP-014-MUST-039**
+2. On confirmation each side MUST send `LINK_SAS_CONFIRM`, a `link` frame whose payload is the CBOR map `{ "type": 0x22, "sas_mac": bstr(32), "nonce": bstr(16) }` (the keys and order of PNP-003 §3.4's `SASVerify`), with `sas_mac = HMAC-SHA-256(LS, "PNP-014-link-sas-confirm-v1" || role || sas_digits)` (the six ASCII digits) and `nonce` 16 random bytes, and MUST verify the peer's `sas_mac` with the peer's role byte before going on. **PNP-014-MUST-039**
 3. A mismatch reported by the user on either screen, or 10 minutes in SAS_PENDING, MUST abort the attempt and erase every secret of it. **PNP-014-MUST-040**
 
 The vector `vectors/PNP-014/link_exchange.json` gives LS, both proofs, the SAS and both confirmations for fixed keys.
 
 ### 6.5 The grant and the account state
 
-Once both confirmations have verified, L has an authenticated channel to a device the user holds. L MUST then, in this order: ask the user whether N is to be link-capable (default: no) and for a label; sign N's device certificate (section 3.2); issue the next device list with N added (section 5.1, `link` as chosen); and send `Grant` followed by `chunks` `State` messages in the session with N. **PNP-014-MUST-041** The session is the PNP-002 session the link handshake produced (MUST-033), which becomes the own-device session between L and N.
+Once both confirmations have verified, each side knows the other's device key as the user confirmed it, and the own-device session is opened on those keys. N MUST verify the certificate in the bundle of L's LINK_INIT (MUST-004, under the `ak` it carries, which is the account N is joining) and that bundle's pre-key signatures (MUST-009), and then open the session as the initiator of the handshake of section 9.2 on that bundle, sending its HandshakeInit in a `link` frame; L MUST accept a HandshakeInit only from the `dk` it scanned and only after both confirmations, and answers in a `link` frame. Each side then sends its CHANNEL_BINDING (PNP-001 §10.5.1) in that session, N first (its first message gives L's responder session its sending chain, PNP-002 §5.4), and L MUST NOT send `Grant` or `State` before N's binding has verified, nor in any other session. **PNP-014-MUST-112** This session is keyed by the device keys the SAS authenticated, so whoever saw the code and sits on the path cannot read the grant; it is the own-device session between L and N from then on. The bundle of N's LINK_RESP serves MUST-111 (whether N publishes post-quantum pre-keys); L computes no session on it.
+
+L MUST then, in this order: ask the user whether N is to be link-capable (default: no) and for a label; sign N's device certificate (section 3.2); issue the next device list with N added (section 5.1, `link` as chosen); and send `Grant` followed by `chunks` `State` messages in the session with N. **PNP-014-MUST-041** (The user's answers may be taken before the confirmations, with the confirmation itself; nothing is signed before them.)
 
 `Grant.ak` MUST be the account's Ed25519 secret key when and only when N's entry has `link` true, and null otherwise. **PNP-014-MUST-042** This is the only time the account key crosses between devices, inside a session whose peer the user just verified on both screens.
 
@@ -469,6 +483,8 @@ N MUST verify `Grant.cert` (it is for N's own `dk`, under the account key of the
 
 N installs the state, registers at its relay as `(PeerId, device_id)` with its certificate (section 8.1), drops its provisional registration (MUST-032), and sends `Done` to L. L MUST push the new list to its contacts and siblings (MUST-021) when it receives `Done`, or 10 minutes after sending the grant if `Done` has not arrived, and MUST tell the user when `Done` did not arrive. **PNP-014-MUST-045** The list is valid from the moment L signed it, so a device that was granted and went silent is on the list until the user removes it (section 7).
 
+A client that made an account at its first start (MUST-016) is not a device of the account it is being linked to: while that account has no contact and no other device, it MAY be linked, and the account it made is discarded (its keys erased) when the grant is installed; a client whose account has a contact or another device MUST NOT start linking, since installing a grant would discard them. (Its user leaves or wipes that account first, section 7.)
+
 N then fans out to every contact device (section 9.3): it has the contacts' account keys and lists, connects to each device, presents its bundle (with its certificate) and its account's list in the `identity` frame, and the contact's device, finding N on a list newer than the one it holds, accepts both (MUST-025).
 
 ### 6.7 State machines
@@ -477,9 +493,10 @@ The new device:
 
 ```
 IDLE ──generate DK, ls; register provisional──▶ SHOWING
-SHOWING ──LINK_INIT authenticates (MUST-033, MUST-034)──▶ RESPONDED (LINK_RESP sent)
+SHOWING ──LINK_INIT's proof verifies (MUST-034)──▶ RESPONDED (LINK_RESP sent)
 RESPONDED ──both proofs hold──▶ SAS_PENDING
-SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ AWAITING_GRANT
+SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ OPENING (HandshakeInit sent, MUST-112)
+OPENING ──HandshakeResponse completes the session──▶ AWAITING_GRANT (binding sent)
 AWAITING_GRANT ──Grant and all State verify (MUST-044)──▶ LINKED (register as device, send Done)
 any state but LINKED ──abort, timeout, mismatch──▶ IDLE (erase ls, LS, EK; keep or discard DK)
 ```
@@ -488,12 +505,14 @@ any state but LINKED ──abort, timeout, mismatch──▶ IDLE (erase ls, LS,
 |---|---|---|---|
 | IDLE | user starts linking | SHOWING | new DK (or reuse the unused one), new `ls`, provisional registration, show payload |
 | SHOWING | timeout 30 min, or user cancels | IDLE | erase `ls` |
-| SHOWING | LINK_INIT authenticates and its proof verifies | RESPONDED | derive LS, EK, send LINK_RESP |
-| SHOWING | an envelope that does not authenticate | SHOWING | drop it, keep the pending link (PNP-001 §5.3.1 step 7) |
+| SHOWING | LINK_INIT's proof verifies | RESPONDED | derive LS, EK, send LINK_RESP |
+| SHOWING | a LINK_INIT whose proof fails | IDLE | erase `ls` and LS (MUST-034); a new code is made |
 | RESPONDED | — (the new device has nothing more to verify here) | SAS_PENDING | show SAS |
 | SAS_PENDING | user confirms match | SAS_PENDING | send LINK_SAS_CONFIRM; wait for L's |
-| SAS_PENDING | L's LINK_SAS_CONFIRM verifies and the user has confirmed | AWAITING_GRANT | — |
+| SAS_PENDING | L's LINK_SAS_CONFIRM verifies and the user has confirmed | OPENING | verify L's bundle, send HandshakeInit (MUST-112) |
 | SAS_PENDING | user reports mismatch, or 10 min | IDLE | erase all |
+| OPENING | HandshakeResponse completes the session | AWAITING_GRANT | send CHANNEL_BINDING in the session |
+| OPENING | the handshake fails, or 10 min | IDLE | erase all |
 | AWAITING_GRANT | Grant and State complete and verify | LINKED | install state, register as device, drop provisional, send Done |
 | AWAITING_GRANT | verification fails, or 10 min | IDLE | erase all |
 
@@ -501,9 +520,11 @@ The linker:
 
 ```
 IDLE ──scan LinkPayload (MUST-028, MUST-029)──▶ SCANNED (connect to provisional PeerId)
-SCANNED ──channel open──▶ INIT_SENT (LINK_INIT with source_hint = dk_linker)
+SCANNED ──channel open──▶ INIT_SENT (LINK_INIT in a link frame)
 INIT_SENT ──LINK_RESP proof verifies (MUST-034, MUST-035)──▶ SAS_PENDING
-SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ GRANTING (sign cert, issue list, send Grant + State)
+SAS_PENDING ──user confirms, both LINK_SAS_CONFIRM verify──▶ CONFIRMED (await N's HandshakeInit)
+CONFIRMED ──HandshakeInit from the scanned dk──▶ SESSION (HandshakeResponse sent, MUST-112)
+SESSION ──N's binding verifies in the session──▶ GRANTING (sign cert, issue list, send Grant + State)
 GRANTING ──Done received, or 10 min──▶ DONE (push list; MUST-045)
 any state but DONE ──abort, timeout, mismatch──▶ IDLE (erase ls, LS, EK; the list, if issued, stands)
 ```
@@ -768,7 +789,7 @@ This specification covers one account's devices and the 1:1 sessions between dev
 
 **Replay and reflection in linking.** Proofs and confirmations carry role bytes (MUST-034, MUST-039), nonces are refused when seen (MUST-036), one LINK_RESP per link secret is accepted (MUST-035), LS is derived with labels of its own (section 6.3) so that nothing computed in a PNP-003 pairing is valid in a link exchange or the reverse, and every secret of a failed attempt is erased (MUST-037, MUST-040).
 
-**The account key in transit.** The key crosses between devices once per link-capable device, inside the session that the link exchange produced and the user confirmed by SAS (MUST-042). It is never in a certificate, a list, a relay frame or a contact's session.
+**The account key in transit.** The key crosses between devices once per link-capable device, inside the own-device session that N opened on L's certified bundle after the user confirmed the SAS on both screens (MUST-042, MUST-112): that session's keys come from the device keys the SAS authenticated, so someone who saw the link code and relays the exchange learns nothing from it. It is never in a certificate, a list, a relay frame or a contact's session.
 
 **The relay's certificate check.** A relay accepts a registration only with a certificate signed by the key the PeerId hashes to (MUST-054), so nobody can register as a device of an account they do not hold the key for, which would otherwise let anyone receive an account's signaling and (relay profile) ciphertext and learn its contacts' PeerIds. Revocation (section 8.4) closes the gap that a certificate without expiry leaves.
 

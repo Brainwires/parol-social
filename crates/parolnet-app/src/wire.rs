@@ -13,7 +13,8 @@
 //!   `{"type":"device_list","list"}` for a list sent outside a session,
 //!   `{"type":"handshake","payload":<hex CBOR>}` for the PNP-002 handshake that opens a
 //!   session between two devices that have none yet (PNP-014 §9.2; see
-//!   [`DcFrame::handshake`]), and `{"type":"chat","payload":<envelope hex>}` for every
+//!   [`DcFrame::handshake`]), `{"type":"link","payload":<hex CBOR>}` for the messages of a
+//!   link exchange (PNP-014 §4.5, MUST-033), and `{"type":"chat","payload":<envelope hex>}` for every
 //!   PNP-001 envelope (chat, bootstrap, file and call signals, device lists in a session).
 //!   This is what `pwa/src/webrtc.js` sends and accepts. Our identity frame also lists
 //!   `"features"`: [`FEATURE_ICE_RESTART`] says that a later `rtc_offer` for this connection
@@ -367,6 +368,10 @@ pub enum DcFrame {
     /// (PNP-014 §9.2): the one kind of message that cannot ride an envelope, since no
     /// session exists yet.
     Handshake { payload: Vec<u8> },
+    /// A message of a link exchange (PNP-014 §4.5, MUST-033): a LinkHandshake, a
+    /// LinkSasConfirm or the PNP-002 handshake that opens the own-device session (MUST-112),
+    /// CBOR, on the channel a linker opened to a new device's provisional PeerId.
+    Link { payload: Vec<u8> },
     /// A hex-encoded PNP-001 envelope.
     Envelope { hex: String },
     /// Anything else (the PWA's mesh `gossip` frames, future types).
@@ -437,6 +442,11 @@ impl DcFrame {
         serde_json::json!({ "type": "handshake", "payload": hex::encode(payload_cbor) }).to_string()
     }
 
+    /// A message of a link exchange (PNP-014 §4.5, MUST-033).
+    pub fn link(payload_cbor: &[u8]) -> String {
+        serde_json::json!({ "type": "link", "payload": hex::encode(payload_cbor) }).to_string()
+    }
+
     pub fn chat(envelope_hex: &str) -> String {
         serde_json::json!({ "type": "chat", "payload": envelope_hex }).to_string()
     }
@@ -493,6 +503,13 @@ impl DcFrame {
                 "handshake" => match raw.payload {
                     Some(serde_json::Value::String(h)) => match frame_cbor(Some(&h)) {
                         Some(payload) => DcFrame::Handshake { payload },
+                        None => DcFrame::Other,
+                    },
+                    _ => DcFrame::Other,
+                },
+                "link" => match raw.payload {
+                    Some(serde_json::Value::String(h)) => match frame_cbor(Some(&h)) {
+                        Some(payload) => DcFrame::Link { payload },
                         None => DcFrame::Other,
                     },
                     _ => DcFrame::Other,
@@ -746,6 +763,12 @@ mod tests {
             DcFrame::parse(DcFrame::device_list(&device.list).as_bytes()),
             DcFrame::DeviceList {
                 list: device.list.clone()
+            }
+        );
+        assert_eq!(
+            DcFrame::parse(DcFrame::link(&[4, 5]).as_bytes()),
+            DcFrame::Link {
+                payload: vec![4, 5]
             }
         );
         assert_eq!(
