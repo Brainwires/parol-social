@@ -1,7 +1,7 @@
 {
   "line.open": "Direct, end-to-end encrypted",
-  "line.openOwnTurn": "Through your relay server, end-to-end encrypted",
-  "line.openPeerTurn": "Through their relay server, end-to-end encrypted",
+  "line.openOwnTurn": "Through your own server, end-to-end encrypted",
+  "line.openPeerTurn": "Through their server, end-to-end encrypted",
   "line.waiting": "Waiting for {name} to come online",
   "line.connecting": "Connecting to {name}",
   "line.noPath": "No direct path to {name}",

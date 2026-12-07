@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "Directa, cifrada de extremo a extremo",
+  "line.openOwnTurn": "A través de tu propio servidor, cifrada de extremo a extremo",
+  "line.openPeerTurn": "A través de su servidor, cifrada de extremo a extremo",
   "line.waiting": "Esperando a que {name} se conecte",
   "line.connecting": "Conectando con {name}",
   "line.noPath": "No hay una ruta directa hasta {name}",

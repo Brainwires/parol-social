@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "直接接続、エンドツーエンド暗号化",
+  "line.openOwnTurn": "自分のサーバー経由、エンドツーエンド暗号化",
+  "line.openPeerTurn": "相手のサーバー経由、エンドツーエンド暗号化",
   "line.waiting": "{name}さんがオンラインになるのを待っています",
   "line.connecting": "{name}さんに接続しています",
   "line.noPath": "{name}さんへの直接の経路がありません",

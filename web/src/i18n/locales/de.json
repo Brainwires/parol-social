@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "Direkt, Ende-zu-Ende-verschlüsselt",
+  "line.openOwnTurn": "Über deinen eigenen Server, Ende-zu-Ende-verschlüsselt",
+  "line.openPeerTurn": "Über den Server der anderen Seite, Ende-zu-Ende-verschlüsselt",
   "line.waiting": "Warten, bis {name} online ist",
   "line.connecting": "Verbindung zu {name} wird aufgebaut",
   "line.noPath": "Kein direkter Weg zu {name}",

@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "Diretta, crittografata end-to-end",
+  "line.openOwnTurn": "Tramite il tuo server, crittografata end-to-end",
+  "line.openPeerTurn": "Tramite il loro server, crittografata end-to-end",
   "line.waiting": "In attesa che {name} sia online",
   "line.connecting": "Connessione a {name} in corso",
   "line.noPath": "Nessun percorso diretto verso {name}",

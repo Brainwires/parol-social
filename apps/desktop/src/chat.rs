@@ -499,6 +499,7 @@ impl ChatView {
                         self.contacts.push(ContactRow {
                             contact: c,
                             path: PathState::Unknown,
+                            route: None,
                             classical: false,
                         });
                         // A contact who just scanned our code: open the chat.

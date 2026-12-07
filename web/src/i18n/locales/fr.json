@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "Directe, chiffrée de bout en bout",
+  "line.openOwnTurn": "Via votre propre serveur, chiffrée de bout en bout",
+  "line.openPeerTurn": "Via leur serveur, chiffrée de bout en bout",
   "line.waiting": "En attente que {name} se connecte",
   "line.connecting": "Connexion à {name}",
   "line.noPath": "Aucun chemin direct vers {name}",

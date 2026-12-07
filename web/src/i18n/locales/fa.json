@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "مستقیم، رمزگذاری‌شدهٔ سرتاسری",
+  "line.openOwnTurn": "از طریق سرور خودتان، رمزگذاری‌شدهٔ سرتاسری",
+  "line.openPeerTurn": "از طریق سرور آن‌ها، رمزگذاری‌شدهٔ سرتاسری",
   "line.waiting": "در انتظار آنلاین شدن {name}",
   "line.connecting": "در حال برقراری اتصال با {name}",
   "line.noPath": "مسیر مستقیمی به {name} وجود ندارد",

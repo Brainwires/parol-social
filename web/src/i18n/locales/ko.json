@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "직접 연결, 종단 간 암호화",
+  "line.openOwnTurn": "내 서버를 거쳐 연결, 종단 간 암호화",
+  "line.openPeerTurn": "상대방 서버를 거쳐 연결, 종단 간 암호화",
   "line.waiting": "{name}님이 온라인이 되기를 기다리는 중",
   "line.connecting": "{name}님에게 연결하는 중",
   "line.noPath": "{name}님에게 가는 직접 경로가 없음",

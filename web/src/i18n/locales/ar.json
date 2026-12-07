@@ -1,6 +1,8 @@
 {
   "@meta.translation": "machine",
   "line.open": "اتصال مباشر، مشفّر من طرف إلى طرف",
+  "line.openOwnTurn": "عبر خادمك الخاص، مشفّر من طرف إلى طرف",
+  "line.openPeerTurn": "عبر خادمهم، مشفّر من طرف إلى طرف",
   "line.waiting": "في انتظار أن يصبح {name} متصلًا",
   "line.connecting": "جارٍ إنشاء الاتصال بـ {name}",
   "line.noPath": "لا يوجد مسار مباشر إلى {name}",
