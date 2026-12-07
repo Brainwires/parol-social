@@ -1226,8 +1226,8 @@ impl Engine {
 
     /// Whether a classical bundle from the device at `route` is refused whatever the
     /// policy (`initiate`'s `listed_pq`): the device's list entry says `pq`
-    /// (PNP-002-MUST-061), or a post-quantum bundle or session of the account's was seen
-    /// once (`Contact::pq_seen`, security review L-8).
+    /// (PNP-002-MUST-061), or, for a device on no list, a post-quantum bundle or session
+    /// of the account's was seen once (`Contact::pq_seen`, security review L-8).
     fn pq_pinned(&self, route: &Route) -> Option<bool> {
         let seen =
             route.peer != self.me && self.state.contact(&route.peer).is_some_and(|c| c.pq_seen);
@@ -1737,13 +1737,16 @@ impl Engine {
     }
 }
 
-/// What `initiate` is told about a device's post-quantum standing: the list's `pq` flag
-/// when it is set, else `Some(true)` when a post-quantum bundle or session of the account's
-/// was seen once (security review L-8), else the list's answer (`None` when unlisted).
+/// What `initiate` is told about a device's post-quantum standing: for a device on the
+/// account's list, the list's `pq` flag (PNP-002-MUST-061, PNP-014-MUST-111: the issuer's
+/// statement per device, so a sibling still on classical keys is not refused because
+/// another sibling is post-quantum); for a device not on any list, `Some(true)` when a
+/// post-quantum bundle or session of the account's was seen once (security review L-8:
+/// the window the list closes for listed devices, closed for unlisted ones), else `None`.
 pub(super) fn pq_pin(listed: Option<bool>, seen: bool) -> Option<bool> {
-    match (listed, seen) {
-        (Some(true), _) | (_, true) => Some(true),
-        (other, false) => other,
+    match listed {
+        Some(flag) => Some(flag),
+        None => seen.then_some(true),
     }
 }
 
@@ -1762,7 +1765,12 @@ mod pq_pin_tests {
         assert_eq!(pq_pin(Some(false), false), Some(false));
         assert_eq!(pq_pin(Some(true), false), Some(true));
         assert_eq!(pq_pin(None, true), Some(true));
-        assert_eq!(pq_pin(Some(false), true), Some(true));
+        // A listed device keeps the list's word: a sibling on classical keys is not
+        // refused because another sibling of the account is post-quantum.
+        assert_eq!(pq_pin(Some(false), true), Some(false));
+        assert!(
+            initiator_session_kind(false, PqPolicy::Allowed, pq_pin(Some(false), true)).is_ok()
+        );
         // An unlisted peer under `allowed`: classical accepted before, refused after.
         assert!(initiator_session_kind(false, PqPolicy::Allowed, pq_pin(None, false)).is_ok());
         assert!(matches!(

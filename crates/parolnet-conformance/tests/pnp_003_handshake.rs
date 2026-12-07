@@ -766,7 +766,16 @@ fn a_bootstrap_handshake_with_a_nonce_seen_in_the_last_hour_is_rejected() {
     let mut reused: BootstrapHandshake = from_cbor(&other);
     let seen: BootstrapHandshake = from_cbor(&init);
     reused.nonce = seen.nonce.clone();
-    reused.proof = hmac_sha256(&pair.bs, &[&reused.ik, &reused.ek, &reused.nonce]).to_vec();
+    reused.proof = hmac_sha256(
+        &pair.bs,
+        &[
+            &reused.ik,
+            &reused.ek,
+            &reused.nonce,
+            &[u8::from(reused.sas)],
+        ],
+    )
+    .to_vec();
     let later = NOW + 59 * 60 * 1000;
     let replayed = Pairing::respond(
         &pair.alice,

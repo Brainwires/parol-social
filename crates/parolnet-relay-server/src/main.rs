@@ -1221,7 +1221,14 @@ async fn handle_federation_link(
     while let Some(msg) = socket.recv().await {
         let data = match msg {
             Ok(Message::Binary(b)) => b,
-            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(Message::Close(_)) => {
+                // The peer's clean close (MUST-084): the close reply tungstenite queued
+                // on reading the frame is written and flushed, so the peer sees the
+                // acknowledgement instead of a dropped connection.
+                let _ = futures_util::SinkExt::close(&mut socket).await;
+                break;
+            }
+            Err(_) => break,
             Ok(_) => continue,
         };
         let handled = {

@@ -954,14 +954,23 @@ fn bootstrap_bundle_version_is_one() {
 #[clause("PNP-008-MUST-043")]
 #[test]
 fn bootstrap_bundle_signature_verified_before_descriptor_parsing() {
-    // Spec order: sig verify precedes descriptor use. Our type enforces
-    // this via verify_and_validate returning Err before exposing descriptors.
+    // Spec order (v0.14): the version gate, then the authority has to be a compiled-in
+    // key and `alg` known, then the signature; descriptors are exposed only after. Our
+    // type enforces this via verify_and_validate returning Err before exposing them.
     use parolnet_relay::bootstrap::{BootstrapBundle, BundleError};
     let signer = sk(1);
+    let pk = signer.verifying_key().to_bytes();
     let wrong_pk = sk(2).verifying_key().to_bytes();
     let b = BootstrapBundle::signed(vec![], 1_000, &signer);
+    // Signed by a key that is not compiled in: refused before any signature math.
     let err = b.verify_and_validate(&[wrong_pk], 1_100).unwrap_err();
+    assert_eq!(err, BundleError::UntrustedAuthority);
+    // A compiled-in authority whose signature does not verify (the map changed).
+    let mut tampered = b.clone();
+    tampered.issued_at += 1;
+    let err = tampered.verify_and_validate(&[pk], 1_100).unwrap_err();
     assert_eq!(err, BundleError::SignatureInvalid);
+    assert!(b.verify_and_validate(&[pk], 1_100).is_ok());
 }
 
 #[clause("PNP-008-MUST-041")]
@@ -1558,6 +1567,7 @@ fn descriptor_signature_is_ed25519_over_deterministic_cbor() {
     };
     // Keys in deterministic order (by encoded key: shorter first), no "signature".
     let by_hand = Value::Map(vec![
+        (Value::Text("alg".into()), Value::from(1u8)),
         (
             Value::Text("addr".into()),
             Value::Map(vec![(
@@ -2327,6 +2337,7 @@ fn reputation_never_exported_or_synced() {
     assert_eq!(
         sync_keys,
         [
+            "alg",
             "iblt",
             "requested_digests",
             "response_descriptors",
@@ -2352,7 +2363,14 @@ fn reputation_never_exported_or_synced() {
     let hb_cbor = hb.to_cbor().unwrap();
     assert_eq!(
         keys(&hb_cbor),
-        ["counter", "flags", "load_hint", "signature", "timestamp"]
+        [
+            "alg",
+            "counter",
+            "flags",
+            "load_hint",
+            "signature",
+            "timestamp"
+        ]
     );
     // The load hint is the circuits count and the bandwidth, nothing of the score.
     let v: Value = ciborium::from_reader(&hb_cbor[..]).unwrap();
@@ -2503,6 +2521,32 @@ fn dht_values_signature_verified_before_use() {
     // Flip a single byte in the payload to break the signature.
     let last = cbor.len() - 1;
     cbor[last] ^= 0xFF;
+    let tampered = DhtBep44Value {
+        value_cbor: cbor,
+        seq: issued_at,
+        sig: [0u8; 64],
+    };
+    let err = verify_and_extract_bundle(&tampered, &[pk], issued_at).unwrap_err();
+    // The last byte of the deterministic map is the authority key's (v0.14: the longest
+    // key sorts last): the bundle is then not a compiled-in authority's, a refusal that
+    // comes before any signature math (MUST-043).
+    assert!(matches!(
+        err,
+        DhtError::Bundle(BundleError::SignatureInvalid)
+            | DhtError::Bundle(BundleError::UntrustedAuthority)
+            | DhtError::ValueNotCbor(_)
+            | DhtError::SeqMismatch { .. }
+            | DhtError::Bundle(BundleError::CborDecode(_))
+    ));
+    // A byte of `version` or `issued_at` changed: the signature over the map fails
+    // (or the value no longer decodes, or no longer matches `seq`); never accepted.
+    let mut cbor = bundle.to_cbor().unwrap();
+    let at = cbor
+        .windows(10)
+        .position(|w| w == b"\x69issued_at")
+        .expect("issued_at in the map")
+        + 10;
+    cbor[at + 1] ^= 0x01;
     let tampered = DhtBep44Value {
         value_cbor: cbor,
         seq: issued_at,
@@ -3739,7 +3783,14 @@ mod algorithm_identifiers {
         let body = &input[SIGNED_DIRECTORY_SIGNING_LABEL.len()..];
         assert_eq!(body[0], 0xa4, "four entries without the signature");
         assert_eq!(body[1..6], alg_entry(ED25519));
-        assert!(!body.windows(9).any(|w| w == b"signature"));
+        let ciborium::Value::Map(top) = ciborium::from_reader(body).unwrap() else {
+            panic!("the signed body is a map")
+        };
+        let top_keys: Vec<&str> = top.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+        assert_eq!(
+            top_keys,
+            ["alg", "timestamp", "descriptors", "authority_pubkey"]
+        );
         // The whole map, the entry's bytes and endorsements included, is signed.
         let mut moved = dir.clone();
         moved.descriptors[0].endorsements.clear();
