@@ -8,6 +8,10 @@ This guide covers two things:
 - **For Users** -- how to install and use ParolNet, even if you are not a technical person
 - **For Developers** -- how to build, test, and contribute to the project
 
+Calls or chats that will not connect ("No direct path"), or contacts seeing your IP address: the
+public relay never relays anyone's traffic, so the answer is a TURN server of your own, entered
+in Settings. [TURN-SELF-HOST.md](TURN-SELF-HOST.md) walks through it.
+
 ---
 
 ## For Users (Non-Technical)
@@ -499,6 +503,7 @@ If you are contributing code, these rules are non-negotiable. Every pull request
 - [README.md](README.md) -- Project overview, architecture diagram, security model
 - [CONTRIBUTING.md](CONTRIBUTING.md) -- How to submit pull requests, coding conventions, review process
 - [THREAT_MODEL.md](THREAT_MODEL.md) -- Threat model (version 1.0)
+- [TURN-SELF-HOST.md](TURN-SELF-HOST.md) -- Your own TURN server: coturn, the apps' settings, relay-only
 - [docs/m0-spike.md](docs/m0-spike.md) -- M0 spike findings and go / no-go notes
 - [docs/archive/](docs/archive/) -- The earlier strategy, roadmap and threat model (0.2)
 - [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) -- What the current code actually implements

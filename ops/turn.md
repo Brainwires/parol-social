@@ -9,8 +9,11 @@
 > TURN server's REST shared secret) and `TURN_URIS` on the relay, and use
 > `ops/turn/coturn.conf.example` for the TURN server. Users of a
 > signaling-only relay who need TURN configure their own TURN server in the
-> app's settings. References below to `server/turnserver.conf`, the bundled
-> sidecar and the compose port mappings describe the earlier image.
+> app's settings: [TURN-SELF-HOST.md](../TURN-SELF-HOST.md) is that walkthrough.
+> The ParolNet apps never use a relay's TURN credentials, of either profile
+> (PNP-001-MUST-082): the relay profile's TURN serves other clients that sign
+> their request (PNP-001-MUST-092). References below to `server/turnserver.conf`,
+> the bundled sidecar and the compose port mappings describe the earlier image.
 
 The ParolNet relay spawns one-off TURN credentials per session but does not
 run the TURN server itself — a sidecar `coturn` process running inside the
@@ -26,7 +29,11 @@ and debug that sidecar.
   environment variables set in `.env`. A sanitized template lives at
   `ops/turn/coturn.conf.example` for review and copy-paste.
 - Relay minting endpoint: `GET /turn-credentials` on the relay server
-  returns `{username, password, ttl_secs, stun_urls[], turn_urls[]}`. The
+  returns `{username, credential, ttl, uris[], profile}`. It mints credentials
+  only for a request signed (`PNP-Ed25519`, PNP-008 §10.8.1, kind `0x03`) by a
+  peer registered on the relay at that moment, rate-limited per address, valid
+  for an hour; an unsigned request gets STUN URIs and empty credentials
+  (PNP-001-MUST-092, `crates/parolnet-relay-server/src/turn.rs`). The
   `static-auth-secret` in `turnserver.conf` MUST match `TURN_SECRET` in
   `.env` so the credentials verify at allocation time.
 
@@ -45,14 +52,16 @@ and debug that sidecar.
      `turnserver.conf` at entrypoint;
    - start `turnserver` on UDP/TCP 3478, TLS on 5349;
    - start the relay Rust binary on port 80 (mapped to host :1411).
-4. Verify with `curl http://<host>:1411/turn-credentials` — response MUST
-   carry `stun:<host>:3478` and `turn:<host>:3478`. If `external-ip` is
-   missing, re-check `TURN_EXTERNAL_IP`.
+4. Verify with `curl http://<host>:1411/turn-credentials` — an unsigned
+   request is answered with STUN URIs only (`stun:<host>:3478`) and empty
+   credentials; the `turn:` URIs come only with credentials, to a signed
+   request from a registered peer (MUST-092). If `external-ip` is missing,
+   re-check `TURN_EXTERNAL_IP`.
 
 ## Credential rotation
 
-TURN credentials minted by `/turn-credentials` are time-limited (`ttl_secs`,
-default 600 s). The underlying `TURN_SECRET` is long-lived and should rotate
+TURN credentials minted by `/turn-credentials` are time-limited (`ttl`,
+3600 s, the most MUST-092 allows). The underlying `TURN_SECRET` is long-lived and should rotate
 on the same cadence as other production secrets (≤ 90 days), or immediately
 if compromise is suspected.
 
@@ -76,9 +85,9 @@ if compromise is suspected.
   - `Refusing allocation`: quota exceeded (`total-quota=100`).
 - **Relay Prometheus metrics**: exported on the relay's admin HTTP port
   (if enabled) include TURN credential issuance count and rate.
-- **Client-side**: the PWA's WebRTC stats panel (settings → network)
-  shows ICE candidate types. Absence of `relay` candidates means clients
-  are not reaching coturn — check firewall on UDP 3478 and the
+- **Client-side**: a browser's `chrome://webrtc-internals` (or Firefox's
+  `about:webrtc`) shows ICE candidate types. Absence of `relay` candidates
+  means clients are not reaching coturn — check firewall on UDP 3478 and the
   `external-ip` setting.
 
 ## Multi-relay TURN pooling — operator-only

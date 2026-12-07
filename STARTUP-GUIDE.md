@@ -12,6 +12,10 @@ ParolNet is encrypted messaging infrastructure under active development. The cur
 
 No tracking. No phone numbers. No registration. No names. Your identity is a cryptographic key that exists only on your device.
 
+A relay in its default, signaling-only profile offers no TURN server, and the apps never take one
+from a relay. A user who needs TURN (two strict NATs, or hiding their IP from contacts) runs their
+own and enters it in the app's settings: see [TURN-SELF-HOST.md](TURN-SELF-HOST.md).
+
 ---
 
 ## 2. What You Need
