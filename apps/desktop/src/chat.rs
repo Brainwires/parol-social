@@ -195,6 +195,8 @@ pub fn call_end_text(why: &CallEnd, name: &str) -> String {
         CallEnd::Rejected => format!("{name} declined the call (or is busy)."),
         CallEnd::NoAnswer => format!("No answer from {name}."),
         CallEnd::Failed(e) => format!("The call failed: {e}"),
+        // PNP-014 §10; the device's name is shown by phase 4d.
+        CallEnd::AnsweredElsewhere { .. } => "Answered on another device.".to_owned(),
     }
 }
 
@@ -619,7 +621,8 @@ impl ChatView {
             | AppEvent::LinkSas { .. }
             | AppEvent::LinkFailed { .. }
             | AppEvent::DeviceLinked { .. }
-            | AppEvent::LinkComplete { .. } => {}
+            | AppEvent::LinkComplete { .. }
+            | AppEvent::CallElsewhere { .. } => {}
         }
         cx.notify();
     }
@@ -2122,6 +2125,7 @@ mod tests {
             local_video: true,
             remote_video: true,
             renegotiable: false,
+            remote_device: None,
         };
         assert!(camera_button(false, &c), "a video call has the button");
         assert_eq!(

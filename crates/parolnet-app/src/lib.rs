@@ -477,6 +477,17 @@ pub enum AppEvent {
     Notice(String),
     /// A call started, changed state or ended, or its video changed.
     Call(CallInfo),
+    /// Another device of this account holds a call, or no longer does (PNP-014 §10: its
+    /// `startedElsewhere` or `answeredElsewhere`, then its `endedElsewhere`, or nothing heard
+    /// from it for 2 minutes). While one is held the account is busy: a contact's call is
+    /// declined as busy and [`AppHandle::start_call`] refuses with [`AppError::Busy`].
+    /// `peer_id` is the contact of that call, when known.
+    CallElsewhere {
+        call_id: String,
+        device_id: String,
+        peer_id: Option<String>,
+        held: bool,
+    },
     /// A file transfer appeared, changed state or moved on (progress comes a few times a
     /// second while records flow).
     Transfer(TransferInfo),
@@ -582,6 +593,10 @@ pub struct ContactView {
     /// At least one of those classical sessions is below the `pq_policy` now in force
     /// ([`SessionView::below_policy`]).
     pub below_policy: bool,
+    /// The contact's devices (hex ids) with a verified data connection now: a call rings on
+    /// these (PNP-014-MUST-075). Empty for a contact of the single-device kind, whose one
+    /// connection is the contact's `path`.
+    pub connected_devices: Vec<String>,
 }
 
 /// A consistent picture of the core's state.
@@ -593,6 +608,9 @@ pub struct Snapshot {
     pub device_id: String,
     /// This account's devices (PNP-014 §3.3), from the newest list held.
     pub devices: Vec<DeviceView>,
+    /// This account's other devices (hex ids) with a verified data connection now: they hear
+    /// of this device's calls (PNP-014 §10).
+    pub connected_siblings: Vec<String>,
     pub relay: RelayState,
     pub contacts: Vec<ContactView>,
     pub pairing_open: bool,
