@@ -9,6 +9,7 @@ import type {
   FetchResponse,
   FileStore,
   Logger,
+  MediaConstraints,
   MediaDevices,
   Platform,
   Storage,
@@ -58,8 +59,11 @@ export interface DeviceOptions {
   /** What the engine is given instead of `storage` (a `SealedStorage` over it, say). */
   engineStorage?: Storage;
   config?: Partial<EngineConfig>;
-  /** Give the device a microphone and camera. */
-  media?: boolean;
+  /**
+   * Give the device a microphone and camera. `fail`: the name of the error a capture with
+   * these constraints rejects with (a `DOMException` name), or nothing to succeed.
+   */
+  media?: boolean | { fail(constraints: MediaConstraints): string | undefined };
   /** Exports this device's core lacks: the engine runs as on an older parolnet-wasm. */
   without?: readonly (keyof WasmApi)[];
   /** Where received files are kept (default: the engine's own memory store). */
@@ -86,6 +90,8 @@ export class Device {
     profile: "signaling-only",
   });
   streams: FakeStream[] = [];
+  /** Every capture the engine asked for, failed or not. */
+  captures: MediaConstraints[] = [];
   /** Every peer connection this device made, oldest first. */
   pcs: FakePc[] = [];
 
@@ -176,6 +182,13 @@ export class World {
     const media: MediaDevices | undefined = options.media
       ? {
         getUserMedia: (c) => {
+          holder.device?.captures.push(c);
+          const fails = typeof options.media === "object" ? options.media.fail(c) : undefined;
+          if (fails) {
+            const error = new Error(`fake ${fails}`);
+            error.name = fails;
+            return Promise.reject(error);
+          }
           const tracks = [new FakeTrack("audio")];
           if (c.video) tracks.push(new FakeTrack("video"));
           const stream = new FakeStream(tracks);

@@ -292,7 +292,8 @@ bundle-only lines, which the desktop engine rejects. Capture goes through the in
 accepted; the engine stops the tracks it obtained when the call ends ("The end of a call").
 
 **Timers and limits.** As the native core: answer 20 s, connect 45 s, offer fallback 10 s + up to
-2 s, disconnect grace 5 s, binding 20 s, retry 5 s doubling to 5 min (8 attempts), probes 15 s
+2 s, disconnect grace 30 s (the native core's is 5 s; RFC 7675 consent, so a `disconnected` that
+recovers keeps the connection), binding 20 s, retry 5 s doubling to 5 min (8 attempts), probes 15 s
 doubling to 5 min (waited-for) or 15 min (idle) under a 12 + 1/min budget; queue 30 days, 500
 per contact, 2000 in total.
 

@@ -156,14 +156,36 @@ export type PairingFailure =
   | "NoPostQuantumKey"
   | "Failed";
 
-/** Why a call ended (`CallEnd`). */
+/**
+ * Why this device's microphone or camera could not be used for a call, sorted from the
+ * browser's capture error:
+ * - `Permission`: the browser or the person did not allow it (`NotAllowedError`);
+ * - `Insecure`: the page is not a secure (https) page, or the site may not ask (`SecurityError`);
+ * - `NoMicrophone` / `NoCamera`: there is none (`NotFoundError`);
+ * - `MicrophoneBusy` / `CameraBusy`: it could not be started: another app holds it, or the
+ *   system blocks the browser from it (`NotReadableError`, `AbortError`);
+ * - `Other`: anything else (`OverconstrainedError` after its retry, say).
+ */
+export type CaptureFailure =
+  | "Permission"
+  | "Insecure"
+  | "NoMicrophone"
+  | "NoCamera"
+  | "MicrophoneBusy"
+  | "CameraBusy"
+  | "Other";
+
+/**
+ * Why a call ended (`CallEnd`). Web-only: `capture` is set on a call that failed because the
+ * microphone (or, on a call without a fallback, the camera) could not be used.
+ */
 export type CallEnd =
   | { kind: "HungUp" }
   | { kind: "RemoteHungUp" }
   | { kind: "Declined" }
   | { kind: "Rejected" }
   | { kind: "NoAnswer" }
-  | { kind: "Failed"; reason: string };
+  | { kind: "Failed"; reason: string; capture?: CaptureFailure };
 
 /** Where a call is (`CallState`). */
 export type CallState =
@@ -186,6 +208,11 @@ export interface CallInfo {
   readonly muted: boolean;
   /** Our camera is switched off (the track stays; no renegotiation). */
   readonly cameraOff: boolean;
+  /**
+   * Web-only: video was asked for but this device's camera could not be used (`NoCamera`,
+   * `CameraBusy` or `Other`), so this side sends sound only; null otherwise.
+   */
+  readonly cameraUnavailable: CaptureFailure | null;
 }
 
 /** Why a transfer was cancelled (PNP-010 §4.4; `CancelReason` in the native core). */

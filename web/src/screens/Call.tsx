@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "denext";
 import { Button, IconButton } from "../components/Button.tsx";
 import { Avatar } from "../components/ConversationRow.tsx";
 import { Icon } from "../components/Icon.tsx";
-import { CALL_FAILED_MEDIA } from "../engine/calls.ts";
+import type { CaptureFailure } from "../engine/types.ts";
 import { type MessageKey, t } from "../i18n/index.ts";
 import {
   canChooseSpeaker,
@@ -32,6 +32,29 @@ const ENDED: Record<CallEndWords, MessageKey> = {
   failed: "call.ended.failed",
 };
 
+/** A call that ended because this device's microphone (or camera) could not be used. */
+export const CAPTURE_FAILED: Record<CaptureFailure, MessageKey> = {
+  Permission: "call.error.media",
+  Insecure: "call.error.insecure",
+  NoMicrophone: "call.error.noMicrophone",
+  MicrophoneBusy: "call.error.microphoneBusy",
+  // A video call goes on without its camera; these are here for completeness.
+  NoCamera: "call.error.mediaOther",
+  CameraBusy: "call.error.mediaOther",
+  Other: "call.error.mediaOther",
+};
+
+/** A video call that goes on with sound only, said once on the call screen. */
+export const NO_CAMERA: Record<CaptureFailure, MessageKey> = {
+  NoCamera: "call.noCamera.none",
+  CameraBusy: "call.noCamera.busy",
+  Permission: "call.noCamera.other",
+  Insecure: "call.noCamera.other",
+  NoMicrophone: "call.noCamera.other",
+  MicrophoneBusy: "call.noCamera.other",
+  Other: "call.noCamera.other",
+};
+
 /** "3:07", "1:02:45". */
 export function formatDuration(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -41,10 +64,10 @@ export function formatDuration(seconds: number): string {
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(s % 60)}` : `${minutes}:${pad(s % 60)}`;
 }
 
-function endedText(call: CallInfo, name: string): string {
+export function endedText(call: CallInfo, name: string): string {
   if (call.state.kind !== "Ended") return "";
   const end = call.state.end;
-  if (end.kind === "Failed" && end.reason === CALL_FAILED_MEDIA) return t("call.error.media");
+  if (end.kind === "Failed" && end.capture) return t(CAPTURE_FAILED[end.capture]);
   return t(ENDED[callEndWords(end, call.incoming)], { name });
 }
 
@@ -156,6 +179,8 @@ function CallScreen({ call, name }: { call: CallInfo; name: string }) {
   const kind = call.state.kind;
   const active = kind === "Active";
   const ended = kind === "Ended";
+  // This side sends video: asked for, and the camera could be used.
+  const sendsVideo = call.video && !call.cameraUnavailable;
 
   // A modal dialog: the rest of the app is inert while a call has the window.
   useEffect(() => {
@@ -241,7 +266,7 @@ function CallScreen({ call, name }: { call: CallInfo; name: string }) {
             <Avatar name={name} />
           </div>
         )}
-        {!ended && call.video && media.local && (
+        {!ended && sendsVideo && media.local && (
           call.cameraOff
             ? <p className="call__self call__self--off">{t("call.cameraIsOff")}</p>
             : (
@@ -261,6 +286,11 @@ function CallScreen({ call, name }: { call: CallInfo; name: string }) {
           <bdi>{name}</bdi>
         </h1>
         <p className="call__status" role="status" data-testid="call-status">{status}</p>
+        {!ended && call.cameraUnavailable && (
+          <p className="call__note" role="status" data-testid="call-no-camera">
+            {t(NO_CAMERA[call.cameraUnavailable])}
+          </p>
+        )}
         {active && startedAt !== null && (
           <p className="call__timer" role="timer" aria-live="off" data-testid="call-timer">
             {formatDuration(elapsed)}
@@ -286,7 +316,7 @@ function CallScreen({ call, name }: { call: CallInfo; name: string }) {
               pressed={call.muted}
               onClick={() => store.setMuted(!call.muted)}
             />
-            {call.video && (
+            {sendsVideo && (
               <IconButton
                 icon={call.cameraOff ? "video-off" : "video"}
                 label={t(call.cameraOff ? "call.cameraOn" : "call.cameraOff")}
@@ -296,7 +326,7 @@ function CallScreen({ call, name }: { call: CallInfo; name: string }) {
                 onClick={() => store.setCameraOff(!call.cameraOff)}
               />
             )}
-            {call.video && cameras.length > 1 && (
+            {sendsVideo && cameras.length > 1 && (
               <IconButton
                 icon="flip"
                 label={t("call.flip")}

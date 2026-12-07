@@ -26,6 +26,7 @@ import {
   type CallEnd,
   type CallInfo,
   type CallState,
+  type CaptureFailure,
   EngineError,
   shortId,
 } from "./types.ts";
@@ -41,11 +42,50 @@ const CALL_LATE_ICE_MAX = 16;
 
 /**
  * The `reason` of a call that failed because the microphone or camera could not be used
- * (no permission, no device), so a UI can say that instead of "could not connect".
+ * (no permission, no device), so a UI can say that instead of "could not connect"; the end's
+ * `capture` says which and why.
  */
 export const CALL_FAILED_MEDIA = "the microphone or camera could not be used";
 
-class NoCapture extends Error {}
+/** The capture error's name and message, for the log: one line, short. */
+export function captureDetail(error: unknown): string {
+  const e = error as { name?: unknown; message?: unknown } | null | undefined;
+  const name = typeof e?.name === "string" && e.name ? e.name : "Error";
+  const message = typeof e?.message === "string"
+    ? e.message.replace(/\s+/g, " ").trim().slice(0, 120)
+    : "";
+  return message ? `${name}: ${message}` : name;
+}
+
+/**
+ * Why capture failed, from the error `getUserMedia` rejected with (a `DOMException` in a
+ * browser; only its `name` is read). `video`: video was asked for too, so a missing or busy
+ * device may be either; the caller tells them apart by asking again for sound only.
+ */
+export function captureFailure(error: unknown, video: boolean): CaptureFailure {
+  switch ((error as { name?: unknown } | null | undefined)?.name) {
+    case "NotAllowedError":
+    case "PermissionDeniedError": // old Chrome
+      return "Permission";
+    case "SecurityError":
+      return "Insecure";
+    case "NotFoundError":
+    case "DevicesNotFoundError": // old Chrome
+      return video ? "NoCamera" : "NoMicrophone";
+    case "NotReadableError":
+    case "TrackStartError": // old Chrome
+    case "AbortError":
+      return video ? "CameraBusy" : "MicrophoneBusy";
+    default:
+      return "Other";
+  }
+}
+
+class NoCapture extends Error {
+  constructor(readonly failure: CaptureFailure, readonly detail: string) {
+    super(detail);
+  }
+}
 
 export interface CallHost {
   platform: Platform;
@@ -73,6 +113,8 @@ interface Call {
   state: CallState;
   muted: boolean;
   cameraOff: boolean;
+  /** Video was asked for but the camera could not be used: this side sends sound only. */
+  cameraUnavailable: CaptureFailure | null;
   pc: PeerConnection | null;
   /** Incoming: the caller's offer until we accept. */
   remoteOffer: string | null;
@@ -118,6 +160,7 @@ export class CallManager {
       state: c.state,
       muted: c.muted,
       cameraOff: c.cameraOff,
+      cameraUnavailable: c.cameraUnavailable,
     });
   }
 
@@ -166,6 +209,7 @@ export class CallManager {
       state: { kind: incoming ? "Incoming" : "Outgoing" },
       muted: false,
       cameraOff: false,
+      cameraUnavailable: null,
       pc: null,
       remoteOffer: null,
       remoteSet: false,
@@ -225,7 +269,7 @@ export class CallManager {
    * of the `Ended` event must therefore detach its media elements before it returns; the
    * release below starts in a later task.
    */
-  private end(c: Call, why: CallEnd): void {
+  private end(c: Call, why: CallEnd, detail?: string): void {
     if (!this.alive(c)) return;
     this.call = null;
     this.host.cancel(c.ringTimer);
@@ -243,9 +287,11 @@ export class CallManager {
           null;
     }
     c.state = { kind: "Ended", end: why };
-    this.host.platform.log.info(
-      `[Call] ${shortId(c.callId)} over (${why.kind})`,
-    );
+    // Why it failed goes in the log line, so a report from the console explains itself.
+    const how = why.kind !== "Failed"
+      ? why.kind
+      : `Failed: ${why.capture ?? why.reason}${detail ? ` (${detail})` : ""}`;
+    this.host.platform.log.info(`[Call] ${shortId(c.callId)} over (${how})`);
     this.emit(c);
     this.release(c.callId, local?.getTracks() ?? [], pc);
   }
@@ -439,10 +485,11 @@ export class CallManager {
             callId: c.callId,
           });
         }
-        this.end(c, {
-          kind: "Failed",
-          reason: e instanceof NoCapture ? CALL_FAILED_MEDIA : "the call could not be set up",
-        });
+        if (e instanceof NoCapture) {
+          this.end(c, { kind: "Failed", reason: CALL_FAILED_MEDIA, capture: e.failure }, e.detail);
+        } else {
+          this.end(c, { kind: "Failed", reason: "the call could not be set up" }, captureDetail(e));
+        }
       })
     );
   }
@@ -459,19 +506,61 @@ export class CallManager {
     });
   }
 
-  private async setup(c: Call): Promise<void> {
-    const { host } = this;
-    const media = host.platform.media!;
+  /**
+   * The microphone, and the camera on a video call. A video call whose camera cannot be used
+   * (none, busy, refused by the system) goes on with sound only: capture is asked again
+   * without video, and `cameraUnavailable` says why. Not after a refused permission or an
+   * insecure page: those are about both, and asking again would only ask the person again.
+   * Without a usable microphone the call fails with `NoCapture`.
+   */
+  private async capture(
+    c: Call,
+  ): Promise<{ stream: MediaStreamLike; camera: CaptureFailure | null }> {
+    const media = this.host.platform.media!;
+    const id = shortId(c.callId);
+    let first: unknown;
+    try {
+      return { stream: await media.getUserMedia({ audio: true, video: c.video }), camera: null };
+    } catch (e) {
+      first = e;
+    }
+    const failure = captureFailure(first, c.video);
+    if (!c.video || failure === "Permission" || failure === "Insecure") {
+      throw new NoCapture(failure, captureDetail(first));
+    }
     let stream: MediaStreamLike;
     try {
-      stream = await media.getUserMedia({ audio: true, video: c.video });
-    } catch {
-      throw new NoCapture();
+      stream = await media.getUserMedia({ audio: true, video: false });
+    } catch (e) {
+      // The sound alone fails too: it is the microphone.
+      this.host.platform.log.info(
+        `[Call] ${id} capture failed with video (${captureDetail(first)}) and without`,
+      );
+      throw new NoCapture(captureFailure(e, false), captureDetail(e));
     }
+    const camera: CaptureFailure = failure === "NoCamera" || failure === "CameraBusy"
+      ? failure
+      : "Other";
+    this.host.platform.log.info(
+      `[Call] ${id} camera unusable: ${camera} (${captureDetail(first)}); sound only`,
+    );
+    return { stream, camera };
+  }
+
+  private async setup(c: Call): Promise<void> {
+    const { host } = this;
+    const { stream, camera } = await this.capture(c);
     const pc = await this.inMailbox(() => {
       if (!this.alive(c)) {
         for (const t of stream.getTracks()) t.stop();
         return null;
+      }
+      if (camera) {
+        c.cameraUnavailable = camera;
+        // The caller's offer becomes a voice call; the callee keeps receiving the caller's
+        // video (the offer has it) and sends sound only.
+        if (!c.incoming) c.video = false;
+        this.emit(c);
       }
       c.local = stream;
       this.applyToggles(c);
