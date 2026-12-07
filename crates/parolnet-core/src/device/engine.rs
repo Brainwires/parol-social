@@ -2059,7 +2059,7 @@ impl DeviceEngine {
                 let body = DeviceLinkMessage::Recert {
                     cert: cert.clone(),
                     list: new_list.clone(),
-                    ak: link_capable.then(|| AccountKeySecret(new_ak.secret_bytes())),
+                    ak: link_capable.then(|| AccountKeySecret(*new_ak.secret_bytes())),
                 }
                 .to_cbor()
                 .map_err(CoreError::Protocol)?;

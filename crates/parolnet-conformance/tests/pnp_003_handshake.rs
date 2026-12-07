@@ -8,8 +8,8 @@ use parolnet_clause::clause;
 use parolnet_core::bootstrap::pairing::{
     BOOTSTRAP_INIT, BOOTSTRAP_RESP, BootstrapBundle, BootstrapHandshake, BootstrapKey,
     HANDSHAKE_INIT, HANDSHAKE_RESPONSE, HANDSHAKE_TIMEOUT_MS, Pairing, PairingError, PairingOutput,
-    PairingState, SAS_CONFIRM, SAS_TIMEOUT_MS, SECRET_SHARED_TIMEOUT_MS, SasVerify, message_type,
-    sas_mac,
+    PairingState, Role, SAS_CONFIRM, SAS_TIMEOUT_MS, SECRET_SHARED_TIMEOUT_MS, SasVerify,
+    message_type, sas_mac,
 };
 use parolnet_core::bootstrap::{
     self, NONCE_WINDOW_SECS, NonceTracker, SAS_EMOJI, compute_bootstrap_proof, compute_sas,
@@ -555,15 +555,20 @@ fn a_sas_requested_by_either_peer_is_handed_to_both_for_display() {
 #[clause("PNP-003-MUST-028")]
 #[test]
 fn confirming_the_sas_sends_a_sas_verify_message() {
-    // sas_mac known answer (Python hmac): HMAC-SHA-256(BS, "448362" || "confirm").
+    // sas_mac known answers (Python hmac): HMAC-SHA-256(BS, "PNP-003-sas-confirm-v1" || role
+    // || "448362") with role 0x01 (initiator) and 0x02 (responder); PNP-003 v0.6 §3.4.
     let bs: [u8; 32] =
         hex::decode("71109e3bddb3be261768a8e18dd94d1c1ed740ec48406e614b18566b476eb2d6")
             .unwrap()
             .try_into()
             .unwrap();
     assert_eq!(
-        hex::encode(sas_mac(&bs, "448362")),
-        "bf17a8cd56d6131c10101b8fda770fa9fa9c668dd61265a9badaacdfa51d04f3"
+        hex::encode(sas_mac(&bs, Role::Initiator, "448362")),
+        "a4ff87718dc1e128a1a7ffb0d7a1eec294710994acca21b03f0d029259c4c025"
+    );
+    assert_eq!(
+        hex::encode(sas_mac(&bs, Role::Responder, "448362")),
+        "43c4479a7f2b0262b22f1c58d288e68e1aabd4095f45f860fcd2c6f9dc281397"
     );
 
     let mut pair = Pair::new();
@@ -578,7 +583,15 @@ fn confirming_the_sas_sends_a_sas_verify_message() {
         let msg: SasVerify = from_cbor(&messages[0]);
         assert_eq!(
             msg.sas_mac,
-            hmac_sha256(&pair.bs, &[digits.as_bytes(), b"confirm"])
+            hmac_sha256(
+                &pair.bs,
+                &[
+                    b"PNP-003-sas-confirm-v1",
+                    &[pairing.role().byte()],
+                    digits.as_bytes()
+                ]
+            ),
+            "{who}: the MAC carries the sender's role (MUST-053)"
         );
         assert_eq!(msg.nonce.len(), 16);
         // Confirming is said once.
@@ -633,7 +646,7 @@ fn contact_is_established_only_after_both_sas_confirmations_verified() {
     let mut pair = Pair::new();
     let (mut alice, mut bob, _, _) = pair.authenticated(true, false);
     let mut forged: SasVerify = from_cbor(&sends(&bob.confirm_sas(NOW).unwrap())[0]);
-    forged.sas_mac = sas_mac(&pair.bs, "000000").to_vec();
+    forged.sas_mac = sas_mac(&pair.bs, Role::Initiator, "000000").to_vec();
     assert_eq!(
         alice
             .on_message(&to_cbor(&forged), &mut pair.nonces_a, NOW)
@@ -803,4 +816,67 @@ fn state_timeouts_abort_and_erase() {
     let (_alice, mut bob, _, _) = establish(&mut pair);
     assert!(bob.check_timeout(NOW + 24 * 3600 * 1000).is_ok());
     assert_eq!(bob.state(), PairingState::Established);
+}
+
+// -- §5.5 step 6 — the confirmation names its sender; a reflection does not verify -------
+
+#[clause("PNP-003-MUST-053", "PNP-003-MUST-029")]
+#[test]
+fn a_peers_own_sas_confirmation_reflected_back_is_a_mismatch() {
+    // Both confirm. Each SASVerify verifies at the other peer only.
+    let mut pair = Pair::new();
+    let (mut alice, mut bob, _, _) = pair.authenticated(true, true);
+    assert_eq!(bob.role(), Role::Initiator);
+    assert_eq!(alice.role(), Role::Responder);
+    let bob_verify = sends(&bob.confirm_sas(NOW).unwrap()).remove(0);
+    let alice_verify = sends(&alice.confirm_sas(NOW).unwrap()).remove(0);
+    let bob_msg: SasVerify = from_cbor(&bob_verify);
+    let alice_msg: SasVerify = from_cbor(&alice_verify);
+    assert_ne!(
+        bob_msg.sas_mac, alice_msg.sas_mac,
+        "the two confirmations are different bytes"
+    );
+    let digits = bob.sas().unwrap().digits.clone();
+    assert_eq!(
+        bob_msg.sas_mac,
+        sas_mac(&pair.bs, Role::Initiator, &digits).to_vec()
+    );
+    assert_eq!(
+        alice_msg.sas_mac,
+        sas_mac(&pair.bs, Role::Responder, &digits).to_vec()
+    );
+
+    // The path returns Bob's own confirmation to Bob: a mismatch, the pairing aborted.
+    assert_eq!(
+        bob.on_message(&bob_verify, &mut pair.nonces_b, NOW).err(),
+        Some(PairingError::SasMismatch)
+    );
+    assert_eq!(bob.state(), PairingState::Aborted);
+    // And Alice's to Alice.
+    assert_eq!(
+        alice
+            .on_message(&alice_verify, &mut pair.nonces_a, NOW)
+            .err(),
+        Some(PairingError::SasMismatch)
+    );
+    assert_eq!(alice.state(), PairingState::Aborted);
+
+    // Delivered the right way round, each verifies; delivered twice, the second is a replay.
+    let mut pair = Pair::new();
+    let (mut alice, mut bob, _, _) = pair.authenticated(true, true);
+    let alice_verify = sends(&alice.confirm_sas(NOW).unwrap()).remove(0);
+    // Bob has not confirmed yet: Alice's confirmation is taken and the pairing waits for him.
+    assert!(
+        bob.on_message(&alice_verify, &mut pair.nonces_b, NOW)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(bob.state(), PairingState::SasPending);
+    // The same SASVerify once more: its nonce was recorded, so it is a replay, and the
+    // pairing is aborted (PNP-003-MUST-053).
+    assert_eq!(
+        bob.on_message(&alice_verify, &mut pair.nonces_b, NOW).err(),
+        Some(PairingError::Replay)
+    );
+    assert_eq!(bob.state(), PairingState::Aborted);
 }

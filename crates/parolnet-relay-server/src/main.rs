@@ -4,6 +4,7 @@ use parolnet_relay_server::challenge::{
 };
 use parolnet_relay_server::devices::{DeviceSlot, Registry, RegistryError, RevocationStore};
 use parolnet_relay_server::frames::{IncomingMessage, OutgoingMessage};
+use parolnet_relay_server::outbound::{Outbound, SendError};
 use parolnet_relay_server::peers_auth::{FederationPeers, PeersAuthError, authenticate, may_ask};
 use parolnet_relay_server::policy::{
     BinaryAdmission, Budget, FrameBudget, IpSlots, MAX_CIRCUITS_PER_CONN, MAX_REGISTER_ATTEMPTS,
@@ -49,20 +50,23 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 use tracing::info;
 
 /// One registered client socket: where frames for it go, and how another task closes it
 /// (a revocation, PNP-014-MUST-062).
 #[derive(Clone)]
 struct Socket {
-    tx: mpsc::UnboundedSender<Message>,
+    /// The bounded outbound queue (PNP-001-MUST-093).
+    tx: Outbound,
     kill: Arc<tokio::sync::Notify>,
     /// Unique per socket; also the socket's key in the [`WatchRegistry`].
     conn: u64,
 }
 
 impl Socket {
+    /// Queue a frame for this socket; dropped when the client does not read
+    /// (`Outbound::send`), closed by the socket's own task after a run of drops.
     fn send_text(&self, text: &str) {
         let _ = self.tx.send(Message::Text(text.to_owned().into()));
     }
@@ -76,6 +80,8 @@ static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// WebSocket close code: policy violation (RFC 6455 §7.4.1).
 const CLOSE_POLICY: u16 = 1008;
+/// WebSocket close code: going away (RFC 6455 §7.4.1), sent on shutdown.
+const CLOSE_GOING_AWAY: u16 = 1001;
 /// WebSocket close code: unsupported data (binary frames on a
 /// signaling-only relay).
 const CLOSE_UNSUPPORTED: u16 = 1003;
@@ -191,22 +197,19 @@ fn admin_token_matches(presented: &str, expected: &str) -> bool {
         .into()
 }
 
-/// Extract the real client IP, respecting X-Forwarded-For when the connecting
-/// IP is in the set of trusted proxy IPs (e.g., CDN edge servers).
+/// The address every per-client limit is keyed on: the proxy-reported client address when
+/// the connection comes from a trusted proxy (`client_ip::client_ip`, PNP-001-MUST-075),
+/// the connecting address otherwise; IPv6 on its /64 (`client_ip::limiter_key`).
 fn get_client_ip(
     connecting_ip: IpAddr,
     headers: &axum::http::HeaderMap,
     trusted_proxies: &HashSet<IpAddr>,
 ) -> IpAddr {
-    if trusted_proxies.contains(&connecting_ip)
-        && let Some(xff) = headers.get("x-forwarded-for")
-        && let Ok(xff_str) = xff.to_str()
-        && let Some(first_ip) = xff_str.split(',').next()
-        && let Ok(ip) = first_ip.trim().parse::<IpAddr>()
-    {
-        return ip;
-    }
-    connecting_ip
+    parolnet_relay_server::client_ip::limiter_key(parolnet_relay_server::client_ip::client_ip(
+        connecting_ip,
+        headers,
+        trusted_proxies,
+    ))
 }
 
 /// GET /bridge-info — returns bridge configuration JSON, rate-limited per
@@ -720,6 +723,8 @@ fn resolve_peer_relay_identity(
 /// per request without bound, which made the token gate no abuse control
 /// at all.
 type IssueLimiter = Arc<RateLimiter<IpAddr>>;
+/// `GET /turn-credentials` requests per client address (PNP-001-MUST-092).
+type TurnRateLimiter = Arc<RateLimiter<IpAddr>>;
 
 /// CBOR shape of an inbound `POST /tokens/issue` request body.
 #[derive(Deserialize)]
@@ -916,91 +921,86 @@ fn stun_only_response(policy: &RelayPolicy) -> axum::response::Response {
         .into_response()
 }
 
-/// Generate time-limited TURN credentials using HMAC-SHA1 (RFC 7635-adjacent).
-/// Relay profile only. Requires `TURN_SECRET` env var. Returns 404 if TURN
-/// is not configured.
-async fn handle_turn_credentials(policy: Arc<RelayPolicy>) -> axum::response::Response {
+/// `GET /turn-credentials` (PNP-001-MUST-070, MUST-092; `parolnet_relay_server::turn`).
+/// Signaling-only: STUN URIs. Relay profile: TURN credentials to a request signed
+/// (`PNP-Ed25519`, kind 0x03) by a peer registered here now, rate-limited per address, an
+/// hour long; STUN URIs only to a request without credentials; 401 / 403 / 429 otherwise.
+async fn handle_turn_credentials(
+    policy: Arc<RelayPolicy>,
+    access: PeersAccess,
+    rl: TurnRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use parolnet_relay_server::turn::{self, TurnAnswer};
     if policy.signaling_only {
         return stun_only_response(&policy);
     }
-    let secret = match std::env::var("TURN_SECRET") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "TURN not configured"})),
-            )
-                .into_response();
-        }
+    let authentication = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|_| access.authenticate(&headers, PeersRequest::TurnCredentials));
+    let registered = match &authentication {
+        Some(Ok(key)) => access.is_registered_peer(key).await,
+        _ => false,
     };
-
-    let ttl: u64 = 86400; // 24 hours
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let expiry = now + ttl;
-
-    // Generate a random component for the username
-    let random_id: u64 = rand::random();
-    let username = format!("{expiry}:{random_id:016x}");
-
-    // HMAC-SHA1(secret, username) — standard TURN REST API pattern
-    use hmac::{Hmac, KeyInit, Mac};
-    use sha1::Sha1;
-    type HmacSha1 = Hmac<Sha1>;
-
-    let mut mac = HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(username.as_bytes());
-    let result = mac.finalize();
-    let credential = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        result.into_bytes(),
+    let rate_limited = rl.is_limited(&client_ip);
+    let explicit = std::env::var("TURN_URIS").ok();
+    let domain = std::env::var("TURN_DOMAIN").ok();
+    let external_ip = std::env::var("TURN_EXTERNAL_IP").ok();
+    let uris = turn::turn_uris(
+        explicit.as_deref(),
+        domain.as_deref(),
+        external_ip.as_deref(),
     );
-
-    // TURN URIs: explicit env var, or auto-generate from TURN_DOMAIN/TURN_EXTERNAL_IP
-    let uris: Vec<String> = {
-        let explicit = std::env::var("TURN_URIS").unwrap_or_default();
-        if !explicit.trim().is_empty() {
-            explicit
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            let host = std::env::var("TURN_DOMAIN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("TURN_EXTERNAL_IP")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_default();
-            if host.is_empty() {
-                vec![]
-            } else {
-                vec![
-                    format!("stun:{host}:3478"),
-                    format!("turn:{host}:3478"),
-                    format!("turn:{host}:3478?transport=tcp"),
-                    format!("turns:{host}:5349"),
-                ]
-            }
+    match turn::turn_answer(false, rate_limited, authentication, |_| registered) {
+        TurnAnswer::StunOnly => {
+            // No credentials offered: what a signaling-only relay would say, the STUN URIs
+            // of STUN_URIS and of the TURN set.
+            let mut stun = policy.stun_uris.clone();
+            stun.extend(turn::stun_only(&uris));
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "username": "",
+                    "credential": "",
+                    "ttl": turn::credential_ttl_secs(),
+                    "uris": stun,
+                    "profile": policy.profile(),
+                })),
+            )
+                .into_response()
         }
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "username": username,
-            "credential": credential,
-            "ttl": ttl,
-            "uris": uris,
-            "profile": policy.profile(),
-        })),
-    )
-        .into_response()
+        TurnAnswer::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response(),
+        TurnAnswer::Unauthorized(e) => peers_auth_refusal(e),
+        TurnAnswer::NotRegistered => {
+            (StatusCode::FORBIDDEN, "not registered on this relay").into_response()
+        }
+        TurnAnswer::Credentials => {
+            let Some(secret) = std::env::var("TURN_SECRET").ok().filter(|s| !s.is_empty()) else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "TURN not configured"})),
+                )
+                    .into_response();
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let (username, credential, ttl) = turn::mint_credentials(&secret, now, rand::random());
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "username": username,
+                    "credential": credential,
+                    "ttl": ttl,
+                    "uris": uris,
+                    "profile": policy.profile(),
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Background task: periodically pull `/directory` from peer relays, merge,
@@ -1356,22 +1356,44 @@ async fn main() {
         )
         .init();
 
+    let version = relay_version();
+    info!("ParolNet relay {version} starting");
+
     // `RELAY_PORT=0` lets the OS pick a free port. The socket is bound here, before
-    // anything else reads `port`, so everything below sees the port actually bound.
-    let requested_port: u16 = std::env::var("RELAY_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(9000);
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", requested_port))
-        .await
-        .unwrap();
+    // anything else reads `port`, so everything below sees the port actually bound. A value
+    // that is not a port refuses to start (production-readiness S6), as does a port in use.
+    let requested_port: u16 = match std::env::var("RELAY_PORT") {
+        Err(_) => 9000,
+        Ok(p) => match p.trim().parse() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("RELAY_PORT={p:?} is not a port number (0 to 65535; 0 picks a free one)");
+                std::process::exit(2);
+            }
+        },
+    };
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", requested_port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen on port {requested_port}: {e}");
+            std::process::exit(2);
+        }
+    };
     let bound = listener.local_addr().unwrap();
     let port = bound.port();
 
     // Operating profile. Signaling-only is the default; the relay profile
     // (mailbox, tokens, onion cells, gossip, TURN credentials, federation)
-    // needs SIGNALING_ONLY=0.
-    let policy = Arc::new(RelayPolicy::from_env());
+    // needs SIGNALING_ONLY=0. A malformed limit or STUN URI refuses to start.
+    let policy = match RelayPolicy::from_env() {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            eprintln!("configuration error: {e}");
+            std::process::exit(2);
+        }
+    };
+    info!("Effective limits: {}", policy.summary());
+    warn_about_unresolvable_stun_hosts(&policy.stun_uris).await;
     if policy.signaling_only {
         info!(
             "Relay profile: signaling-only (no message relay, mailbox, tokens, onion, gossip, TURN or federation; set SIGNALING_ONLY=0 for the relay profile)"
@@ -1431,14 +1453,26 @@ async fn main() {
         .ok()
         .filter(|s| !s.is_empty());
     let trusted_proxies: Arc<HashSet<IpAddr>> = {
-        let ips: HashSet<IpAddr> = std::env::var("TRUSTED_PROXY_IPS")
+        let mut ips: HashSet<IpAddr> = HashSet::new();
+        for entry in std::env::var("TRUSTED_PROXY_IPS")
             .unwrap_or_default()
             .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match entry.parse::<IpAddr>() {
+                Ok(ip) => {
+                    ips.insert(ip);
+                }
+                Err(_) => {
+                    eprintln!("TRUSTED_PROXY_IPS: {entry:?} is not an IP address");
+                    std::process::exit(2);
+                }
+            }
+        }
         if !ips.is_empty() {
             info!(
-                "Configured {} trusted proxy IPs for X-Forwarded-For",
+                "Configured {} trusted proxy IPs (X-Real-IP, else the rightmost untrusted X-Forwarded-For entry)",
                 ips.len()
             );
         }
@@ -1710,6 +1744,10 @@ async fn main() {
     // PNP-008-MUST-066). A 1-second window of 10 events is the policy.
     let lookup_rate_limiter: LookupRateLimiter =
         Arc::new(RateLimiter::new(LOOKUP_RATE_LIMIT, LOOKUP_RATE_WINDOW_SECS));
+    let turn_rate_limiter: TurnRateLimiter = Arc::new(RateLimiter::new(
+        parolnet_relay_server::policy::TURN_CREDENTIALS_PER_MINUTE_PER_IP,
+        60,
+    ));
     {
         let rl = lookup_rate_limiter.clone();
         tokio::spawn(async move {
@@ -1735,7 +1773,10 @@ async fn main() {
         );
     }
 
+    // Flipped to `true` on SIGTERM: every socket task closes its client (S4).
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let ws_ctx = WsCtx {
+        shutdown: shutdown_rx,
         policy: policy.clone(),
         peers: peers.clone(),
         store: store.clone(),
@@ -1752,6 +1793,13 @@ async fn main() {
         relay_pubkey: pubkey_bytes,
     };
 
+    // Who may ask what over HTTP with a `PNP-Ed25519` signature (PNP-008 §10.8; TURN
+    // credentials, PNP-001-MUST-092).
+    let peers_access = PeersAccess {
+        names: relay_names.clone(),
+        federation_peers: federation_peers.clone(),
+        peers: peers.clone(),
+    };
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route(
@@ -1781,14 +1829,33 @@ async fn main() {
                 }
             }),
         )
-        .route("/health", get(|| async { "OK" }))
+        .route(
+            "/health",
+            get(|| async {
+                // Reached through nginx by the image's HEALTHCHECK: a relay that is gone makes
+                // the container unhealthy. The version says what is running (S12).
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "version": relay_version(),
+                }))
+            }),
+        )
         .route(
             "/turn-credentials",
             get({
                 let policy = policy.clone();
-                move || {
+                let access = peers_access.clone();
+                let rl = turn_rate_limiter.clone();
+                let tp = trusted_proxies.clone();
+                move |headers: axum::http::HeaderMap,
+                      connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>| {
                     let policy = policy.clone();
-                    async move { handle_turn_credentials(policy).await }
+                    let access = access.clone();
+                    let rl = rl.clone();
+                    let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                    async move {
+                        handle_turn_credentials(policy, access, rl, client_ip, headers).await
+                    }
                 }
             }),
         )
@@ -1820,11 +1887,6 @@ async fn main() {
     // an offer). A relay-profile relay answers signed requests only
     // (PNP-008 §10.8).
     if policy.serves_endpoint(PEERS_PRESENCE_PATH) && policy.serves_endpoint(PEERS_LOOKUP_PATH) {
-        let peers_access = PeersAccess {
-            names: relay_names.clone(),
-            federation_peers: federation_peers.clone(),
-            peers: peers.clone(),
-        };
         app = app
             .route(
                 PEERS_PRESENCE_PATH,
@@ -2027,7 +2089,114 @@ async fn main() {
     }
 
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, app).await.unwrap();
+    // Graceful shutdown (production-readiness S4): on SIGTERM / SIGINT stop accepting, tell
+    // every client socket to close with 1001 (going away) so clients reconnect at once, and
+    // return when the connections are gone.
+    let shutdown_signal = async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal: closing client sockets (1001 going away)");
+        let _ = shutdown_tx.send(true);
+    };
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal)
+        .await
+    {
+        tracing::error!(error = %e, "server error");
+    }
+    info!("ParolNet relay stopped");
+}
+
+/// The version in the startup banner and `/health`: the crate version, and the build
+/// commit when the image was built with one (`PAROLNET_BUILD_COMMIT`, production-readiness
+/// S12).
+fn relay_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match std::env::var("PAROLNET_BUILD_COMMIT") {
+        Ok(commit) if !commit.trim().is_empty() => format!("{version} ({})", commit.trim()),
+        _ => version.to_string(),
+    }
+}
+
+/// SIGTERM (what `docker stop` sends) or SIGINT.
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+/// The host and port of a `stun:` / `stuns:` URI (RFC 7064): `stun:host[:port]`, an IPv6
+/// host in brackets. Default ports 3478 and 5349.
+fn stun_host_port(uri: &str) -> Option<(String, u16)> {
+    let lower = uri.to_ascii_lowercase();
+    let (rest, default_port) = if lower.starts_with("stuns:") {
+        (&uri[6..], 5349u16)
+    } else if lower.starts_with("stun:") {
+        (&uri[5..], 3478u16)
+    } else {
+        return None;
+    };
+    let rest = rest.split(['?', '/']).next().unwrap_or(rest);
+    if let Some(v6) = rest.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None => default_port,
+        };
+        return Some((host.to_string(), port));
+    }
+    match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Some((host.to_string(), port.parse().ok()?)),
+        _ if !rest.is_empty() => Some((rest.to_string(), default_port)),
+        _ => None,
+    }
+}
+
+/// Warn at startup about a STUN host that does not resolve (production-readiness B1 / S6):
+/// clients would get no server-reflexive candidates and two peers behind NAT could not
+/// connect. A warning, not an error: DNS may be late at boot.
+async fn warn_about_unresolvable_stun_hosts(stun_uris: &[String]) {
+    for uri in stun_uris {
+        let Some((host, port)) = stun_host_port(uri) else {
+            tracing::warn!(uri, "STUN_URIS entry is not a stun:host[:port] URI");
+            continue;
+        };
+        if host.parse::<IpAddr>().is_ok() {
+            continue;
+        }
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await;
+        match lookup.map(|r| r.map(|addrs| addrs.count())) {
+            Ok(Ok(n)) if n > 0 => {}
+            Ok(Ok(_)) => tracing::warn!(
+                uri,
+                "STUN host {host} has no address: clients behind NAT will get no server-reflexive candidates"
+            ),
+            Ok(Err(e)) => tracing::warn!(
+                uri,
+                error = %e,
+                "STUN host {host} does not resolve: clients behind NAT will get no server-reflexive candidates"
+            ),
+            Err(_) => tracing::warn!(uri, "resolving STUN host {host} timed out"),
+        }
+    }
 }
 
 /// Forward a gossip message to up to `fanout` random connected peers,
@@ -2121,7 +2290,7 @@ type CircuitTable = Arc<std::sync::Mutex<HashMap<u32, CircuitState>>>;
 /// EXTEND beyond that are ignored.
 fn handle_relay_cell(
     cell: parolnet_relay::RelayCell,
-    tx: &mpsc::UnboundedSender<Message>,
+    tx: &Outbound,
     circuit_table: &CircuitTable,
 ) -> Option<(String, String)> {
     use parolnet_relay::CellType;
@@ -2308,6 +2477,8 @@ fn handle_relay_cell(
 /// Shared state handed to every client WebSocket task.
 #[derive(Clone)]
 struct WsCtx {
+    /// `true` once the relay is shutting down (S4): the socket closes with 1001.
+    shutdown: tokio::sync::watch::Receiver<bool>,
     policy: Arc<RelayPolicy>,
     peers: PeerMap,
     /// Store-and-forward mailbox. `None` on a signaling-only relay: no user
@@ -2332,12 +2503,15 @@ struct WsCtx {
     relay_pubkey: [u8; 32],
 }
 
-fn send_json(tx: &mpsc::UnboundedSender<Message>, msg: &OutgoingMessage) {
+fn send_json(tx: &Outbound, msg: &OutgoingMessage) {
     let _ = tx.send(Message::Text(msg.to_json().into()));
 }
 
-fn send_error(tx: &mpsc::UnboundedSender<Message>, code: &str, message: &str) {
-    send_json(tx, &OutgoingMessage::error(code, message));
+/// An `error` frame: on the control lane, never behind queued data.
+fn send_error(tx: &Outbound, code: &str, message: &str) {
+    let _ = tx.control(Message::Text(
+        OutgoingMessage::error(code, message).to_json().into(),
+    ));
 }
 
 /// The `presence` frame for `peer_id` as it stands in `reg`: `online:true` with the
@@ -2430,6 +2604,7 @@ fn unix_now() -> u64 {
 
 async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_slot: SlotGuard) {
     let WsCtx {
+        mut shutdown,
         policy,
         peers,
         store,
@@ -2447,7 +2622,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     } = ctx;
 
     let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    // Bounded (PNP-001-MUST-093): a client that does not read gets frames dropped and,
+    // after a run of drops, its socket closed, instead of the relay buffering without end.
+    let (tx, mut rx) = Outbound::channel();
     let me = Socket {
         tx: tx.clone(),
         kill: Arc::new(tokio::sync::Notify::new()),
@@ -2501,7 +2678,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     const CLIENT_IDLE_CLOSE_SECS: u64 = 60;
 
     let close = |code: u16, reason: &str| {
-        let _ = tx.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+        let _ = tx.control(Message::Close(Some(axum::extract::ws::CloseFrame {
             code,
             reason: reason.to_string().into(),
         })));
@@ -2529,6 +2706,19 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 close(CLOSE_POLICY, "device revoked");
                 break;
             }
+            // The relay is shutting down (SIGTERM): 1001 going away, so the client reconnects
+            // at once rather than waiting out a dead socket.
+            _ = shutdown.changed() => {
+                close(CLOSE_GOING_AWAY, "relay shutting down");
+                break;
+            }
+            // The client holds the socket open but does not read it: its queue overflowed
+            // OUTBOUND_DROPS_BEFORE_CLOSE frames in a row (PNP-001-MUST-093).
+            _ = tx.overflowed() => {
+                tracing::info!("closing client WS that does not read (outbound queue overflow)");
+                close(CLOSE_POLICY, "outbound queue overflow");
+                break;
+            }
             _ = tokio::time::sleep_until(register_deadline), if my_peer_id.is_none() => {
                 tracing::debug!("closing WS that did not register in time");
                 close(CLOSE_POLICY, "register timeout");
@@ -2546,7 +2736,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     break;
                 }
                 // Send a ping through the channel to the send task
-                if tx.send(Message::Ping(vec![].into())).is_err() {
+                if tx.send(Message::Ping(vec![].into())) == Err(SendError::Closed) {
                     break; // send task died, connection is dead
                 }
                 continue;
@@ -3314,6 +3504,43 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stun_uris_give_their_host_and_port() {
+        use super::stun_host_port;
+        assert_eq!(
+            stun_host_port("stun:biscuits.brainwires.net:3478"),
+            Some(("biscuits.brainwires.net".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stun:a.example"),
+            Some(("a.example".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stuns:a.example"),
+            Some(("a.example".into(), 5349))
+        );
+        assert_eq!(
+            stun_host_port("STUN:a.example:19302"),
+            Some(("a.example".into(), 19302))
+        );
+        assert_eq!(
+            stun_host_port("stun:[2001:db8::1]:3478"),
+            Some(("2001:db8::1".into(), 3478))
+        );
+        assert_eq!(
+            stun_host_port("stun:[2001:db8::1]"),
+            Some(("2001:db8::1".into(), 3478))
+        );
+        assert_eq!(stun_host_port("turn:a.example:3478"), None);
+        assert_eq!(stun_host_port("stun:a.example:notaport"), None);
+        assert_eq!(stun_host_port("stun:"), None);
+    }
+
+    #[test]
+    fn the_version_string_names_the_crate_version() {
+        assert!(super::relay_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
     /// The provider `main` installs for the server's outbound TLS offers the hybrid
     /// post-quantum group X25519MLKEM768 first.
     #[test]

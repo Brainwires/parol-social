@@ -74,7 +74,11 @@ fn identity_generated_and_persisted_on_first_boot() {
     assert!(path.exists(), "key file should have been created");
     let on_disk = std::fs::read(&path).expect("key file readable");
     assert_eq!(on_disk.len(), 32, "key file must be exactly 32 bytes");
-    assert_eq!(on_disk, bytes, "returned key must match persisted bytes");
+    assert_eq!(
+        on_disk,
+        bytes.to_vec(),
+        "returned key must match persisted bytes"
+    );
 
     // Mode 0600 on Unix.
     #[cfg(unix)]
@@ -126,7 +130,7 @@ fn env_var_overrides_file() {
     let (bytes, source) = load_or_generate_relay_identity(&path).expect("should load from env");
     assert_eq!(source, IdentitySource::EnvVar);
     assert_eq!(
-        bytes, env_key,
+        *bytes, env_key,
         "RELAY_SECRET_KEY must win over an existing RELAY_KEY_FILE"
     );
 

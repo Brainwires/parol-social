@@ -1686,7 +1686,7 @@ fn bodies_decode_only_when_well_formed_and_ignore_unknown_keys() {
     let grant = DeviceLinkMessage::Grant(DeviceLinkGrant {
         cert: DeviceCertificate::sign(&ak, &dk.public_key_bytes(), 1),
         list: list.clone(),
-        ak: Some(AccountKeySecret(ak.secret_bytes())),
+        ak: Some(AccountKeySecret(*ak.secret_bytes())),
         chunks: 1,
     });
     for m in [
@@ -1763,7 +1763,7 @@ fn a_grant_carries_the_account_key_exactly_for_a_link_capable_device() {
     let link = DeviceLinkGrant {
         cert: cert.clone(),
         list: as_link.clone(),
-        ak: Some(AccountKeySecret(ak.secret_bytes())),
+        ak: Some(AccountKeySecret(*ak.secret_bytes())),
         chunks: 0,
     };
     link.verify(&new.public_key_bytes()).unwrap();
@@ -1775,7 +1775,7 @@ fn a_grant_carries_the_account_key_exactly_for_a_link_capable_device() {
     let mismatch = DeviceLinkGrant {
         cert: cert.clone(),
         list: as_plain.clone(),
-        ak: Some(AccountKeySecret(ak.secret_bytes())),
+        ak: Some(AccountKeySecret(*ak.secret_bytes())),
         chunks: 0,
     };
     assert_eq!(
@@ -1901,7 +1901,7 @@ fn dlv_sits_between_chain_and_flags_and_is_absent_when_unset() {
             .map(|(k, _)| k.as_text().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    // PNP-001 §3.3: the plaintext map MUST NOT contain `pad` (padding is at the envelope level).
+    // PNP-001 §3.3: the plaintext map carries no `pad` key (the padding is the §3.6 frame).
     assert_eq!(keys(&without), ["body", "chain", "flags", "seq"]);
     assert_eq!(keys(&with), ["body", "chain", "dlv", "flags", "seq"]);
     let mut buf = Vec::new();
@@ -2107,7 +2107,7 @@ fn every_secret_holding_type_is_zeroized_on_drop() {
     let mut grant = DeviceLinkGrant {
         cert: DeviceCertificate::sign(&account, &[0x02; 32], 1),
         list: DeviceList::first(&account, 1, d1(1)).unwrap(),
-        ak: Some(AccountKeySecret(account.secret_bytes())),
+        ak: Some(AccountKeySecret(*account.secret_bytes())),
         chunks: 3,
     };
     grant.zeroize();

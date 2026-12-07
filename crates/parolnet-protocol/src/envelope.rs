@@ -230,10 +230,9 @@ impl CleartextHeader {
 /// Field order is lexicographic per PNP-001-MUST-023 (deterministic CBOR): `body`, `chain`,
 /// `dlv` (when present), `flags`, `pad`, `seq`.
 ///
-/// Note: the `pad` field here is the *legacy* per-plaintext padding used by
-/// non-envelope Double Ratchet encrypts. The PNP-001 wire-level padding lives
-/// in [`Envelope::padding`] and is applied on the serialized envelope bytes
-/// directly.
+/// Note: the `pad` key is never written. The PNP-001 §3.6 padding is the length-prefixed
+/// frame around the whole plaintext, inside the AEAD (`parolnet_protocol::padding`), not a
+/// key of this map.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PayloadContent {
     /// `bstr` (PNP-001 §3.3): a CBOR byte string, never an array of integers.
@@ -246,8 +245,8 @@ pub struct PayloadContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlv: Option<u64>,
     pub flags: MessageFlags,
-    /// Never written (PNP-001 §3.3: the plaintext map MUST NOT contain a `pad` field; padding
-    /// is the envelope's); accepted empty or absent on decode.
+    /// Never written (PNP-001 §3.3: the padding is the §3.6 frame around the plaintext, not a
+    /// key of the map); accepted empty or absent on decode.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
     pub pad: Vec<u8>,
     pub seq: u64,
@@ -255,7 +254,7 @@ pub struct PayloadContent {
 
 /// The complete envelope as transmitted on the wire (PNP-001 §3.1).
 ///
-/// Serialized as a 4-element CBOR array (definite length) with fields in the
+/// Serialized as a 3-element CBOR array (definite length) with fields in the
 /// order below. An array (not map) is used to keep the outer envelope compact
 /// so small messages can still fit in the 256-byte bucket after accounting
 /// for the cleartext header and AEAD overhead.
@@ -264,17 +263,18 @@ pub struct PayloadContent {
 /// [0] cleartext_header    : CBOR array (see PNP-001 §3.2)
 /// [1] ratchet_header      : CBOR array [ratchet_key(32B), pn, n]; six elements in a
 ///                           post-quantum session (PNP-015 §3.1: pq_epoch, pq_ek, pq_ct)
-/// [2] encrypted_payload   : bstr — ciphertext including 16B AEAD tag
-/// [3] padding             : bstr — wire-level bucket padding (PNP-001 §3.6)
+/// [2] encrypted_payload   : bstr — ciphertext including 16B AEAD tag; the bucket
+///                           padding is inside it (PNP-001 §3.6)
 /// ```
 ///
 /// The AEAD tag is the last 16 bytes of `encrypted_payload` (in-place, produced
 /// by ChaCha20-Poly1305 / AES-256-GCM). There is no separate `mac` field — the
 /// tag rides inside `encrypted_payload`.
 ///
-/// The `padding` field absorbs the bytes needed to make the final CBOR-encoded
-/// envelope land on exactly one of the four bucket sizes (256 / 1024 / 4096 /
-/// 16384). See PNP-001 §3.6.
+/// There is no padding element (PNP-001-MUST-090): the plaintext is framed and padded
+/// before encryption so that the ciphertext makes the CBOR-encoded envelope land on exactly
+/// one of the four bucket sizes (256 / 1024 / 4096 / 16384), and a relay, which sees the two
+/// headers anyway, learns nothing from the ciphertext length but the bucket.
 #[derive(Clone, Debug)]
 pub struct Envelope {
     /// Cleartext header (visible to relays).
@@ -285,8 +285,6 @@ pub struct Envelope {
     pub ratchet_header: RatchetHeader,
     /// AEAD-encrypted payload, including the 16-byte authentication tag.
     pub encrypted_payload: Vec<u8>,
-    /// Wire-level padding to reach the target bucket size (PNP-001 §3.6).
-    pub padding: Vec<u8>,
 }
 
 // Custom CBOR (de)serialization using array-tuple form so no map-key names
@@ -419,31 +417,56 @@ pub fn decode_ratchet_header(bytes: &[u8]) -> Result<RatchetHeader, crate::Proto
 impl Serialize for Envelope {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = ser.serialize_tuple(4)?;
+        let mut t = ser.serialize_tuple(3)?;
         t.serialize_element(&self.cleartext_header)?;
         t.serialize_element(&WireRatchetHeader(&self.ratchet_header))?;
         t.serialize_element(serde_bytes::Bytes::new(&self.encrypted_payload))?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.padding))?;
         t.end()
     }
 }
 
 impl<'de> Deserialize<'de> for Envelope {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Tuple(
-            CleartextHeader,
-            OwnedRatchetHeader,
-            #[serde(with = "serde_bytes")] Vec<u8>,
-            #[serde(with = "serde_bytes")] Vec<u8>,
-        );
-        let Tuple(ch, OwnedRatchetHeader(rh), ep, pad) = Tuple::deserialize(de)?;
-        Ok(Self {
-            cleartext_header: ch,
-            ratchet_header: rh,
-            encrypted_payload: ep,
-            padding: pad,
-        })
+        // A three-element array exactly (PNP-001 §3.1): the four-element form of earlier
+        // revisions, with its padding beside the ciphertext, is refused (PNP-001-MUST-090).
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Envelope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an envelope array of 3 elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                fn missing<E: Error>(what: &str) -> E {
+                    E::custom(format!("envelope is missing {what}"))
+                }
+                let cleartext_header: CleartextHeader = seq
+                    .next_element()?
+                    .ok_or_else(|| missing("cleartext_header"))?;
+                let OwnedRatchetHeader(ratchet_header) = seq
+                    .next_element()?
+                    .ok_or_else(|| missing("ratchet_header"))?;
+                let encrypted_payload: serde_bytes::ByteBuf = seq
+                    .next_element()?
+                    .ok_or_else(|| missing("encrypted_payload"))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("envelope has more than 3 elements"));
+                }
+                Ok(Envelope {
+                    cleartext_header,
+                    ratchet_header,
+                    encrypted_payload: encrypted_payload.into_vec(),
+                })
+            }
+        }
+
+        de.deserialize_seq(Visitor)
     }
 }
 

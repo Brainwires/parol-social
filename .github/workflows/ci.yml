@@ -4,28 +4,23 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run it supersedes; pushes to master run to the end.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  # No incremental artifacts and no debuginfo in CI builds: about a third of the target size,
+  # so the per-job caches fit the 10 GB the repository has.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  check:
-    name: Cargo Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-check-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-check-
-      - run: cargo check --workspace
-
+  # No Linux `cargo check` job: Clippy runs `--all-targets` and Tests build everything.
   check-windows:
     name: Cargo Check (Windows)
     # The rest of this workflow builds on Linux only; the desktop ships on Windows too, and a
@@ -45,15 +40,9 @@ jobs:
           perl="C:/Strawberry/perl/bin/perl.exe"
           [ -f "$perl" ] || choco install strawberryperl -y --no-progress
           echo "OPENSSL_SRC_PERL=$perl" >> "$GITHUB_ENV"
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-check-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-check-
+          shared-key: windows-check
       - run: cargo check --workspace
 
   check-desktop:
@@ -76,15 +65,10 @@ jobs:
       - name: Toolchain (apps/desktop/rust-toolchain.toml)
         working-directory: apps/desktop
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            apps/desktop/target
-          key: ${{ runner.os }}-desktop-check-${{ hashFiles('apps/desktop/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-desktop-check-
+          shared-key: desktop-check
+          workspaces: apps/desktop
       - name: cargo check
         working-directory: apps/desktop
         run: cargo check --locked --all-targets
@@ -110,17 +94,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-test-
-      # --no-fail-fast: a failing test binary does not keep the ones after it from running.
-      - run: cargo test --workspace --no-fail-fast
+          shared-key: linux-tests
+      - uses: taiki-e/install-action@nextest
+      # nextest runs the test binaries in parallel (cargo test ran them one after another:
+      # about 11 minutes of serial binaries on a warm cache); the wall-clock-bound ones
+      # (parolnet-app, the relay-binary and *_app conformance binaries, parolnet-rtc,
+      # parolnet-simnet) share a serial group of two in .config/nextest.toml. Doctests are
+      # not nextest's: cargo test --doc runs them.
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Doctests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --doc
 
   clippy:
     name: Clippy
@@ -130,15 +117,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-clippy-
+          shared-key: linux-clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   fmt:
@@ -157,37 +138,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-wasm-
+          shared-key: wasm-core
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - run: wasm-pack build crates/parolnet-wasm --target web
 
   conformance:
     name: Spec Conformance (clauses + vectors)
+    # The conformance test suite itself runs once, in Tests (`cargo nextest run --workspace`
+    # includes parolnet-conformance); this job is the clause and vector tooling, which builds
+    # xtask only.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-conformance-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-conformance-
-      - name: Conformance test suite
-        # --no-fail-fast: a failing test binary does not keep the ones after it from running.
-        run: cargo test -p parolnet-conformance --no-fail-fast
+          shared-key: xtask
       - name: Spec-clause coverage report
         # The gate (`--check`: every MUST and every SHOULD clause has a test) is
         # added once the clauses it lists are implemented or the specs change.
@@ -222,15 +191,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-interop-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-interop-
+          shared-key: linux-interop
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -306,15 +269,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-turn-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-turn-
+          shared-key: linux-turn
       - name: Install coturn
         run: |
           sudo apt-get update
@@ -367,15 +324,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-web-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-web-
+          shared-key: wasm-core
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Install Denext
@@ -433,30 +384,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91.0"
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-msrv-
+          shared-key: msrv
       - run: cargo check --workspace
 
   reproducible:
     name: Reproducible Build Check
+    # Builds the release artifacts twice from scratch and compares the checksums: a real
+    # reproducibility check (one build proved nothing). Not on pull requests, where the image
+    # job already catches a release build that breaks: pushes to master and dispatches only.
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Build artifacts
-        run: |
-          mkdir -p dist
-          docker build -f Dockerfile.release -t parolnet-build --no-cache .
-          docker run --rm -v $(pwd)/dist:/out parolnet-build
-      - name: Display checksums
-        run: cat dist/SHA256SUMS
+      - name: Build twice and compare SHA256SUMS
+        run: scripts/reproducible-build.sh --verify
       - name: Upload artifacts
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: release-artifacts

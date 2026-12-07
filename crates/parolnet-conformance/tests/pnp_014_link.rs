@@ -699,7 +699,7 @@ fn the_new_device_refuses_a_grant_that_does_not_verify() {
     let grant = DeviceLinkGrant {
         cert: DeviceCertificate::sign(&ak, &run.new.device_public(), NOW),
         list,
-        ak: Some(AccountKeySecret(ak.secret_bytes())),
+        ak: Some(AccountKeySecret(*ak.secret_bytes())),
         chunks: 2,
     };
     bad(&mut run, grant, both);

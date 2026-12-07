@@ -103,7 +103,7 @@ fn complete_epoch_1(a: &mut PqRatchetSession, b: &mut PqRatchetSession, now: u64
 }
 
 fn snapshot(s: &PqRatchetSession) -> Vec<u8> {
-    s.export_bytes()
+    s.export_bytes().to_vec()
 }
 
 /// Offset of the pending-decapsulation-key flag in `export_bytes` (its layout is documented

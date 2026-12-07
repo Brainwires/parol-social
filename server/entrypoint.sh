@@ -20,10 +20,40 @@ case "$_profile" in
     *) echo "Relay profile: signaling-only" ;;
 esac
 
-# Start relay server in background
+# Both processes are supervised by this script (production-readiness B2): if either exits,
+# the other is stopped and the container exits with a failure, so Docker's restart policy
+# restarts it. Before this, nginx was PID 1 and a relay that died (a panic under
+# panic=abort, a bad config) left the container "Up" with /ws answering 502 forever. The
+# image's HEALTHCHECK probes /health through nginx as a second line.
 echo "Starting ParolNet relay on port 9000..."
 /usr/local/bin/parolnet-relay &
+RELAY=$!
 
-# Start nginx in foreground
 echo "Starting nginx..."
-exec nginx -g 'daemon off;'
+nginx -g 'daemon off;' &
+NGINX=$!
+
+# docker stop sends SIGTERM here: pass it on (the relay closes its sockets with 1001 and
+# exits; nginx quits) and let the wait below collect them.
+terminate() {
+    echo "Stopping (signal)..."
+    kill -TERM "$RELAY" "$NGINX" 2>/dev/null
+}
+trap terminate TERM INT
+
+# Wait until one of them is gone (no `wait -n` in this shell: poll once a second).
+while kill -0 "$RELAY" 2>/dev/null && kill -0 "$NGINX" 2>/dev/null; do
+    sleep 1
+done
+if ! kill -0 "$RELAY" 2>/dev/null; then
+    wait "$RELAY"; RELAY_STATUS=$?
+    echo "ParolNet relay exited with status $RELAY_STATUS; stopping nginx"
+    kill -TERM "$NGINX" 2>/dev/null
+    wait "$NGINX" 2>/dev/null
+    exit "$RELAY_STATUS"
+fi
+wait "$NGINX"; NGINX_STATUS=$?
+echo "nginx exited with status $NGINX_STATUS; stopping the relay"
+kill -TERM "$RELAY" 2>/dev/null
+wait "$RELAY" 2>/dev/null
+exit "$NGINX_STATUS"

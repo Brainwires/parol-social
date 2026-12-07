@@ -138,7 +138,14 @@ The default mode does **not** provide:
 Stated exactly, for the default mode:
 - **The home relay learns** each client's `PeerId`, IP address and online times, and the `PeerId`s
   it exchanges envelopes with (sender and recipient of each envelope it routes or stores), with
-  envelope sizes (messages are padded to buckets; media and bulk transfers are not) and timing.
+  envelope sizes to the bucket and no finer (256, 1024, 4096 or 16384 bytes: the padding is
+  inside the AEAD, PNP-001 §3.6 v0.23, so the ciphertext length is a function of the bucket and
+  of the headers the relay reads anyway; media and bulk transfers are not padded), timing, and
+  the cleartext header of each envelope: the message type (`msg_type`, PNP-001 §3.4: text,
+  control, call signal, file transfer, device list, and so on, unless the sender hides it with
+  decoys under PNP-001 MAY-001), the coarsened timestamp, the TTL and hop count, and the
+  `source_hint` when a sender sets one (the reference clients set it only on the bootstrap
+  envelope, PNP-001 MUST-063).
   From M2 it also learns which devices of an account register (their device ids and public keys,
   so an upper bound on the device count), when each is online, and which device each frame it
   routes is for; never a device's label, the device list or which device is link-capable
@@ -326,3 +333,4 @@ are out of scope for ParolNet. If the mode is still partial at M4 it is removed.
 | 1.0 (outline) | 2026-12-04 | §8 and §2: call media between two native clients is post-quantum (`rtci` 0.6.5: DTLS 1.3 with `X25519MLKEM768` offered first on the ring provider), with a test; with a browser peer it is not claimed. Replaces the statement that call media is classical with `rtci` 0.6.4. The relay-TLS row: native clients offer `X25519MLKEM768` first; the parol.social edge negotiates it |
 | 1.0 (outline) | 2026-12-05 | §8 and §2: ParolNet's handshake (PQXDH) and ratchet (PNP-015) use ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4), with the reason; relay TLS and call DTLS keep `X25519MLKEM768`. Sizes in "Cost" updated; the carrier of PNP-015 §5.7 in "Cost" |
 | 1.0 (outline) | 2026-12-05 | §8 and §2: call media between two native clients is keyed with `SecP384r1MLKEM1024` (`rtci` 0.6.7, `with_prefer_post_quantum_1024`; the engine reports the group as `tlsGroup`), browser peers still get `X25519MLKEM768` with no HelloRetryRequest. The relay-TLS row: `rtci-dtls` 0.6.7's provider also sends an X25519 share (a classical server costs no HelloRetryRequest); `X25519MLKEM768` stays first because the parol.social edge refuses `SecP384r1MLKEM1024` (checked) |
+| 1.0 (outline) | 2026-12-07 | §5: the metadata statement names what a relay reads of an envelope: the bucket and no finer (PNP-001 v0.23 moves the padding inside the AEAD; until then a relay read the ciphertext length to the byte), the cleartext `msg_type`, timestamp, TTL and `source_hint` (security review H-1, I-1) |

@@ -20,6 +20,7 @@ use parolnet_crypto::{CryptoError, PqRatchetSession, RatchetHeader, RatchetSessi
 use parolnet_protocol::address::PeerId;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 /// A device id (PNP-014 §3.1): `SHA-256("PNP-014-device-id-v1" || DK)`.
 pub type DeviceId = [u8; 32];
@@ -123,6 +124,11 @@ pub trait EnvelopeSession {
     /// (PNP-002-MUST-048).
     fn next_header(&self, now_secs: u64) -> Option<RatchetHeader>;
 
+    /// Why [`Self::next_header`] is `None`: the error [`Self::encrypt_at`] would return,
+    /// without touching the session (a chain at its limit, PNP-002-MUST-045, is reported as
+    /// `SendChainExhausted`; a closed session as `SessionClosed`).
+    fn cannot_send(&self, now_secs: u64) -> CryptoError;
+
     /// When the next [`Self::encrypt_at`] at `now_secs` would carry a PNP-015 key or
     /// ciphertext: the ratchet header it would produce with them and without them (PNP-015
     /// §5.7, the carrier rule measures both). `None` when it would carry neither, and always
@@ -135,6 +141,10 @@ pub trait EnvelopeSession {
 impl EnvelopeSession for DoubleRatchetSession {
     fn next_header(&self, _now_secs: u64) -> Option<RatchetHeader> {
         self.next_send_header(None)
+    }
+
+    fn cannot_send(&self, _now_secs: u64) -> CryptoError {
+        self.send_refusal()
     }
 
     fn encrypt_at(
@@ -170,6 +180,14 @@ impl EnvelopeSession for PqRatchetSession {
     fn next_header(&self, now_secs: u64) -> Option<RatchetHeader> {
         // With the elements as `encrypt` will put them in (`elements_due`).
         self.preview_header(now_secs, true)
+    }
+
+    fn cannot_send(&self, _now_secs: u64) -> CryptoError {
+        if self.is_closed() {
+            CryptoError::SessionClosed
+        } else {
+            self.double_ratchet().send_refusal()
+        }
     }
 
     fn carrier_preview(&self, now_secs: u64) -> Option<(RatchetHeader, RatchetHeader)> {
@@ -314,12 +332,12 @@ impl Ratchet {
     /// Export the session for persistence: a kind tag, then the kind's own format. Secret key
     /// material. A post-quantum session's epoch state is in the same bytes as its Double
     /// Ratchet state (PNP-015-MUST-024).
-    pub fn export_bytes(&self) -> Vec<u8> {
+    pub fn export_bytes(&self) -> Zeroizing<Vec<u8>> {
         let (tag, inner) = match self {
             Ratchet::Classical(s) => (RATCHET_TAG_CLASSICAL, s.export_bytes()),
             Ratchet::PostQuantum(s) => (RATCHET_TAG_POST_QUANTUM, s.export_bytes()),
         };
-        let mut out = Vec::with_capacity(1 + inner.len());
+        let mut out = Zeroizing::new(Vec::with_capacity(1 + inner.len()));
         out.push(tag);
         out.extend_from_slice(&inner);
         out
@@ -349,6 +367,13 @@ impl EnvelopeSession for Ratchet {
         match self {
             Ratchet::Classical(s) => s.next_header(now_secs),
             Ratchet::PostQuantum(s) => s.next_header(now_secs),
+        }
+    }
+
+    fn cannot_send(&self, now_secs: u64) -> CryptoError {
+        match self {
+            Ratchet::Classical(s) => s.cannot_send(now_secs),
+            Ratchet::PostQuantum(s) => s.cannot_send(now_secs),
         }
     }
 
@@ -577,7 +602,7 @@ impl SessionManager {
 
     /// Export every session as `(key, session_bytes)` ([`Ratchet::export_bytes`]). The bytes
     /// are secret key material.
-    pub fn export_all_keyed(&self) -> Vec<(SessionKey, Vec<u8>)> {
+    pub fn export_all_keyed(&self) -> Vec<(SessionKey, Zeroizing<Vec<u8>>)> {
         self.lock()
             .iter()
             .map(|(k, s)| (*k, s.ratchet.export_bytes()))
@@ -585,7 +610,7 @@ impl SessionManager {
     }
 
     /// Export one session's state, `None` without a session under `key`. Secret key material.
-    pub fn export_session_keyed(&self, key: &SessionKey) -> Option<Vec<u8>> {
+    pub fn export_session_keyed(&self, key: &SessionKey) -> Option<Zeroizing<Vec<u8>>> {
         self.lock().get(key).map(|s| s.ratchet.export_bytes())
     }
 
@@ -719,7 +744,7 @@ impl SessionManager {
     /// are exported by [`Self::export_all_keyed`].
     ///
     /// The bytes are secret key material.
-    pub fn export_all(&self) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn export_all(&self) -> Vec<([u8; 32], Zeroizing<Vec<u8>>)> {
         self.lock()
             .iter()
             .filter(|(k, _)| k.is_legacy())
@@ -731,7 +756,7 @@ impl SessionManager {
     /// peer.
     ///
     /// The bytes are secret key material.
-    pub fn export_session(&self, peer_id: &PeerId) -> Option<Vec<u8>> {
+    pub fn export_session(&self, peer_id: &PeerId) -> Option<Zeroizing<Vec<u8>>> {
         self.export_session_keyed(&SessionKey::legacy(*peer_id))
     }
 
@@ -856,6 +881,7 @@ mod tests {
 
         let exported = sessions.export_all_keyed();
         let restored = SessionManager::new();
+        let exported = exported.into_iter().map(|(k, v)| (k, v.to_vec())).collect();
         assert_eq!(restored.import_all_keyed(exported).unwrap(), 2);
         assert_eq!(restored.session_count(), 2);
     }

@@ -1,9 +1,10 @@
 //! PNP-001 conformance — end-to-end envelope encode/decode flow.
 //!
 //! These tests exercise the `parolnet_core::envelope` helpers to verify that
-//! the composition of CleartextHeader + Double Ratchet AEAD + wire-level
-//! BucketPadding produces a frame whose length is always exactly one of
-//! 256 / 1024 / 4096 / 16384 bytes and whose contents are tamper-evident via
+//! the composition of CleartextHeader + Double Ratchet AEAD + the padding inside the AEAD
+//! (PNP-001 §3.6) produces a frame whose length is always exactly one of
+//! 256 / 1024 / 4096 / 16384 bytes, whose ciphertext length tells a relay nothing but the
+//! bucket (PNP-001-MUST-090), and whose contents are tamper-evident via
 //! the AEAD AAD binding (PNP-001-MUST-007).
 
 use parolnet_clause::clause;
@@ -11,6 +12,7 @@ use parolnet_core::envelope::{decrypt_from_envelope, encrypt_into_envelope};
 use parolnet_crypto::double_ratchet::DoubleRatchetSession;
 use parolnet_protocol::BUCKET_SIZES;
 use parolnet_protocol::address::PeerId;
+use parolnet_protocol::envelope::CleartextHeader;
 use x25519_dalek::{PublicKey as X25519Pub, StaticSecret};
 
 fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
@@ -27,8 +29,8 @@ fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
 #[test]
 fn envelope_flow_round_trip_hits_every_bucket() {
     // Plaintext sizes chosen to land in each of the four bucket tiers.
-    // The overhead (CBOR header + ratchet header + 16B AEAD tag + padding
-    // machinery) pushes small plaintexts into the 256-byte bucket and
+    // The overhead (CBOR header + ratchet header + 16B AEAD tag + the 4-byte
+    // length prefix of the frame) pushes small plaintexts into the 256-byte bucket and
     // larger ones into 1024 / 4096 / 16384.
     let cases: [(usize, usize); 4] = [(4, 256), (800, 1024), (3_500, 4096), (15_000, 16_384)];
 
@@ -106,10 +108,9 @@ fn envelope_flow_tampered_cleartext_header_fails_aead() {
             encrypt_into_envelope(&mut _a, &dest, 0x01, b"secret", 1_700_000_000, None).unwrap();
         match decrypt_from_envelope(&mut b, &tampered) {
             Ok(_) => {
-                // A tampered byte that hit padding (after AAD coverage) could
-                // theoretically decrypt cleanly — accept silently and keep
-                // scanning. We only require that at least one header-byte
-                // flip is caught.
+                // Every byte of the envelope is under the AEAD (the headers as AAD, the
+                // ciphertext with its padding), so no flip should pass; the test only
+                // requires that at least one header-byte flip is caught.
             }
             Err(_) => {
                 found_aead_rejection = true;
@@ -181,46 +182,52 @@ fn envelope_flow_bucket_boundary_selection() {
     assert_eq!(decoded.plaintext, plaintext);
 }
 
-// -- §3.6 — every body size lands on the smallest bucket the padding can reach ----
+// -- §3.6 — the padding is inside the AEAD: a relay learns the bucket, not the length ----
 //
-// A `padding` of `n` bytes grows the envelope by `n + prefix(n) - 1`, which takes every value
-// but 24, 257, 65538 and 65539 (PNP-001 §3.6 step 4). An envelope exactly that far below a
-// bucket is padded to the next one. Legacy envelopes (raw body) and device envelopes
-// (`dest_device_id`, the §3.3 plaintext map with `dlv`) are swept body size by body size
-// across the 256, 1024 and 4096 boundaries, with `dlv` values on either side of every CBOR
-// integer width, on one session so that the ratchet header's counters cross their own
-// width boundaries as well.
+// PNP-001 v0.23: the plaintext is framed and padded before encryption so that the
+// ciphertext makes the envelope exactly a bucket long, and the envelope has no padding
+// element (MUST-090). Decoded as a third party (the CBOR alone, no key), an envelope shows
+// its two headers and a ciphertext whose length is a function of the bucket and of those
+// headers: for one skeleton (the envelope with an empty ciphertext, `L0` of step 3) every
+// body that lands in a bucket gives the same ciphertext length. Legacy envelopes (raw body)
+// and device envelopes (`dest_device_id`, the §3.3 plaintext map with `dlv`) are swept body
+// size by body size across the 256, 1024 and 4096 boundaries and up to the limit of the
+// 16384 bucket, with `dlv` values on either side of every CBOR integer width, on one
+// session so that the ratchet header's counters cross their own width boundaries as well,
+// in a classical and in a post-quantum session.
 
-/// The length of `wire` with its padding emptied: `L0` of §3.6 step 3.
-fn unpadded_len(wire: &[u8]) -> usize {
+/// What a relay reads of `wire` without a key: the envelope's skeleton length (`L0`, the
+/// envelope with an empty `encrypted_payload`) and its ciphertext length.
+fn relay_view(wire: &[u8]) -> (usize, usize) {
     use parolnet_protocol::ProtocolCodec as _;
     use parolnet_protocol::codec::CborCodec;
     let mut envelope: parolnet_protocol::envelope::Envelope = CborCodec.decode(wire).unwrap();
-    envelope.padding.clear();
-    CborCodec.encode(&envelope).unwrap().len()
+    let ciphertext_len = envelope.encrypted_payload.len();
+    envelope.encrypted_payload.clear();
+    (CborCodec.encode(&envelope).unwrap().len(), ciphertext_len)
 }
 
-/// The bucket §3.6 step 4 selects for an envelope of `l0` bytes.
-fn reachable_bucket(l0: usize) -> usize {
-    BUCKET_SIZES
-        .iter()
-        .copied()
-        .filter(|b| *b >= l0)
-        .find(|b| !matches!(b - l0, 24 | 257 | 65_538 | 65_539))
-        .expect("a bucket fits")
+fn pq_session_pair() -> (
+    parolnet_crypto::pq_ratchet::PqRatchetSession,
+    parolnet_crypto::pq_ratchet::PqRatchetSession,
+) {
+    use parolnet_crypto::SharedSecret;
+    use parolnet_crypto::pq_ratchet::PqRatchetSession;
+    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_pub: [u8; 32] = *X25519Pub::from(&bob_sk).as_bytes();
+    let sk = SharedSecret([0x42u8; 32]);
+    let alice = PqRatchetSession::initialize_initiator(&sk, &bob_pub, 1_700_000_000).unwrap();
+    let bob = PqRatchetSession::initialize_responder(&sk, bob_sk, 1_700_000_000).unwrap();
+    (alice, bob)
 }
 
-#[clause(
-    "PNP-001-MUST-001",
-    "PNP-001-MUST-010",
-    "PNP-001-MUST-011",
-    "PNP-001-MUST-012",
-    "PNP-001-MUST-013"
-)]
-#[test]
-fn every_body_size_pads_to_the_smallest_reachable_bucket_in_both_envelope_forms() {
-    use parolnet_core::envelope::encrypt_into_device_envelope;
-    let (mut alice, mut bob) = session_pair();
+fn sweep_ciphertext_lengths(
+    alice: &mut impl parolnet_core::session::EnvelopeSession,
+    bob: &mut impl parolnet_core::session::EnvelopeSession,
+) {
+    use parolnet_core::envelope::{EnvelopeReceipt, receive_envelope, seal_device_envelope};
+    use parolnet_protocol::padding::envelope_payload_length;
+    use std::collections::{BTreeMap, BTreeSet};
     let dest = PeerId([0x11; 32]);
     let device = [0x22; 32];
     let dlvs: [Option<u64>; 9] = [
@@ -234,9 +241,10 @@ fn every_body_size_pads_to_the_smallest_reachable_bucket_in_both_envelope_forms(
         Some(65_536),
         Some((1 << 53) - 1),
     ];
-    let mut buckets_hit = std::collections::BTreeSet::new();
-    let mut gaps_crossed = 0usize;
-    let sizes = (0..=1_100usize).chain(3_900..=4_200);
+    // (bucket, skeleton length) -> the ciphertext lengths seen.
+    let mut seen: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
+    let mut buckets_hit = BTreeSet::new();
+    let sizes = (0..=1_100usize).chain(3_900..=4_200).chain(15_900..=16_300);
     for len in sizes {
         let body = vec![0xAB; len];
         for device_form in [false, true] {
@@ -245,45 +253,204 @@ fn every_body_size_pads_to_the_smallest_reachable_bucket_in_both_envelope_forms(
             } else {
                 None
             };
-            let (wire, _) = encrypt_into_device_envelope(
-                &mut alice,
+            let now = 1_700_000_000;
+            let sealed = match seal_device_envelope(
+                alice,
                 &dest,
                 device_form.then_some(device),
                 0x01,
                 &body,
-                1_700_000_000,
+                now,
                 None,
                 dlv,
-            )
-            .unwrap_or_else(|e| panic!("body {len}, device {device_form}: {e}"));
-            assert!(
-                BUCKET_SIZES.contains(&wire.len()),
-                "body {len}, device {device_form}: {} bytes is no bucket",
-                wire.len()
-            );
-            let l0 = unpadded_len(&wire);
-            let smallest_fitting = *BUCKET_SIZES.iter().find(|b| **b >= l0).unwrap();
-            if matches!(smallest_fitting - l0, 24 | 257) {
-                gaps_crossed += 1;
+            ) {
+                Ok(sealed) => sealed,
+                // Past the largest bucket: refused, nothing sent (PNP-001 §3.9).
+                Err(_) => {
+                    assert!(len > 15_000, "body {len}, device {device_form}: refused");
+                    continue;
+                }
+            };
+            for wire in sealed.in_order() {
+                assert!(
+                    BUCKET_SIZES.contains(&wire.len()),
+                    "body {len}, device {device_form}: {} bytes is no bucket",
+                    wire.len()
+                );
+                let (l0, c) = relay_view(wire);
+                seen.entry((wire.len(), l0)).or_default().insert(c);
+                buckets_hit.insert(wire.len());
+                // Step 5 from the relay's view: the ciphertext fills the bucket exactly.
+                assert_eq!(
+                    l0 - 1 + parolnet_protocol::padding::cbor_bstr_header_size(c) + c,
+                    wire.len(),
+                    "body {len}, device {device_form}"
+                );
+                match receive_envelope(bob, wire, now).unwrap() {
+                    EnvelopeReceipt::Decrypted { envelope, .. } => {
+                        if envelope.message_id == sealed.message_id {
+                            assert_eq!(envelope.plaintext, body);
+                            assert_eq!(envelope.dlv, dlv);
+                            assert_eq!(envelope.dest_device_id, device_form.then_some(device));
+                        } else {
+                            // The carrier of PNP-015 §5.7: an empty CONTROL.
+                            assert_eq!(envelope.msg_type, 0x03);
+                            assert!(envelope.plaintext.is_empty());
+                        }
+                    }
+                    EnvelopeReceipt::Held => panic!("held in a one-way sweep"),
+                }
             }
+            // The smallest bucket: the envelope could not have landed on a smaller one.
+            let (l0, c) = relay_view(&sealed.envelope);
+            let pt = plaintext_len_of(&body, device_form, dlv);
+            assert!(c - 16 - 4 >= pt, "the frame holds the plaintext");
+            let smaller = BUCKET_SIZES
+                .iter()
+                .copied()
+                .filter(|b| *b < sealed.envelope.len());
+            for b in smaller {
+                let room = parolnet_protocol::padding::payload_len_for(b.saturating_sub(l0));
+                assert!(
+                    b < l0 || room.is_none_or(|room| room < pt + 4 + 16),
+                    "body {len}, device {device_form}: bucket {b} would have done"
+                );
+            }
+            // ... and the one §3.6 computes from the lengths alone.
             assert_eq!(
-                wire.len(),
-                reachable_bucket(l0),
-                "body {len}, device {device_form}: L0 = {l0}"
+                envelope_payload_length(l0, pt),
+                Some((sealed.envelope.len(), c)),
+                "body {len}, device {device_form}"
             );
-            buckets_hit.insert(wire.len());
-            let decoded = decrypt_from_envelope(&mut bob, &wire).unwrap();
-            assert_eq!(decoded.plaintext, body);
-            assert_eq!(decoded.dlv, dlv);
-            assert_eq!(decoded.dest_device_id, device_form.then_some(device));
         }
     }
+    assert_eq!(buckets_hit, BTreeSet::from([256, 1024, 4096, 16384]));
+    for ((bucket, l0), lens) in &seen {
+        assert_eq!(
+            lens.len(),
+            1,
+            "bucket {bucket}, skeleton {l0}: ciphertext lengths {lens:?} (MUST-090)"
+        );
+    }
+}
+
+/// The plaintext of §3.3 for `body`: the map of a device envelope, the body itself otherwise.
+fn plaintext_len_of(body: &[u8], device_form: bool, dlv: Option<u64>) -> usize {
+    if !device_form {
+        return body.len();
+    }
+    let content = parolnet_protocol::envelope::PayloadContent {
+        body: body.to_vec(),
+        chain: 0,
+        dlv,
+        flags: parolnet_protocol::message::MessageFlags::default(),
+        pad: Vec::new(),
+        seq: 0,
+    };
+    let mut out = Vec::new();
+    ciborium::into_writer(&content, &mut out).unwrap();
+    out.len()
+}
+
+#[clause(
+    "PNP-001-MUST-001",
+    "PNP-001-MUST-010",
+    "PNP-001-MUST-011",
+    "PNP-001-MUST-012",
+    "PNP-001-MUST-013",
+    "PNP-001-MUST-090"
+)]
+#[test]
+fn every_body_size_gives_a_ciphertext_length_that_depends_only_on_the_bucket_and_headers() {
+    let (mut alice, mut bob) = session_pair();
+    sweep_ciphertext_lengths(&mut alice, &mut bob);
+}
+
+#[clause("PNP-001-MUST-090")]
+#[test]
+fn the_sweep_holds_in_a_post_quantum_session_carriers_included() {
+    let (mut alice, mut bob) = pq_session_pair();
+    sweep_ciphertext_lengths(&mut alice, &mut bob);
+}
+
+// -- §3.6 — the frame is read back after the AEAD; a bad prefix is discarded ------------
+
+#[clause("PNP-001-MUST-091")]
+#[test]
+fn a_length_prefix_past_the_plaintext_is_discarded_after_authentication() {
+    use parolnet_core::session::EnvelopeSession;
+    use parolnet_protocol::ProtocolCodec as _;
+    use parolnet_protocol::codec::{CborCodec, encode_header};
+    use parolnet_protocol::envelope::Envelope;
+    use parolnet_protocol::padding::{BucketPadding, envelope_payload_length};
+    let dest = PeerId([0x66u8; 32]);
+    for bad_prefix in [u32::MAX, 300, 237, 2_000_000_000] {
+        let (mut alice, mut bob) = session_pair();
+        let header = CleartextHeader::new(1, 0x01, dest, [0x5Au8; 16], 1_700_000_000, 7, None);
+        let header_bytes = encode_header(&header).unwrap();
+        let next = alice.next_header(1_700_000_000).unwrap();
+        let skeleton = Envelope {
+            cleartext_header: header.clone(),
+            ratchet_header: next,
+            encrypted_payload: Vec::new(),
+        };
+        let l0 = CborCodec.encode(&skeleton).unwrap().len();
+        let (bucket, c) = envelope_payload_length(l0, 5).unwrap();
+        // A well-formed frame, then the prefix overwritten with a length past the end: the
+        // AEAD still verifies (the frame is the plaintext), the frame does not.
+        let mut padded = BucketPadding.pad_to(b"hello", c - 16).unwrap();
+        padded[..4].copy_from_slice(&bad_prefix.to_be_bytes());
+        let (ratchet_header, ciphertext) = alice
+            .encrypt_at(&padded, &header_bytes, 1_700_000_000)
+            .unwrap();
+        let wire = CborCodec
+            .encode(&Envelope {
+                cleartext_header: header,
+                ratchet_header,
+                encrypted_payload: ciphertext,
+            })
+            .unwrap();
+        assert_eq!(wire.len(), bucket);
+        let err = decrypt_from_envelope(&mut bob, &wire).expect_err("prefix past the end");
+        assert!(
+            matches!(
+                err,
+                parolnet_core::CoreError::Protocol(parolnet_protocol::ProtocolError::PaddingError(
+                    _
+                ))
+            ),
+            "{err}"
+        );
+    }
+    // The same construction with a prefix that fits decrypts to exactly the prefixed bytes.
+    let (mut alice, mut bob) = session_pair();
+    let header = CleartextHeader::new(1, 0x01, dest, [0x5Au8; 16], 1_700_000_000, 7, None);
+    let header_bytes = encode_header(&header).unwrap();
+    let next = alice.next_header(1_700_000_000).unwrap();
+    let l0 = CborCodec
+        .encode(&Envelope {
+            cleartext_header: header.clone(),
+            ratchet_header: next,
+            encrypted_payload: Vec::new(),
+        })
+        .unwrap()
+        .len();
+    let (_, c) = envelope_payload_length(l0, 5).unwrap();
+    let mut padded = BucketPadding.pad_to(b"hello", c - 16).unwrap();
+    padded[..4].copy_from_slice(&2u32.to_be_bytes());
+    let (ratchet_header, ciphertext) = alice
+        .encrypt_at(&padded, &header_bytes, 1_700_000_000)
+        .unwrap();
+    let wire = CborCodec
+        .encode(&Envelope {
+            cleartext_header: header,
+            ratchet_header,
+            encrypted_payload: ciphertext,
+        })
+        .unwrap();
+    let decoded = decrypt_from_envelope(&mut bob, &wire).unwrap();
     assert_eq!(
-        buckets_hit,
-        std::collections::BTreeSet::from([256, 1024, 4096, 16384])
-    );
-    assert!(
-        gaps_crossed >= 2,
-        "the sweep passed through the unreachable distances ({gaps_crossed} times)"
+        decoded.plaintext, b"he",
+        "the bytes after the prefixed length are ignored"
     );
 }

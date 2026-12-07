@@ -104,10 +104,14 @@ fn test_padding_exact_bucket_boundaries() {
 }
 
 #[test]
-fn test_padding_invalid_bucket_size() {
+fn test_padding_unpad_reads_any_frame_length() {
+    // PNP-001 v0.23: the frame inside the AEAD is as long as the bucket requires, not a
+    // bucket itself; `unpad` checks the prefix against the frame, nothing else.
     let padder = BucketPadding;
-    let bad_data = vec![0u8; 100]; // not a bucket size
-    assert!(padder.unpad(&bad_data).is_err());
+    let framed = padder.pad_to(b"xyz", 100).unwrap();
+    assert_eq!(padder.unpad(&framed).unwrap(), b"xyz");
+    let bad_prefix = vec![0xFFu8; 100]; // prefix far past the end
+    assert!(padder.unpad(&bad_prefix).is_err());
 }
 
 #[test]
@@ -144,7 +148,6 @@ fn make_test_envelope() -> Envelope {
             pq: None,
         },
         encrypted_payload: vec![0xEE; 64],
-        padding: vec![0u8; 0],
     }
 }
 
@@ -198,7 +201,6 @@ fn test_codec_envelope_roundtrip() {
         decoded.ratchet_header.ratchet_key,
         envelope.ratchet_header.ratchet_key
     );
-    assert_eq!(decoded.padding, envelope.padding);
 }
 
 #[test]
@@ -218,8 +220,8 @@ fn test_codec_rejects_invalid_version() {
 
 #[test]
 fn test_envelope_cbor_size_nonzero() {
-    // The encoded envelope is a CBOR map; the size depends on header, payload,
-    // and padding. It MUST be non-empty and strictly larger than the fixed
+    // The encoded envelope is a CBOR array; the size depends on header and payload.
+    // It MUST be non-empty and strictly larger than the fixed
     // 16-byte AEAD tag carried in `encrypted_payload`.
     let envelope = make_test_envelope();
     let bytes = CborCodec.encode(&envelope).unwrap();

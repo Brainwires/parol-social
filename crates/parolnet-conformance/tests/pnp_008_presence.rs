@@ -279,13 +279,14 @@ mod who_may_ask {
     #[test]
     fn nobody_is_told_who_is_online_without_authenticating() {
         // Signaling-only (the default): the endpoints do not exist.
-        let signaling = RelayPolicy::from_lookup(|_| None);
+        let signaling = RelayPolicy::from_lookup(|_| None).unwrap();
         assert!(signaling.signaling_only);
         assert!(!signaling.serves_endpoint(PEERS_PRESENCE_PATH));
         assert!(!signaling.serves_endpoint(PEERS_LOOKUP_PATH));
         // Relay profile: they exist, and a request without credentials, or
         // with another scheme's, is refused before anything is looked up.
-        let relay = RelayPolicy::from_lookup(|k| (k == "SIGNALING_ONLY").then(|| "0".to_owned()));
+        let relay =
+            RelayPolicy::from_lookup(|k| (k == "SIGNALING_ONLY").then(|| "0".to_owned())).unwrap();
         assert!(relay.serves_endpoint(PEERS_PRESENCE_PATH));
         assert!(relay.serves_endpoint(PEERS_LOOKUP_PATH));
         for request in [PeersRequest::Presence, TARGET] {

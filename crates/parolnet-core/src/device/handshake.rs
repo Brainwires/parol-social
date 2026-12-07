@@ -242,7 +242,8 @@ pub fn initiate_with_key(
 /// Accept a session opened with this device's bundle, as Bob (PNP-002 §5.3; §11.6 for a
 /// post-quantum init). `from` is the device the init came from (its id must be the hash of
 /// `ik_a`). Returns the session, keyed by `from`, and the `HandshakeResponse` to carry back.
-/// The one-time pre-keys the initiator used are deleted. A classical init against this
+/// The one-time pre-keys the initiator used are deleted once the init has verified
+/// (PNP-002-MUST-063); an init that fails leaves them. A classical init against this
 /// device's post-quantum bundle is refused (PNP-002-MUST-058,
 /// `CryptoError::ClassicalInitAgainstPostQuantumBundle`).
 pub fn respond(
@@ -275,12 +276,19 @@ pub fn respond(
     let pq = msg.pq().map_err(CoreError::Protocol)?;
     let kind = responder_session_kind(pq.is_some(), generation.pqspk.is_some())
         .map_err(CoreError::Crypto)?;
+    // The one-time pre-keys the init names are looked up here and spent only once the init
+    // has verified (PNP-002-MUST-013, MUST-063): an init that fails leaves the pools as they
+    // were, so a party that can deliver inits cannot empty them by naming every id.
     let opk = match x3dh.one_time_prekey_id {
         None => None,
         Some(id) => Some(
-            own.take_one_time_prekey(id)
+            own.one_time_prekey(id)
                 .ok_or_else(|| bad("unknown one-time pre-key"))?,
         ),
+    };
+    let pq_opk_id = match pq {
+        Some((PqPreKeyRef::OneTime(id), _)) => Some(id),
+        _ => None,
     };
     // PNP-002-MUST-057: the PQ pre-key named is ours; a one-time one is deleted with its use,
     // a last-resort one is the named generation's.
@@ -288,7 +296,7 @@ pub fn respond(
         None => None,
         Some((PqPreKeyRef::OneTime(id), _)) => {
             let key = own
-                .take_pq_one_time_prekey(id)
+                .pq_one_time_prekey(id)
                 .ok_or_else(|| bad("unknown one-time PQ pre-key"))?;
             Some((
                 MlKemDecapsulationKey::from_seed(key.secret.seed()),
@@ -314,11 +322,7 @@ pub fn respond(
                 device: clone_device(own.device_key()),
             };
             agreement
-                .respond(
-                    &x3dh,
-                    &generation.spk_secret,
-                    opk.as_ref().map(|o| &o.private_key),
-                )
+                .respond(&x3dh, &generation.spk_secret, opk.map(|o| &o.private_key))
                 .map_err(CoreError::Crypto)?
         }
         (Some((pq_prekey, pq_ciphertext)), Some((dk, _))) => {
@@ -333,7 +337,7 @@ pub fn respond(
                         pq_ciphertext,
                     },
                     &generation.spk_secret,
-                    opk.as_ref().map(|o| &o.private_key),
+                    opk.map(|o| &o.private_key),
                     dk,
                 )
                 .map_err(CoreError::Crypto)?
@@ -349,6 +353,13 @@ pub fn respond(
         .map_err(CoreError::Crypto)?
         .decrypt(&iv, &msg.ciphertext, &ad_init)
         .map_err(|_| bad("HandshakeInit does not verify"))?;
+    // Verified: the one-time pre-keys this init used are spent now (PNP-002-MUST-063).
+    if let Some(id) = x3dh.one_time_prekey_id {
+        own.take_one_time_prekey(id);
+    }
+    if let Some(id) = pq_opk_id {
+        own.take_pq_one_time_prekey(id);
+    }
 
     let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();

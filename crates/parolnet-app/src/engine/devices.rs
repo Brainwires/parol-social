@@ -39,7 +39,7 @@ use parolnet_protocol::device::{
 };
 use parolnet_protocol::identity_rotation::{IdentityRotationPayload, verify_identity_rotation};
 use parolnet_protocol::message::MessageType;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use super::{Engine, Outgoing, Route, decode_32, dropped_owners, now_secs, peer_id_of};
 use crate::signaling::{DeviceRegistration, Registration, Signer};
@@ -72,7 +72,7 @@ pub(super) fn boot(
     state: &mut State,
     client: &ParolNet,
 ) -> Result<DeviceEngine, AppError> {
-    let secret = Zeroizing::new(client.export_identity_secret());
+    let secret = client.export_identity_secret();
     let identity = IdentityKeyPair::from_secret_bytes(&secret);
     let now = now_secs();
     match store.own_device()? {
@@ -568,7 +568,7 @@ impl Engine {
             Err(e) => tracing::error!(%e, "encoding the device failed"),
         }
         if let Some(ak) = self.devices.own().account_key() {
-            let secret = Zeroizing::new(ak.secret_bytes());
+            let secret = ak.secret_bytes();
             if let Err(e) = self.store.replace_identity_secret(&secret) {
                 tracing::error!(%e, "saving the account key failed");
             }

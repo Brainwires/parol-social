@@ -37,7 +37,7 @@ use parolnet_protocol::codec::CborCodec;
 use parolnet_protocol::device::LinkBundle;
 use parolnet_protocol::envelope::{PayloadContent, encode_ratchet_header};
 use parolnet_protocol::message::MessageFlags;
-use parolnet_protocol::padding::select_bucket;
+use parolnet_protocol::padding::{envelope_payload_length, select_bucket};
 use parolnet_protocol::prekey::{WireHandshakeInit, WirePreKeyBundle};
 use parolnet_protocol::{BUCKET_SIZES, PeerId, ProtocolCodec as _};
 use serde_json::{Value, json};
@@ -442,14 +442,6 @@ fn ratchet(root: &Path, sk: &[u8; 32]) -> Result<()> {
 
 /// The bucket an envelope of unpadded length `l0` lands in (PNP-001 §3.6 steps 4 and 5),
 /// or `None` above the largest.
-fn bucket_of(l0: usize) -> Option<usize> {
-    BUCKET_SIZES
-        .iter()
-        .copied()
-        .filter(|&b| b >= l0)
-        .find(|&b| !matches!(b - l0, 24 | 257 | 65_538 | 65_539))
-}
-
 /// Print, for each ratchet-header kind of a post-quantum session (and the classical one),
 /// the unpadded envelope length for an empty CONTROL body, a 50-byte and a 1000-byte text, the
 /// bucket each lands in, and the longest text body (bytes 0x61) that still fits the 16384
@@ -530,8 +522,11 @@ fn buckets(f: &Fixed) -> Result<()> {
             )?;
             let mut skeleton = CborCodec.decode(&bytes)?;
             skeleton.ratchet_header.pq = pq.clone();
-            skeleton.padding = Vec::new();
-            let l0 = |body_len: usize| -> Result<usize> {
+            skeleton.encrypted_payload = Vec::new();
+            // PNP-001 v0.23: the padding is inside the AEAD, so the bucket follows from the
+            // skeleton (an empty `encrypted_payload`, `L0`) and the plaintext length.
+            let skeleton_len = CborCodec.encode(&skeleton)?.len();
+            let l0 = |body_len: usize| -> Result<(usize, usize)> {
                 let body = vec![0x61u8; body_len];
                 let pt_len = if device {
                     let content = PayloadContent {
@@ -548,23 +543,22 @@ fn buckets(f: &Fixed) -> Result<()> {
                 } else {
                     body_len
                 };
-                let mut env = skeleton.clone();
-                env.encrypted_payload = vec![0u8; pt_len + 16];
-                Ok(CborCodec.encode(&env)?.len())
+                Ok((skeleton_len, pt_len))
             };
             let mut cells = Vec::new();
             for body_len in [0usize, 50, 1000] {
-                let n = l0(body_len)?;
+                let (n, pt) = l0(body_len)?;
                 cells.push(format!(
-                    "{n} -> {}",
-                    bucket_of(n).map_or("TOO BIG".into(), |b| b.to_string())
+                    "{n}+{pt} -> {}",
+                    envelope_payload_length(n, pt).map_or("TOO BIG".into(), |(b, _)| b.to_string())
                 ));
             }
             // The longest text that still has a bucket (monotone in the body length).
             let (mut lo, mut hi) = (0usize, 16384usize);
             while lo < hi {
                 let mid = (lo + hi).div_ceil(2);
-                if bucket_of(l0(mid)?).is_some() {
+                let (n, pt) = l0(mid)?;
+                if envelope_payload_length(n, pt).is_some() {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -669,13 +663,12 @@ fn buckets(f: &Fixed) -> Result<()> {
                 encrypt_into_device_envelope(&mut a, &dest, None, 0x05, b"x", 1_000, None, None)?;
             let mut env = CborCodec.decode(&bytes)?;
             env.ratchet_header.pq = pq;
-            env.padding = Vec::new();
-            env.encrypted_payload = vec![0u8; body.len() + 16];
+            env.encrypted_payload = Vec::new();
             let l0 = CborCodec.encode(&env)?.len();
             println!(
-                "BootstrapHandshake with a {what} ({} bytes), {session} ratchet header: envelope {l0} -> {:?}",
+                "BootstrapHandshake with a {what} ({} bytes), {session} ratchet header: skeleton {l0} -> {:?}",
                 body.len(),
-                bucket_of(l0)
+                envelope_payload_length(l0, body.len()).map(|(b, _)| b)
             );
         }
     }

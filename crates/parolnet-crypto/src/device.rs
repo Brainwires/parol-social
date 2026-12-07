@@ -12,7 +12,7 @@ use ed25519_dalek::{Signer, Verifier};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Label of the device-id hash (PNP-014 §3.1): 20 ASCII bytes.
 pub const DEVICE_ID_LABEL: &[u8; 20] = b"PNP-014-device-id-v1";
@@ -66,8 +66,8 @@ impl DeviceKeyPair {
 
     /// Export the secret key bytes for persistence.
     /// SECURITY: These bytes must be stored encrypted.
-    pub fn secret_bytes(&self) -> [u8; 32] {
-        self.signing_key.to_bytes()
+    pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing_key.to_bytes())
     }
 
     /// The Ed25519 verifying (public) key.

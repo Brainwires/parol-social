@@ -33,11 +33,11 @@ and debug that sidecar.
 ## Deployment (first-time)
 
 1. Create `.env` from `.env.example`. Fill in:
-   - `TURN_REALM=biscuits.parol.social` (or your domain)
+   - `TURN_REALM=biscuits.brainwires.net` (or your domain)
    - `TURN_SECRET` — at least 32 bytes, random, base64 or hex
    - `TURN_EXTERNAL_IP` — the public IPv4 the server announces
 2. Ensure Let's Encrypt certs are present at the paths mounted in
-   `docker-compose.yml` (`/etc/letsencrypt/live/biscuits.parol.social`). If
+   `docker-compose.yml` (`/etc/letsencrypt/live/biscuits.brainwires.net`). If
    not, provision them with `certbot certonly --standalone -d <host>`
    BEFORE `docker compose up`.
 3. `docker compose up -d parolnet`. The container will:

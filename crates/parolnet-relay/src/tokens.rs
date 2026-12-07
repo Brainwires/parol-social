@@ -188,6 +188,8 @@ pub enum TokenError {
     UnknownEpoch,
     #[error("VOPRF verification failed")]
     VerifyFailed,
+    #[error("spent-set full for this epoch")]
+    EpochFull,
     #[error("token already spent")]
     DoubleSpend,
     #[error("malformed token: {0}")]
@@ -225,7 +227,17 @@ pub struct TokenAuthority {
     prior: Option<EpochKey>,
     spent: HashMap<EpochId, HashSet<[u8; NONCE_LEN]>>,
     on_rotate: Option<PersistHook>,
+    /// Nonces one epoch's spent-set holds at most ([`MAX_SPENT_PER_EPOCH`] unless a test
+    /// lowers it).
+    max_spent_per_epoch: usize,
 }
+
+/// Nonces one epoch's spent-set holds at most: 2^20 entries of 32 bytes, 32 MiB per epoch
+/// and two epochs live (review L-6). Issuance is 1024 tokens per request at 10 requests a
+/// minute per address, so a few hundred addresses could otherwise push hundreds of MiB into
+/// an epoch's set. A token spent once the set is full is refused (`TokenError::EpochFull`);
+/// the next epoch starts empty.
+pub const MAX_SPENT_PER_EPOCH: usize = 1 << 20;
 
 impl TokenAuthority {
     /// Construct a fresh authority with an active epoch starting at `now_secs`.
@@ -246,7 +258,15 @@ impl TokenAuthority {
             prior: None,
             spent,
             on_rotate: None,
+            max_spent_per_epoch: MAX_SPENT_PER_EPOCH,
         }
+    }
+
+    /// An authority whose spent-sets hold at most `n` nonces each (tests; the default is
+    /// [`MAX_SPENT_PER_EPOCH`]).
+    pub fn with_max_spent_per_epoch(mut self, n: usize) -> Self {
+        self.max_spent_per_epoch = n.max(1);
+        self
     }
 
     /// Reconstruct an authority from a list of previously-persisted epoch keys.
@@ -314,6 +334,7 @@ impl TokenAuthority {
             prior,
             spent,
             on_rotate: None,
+            max_spent_per_epoch: MAX_SPENT_PER_EPOCH,
         })
     }
 
@@ -514,8 +535,15 @@ impl TokenAuthority {
             return Err(TokenError::VerifyFailed);
         }
 
-        // Double-spend check: insert into the epoch's spent-set.
+        // Double-spend check: insert into the epoch's spent-set, which is bounded.
         let set = self.spent.entry(epoch_key.epoch_id).or_default();
+        if set.len() >= self.max_spent_per_epoch && !set.contains(&nonce_arr) {
+            warn!(
+                epoch_id = %hex::encode(epoch_key.epoch_id),
+                "spent-set full for this epoch; token refused"
+            );
+            return Err(TokenError::EpochFull);
+        }
         if !set.insert(nonce_arr) {
             warn!(
                 epoch_id = %hex::encode(epoch_key.epoch_id),
@@ -564,6 +592,38 @@ mod tests {
             a.verify_and_spend(&tok, 2),
             Err(TokenError::DoubleSpend)
         ));
+    }
+
+    /// The spent-set of an epoch is bounded (review L-6): past the cap a fresh token is
+    /// refused, a token already in the set is still a double spend, and the next epoch
+    /// starts empty.
+    #[test]
+    fn the_spent_set_is_bounded_per_epoch() {
+        let cfg = TokenConfig {
+            epoch_secs: 100,
+            grace_secs: 10,
+            budget_per_epoch: 16,
+        };
+        let mut a = TokenAuthority::new(cfg, 0).with_max_spent_per_epoch(2);
+        let t1 = issue_one(&a, &[1u8; NONCE_LEN]);
+        let t2 = issue_one(&a, &[2u8; NONCE_LEN]);
+        let t3 = issue_one(&a, &[3u8; NONCE_LEN]);
+        a.verify_and_spend(&t1, 1).unwrap();
+        a.verify_and_spend(&t2, 1).unwrap();
+        assert!(matches!(
+            a.verify_and_spend(&t3, 1),
+            Err(TokenError::EpochFull)
+        ));
+        assert!(matches!(
+            a.verify_and_spend(&t1, 1),
+            Err(TokenError::DoubleSpend)
+        ));
+        assert_eq!(a.spent_count(&a.current_epoch()), 2);
+        // A new epoch: an empty set again.
+        a.tick(100);
+        let t4 = issue_one(&a, &[4u8; NONCE_LEN]);
+        a.verify_and_spend(&t4, 101).unwrap();
+        assert_eq!(MAX_SPENT_PER_EPOCH, 1 << 20);
     }
 
     #[test]

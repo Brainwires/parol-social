@@ -1,12 +1,23 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.22
-### Date: 2026-12-05
+### Version: 0.24
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.24 (2026-12-07) — Relay resource bounds: the outbound queue, the client address, TURN credentials**
+
+- §10.6 (new **PNP-001-MUST-093**): a relay's per-socket outbound queue is bounded (256 frames in the reference relay); a frame offered to a full queue is dropped, a socket that has had 32 frames dropped in a row is closed with code 1008, and close and error frames are never queued behind data. The reference relay used an unbounded queue, so a registered client that held its socket open without reading made the relay buffer every frame sent to it until memory ran out (security review M-3).
+- §10.6 (**PNP-001-MUST-075**, same clause ID, restated): the per-address caps are 120 new sockets per minute, 128 concurrent sockets and 64 registered PeerIds (were 20, 8 and 3, which locked out the fourth user behind one office or carrier-grade-NAT address; production-readiness B5); the per-account and per-socket budgets stay the abuse control. One sentence added on the client address: behind a trusted proxy the client address is the proxy's single-valued header when it sets one, else the rightmost `X-Forwarded-For` entry that is not a trusted proxy; an entry a client put there itself is never taken. The reference relay took the leftmost entry (security review M-2). IPv6 clients are keyed on their /64 for every per-address limit.
+- §10.5 (new **PNP-001-MUST-092**): a relay-profile relay issues TURN credentials only to a request authenticated with the `PNP-Ed25519` scheme of PNP-008 §10.8.1 (request kind `0x03`) by a peer registered on it at that moment, rate-limited per client address, with a lifetime of at most one hour; to any other request it answers STUN URIs only, as a signaling-only relay does. The reference relay handed 24-hour credentials to anyone (security review M-1).
+
+**v0.23 (2026-12-07) — Padding inside the AEAD: a relay learns the bucket, not the length**
+
+- §3.1, §3.3, §3.6 (**PNP-001-MUST-010** to **PNP-001-MUST-013** restated, same clause IDs; new **PNP-001-MUST-090**, **PNP-001-MUST-091**): v0.3 to v0.22 carried the bucket padding as a fourth envelope element, a `bstr` beside the ciphertext. A relay (or anyone holding a frame) read the ciphertext's own length prefix and so the plaintext length to the byte, which is what the buckets exist to hide; THREAT_MODEL §5 promised sizes to the bucket. The envelope is now a three-element array `[cleartext_header, ratchet_header, encrypted_payload]`, and the padding is inside the plaintext: `uint32 length || plaintext || random bytes`, sized so that the ciphertext, and with it the serialized envelope, is exactly as long as the bucket requires. Outside the ciphertext an envelope holds only the headers the relay sees anyway, so the ciphertext length is a function of the bucket and of those headers (MUST-090). The receiver reads the length prefix after the AEAD verifies and discards an envelope whose prefix exceeds the plaintext (MUST-091). The padding is under the AEAD, so a relay can neither tell it from content nor alter it; the four unreachable distances of v0.20 keep their values (the ciphertext's `bstr` prefix now plays the role the padding's did). §3.3 no longer forbids a `pad` key in the plaintext map for the reason it gave (the map's padding was moved to the wire); the key stays unused. §7 item 4 states what a relay still learns: the bucket, the timing, and the cleartext `msg_type` of §3.4 (the type is relay-visible by design: RELAY_CONTROL is addressed to relays, §3.7's MAY-001 lets a decoy take any type code, and §3.9's MUST-062 inherits it from the cleartext header of the first fragment). **Wire-incompatible**; nothing deployed relies on the old form.
+- `vectors/PNP-001/padding_inside_aead.json` (new, written by `scripts/gen-pnp001-padding-vectors.py`): for a set of envelope base lengths and plaintext lengths, the bucket and the ciphertext length of §3.6 steps 4 and 5, the unreachable distances included. `bucket_boundaries.json` keeps describing the plain bucket padder (a 4-byte prefix plus the data to the next bucket), which group payloads and PNP-010 control bodies use as a size check.
 
 **v0.22 (2026-12-05) — Post-quantum sizes for ML-KEM-1024 (PNP-002 v0.12, PNP-015 v0.4)**
 
@@ -164,22 +175,22 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ### 3.1 Envelope Structure
 
-Every envelope on the wire is a single definite-length CBOR array with four elements. The final serialized byte sequence is the envelope as it appears on the wire.
+Every envelope on the wire is a single definite-length CBOR array with three elements. The final serialized byte sequence is the envelope as it appears on the wire.
 
 ```
-Envelope = CBOR Array(4 items):
+Envelope = CBOR Array(3 items):
   [0] cleartext_header    : CBOR array (see §3.2)
   [1] ratchet_header      : CBOR array [ratchet_pub(32B), prev_chain_len, msg_number]
-  [2] encrypted_payload   : bstr   -- ciphertext including 16-byte AEAD tag (§3.5)
-  [3] padding             : bstr   -- wire-level random padding (§3.6)
+  [2] encrypted_payload   : bstr   -- ciphertext including 16-byte AEAD tag (§3.5);
+                                      the padding is inside it (§3.6)
 ```
 
 ```
-+-----------+-----------+---------------------+------------+
-| cleartext | ratchet   | encrypted_payload   |  padding   |
-| header    | header    | (ciphertext||tag)   | (bstr)     |
-+-----------+-----------+---------------------+------------+
-|<---------- total CBOR length == bucket size ------------>|
++-----------+-----------+--------------------------------------+
+| cleartext | ratchet   | encrypted_payload                    |
+| header    | header    | AEAD(len || plaintext || pad) || tag |
++-----------+-----------+--------------------------------------+
+|<---------- total CBOR length == bucket size ---------------->|
 ```
 
 The total envelope (the serialized CBOR array, including its own outer length prefixes) MUST equal exactly one of the bucket sizes: 256, 1024, 4096, or 16384 bytes. **PNP-001-MUST-001**
@@ -241,7 +252,7 @@ Plaintext (before encryption) = CBOR Map (keys in lexicographic order):
   }
 ```
 
-The plaintext CBOR map MUST NOT contain a `pad` field. Wire-level padding is carried as a sibling of `encrypted_payload` at the envelope level (see §3.1 and §3.6); it is NOT inside the AEAD ciphertext.
+The plaintext CBOR map carries no `pad` key: the padding is not a key of the map but the length-prefixed framing of §3.6 around the whole plaintext (the map, or the raw body of the single-device form of PNP-014 §9.7), inside the AEAD.
 
 PNP-014 §4.6 adds an OPTIONAL key `"dlv"` (uint), the version of the recipient account's device list the sender used; it sorts between `"chain"` and `"flags"` (see PNP-014).
 
@@ -328,17 +339,25 @@ All envelopes MUST be padded to the smallest bucket size that can accommodate th
 BUCKET_SIZES = [256, 1024, 4096, 16384]
 ```
 
-Padding is applied to the serialized envelope (wire level), NOT to the plaintext inside the AEAD. The `padding` field of the envelope absorbs whatever bytes are needed so that the final CBOR byte sequence is exactly one bucket size long. The padding bytes are cryptographically random — a relay MUST NOT be able to distinguish padding from any other `bstr` content on the wire.
+Padding is applied to the plaintext, inside the AEAD. The plaintext of §3.3 is framed as
+
+```
+padded = len(P) (4 bytes, uint32 big-endian) || P || R
+```
+
+where `P` is the plaintext (the §3.3 map, or the raw body of the single-device form of PNP-014 §9.7) and `R` is `pad_length` cryptographically random bytes, and `padded` is what the session AEAD encrypts. `pad_length` is chosen so that the ciphertext, and with it the serialized envelope, is exactly as long as the bucket requires. The envelope carries no padding element: outside `encrypted_payload` it holds only the cleartext header and the ratchet header, which a relay reads anyway, so the length of `encrypted_payload` is a function of the bucket and of those headers and tells a relay nothing about the length of `P` beyond the bucket. An envelope MUST NOT carry any element or field, outside the AEAD ciphertext, whose length or presence depends on the length of `P`. **PNP-001-MUST-090** The padding bytes are under the AEAD: a relay can neither distinguish them from content nor alter them.
 
 The padding procedure is:
 
 1. Serialize the cleartext header to CBOR bytes: `H`.
-2. Encrypt the plaintext map (per §3.3) under the session AEAD using `AAD = ratchet_header_bytes || H` (§3.3). Let the ciphertext (including the 16-byte tag) be `C`.
-3. Serialize the envelope `[cleartext_header, ratchet_header, C, bstr(0)]` (empty padding) to CBOR bytes and measure its length `L0`.
-4. Select the smallest bucket size `B` such that `B >= L0` and `B - L0` is not one of 24, 257, 65538, 65539: a `padding` of `n` bytes replaces the empty bstr (one byte) with `n` bytes and a length prefix of 1 (`n <= 23`), 2 (`n <= 255`), 3 (`n <= 65535`) or 5 bytes, so the envelope grows by every amount but those four, each of which falls where the prefix gains a byte, and a bucket exactly that far from `L0` cannot be reached by any padding and does not accommodate the envelope. If `L0` exceeds the largest bucket, or no bucket can be reached, the message MUST be fragmented. **PNP-001-MUST-011**
-5. Compute `pad_length` as the one value for which `L0 - 1 + cbor_bstr_header_size(pad_length) + pad_length = B` (it exists for every `B` step 4 allows) and fill `pad_length` cryptographically random bytes into the `padding` field. **PNP-001-MUST-012**
-6. Serialize the envelope; its length is `B` by construction. An implementation that instead sizes `padding` iteratively finds, for the four excluded distances, that the two candidate lengths miss `B` by one byte each way; that is why step 4 excludes them rather than iterate.
-7. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
+2. Determine the ratchet header `RH` the message will carry: the sender knows it before it encrypts (the Double Ratchet's next header, PNP-002 §5.7; in a post-quantum session with the PNP-015 elements that are due, whose lengths are fixed).
+3. Serialize the envelope `[cleartext_header, ratchet_header, bstr(0)]` (an empty `encrypted_payload`) to CBOR bytes and measure its length `L0`.
+4. Let `c_min = 4 + len(P) + 16` (the length prefix, the plaintext, the AEAD tag). Select the smallest bucket size `B` such that `B >= L0 - 1 + cbor_bstr_header_size(c_min) + c_min` and `B - L0` is not one of 24, 257, 65538, 65539: an `encrypted_payload` of `c` bytes replaces the empty bstr (one byte) with `c` bytes and a length prefix of 1 (`c <= 23`), 2 (`c <= 255`), 3 (`c <= 65535`) or 5 bytes, so the envelope grows by every amount but those four, each of which falls where the prefix gains a byte, and a bucket exactly that far from `L0` cannot be reached by any ciphertext length and does not accommodate the envelope. If no bucket qualifies, the message MUST be fragmented (§3.9). **PNP-001-MUST-011**
+5. Compute `c` as the one value for which `L0 - 1 + cbor_bstr_header_size(c) + c = B` (it exists for every `B` step 4 allows, and `c >= c_min` because `c + cbor_bstr_header_size(c)` grows with `c`), set `pad_length = c - 16 - 4 - len(P)`, and build `padded` with `pad_length` cryptographically random bytes. **PNP-001-MUST-012**
+6. Encrypt `padded` under the session AEAD with the AAD of §3.3; the ciphertext `C` (tag included) is `c` bytes long.
+7. Serialize the envelope `[cleartext_header, ratchet_header, C]`; its length is `B` by construction. The final envelope bytes MUST be exactly `B` bytes long. **PNP-001-MUST-013**
+
+A receiver, once the AEAD has verified, reads the first 4 bytes of the plaintext as `len`, and MUST discard the envelope if `4 + len` exceeds the plaintext's length; otherwise `P` is the `len` bytes that follow the prefix, and the bytes after `P` MUST be ignored. **PNP-001-MUST-091** The check happens after authentication, so it tells the receiver about a malformed sender, never an attacker about the plaintext.
 
 Implementations MUST NOT leak the original message size through timing, error responses, or any other side channel. **PNP-001-MUST-014**
 
@@ -526,7 +545,7 @@ QR-code freshness (30 minutes) is defined in PNP-003 §5.1.6 and is unrelated to
 
 3. **Timestamp Coarsening**: Timestamps are coarsened to 5-minute buckets to prevent precise timing correlation. Implementations MUST NOT include sub-bucket timing information anywhere in the envelope. **PNP-001-MUST-046**
 
-4. **Traffic Analysis**: Fixed bucket sizes and decoy traffic reduce the effectiveness of traffic analysis. However, long-term observation of traffic patterns (volume, timing, source/destination pairs) can still reveal communication patterns. Implementations SHOULD use constant-rate traffic scheduling (PNP-006) where feasible. **PNP-001-SHOULD-012**
+4. **Traffic Analysis**: Fixed bucket sizes and decoy traffic reduce the effectiveness of traffic analysis. What a relay learns of an envelope is its bucket (§3.6), its timing, and its cleartext header (§3.2), `msg_type` included: the type is visible by design (RELAY_CONTROL is addressed to relays, MAY-001 lets a decoy carry any type code, MUST-062 inherits it from the first fragment's header), and a sender that wants its types hidden uses decoys under MAY-001. However, long-term observation of traffic patterns (volume, timing, source/destination pairs) can still reveal communication patterns. Implementations SHOULD use constant-rate traffic scheduling (PNP-006) where feasible. **PNP-001-SHOULD-012**
 
 5. **Message ID Linkability**: The `message_id` is random and does not link to sender identity. However, if the same message is observed at multiple points in the relay path, the `message_id` can be used to correlate them. Implementations MAY re-encrypt and assign a new `message_id` at each relay hop at the cost of losing deduplication capability. **PNP-001-MAY-005**
 
@@ -734,6 +753,8 @@ A relay operates in exactly one of two profiles:
 
 **Who learns that a peer is online.** A signaling-only relay tells nobody over HTTP which PeerIds are connected to it: it does not serve the presence and lookup endpoints of PNP-008 §10.5 – §10.6 (MUST-071 above), `GET /bootstrap` returns an empty list, and `GET /peers` is the operator's (an admin token). Whether a peer is online is learned only over a socket that has registered per §10.7: by the `presence` push between mutual watchers (MUST-076) and by the `peer_offline` answer to a signaling frame (MUST-073), both within the caps of MUST-074. Registration is free, so this does not hide presence from a determined party that knows a PeerId; it makes asking cost a registered, rate-limited socket where it used to cost one anonymous HTTP request.
 
+**TURN credentials (relay profile).** A relay-profile relay MUST issue TURN credentials from `GET /turn-credentials` only to a request that authenticates with the `PNP-Ed25519` scheme of PNP-008 §10.8.1 (request kind `0x03`, the same label, timestamp and relay name rules) by a key whose SHA-256 is a PeerId registered on the relay at that moment; it MUST rate-limit the endpoint per client network address (10 requests per minute in the reference relay, HTTP 429 beyond); the credentials it issues MUST NOT be valid for more than 3600 seconds; and to a request that carries no `Authorization` header it MUST answer as a signaling-only relay does, STUN URIs with empty `username` / `credential`, so that a client that wants STUN alone (the reference clients, MUST-082) needs no signature. A header that does not authenticate is answered HTTP 401, an authenticated key that is not registered HTTP 403. **PNP-001-MUST-092** Without this the operator's TURN server is an open relay for anyone on the Internet.
+
 **Signaling frames.** `rtc_offer` / `rtc_answer` / `rtc_ice` MUST be forwarded only from a registered socket to a peer that is registered and online at that moment, with `from` set to the sender's registered PeerId; they MUST NOT be queued for a peer that is offline. When the recipient is not online the relay MUST answer `{type:"error", code:"peer_offline", peer_id:<to>}`. **PNP-001-MUST-073** Under PNP-014 §8.2 the recipient of a frame with `to_device` is one device, the answer names it, and a frame without `to_device` goes to every registered device of the PeerId (see PNP-014). The `payload` of an `rtc_offer` or `rtc_answer` MUST NOT exceed 16384 bytes and that of an `rtc_ice` MUST NOT exceed 2048 bytes; a larger payload is refused with `code:"payload_too_large"`. **PNP-001-MUST-072** Per registered sender the relay MUST forward at most 60 signaling frames per minute and 240 per hour, and at most 64 frames per 10 minutes for one (sender, recipient) pair, refusing the excess with `code:"rate_limited"`. **PNP-001-MUST-074** Under PNP-014 §8.5 "sender" and "recipient" are accounts: an account's devices share its budgets, and a frame fanned out to several devices counts once (see PNP-014). With these caps a modified client can tunnel at most a few kilobytes per second to one cooperating online peer, which is the floor for any signaling service.
 
 **Presence push.** A registered client MAY send `{type:"watch", peer_ids:[<hex PeerId>, …]}`. Each `watch` replaces the sender's previous set; the relay keeps at most 256 ids per sender and drops malformed ids and the sender's own id. The relay MUST report presence only between **mutual** watchers: it sends `{type:"presence", peer_id:X, online:true}` to W only if W watches X and X watches W — immediately after either `watch` makes the pair mutual while both are online, and when X registers later — and `{type:"presence", peer_id:X, online:false}` when X's socket closes. **PNP-001-MUST-076** Under PNP-014 §8.3 the push lists X's registered device ids, mutuality is taken at the account level, `online:false` means no device of X is registered, and a socket may watch its own PeerId to be pushed the presence of its account's other devices, which this section's "drops the sender's own id" no longer applies to (see PNP-014, MUST-105). A stranger who watches a PeerId therefore learns nothing from the push. The watch set is dropped when the socket closes. `watch` and `presence` are available in both profiles.
@@ -766,11 +787,13 @@ Call connections need no separate binding: their offer and answer travel as `CAL
 
 These bounds apply to every relay, whatever its profile. They close paths by which an anonymous client could make a relay hold unbounded memory or forward unmetered traffic.
 
-**Connections and registration.** The relay MUST: cap the size of one WebSocket message (32768 bytes in the signaling-only profile, 131072 bytes in the relay profile; larger messages close the socket; the relay-profile cap holds a `message` frame with the largest envelope, 16384 bytes as 32768 hex characters in JSON, about 33 KB, and a signaling-only relay carries no envelope, MUST-071); limit new WebSockets per client network address (20 per minute) and concurrent WebSockets per address (8) and in total (5000 by default); close a socket that has not completed registration within 10 seconds; accept from an unregistered socket only `register` and `ping` (anything else is refused with `code:"not_registered"`, including onion cells and `message` / `gossip` frames in the relay profile); allow at most 4 `register` frames per socket and at most 3 PeerIds registered at once from one address; and apply a per-socket frame budget to every frame, registered or not. **PNP-001-MUST-075** Behind a reverse proxy the client address is the one the proxy reports, accepted only from configured trusted proxies. Under PNP-014 §8.5 "3 PeerIds registered at once from one address" counts distinct PeerIds, so one account's devices on one network count once, and a relay holds at most 8 registered devices per PeerId (see PNP-014).
+**Connections and registration.** The relay MUST: cap the size of one WebSocket message (32768 bytes in the signaling-only profile, 131072 bytes in the relay profile; larger messages close the socket; the relay-profile cap holds a `message` frame with the largest envelope, 16384 bytes as 32768 hex characters in JSON, about 33 KB, and a signaling-only relay carries no envelope, MUST-071); limit new WebSockets per client network address (120 per minute) and concurrent WebSockets per address (128) and in total (5000 by default); close a socket that has not completed registration within 10 seconds; accept from an unregistered socket only `register` and `ping` (anything else is refused with `code:"not_registered"`, including onion cells and `message` / `gossip` frames in the relay profile); allow at most 4 `register` frames per socket and at most 64 PeerIds registered at once from one address (an address is shared by an office, a campus or a carrier-grade NAT; the per-account and per-socket budgets are the abuse control); and apply a per-socket frame budget to every frame, registered or not. **PNP-001-MUST-075** Behind a reverse proxy the client address is the one the proxy reports, accepted only from configured trusted proxies: a single-valued header the proxy sets (`X-Real-IP` in the reference deployment, carrying the edge's `CF-Connecting-IP`) or, failing that, the rightmost `X-Forwarded-For` entry that is not itself a trusted proxy; an entry the client put in the header itself is never taken, since a proxy that appends the connecting address leaves it on the left. For IPv6 the per-address limits are keyed on the client's /64. Under PNP-014 §8.5 "64 PeerIds registered at once from one address" counts distinct PeerIds, so one account's devices on one network count once, and a relay holds at most 8 registered devices per PeerId (see PNP-014).
 
 **Store-and-forward (relay profile).** The per-recipient bounds of PNP-005 §5.4 (256 messages, 4 MB) are not sufficient on their own because the recipient PeerId is never checked to exist. The relay MUST refuse to buffer a frame larger than the per-recipient size cap, MUST cap the number of recipients with buffered messages (4096 in the reference relay) and MUST cap the total bytes buffered across all recipients (64 MB in the reference relay); a refused frame is answered with an `error` frame, not `queued`. **PNP-001-MUST-077** Under PNP-014 §8.5 the per-recipient bounds are per account: all queued frames for all devices of a PeerId share one budget (see PNP-014).
 
 **Issuance and onion state (relay profile).** The relay MUST cap the BlindedElements accepted in one `POST /tokens/issue` request (1024) and MUST rate-limit issuance requests per client network address (10 per minute), answering the excess with HTTP 429; it MUST cap the onion circuits one socket may hold (64). **PNP-001-MUST-078**
+
+**Outbound queue.** The relay MUST bound the frames it holds for one client socket that has not yet written them (256 frames in the reference relay). A frame offered to a full queue MUST be dropped rather than held (a `message`, `gossip` or `presence` frame has no delivery guarantee on this path; a `message` dropped here is not queued for store-and-forward either, the recipient being online), a socket that has had 32 frames dropped in a row without draining any MUST be closed (close code 1008), and close and `error` frames MUST NOT wait behind queued data. **PNP-001-MUST-093** A client that holds its socket open but does not read it (a suspended page, or a party that registers a second identity only to have others send to it) otherwise makes the relay buffer without bound.
 
 | Parameter | Value |
 |-----------|-------|
@@ -778,11 +801,11 @@ These bounds apply to every relay, whatever its profile. They close paths by whi
 | `max_sdp_payload_bytes` / `max_ice_payload_bytes` | 16384 / 2048 |
 | signaling per sender | 60 / min, 240 / h |
 | signaling per (sender, recipient) | 64 / 10 min |
-| new sockets per address | 20 / min |
-| concurrent sockets per address / total | 8 / 5000 |
+| new sockets per address | 120 / min |
+| concurrent sockets per address / total | 128 / 5000 |
 | register deadline | 10 s |
 | register frames per socket | 4 |
-| registered PeerIds per address | 3 |
+| registered PeerIds per address | 64 |
 | watch ids per socket | 256 |
 | buffered recipients / total bytes (relay profile) | 4096 / 64 MB |
 | BlindedElements per issuance request / requests per address (relay profile) | 1024 / 10 per min |

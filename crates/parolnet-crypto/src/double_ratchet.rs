@@ -172,6 +172,20 @@ impl DoubleRatchetSession {
     /// The header the next [`RatchetSession::encrypt`] would put on its message, with `pq` as
     /// its post-quantum elements, or `None` when this session cannot send now. Changes
     /// nothing; for measuring a message before it is encrypted (PNP-015 §5.7).
+    /// The error [`RatchetSession::encrypt`] returns while [`Self::next_send_header`] is
+    /// `None`: the chain at its limit (PNP-002-MUST-045) or a session that cannot send yet.
+    pub fn send_refusal(&self) -> CryptoError {
+        if self.send_n >= MAX_CHAIN_LENGTH {
+            CryptoError::SendChainExhausted {
+                limit: MAX_CHAIN_LENGTH,
+            }
+        } else {
+            CryptoError::RatchetError {
+                reason: "session cannot send: no sending chain".into(),
+            }
+        }
+    }
+
     pub fn next_send_header(&self, pq: Option<PqHeader>) -> Option<RatchetHeader> {
         if !self.can_send() || self.send_n >= MAX_CHAIN_LENGTH {
             return None;
@@ -201,8 +215,8 @@ impl DoubleRatchetSession {
     ///
     /// The skipped keys are written oldest first: their order is the eviction order
     /// (PNP-002-MUST-044) and survives a round trip.
-    pub fn export_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(200);
+    pub fn export_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(200));
         out.push(0x01); // version
         out.extend_from_slice(&self.root_key);
 
@@ -560,27 +574,40 @@ impl ReceiveAttempt {
     }
 }
 
-/// Manual `Drop` to zeroize key material that `#[zeroize(skip)]` excludes:
-/// - `skipped_keys`: the entries hold message keys (secret material).
-/// - `dh_remote`: `PublicKey` does not implement `Zeroize`; we manually wipe its bytes.
-/// - `dh_self`: `StaticSecret` implements `ZeroizeOnDrop` natively, so the skip is safe.
-impl Drop for DoubleRatchetSession {
-    fn drop(&mut self) {
-        // Zeroize the derive-Zeroize fields (root_key, chain keys, etc.)
+impl DoubleRatchetSession {
+    /// Erase every secret of the session in place (PNP-002-MUST-028): the root and chain
+    /// keys, the DH ratchet private key (`StaticSecret` zeroizes on drop) and every skipped
+    /// message key. The session cannot encrypt or decrypt afterwards. `dh_remote` is a public
+    /// key and needs no erasing. Called by `Drop`, and by [`crate::pq_ratchet::PqRatchetSession::close`]
+    /// (PNP-015-MUST-006), which keeps the value around after closing it.
+    pub fn wipe(&mut self) {
+        // The derive-Zeroize fields (root_key, chain keys, counters).
         self.zeroize();
-
-        // Zeroize all skipped message keys in place (the queue is #[zeroize(skip)])
+        // The DH ratchet private key: dropped, so zeroized by `StaticSecret`.
+        self.dh_self = None;
+        // Every skipped message key, in place (the queue is #[zeroize(skip)]).
         for key in self.skipped_keys.iter_mut() {
             key.zeroize();
         }
         self.skipped_keys.clear();
+    }
 
-        // Zeroize the remote public key bytes via unsafe cast
-        // (PublicKey does not implement Zeroize)
-        if let Some(ref mut pk) = self.dh_remote {
-            let bytes: &mut [u8; 32] = unsafe { &mut *(pk as *mut PublicKey as *mut [u8; 32]) };
-            bytes.zeroize();
-        }
+    /// Whether [`Self::wipe`] has run: no key material left.
+    #[cfg(test)]
+    pub(crate) fn is_wiped(&self) -> bool {
+        self.root_key == [0u8; 32]
+            && self.send_chain_key.is_none()
+            && self.recv_chain_key.is_none()
+            && self.dh_self.is_none()
+            && self.skipped_keys.is_empty()
+    }
+}
+
+/// Manual `Drop`: [`DoubleRatchetSession::wipe`], for the key material that
+/// `#[zeroize(skip)]` excludes (the skipped message keys; `dh_self` zeroizes itself).
+impl Drop for DoubleRatchetSession {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -796,6 +823,34 @@ impl RatchetSession for DoubleRatchetSession {
 
 #[cfg(test)]
 mod tests {
+
+    /// `wipe` erases every secret in place: the root and chain keys, the DH private key and
+    /// the skipped message keys; the session is unusable afterwards (PNP-002-MUST-028).
+    #[test]
+    fn wipe_erases_every_secret_in_place() {
+        let bob_sk = StaticSecret::random_from_rng(OsRng);
+        let bob_pub: [u8; 32] = *PublicKey::from(&bob_sk).as_bytes();
+        let mut alice = DoubleRatchetSession::initialize_initiator([0x42u8; 32], &bob_pub).unwrap();
+        let mut bob = DoubleRatchetSession::initialize_responder([0x42u8; 32], bob_sk).unwrap();
+        // A skipped key on Bob's side: Alice's second message arrives first.
+        let (h1, c1) = alice.encrypt(b"one", &[]).unwrap();
+        let (h2, c2) = alice.encrypt(b"two", &[]).unwrap();
+        bob.decrypt(&h2, &c2, &[]).unwrap();
+        assert!(!bob.is_wiped());
+        assert!(!alice.is_wiped());
+        bob.wipe();
+        assert!(bob.is_wiped());
+        assert!(
+            bob.decrypt(&h1, &c1, &[]).is_err(),
+            "nothing decrypts after a wipe"
+        );
+        alice.wipe();
+        assert!(alice.is_wiped());
+        assert!(
+            alice.encrypt(b"three", &[]).is_err(),
+            "nothing encrypts after a wipe"
+        );
+    }
     use super::*;
 
     fn setup_session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {

@@ -654,7 +654,7 @@ Only the account key can produce the signature, so only a link-capable device ca
 
 ### 8.5 Caps and store-and-forward
 
-The per-address and per-socket caps of PNP-001-MUST-075 stay as written, with these readings: the "3 PeerIds registered at once from one address" counts distinct `peer_id`s, so an account's several devices on one network count once; sockets, register frames and frame budgets are per socket as before. **PNP-014-MUST-064**
+The per-address and per-socket caps of PNP-001-MUST-075 stay as written, with these readings: the "64 PeerIds registered at once from one address" (PNP-001 v0.24; 3 before) counts distinct `peer_id`s, so an account's several devices on one network count once; sockets, register frames and frame budgets are per socket as before. **PNP-014-MUST-064**
 
 The signaling caps of PNP-001-MUST-074 (60 frames per minute and 240 per hour per sender; 64 per 10 minutes per sender–recipient pair) are per **account**: the sender is the sending socket's `peer_id`, whatever its device, so an account's devices share its budgets, and the recipient is the `to` account, whether the frame names a device or not; a frame without `to_device` that the relay fans out to several devices (MUST-058) MUST count once against each budget, not once per copy. **PNP-014-MUST-099** A modified client gains nothing by registering eight devices, and a fan-out costs the sender what one frame costs.
 

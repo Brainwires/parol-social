@@ -222,7 +222,7 @@ pub fn export_secret_key() -> Result<String, JsError> {
         .client
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
-    Ok(hex::encode(client.export_identity_secret()))
+    Ok(hex::encode(*client.export_identity_secret()))
 }
 
 /// Create a new ParolNet instance with default config.
@@ -428,7 +428,7 @@ fn sign_with_identity(message: &[u8]) -> Result<[u8; 64], JsError> {
         .client
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
-    let secret = zeroize::Zeroizing::new(client.export_identity_secret());
+    let secret = client.export_identity_secret();
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret);
     Ok(signing_key.sign(message).to_bytes())
 }
@@ -770,14 +770,28 @@ fn trial_decrypt_in(
 
     // A session that cannot authenticate the envelope is left exactly as it was
     // (PNP-002-MUST-041), so trying every session is safe. A post-quantum session that holds
-    // the envelope for its epoch key (PNP-015 §6.3) is the one it belongs to.
+    // the envelope for its epoch key (PNP-015 §6.3) has not authenticated it: another session
+    // may be the one it belongs to, so the loop goes on and the hold counts only when no
+    // session decrypts it (review L-5). The holding session drops its copy when the copy
+    // fails to authenticate at its epoch.
     let now = clock_secs();
+    let mut held_by = None;
     for pid in client.sessions().peer_ids() {
-        if let Ok(receipt) =
-            parolnet_core::envelope::receive_for_peer(client.sessions(), &pid, envelope_bytes, now)
-        {
-            return Ok((pid, receipt));
+        match parolnet_core::envelope::receive_for_peer(
+            client.sessions(),
+            &pid,
+            envelope_bytes,
+            now,
+        ) {
+            Ok(parolnet_core::envelope::EnvelopeReceipt::Held) => {
+                held_by.get_or_insert(pid);
+            }
+            Ok(receipt) => return Ok((pid, receipt)),
+            Err(_) => {}
         }
+    }
+    if let Some(pid) = held_by {
+        return Ok((pid, parolnet_core::envelope::EnvelopeReceipt::Held));
     }
     Err("no committed session decrypted the envelope".into())
 }
@@ -932,7 +946,7 @@ pub fn import_sessions(json_data: &str) -> Result<u32, JsError> {
 pub fn export_session(peer_id_hex: &str) -> Option<String> {
     let peer_id = parolnet_protocol::address::PeerId(try_decode_32(peer_id_hex).ok()?);
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = Zeroizing::new(state.client.as_ref()?.sessions().export_session(&peer_id)?);
+    let bytes = state.client.as_ref()?.sessions().export_session(&peer_id)?;
     Some(hex::encode(&*bytes))
 }
 
@@ -1178,7 +1192,7 @@ pub fn receive_file_offer(
         mime_type: None,
     };
 
-    let receiver = FileTransferReceiver::new(offer);
+    let receiver = FileTransferReceiver::new(offer).map_err(|e| JsError::new(&e.to_string()))?;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state
         .file_receivers
@@ -1780,7 +1794,10 @@ pub fn receive_group_file_offer(
         .as_ref()
         .ok_or_else(|| JsError::new("not initialized"))?;
 
-    client.group_file_manager().receive_offer(&offer);
+    client
+        .group_file_manager()
+        .receive_offer(&offer)
+        .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(())
 }
 
@@ -2536,9 +2553,82 @@ mod tests {
     }
 
     fn sorted_sessions() -> Vec<([u8; 32], Vec<u8>)> {
-        let mut all = state().client.as_ref().unwrap().export_sessions();
+        let mut all: Vec<_> = state()
+            .client
+            .as_ref()
+            .unwrap()
+            .export_sessions()
+            .into_iter()
+            .map(|(k, v)| (k, v.to_vec()))
+            .collect();
         all.sort();
         all
+    }
+
+    /// A post-quantum session at epoch `e` holds any envelope that says `e + 1` before it
+    /// can authenticate it (PNP-015 §6.3). An envelope from a peer whose session is at
+    /// epoch 1 must not be swallowed by another peer's session at epoch 0 that happens to be
+    /// tried first: `trial_decrypt` keeps looking and reports the session that decrypts
+    /// (review L-5). Eight decoy sessions in a `HashMap` make "tried first" likely on some
+    /// round.
+    #[test]
+    #[serial]
+    fn trial_decrypt_prefers_a_session_that_decrypts_over_one_that_holds() {
+        use parolnet_core::envelope::{encrypt_for_peer, receive_envelope, receive_for_peer};
+        use parolnet_core::session::Ratchet;
+        use parolnet_crypto::SharedSecret;
+        use parolnet_crypto::pq_ratchet::PqRatchetSession;
+        let pq_peer = |n: u8| {
+            let sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let pk = *PublicKey::from(&sk).as_bytes();
+            let secret = SharedSecret([n; 32]);
+            let theirs = PqRatchetSession::initialize_initiator(&secret, &pk, NOW).unwrap();
+            let ours = PqRatchetSession::initialize_responder(&secret, sk, NOW).unwrap();
+            let peer = PeerId([n; 32]);
+            state()
+                .client
+                .as_ref()
+                .unwrap()
+                .sessions()
+                .add_session(peer, Ratchet::PostQuantum(ours));
+            (peer, theirs)
+        };
+        for round in 0..4u8 {
+            let me = fresh();
+            let _decoys: Vec<_> = (10..18).map(|n| pq_peer(n + round)).collect();
+            let (c_pid, mut c) = pq_peer(100 + round);
+            // Drive C's session to epoch 1: C (the initiator holds the odd epochs) starts it
+            // with a key in its next message, we answer with the ciphertext, C completes it.
+            c.request_epoch();
+            let with_key = encrypt_into_envelope(&mut c, &me, 0x01, b"key", NOW, None).unwrap();
+            {
+                let st = state();
+                let sessions = st.client.as_ref().unwrap().sessions();
+                assert!(matches!(
+                    receive_for_peer(sessions, &c_pid, &with_key, NOW).unwrap(),
+                    EnvelopeReceipt::Decrypted { .. }
+                ));
+                let with_ct = encrypt_for_peer(sessions, &c_pid, 0x01, b"ct", NOW, None).unwrap();
+                assert!(matches!(
+                    receive_envelope(&mut c, &with_ct, NOW).unwrap(),
+                    EnvelopeReceipt::Decrypted { .. }
+                ));
+            }
+            assert_eq!(c.epoch(), 1);
+            // A message from C under epoch 1: every decoy session (epoch 0) would hold it.
+            let env = encrypt_into_envelope(&mut c, &me, 0x01, b"hello", NOW, None).unwrap();
+            let (from, receipt) = trial_decrypt_in(&mut state(), &env).unwrap();
+            assert_eq!(
+                from, c_pid,
+                "round {round}: decrypted by C's session, not held"
+            );
+            match receipt {
+                EnvelopeReceipt::Decrypted { envelope, .. } => {
+                    assert_eq!(envelope.plaintext, b"hello");
+                }
+                EnvelopeReceipt::Held => panic!("round {round}: held instead of decrypted"),
+            }
+        }
     }
 
     #[test]

@@ -1,11 +1,32 @@
 services:
   parolnet:
-    build: .
+    build:
+      context: .
+      args:
+        # What is running, in the startup banner and /health (S12): set them in the shell
+        # (`BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build`) or in
+        # .env. Empty means a build whose origin was not recorded.
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
+        BUILD_VERSION: ${BUILD_VERSION:-}
+        BUILD_DATE: ${BUILD_DATE:-}
+    # The relay caps sockets at 5000 and nginx keeps one upstream connection per client
+    # socket: the stock 1024 open files would refuse accepts at about 500 users (S2).
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
     ports:
       # DO NOT CHANGE 1411:80 — Cloudflare tunnel binds to host:1411.
       # Only the web port: parol.social is signaling-only (PNP-001 §10.5),
-      # so there is no TURN server and no TURN port range.
-      - "1411:80"
+      # so there is no TURN server and no TURN port range. Bound to loopback:
+      # cloudflared runs on the host, and nginx trusts CF-Connecting-IP, which
+      # anyone reaching the port directly could forge (Docker's DNAT bypasses
+      # the host firewall's INPUT chain).
+      - "127.0.0.1:1411:80"
     env_file: .env
     environment:
       - DEV_MODE=false
@@ -23,8 +44,9 @@ services:
       - RELAY_PUBLIC_NAMES=${RELAY_PUBLIC_NAMES:-parol.social}
       # STUN only (answered by the host's STUN server on UDP 3478; Cloudflare's
       # tunnel does not carry UDP, so clients reach it directly).
-      - STUN_URIS=stun:biscuits.parol.social:3478
-      # nginx forwards the client address (CF-Connecting-IP) to the relay.
+      - STUN_URIS=stun:biscuits.brainwires.net:3478
+      # nginx forwards the client address (CF-Connecting-IP) to the relay as
+      # X-Real-IP; the relay takes it from this proxy only.
       - TRUSTED_PROXY_IPS=127.0.0.1
       - PAROLNET_ANALYTICS=0
     volumes:
@@ -53,8 +75,16 @@ services:
   relay-secondary:
     build: .
     profiles: ["secondary"]
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
     ports:
-      - "1412:80"
+      - "127.0.0.1:1412:80"
     env_file: .env
     environment:
       - DEV_MODE=false

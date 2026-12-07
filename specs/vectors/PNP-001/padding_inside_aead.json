@@ -1,0 +1,2162 @@
+{
+  "clause": "PNP-001-MUST-011",
+  "description": "PNP-001 v0.23 \u00a73.6 steps 4 and 5: for an envelope skeleton of skeleton_len bytes (an empty encrypted_payload, L0) and a plaintext of plaintext_len bytes, the smallest bucket the envelope can land on, the ciphertext length (tag included) that lands it there and the random padding bytes inside the frame; null when no bucket holds the message. A skeleton exactly 24 or 257 bytes below a bucket cannot reach it. Written by scripts/gen-pnp001-padding-vectors.py.",
+  "cases": [
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 127
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 126
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 5,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 122
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 23,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 104
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 24,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 103
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 100,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 27
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 127,
+      "bucket": 256,
+      "ciphertext_len": 147,
+      "pad_len": 0
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 914,
+      "pad_len": 766
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 914,
+      "pad_len": 694
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 914,
+      "pad_len": 639
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 914,
+      "pad_len": 638
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3986,
+      "pad_len": 3066
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3986,
+      "pad_len": 2966
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3986,
+      "pad_len": 966
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3986,
+      "pad_len": 466
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16274,
+      "pad_len": 12254
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16274,
+      "pad_len": 1562
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16274,
+      "pad_len": 1254
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16274,
+      "pad_len": 254
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 108,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 116,
+      "pad_len": 96
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 116,
+      "pad_len": 95
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 5,
+      "bucket": 256,
+      "ciphertext_len": 116,
+      "pad_len": 91
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 23,
+      "bucket": 256,
+      "ciphertext_len": 116,
+      "pad_len": 73
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 24,
+      "bucket": 256,
+      "ciphertext_len": 116,
+      "pad_len": 72
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 763
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 736
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 735
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 663
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 608
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 883,
+      "pad_len": 607
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3955,
+      "pad_len": 3035
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3955,
+      "pad_len": 2935
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3955,
+      "pad_len": 935
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3955,
+      "pad_len": 435
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16243,
+      "pad_len": 12223
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16243,
+      "pad_len": 1531
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16243,
+      "pad_len": 1223
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16243,
+      "pad_len": 223
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 139,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 114,
+      "pad_len": 94
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 114,
+      "pad_len": 93
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 5,
+      "bucket": 256,
+      "ciphertext_len": 114,
+      "pad_len": 89
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 23,
+      "bucket": 256,
+      "ciphertext_len": 114,
+      "pad_len": 71
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 24,
+      "bucket": 256,
+      "ciphertext_len": 114,
+      "pad_len": 70
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 761
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 734
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 733
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 661
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 606
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 881,
+      "pad_len": 605
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3953,
+      "pad_len": 3033
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3953,
+      "pad_len": 2933
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3953,
+      "pad_len": 933
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3953,
+      "pad_len": 433
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16241,
+      "pad_len": 12221
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16241,
+      "pad_len": 1529
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16241,
+      "pad_len": 1221
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16241,
+      "pad_len": 221
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 141,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 83,
+      "pad_len": 63
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 83,
+      "pad_len": 62
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 5,
+      "bucket": 256,
+      "ciphertext_len": 83,
+      "pad_len": 58
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 23,
+      "bucket": 256,
+      "ciphertext_len": 83,
+      "pad_len": 40
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 24,
+      "bucket": 256,
+      "ciphertext_len": 83,
+      "pad_len": 39
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 730
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 703
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 702
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 630
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 575
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 850,
+      "pad_len": 574
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3922,
+      "pad_len": 3002
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3922,
+      "pad_len": 2902
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3922,
+      "pad_len": 902
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3922,
+      "pad_len": 402
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16210,
+      "pad_len": 12190
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16210,
+      "pad_len": 1498
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16210,
+      "pad_len": 1190
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16210,
+      "pad_len": 190
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 172,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 124
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 123
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 5,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 119
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 23,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 101
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 24,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 100
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 100,
+      "bucket": 256,
+      "ciphertext_len": 144,
+      "pad_len": 24
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 911,
+      "pad_len": 764
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 911,
+      "pad_len": 763
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 911,
+      "pad_len": 691
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 911,
+      "pad_len": 636
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 911,
+      "pad_len": 635
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3983,
+      "pad_len": 3063
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3983,
+      "pad_len": 2963
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3983,
+      "pad_len": 963
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3983,
+      "pad_len": 463
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16271,
+      "pad_len": 12251
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16271,
+      "pad_len": 1559
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16271,
+      "pad_len": 1251
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16271,
+      "pad_len": 251
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 111,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 0,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2393
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 1,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2392
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 5,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2388
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 23,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2370
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 24,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2369
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 100,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2293
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 127,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2266
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 128,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2265
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 200,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2193
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 255,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2138
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 256,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 2137
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 1493
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 2413,
+      "pad_len": 1393
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 3000,
+      "bucket": 16384,
+      "ciphertext_len": 14701,
+      "pad_len": 11681
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 14701,
+      "pad_len": 11181
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 14701,
+      "pad_len": 10681
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 14692,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 15000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1681,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 0,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2390
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 1,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2389
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 5,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2385
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 23,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2367
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 24,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2366
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 100,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2290
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 127,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2263
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 128,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2262
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 200,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2190
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 255,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2135
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 256,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 2134
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 1490
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 2410,
+      "pad_len": 1390
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 3000,
+      "bucket": 16384,
+      "ciphertext_len": 14698,
+      "pad_len": 11678
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 14698,
+      "pad_len": 11178
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 14698,
+      "pad_len": 10678
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 14692,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 15000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 1684,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 0,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 770
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 1,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 769
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 5,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 765
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 23,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 747
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 24,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 746
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 670
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 643
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 642
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 570
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 515
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 790,
+      "pad_len": 514
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3862,
+      "pad_len": 2942
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3862,
+      "pad_len": 2842
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3862,
+      "pad_len": 842
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3862,
+      "pad_len": 342
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16150,
+      "pad_len": 12130
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16150,
+      "pad_len": 1438
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16150,
+      "pad_len": 1130
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16150,
+      "pad_len": 130
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 232,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 24,
+      "pad_len": 4
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 24,
+      "pad_len": 3
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 5,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 766
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 23,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 748
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 24,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 747
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 671
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 644
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 643
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 571
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 516
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 791,
+      "pad_len": 515
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3863,
+      "pad_len": 2943
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3863,
+      "pad_len": 2843
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3863,
+      "pad_len": 843
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3863,
+      "pad_len": 343
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16151,
+      "pad_len": 12131
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16151,
+      "pad_len": 1439
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16151,
+      "pad_len": 1131
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16151,
+      "pad_len": 131
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 231,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 0,
+      "bucket": 256,
+      "ciphertext_len": 23,
+      "pad_len": 3
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 1,
+      "bucket": 256,
+      "ciphertext_len": 23,
+      "pad_len": 2
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 5,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 764
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 23,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 746
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 24,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 745
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 669
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 642
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 641
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 569
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 255,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 514
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 256,
+      "bucket": 1024,
+      "ciphertext_len": 789,
+      "pad_len": 513
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3861,
+      "pad_len": 2941
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3861,
+      "pad_len": 2841
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3861,
+      "pad_len": 841
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 3500,
+      "bucket": 4096,
+      "ciphertext_len": 3861,
+      "pad_len": 341
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 16149,
+      "pad_len": 12129
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 16149,
+      "pad_len": 1437
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 16149,
+      "pad_len": 1129
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 16000,
+      "bucket": 16384,
+      "ciphertext_len": 16149,
+      "pad_len": 129
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 233,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 0,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3307
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 1,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3306
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 5,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3302
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 23,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3284
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 24,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3283
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 100,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3207
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 127,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3180
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 128,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3179
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 200,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3107
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 255,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3052
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 256,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 3051
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 2407
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 2307
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3327,
+      "pad_len": 307
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 15615,
+      "pad_len": 12095
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 15615,
+      "pad_len": 11595
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 15615,
+      "pad_len": 903
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 15615,
+      "pad_len": 595
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 767,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 0,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 236
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 1,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 235
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 5,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 231
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 23,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 213
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 24,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 212
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 136
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 109
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 108
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 256,
+      "pad_len": 36
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 255,
+      "bucket": 4096,
+      "ciphertext_len": 3328,
+      "pad_len": 3053
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 256,
+      "bucket": 4096,
+      "ciphertext_len": 3328,
+      "pad_len": 3052
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3328,
+      "pad_len": 2408
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3328,
+      "pad_len": 2308
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3328,
+      "pad_len": 308
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 15616,
+      "pad_len": 12096
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 15616,
+      "pad_len": 11596
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 15616,
+      "pad_len": 904
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 15616,
+      "pad_len": 596
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 766,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 0,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 235
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 1,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 234
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 5,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 230
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 23,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 212
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 24,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 211
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 100,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 135
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 127,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 108
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 128,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 107
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 200,
+      "bucket": 1024,
+      "ciphertext_len": 255,
+      "pad_len": 35
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 255,
+      "bucket": 4096,
+      "ciphertext_len": 3326,
+      "pad_len": 3051
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 256,
+      "bucket": 4096,
+      "ciphertext_len": 3326,
+      "pad_len": 3050
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 900,
+      "bucket": 4096,
+      "ciphertext_len": 3326,
+      "pad_len": 2406
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 1000,
+      "bucket": 4096,
+      "ciphertext_len": 3326,
+      "pad_len": 2306
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 3000,
+      "bucket": 4096,
+      "ciphertext_len": 3326,
+      "pad_len": 306
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 15614,
+      "pad_len": 12094
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 15614,
+      "pad_len": 11594
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 14692,
+      "bucket": 16384,
+      "ciphertext_len": 15614,
+      "pad_len": 902
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 15000,
+      "bucket": 16384,
+      "ciphertext_len": 15614,
+      "pad_len": 594
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 768,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 0,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12523
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 1,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12522
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 5,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12518
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 23,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12500
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 24,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12499
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 100,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12423
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 127,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12396
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 128,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12395
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 200,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12323
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 255,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12268
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 256,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 12267
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 900,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 11623
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 1000,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 11523
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 3000,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 9523
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 3500,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 9023
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 4000,
+      "bucket": 16384,
+      "ciphertext_len": 12543,
+      "pad_len": 8523
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 14692,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 15000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 16000,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 16262,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 16263,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    },
+    {
+      "skeleton_len": 3839,
+      "plaintext_len": 16300,
+      "bucket": null,
+      "ciphertext_len": null,
+      "pad_len": null
+    }
+  ]
+}

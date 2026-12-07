@@ -1,0 +1,15 @@
+# cargo-nextest (CI's Tests job). Test binaries run in parallel; the ones bound by wall-clock
+# waits (real sockets, relay binaries, timers) share a serial group so they do not starve one
+# another: parolnet-app, parolnet-rtc, parolnet-simnet, and the conformance binaries that drive
+# the relay binary, the desktop bot or a direct data channel.
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[test-groups]
+serial = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(parolnet-app) | package(parolnet-rtc) | package(parolnet-simnet) | binary(/_app$/) | binary(pnp_001_relay_binary) | binary(pnp_001_direct_channel) | binary(pnp_003_pairing) | binary(pnp_014_relay) | binary(pnp_014_link)'
+test-group = 'serial'

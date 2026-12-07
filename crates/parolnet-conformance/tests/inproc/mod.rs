@@ -573,7 +573,6 @@ pub fn user_payload(dest: PeerId, body: &[u8]) -> Vec<u8> {
             pq: None,
         },
         encrypted_payload: body.to_vec(),
-        padding: vec![],
     };
     let mut out = Vec::new();
     ciborium::into_writer(&envelope, &mut out).unwrap();

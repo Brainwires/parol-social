@@ -911,7 +911,7 @@ impl Store {
             return Ok(parolnet_crypto::IdentityKeyPair::from_secret_bytes(&secret));
         }
         let identity = parolnet_crypto::IdentityKeyPair::generate();
-        let secret = Zeroizing::new(identity.secret_bytes());
+        let secret = identity.secret_bytes();
         self.writer
             .call(move |db| db.set_identity_secret(&secret))??;
         Ok(identity)
@@ -1565,7 +1565,7 @@ mod tests {
         let identity = parolnet_crypto::IdentityKeyPair::generate();
         std::fs::write(
             dir.join("identity.key"),
-            hex::encode(identity.secret_bytes()),
+            hex::encode(*identity.secret_bytes()),
         )
         .unwrap();
         std::fs::write(

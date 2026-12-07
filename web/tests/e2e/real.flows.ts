@@ -108,6 +108,34 @@ async function recordPeerConnections(context: BrowserContext): Promise<void> {
 }
 
 /**
+ * Log a `[Call]` line before and after every `srcObject` a media element is given, so the call
+ * log (`recordCallLog`) also names the element a page froze in. The engine logs before it
+ * stops the capture and closes the connection; the store detaches the elements between its
+ * "over" line and those (repro/README.md: WebKit's GStreamer ports can block the page for
+ * good inside either). Diagnostics only: the setter is the browser's own, called as before.
+ */
+async function recordMediaElements(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    const proto = HTMLMediaElement.prototype;
+    const real = Object.getOwnPropertyDescriptor(proto, "srcObject");
+    if (!real?.set || !real.get) return;
+    const { get, set } = real;
+    Object.defineProperty(proto, "srcObject", {
+      ...real,
+      get,
+      set(this: HTMLMediaElement, value: MediaProvider | null) {
+        const what = `[Call] element ${this.dataset.testid ?? this.tagName}: srcObject = ${
+          value ? "a stream" : "null"
+        }`;
+        console.log(what);
+        set.call(this, value);
+        console.log(`${what} returned`);
+      },
+    });
+  });
+}
+
+/**
  * What each page's engine logged about its calls (`[Call] …`: how a call ended, and a line
  * before each step of letting its media go), with the time. Diagnostics only: if a page
  * freezes while a call is torn down, the last line names the browser call that did not
@@ -362,6 +390,7 @@ async function person(
 ): Promise<Person> {
   const context = await browser.newContext({ viewport });
   await recordPeerConnections(context);
+  await recordMediaElements(context);
   if (browser.browserType().name() === "webkit") {
     await exposeHostAddresses(context);
   }

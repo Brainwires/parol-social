@@ -119,13 +119,15 @@ pub struct FileTransferReceiver {
 }
 
 impl FileTransferReceiver {
-    /// Create a receiver from a file offer.
-    pub fn new(offer: FileOffer) -> Self {
-        Self {
+    /// Create a receiver from a file offer. The offer is the peer's: its sizes are checked
+    /// first (`FileOffer::validate`; a `chunk_size` of 0 or an oversized file is refused).
+    pub fn new(offer: FileOffer) -> Result<Self, crate::CoreError> {
+        offer.validate()?;
+        Ok(Self {
             offer,
             chunks: HashMap::new(),
             completed: false,
-        }
+        })
     }
 
     /// Receive a chunk. Returns true if this was the last chunk.
@@ -164,7 +166,8 @@ impl FileTransferReceiver {
     /// Reassemble the file from chunks and verify SHA-256 integrity.
     pub fn assemble(&self) -> Result<Vec<u8>, crate::CoreError> {
         let total = self.offer.total_chunks();
-        let mut data = Vec::with_capacity(self.offer.file_size as usize);
+        // Grown from the chunks received, not reserved from the offer's claimed size.
+        let mut data = Vec::new();
 
         for i in 0..total {
             let chunk = self

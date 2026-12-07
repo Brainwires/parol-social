@@ -22,17 +22,12 @@ pub struct SignedPreKey {
     pub signature: [u8; 64],
 }
 
-/// Manual `Drop` to zeroize the X25519 `PublicKey` bytes that `#[zeroize(skip)]` excludes.
-/// `StaticSecret` (private_key) implements `ZeroizeOnDrop` natively, so its skip is safe.
+/// Manual `Drop` for the derive-Zeroize fields. `StaticSecret` (private_key) implements
+/// `ZeroizeOnDrop` natively, so its skip is safe; `public_key` is public and needs no
+/// erasing (an earlier revision wiped it through an `unsafe` layout cast; review L-4).
 impl Drop for SignedPreKey {
     fn drop(&mut self) {
-        // Zeroize derive-Zeroize fields (id, signature)
         self.zeroize();
-        // Zeroize the PublicKey bytes (not impl Zeroize, hence #[zeroize(skip)])
-        let bytes: &mut [u8; 32] = unsafe {
-            &mut *(&mut self.public_key as *mut x25519_dalek::PublicKey as *mut [u8; 32])
-        };
-        bytes.zeroize();
     }
 }
 
@@ -97,16 +92,11 @@ pub struct OneTimePreKeyPair {
     pub public_key: x25519_dalek::PublicKey,
 }
 
-/// Manual `Drop` to zeroize the X25519 `PublicKey` bytes.
+/// Manual `Drop` for the derive-Zeroize fields; `private_key` zeroizes itself and
+/// `public_key` is public.
 impl Drop for OneTimePreKeyPair {
     fn drop(&mut self) {
-        // Zeroize derive-Zeroize fields (id)
         self.zeroize();
-        // Zeroize the PublicKey bytes (not impl Zeroize, hence #[zeroize(skip)])
-        let bytes: &mut [u8; 32] = unsafe {
-            &mut *(&mut self.public_key as *mut x25519_dalek::PublicKey as *mut [u8; 32])
-        };
-        bytes.zeroize();
     }
 }
 

@@ -36,6 +36,10 @@ fn message_type_registry_rejects_reserved_codes() {
 }
 
 // -- §3.6 Bucket Padding ------------------------------------------------------
+//
+// `BucketPadding::pad` is the plain bucket padder (the §3.6 frame, then random bytes to the
+// next bucket); the envelope path frames to the length the bucket requires with `pad_to`
+// (`envelope_payload_length`), which `pnp_001_envelope_flow.rs` sweeps end to end.
 
 #[clause("PNP-001-MUST-012", "PNP-001-MUST-013")]
 #[test]
@@ -71,6 +75,68 @@ fn unpad_round_trips() {
         let back = BucketPadding.unpad(&padded).unwrap();
         assert_eq!(back, payload, "round-trip failed at size {size}");
     }
+}
+
+#[clause("PNP-001-MUST-011", "PNP-001-MUST-012")]
+#[test]
+fn envelope_payload_length_follows_steps_4_and_5() {
+    use parolnet_protocol::padding::{cbor_bstr_header_size, envelope_payload_length};
+    // Step 5 from the lengths alone: for every skeleton and plaintext that has a bucket, the
+    // ciphertext fills the bucket exactly and holds the frame and the tag; the next shorter
+    // bucket is unreachable or too small (step 4, the smallest).
+    for l0 in [
+        60usize, 100, 110, 150, 232, 233, 240, 767, 1_000, 1_700, 3_300,
+    ] {
+        for pt in (0..1_200usize).chain(3_800..4_200).chain(16_000..16_400) {
+            match envelope_payload_length(l0, pt) {
+                Some((bucket, c)) => {
+                    assert!(BUCKET_SIZES.contains(&bucket));
+                    assert_eq!(l0 - 1 + cbor_bstr_header_size(c) + c, bucket, "{l0} {pt}");
+                    assert!(c >= pt + 4 + 16, "{l0} {pt}");
+                    if let Some(below) = BUCKET_SIZES.iter().copied().filter(|b| *b < bucket).max()
+                        && below >= l0
+                        && let Some(c_below) =
+                            parolnet_protocol::padding::payload_len_for(below - l0)
+                    {
+                        assert!(c_below < pt + 4 + 16, "{l0} {pt}: bucket {below} would do");
+                    }
+                }
+                None => {
+                    let c_min = pt + 4 + 16;
+                    assert!(
+                        l0 - 1 + cbor_bstr_header_size(c_min) + c_min > 16_384,
+                        "{l0} {pt}"
+                    );
+                }
+            }
+        }
+    }
+    // The four unreachable distances: a skeleton exactly 24 or 257 below a bucket takes the
+    // next one, one byte either side lands on it.
+    assert_eq!(
+        envelope_payload_length(256 - 24, 1).map(|(b, _)| b),
+        Some(1024)
+    );
+    assert_eq!(
+        envelope_payload_length(256 - 23, 1).map(|(b, _)| b),
+        Some(256)
+    );
+    assert_eq!(
+        envelope_payload_length(256 - 25, 1).map(|(b, _)| b),
+        Some(256)
+    );
+    assert_eq!(
+        envelope_payload_length(1024 - 257, 1).map(|(b, _)| b),
+        Some(4096)
+    );
+    assert_eq!(
+        envelope_payload_length(1024 - 256, 1).map(|(b, _)| b),
+        Some(1024)
+    );
+    assert_eq!(
+        envelope_payload_length(1024 - 258, 1).map(|(b, _)| b),
+        Some(1024)
+    );
 }
 
 #[clause("PNP-001-MUST-011")]
@@ -330,6 +396,88 @@ fn vectors_bucket_boundaries() {
     let payload = vec![0u8; v.input.payload_len];
     let padded = BucketPadding.pad(&payload).unwrap();
     assert_eq!(padded.len(), v.expected.bucket);
+}
+
+#[derive(Deserialize)]
+struct PaddingInsideAeadVector {
+    clause: String,
+    cases: Vec<PaddingCase>,
+}
+
+#[derive(Deserialize)]
+struct PaddingCase {
+    skeleton_len: usize,
+    plaintext_len: usize,
+    bucket: Option<usize>,
+    ciphertext_len: Option<usize>,
+    pad_len: Option<usize>,
+}
+
+#[clause("PNP-001-MUST-011", "PNP-001-MUST-012", "PNP-001-MUST-090")]
+#[test]
+fn vectors_padding_inside_aead() {
+    use parolnet_protocol::padding::envelope_payload_length;
+    let v: PaddingInsideAeadVector = vectors::load("PNP-001", "padding_inside_aead.json");
+    assert_eq!(v.clause, "PNP-001-MUST-011");
+    assert!(v.cases.len() >= 20);
+    for case in &v.cases {
+        let got = envelope_payload_length(case.skeleton_len, case.plaintext_len);
+        assert_eq!(
+            got,
+            case.bucket.zip(case.ciphertext_len),
+            "skeleton {} plaintext {}",
+            case.skeleton_len,
+            case.plaintext_len
+        );
+        if let Some((_, c)) = got {
+            assert_eq!(Some(c - 16 - 4 - case.plaintext_len), case.pad_len);
+            let framed = BucketPadding
+                .pad_to(&vec![0x61; case.plaintext_len], c - 16)
+                .unwrap();
+            assert_eq!(framed.len(), c - 16);
+            assert_eq!(
+                BucketPadding.unpad(&framed).unwrap().len(),
+                case.plaintext_len
+            );
+        }
+    }
+}
+
+// -- §3.1 / §3.6 — no padding element: the old four-element form is refused ------------
+
+#[clause("PNP-001-MUST-090")]
+#[test]
+fn an_envelope_has_three_elements_and_a_fourth_is_refused() {
+    use parolnet_protocol::ProtocolCodec as _;
+    use parolnet_protocol::codec::CborCodec;
+    let env = Env {
+        cleartext_header: CleartextHeader::new(1, 0x01, PeerId([0u8; 32]), [0u8; 16], 0, 7, None),
+        ratchet_header: parolnet_crypto::RatchetHeader {
+            ratchet_key: [0u8; 32],
+            previous_chain_length: 0,
+            message_number: 0,
+            pq: None,
+        },
+        encrypted_payload: vec![0x99u8; 32],
+    };
+    let bytes = CborCodec.encode(&env).unwrap();
+    assert_eq!(bytes[0], 0x83, "a definite-length array of three elements");
+    let value: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+    assert_eq!(value.as_array().map(|a| a.len()), Some(3));
+    assert!(CborCodec.decode(&bytes).is_ok());
+
+    // The v0.22 form: a fourth element, the padding bstr, beside the ciphertext.
+    let mut with_padding = bytes.clone();
+    with_padding[0] = 0x84;
+    with_padding.extend_from_slice(&[0x45, 1, 2, 3, 4, 5]);
+    assert!(
+        CborCodec.decode(&with_padding).is_err(),
+        "an envelope with a padding element is refused"
+    );
+    // And a bare two-element array.
+    let mut short = bytes.clone();
+    short[0] = 0x82;
+    assert!(CborCodec.decode(&short).is_err());
 }
 
 // =============================================================================
@@ -692,7 +840,6 @@ fn relay_cannot_decrypt_payload() {
             pq: None,
         },
         encrypted_payload: vec![0x99u8; 32],
-        padding: vec![],
     };
     // Relay observes headers only — no inherent plaintext path.
     assert_eq!(env.cleartext_header.version, 1);

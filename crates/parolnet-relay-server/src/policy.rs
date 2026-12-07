@@ -44,16 +44,19 @@ pub const SIGNAL_PER_MINUTE: u32 = 60;
 pub const SIGNAL_PER_HOUR: u32 = 240;
 /// Signaling frames per (sender, recipient) pair per 10 minutes.
 pub const SIGNAL_PER_PAIR_10MIN: u32 = 64;
-/// New WebSockets per client IP per minute.
-pub const CONN_PER_MINUTE_PER_IP: u32 = 20;
-/// Concurrent WebSockets per client IP.
-pub const MAX_CONNS_PER_IP: usize = 8;
+/// New WebSockets per client address per minute. The address is a /64 for IPv6 and, behind
+/// carrier-grade NAT, an office or a campus for IPv4, so the per-address caps are sized for
+/// a crowd and the per-account and per-socket budgets are the abuse control
+/// (production-readiness B5).
+pub const CONN_PER_MINUTE_PER_IP: u32 = 120;
+/// Concurrent WebSockets per client address.
+pub const MAX_CONNS_PER_IP: usize = 128;
 /// Concurrent WebSockets across all clients.
 pub const MAX_CONNS_GLOBAL: usize = 5000;
 /// Seconds a socket may stay open without completing registration.
 pub const REGISTER_TIMEOUT_SECS: u64 = 10;
-/// PeerIds registered at once from one client IP.
-pub const MAX_PEERS_PER_IP: usize = 3;
+/// PeerIds registered at once from one client address (see [`CONN_PER_MINUTE_PER_IP`]).
+pub const MAX_PEERS_PER_IP: usize = 64;
 /// Register frames (challenge requests and answers) one socket may send.
 pub const MAX_REGISTER_ATTEMPTS: u32 = 4;
 /// Seconds a register challenge stays answerable after it was issued.
@@ -71,6 +74,11 @@ pub const MAX_CIRCUITS_PER_CONN: usize = 64;
 pub const TOKEN_ISSUE_PER_MINUTE_PER_IP: u32 = 10;
 /// Blinded elements accepted in one `/tokens/issue` request.
 pub const MAX_TOKENS_PER_ISSUE: usize = 1024;
+/// `GET /turn-credentials` requests per client IP per minute (PNP-001-MUST-092).
+pub const TURN_CREDENTIALS_PER_MINUTE_PER_IP: u32 = 10;
+/// Lifetime of a TURN credential a relay-profile relay issues (PNP-001-MUST-092: at most an
+/// hour; a call setup needs minutes, and coturn takes fresh credentials mid-session).
+pub const TURN_CREDENTIAL_TTL_SECS: u64 = 3600;
 
 /// Frame types a signaling-only relay accepts on the client WebSocket.
 pub const SIGNALING_FRAME_TYPES: &[&str] = &[
@@ -137,21 +145,28 @@ fn parse_bool_default_true(v: Option<String>) -> bool {
 }
 
 impl RelayPolicy {
-    /// Build the policy from process environment variables.
-    pub fn from_env() -> Self {
+    /// Build the policy from process environment variables. A malformed value is an error
+    /// (the relay refuses to start), never a silent default (production-readiness S6).
+    pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
     }
 
     /// Build the policy from a key lookup (tests pass a map).
     ///
     /// `SIGNALING_ONLY` defaults to on; only `0`, `false`, `off` or `no`
-    /// selects the relay profile.
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+    /// selects the relay profile. Every numeric variable must parse as an unsigned integer
+    /// and every `STUN_URIS` entry must be a `stun:` / `stuns:` URI; otherwise the error
+    /// names the variable and the value.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let signaling_only = parse_bool_default_true(get("SIGNALING_ONLY"));
-        let num = |k: &str, d: u64| -> u64 {
-            get(k)
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(d)
+        let num = |k: &str, d: u64| -> Result<u64, String> {
+            match get(k) {
+                None => Ok(d),
+                Some(v) => v
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("{k}={v:?} is not an unsigned integer")),
+            }
         };
         let default_ws = if signaling_only {
             SIGNALING_MAX_WS_MESSAGE_BYTES
@@ -163,37 +178,64 @@ impl RelayPolicy {
         } else {
             RELAY_FRAMES_PER_MINUTE
         };
-        let stun_uris = get("STUN_URIS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("stun:") || s.starts_with("stuns:"))
-            .collect();
-        Self {
+        let mut stun_uris = Vec::new();
+        for entry in get("STUN_URIS").unwrap_or_default().split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let lower = entry.to_ascii_lowercase();
+            if !(lower.starts_with("stun:") || lower.starts_with("stuns:")) {
+                return Err(format!(
+                    "STUN_URIS entry {entry:?} is not a stun: or stuns: URI (a TURN server is never served from here)"
+                ));
+            }
+            stun_uris.push(entry.to_string());
+        }
+        Ok(Self {
             signaling_only,
-            max_ws_message_bytes: num("RELAY_MAX_WS_MESSAGE_BYTES", default_ws as u64) as usize,
+            max_ws_message_bytes: num("RELAY_MAX_WS_MESSAGE_BYTES", default_ws as u64)? as usize,
             max_sdp_payload_bytes: MAX_SDP_PAYLOAD_BYTES,
             max_ice_payload_bytes: MAX_ICE_PAYLOAD_BYTES,
-            signal_per_minute: num("RELAY_SIGNAL_PER_MINUTE", SIGNAL_PER_MINUTE as u64) as u32,
-            signal_per_hour: num("RELAY_SIGNAL_PER_HOUR", SIGNAL_PER_HOUR as u64) as u32,
-            signal_per_pair_10min: num("RELAY_SIGNAL_PER_PAIR_10MIN", SIGNAL_PER_PAIR_10MIN as u64)
+            signal_per_minute: num("RELAY_SIGNAL_PER_MINUTE", SIGNAL_PER_MINUTE as u64)? as u32,
+            signal_per_hour: num("RELAY_SIGNAL_PER_HOUR", SIGNAL_PER_HOUR as u64)? as u32,
+            signal_per_pair_10min: num("RELAY_SIGNAL_PER_PAIR_10MIN", SIGNAL_PER_PAIR_10MIN as u64)?
                 as u32,
-            conn_per_minute_per_ip: num("RELAY_CONN_PER_MINUTE", CONN_PER_MINUTE_PER_IP as u64)
+            conn_per_minute_per_ip: num("RELAY_CONN_PER_MINUTE", CONN_PER_MINUTE_PER_IP as u64)?
                 as u32,
-            max_conns_per_ip: num("RELAY_MAX_CONNS_PER_IP", MAX_CONNS_PER_IP as u64) as usize,
-            max_conns_global: num("RELAY_MAX_CONNS", MAX_CONNS_GLOBAL as u64) as usize,
+            max_conns_per_ip: num("RELAY_MAX_CONNS_PER_IP", MAX_CONNS_PER_IP as u64)? as usize,
+            max_conns_global: num("RELAY_MAX_CONNS", MAX_CONNS_GLOBAL as u64)? as usize,
             register_timeout: Duration::from_secs(num(
                 "RELAY_REGISTER_TIMEOUT_SECS",
                 REGISTER_TIMEOUT_SECS,
-            )),
-            max_peers_per_ip: num("RELAY_MAX_PEERS_PER_IP", MAX_PEERS_PER_IP as u64) as usize,
-            frames_per_minute: num("RELAY_FRAMES_PER_MINUTE", default_frames as u64) as u32,
+            )?),
+            max_peers_per_ip: num("RELAY_MAX_PEERS_PER_IP", MAX_PEERS_PER_IP as u64)? as usize,
+            frames_per_minute: num("RELAY_FRAMES_PER_MINUTE", default_frames as u64)? as u32,
             max_revocations: num(
                 "RELAY_MAX_REVOCATIONS",
                 crate::devices::MAX_REVOCATIONS_TOTAL as u64,
-            ) as usize,
+            )? as usize,
             stun_uris,
-        }
+        })
+    }
+
+    /// The effective limits as one line for the startup log.
+    pub fn summary(&self) -> String {
+        format!(
+            "profile={} ws_message_bytes={} conns_per_address={} conns_total={} new_conns_per_minute_per_address={} peers_per_address={} register_timeout_s={} frames_per_minute={} signal_per_minute={} signal_per_hour={} signal_per_pair_10min={} stun_uris=[{}]",
+            self.profile(),
+            self.max_ws_message_bytes,
+            self.max_conns_per_ip,
+            self.max_conns_global,
+            self.conn_per_minute_per_ip,
+            self.max_peers_per_ip,
+            self.register_timeout.as_secs(),
+            self.frames_per_minute,
+            self.signal_per_minute,
+            self.signal_per_hour,
+            self.signal_per_pair_10min,
+            self.stun_uris.join(", ")
+        )
     }
 
     /// Wire name of the active profile.
@@ -719,7 +761,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        RelayPolicy::from_lookup(|k| map.get(k).cloned())
+        RelayPolicy::from_lookup(|k| map.get(k).cloned()).unwrap()
     }
 
     fn pid(n: u8) -> String {
@@ -757,31 +799,54 @@ mod tests {
         assert_eq!(p.signal_per_minute, 60);
         assert_eq!(p.signal_per_hour, 240);
         assert_eq!(p.signal_per_pair_10min, 64);
-        assert_eq!(p.conn_per_minute_per_ip, 20);
-        assert_eq!(p.max_conns_per_ip, 8);
+        assert_eq!(p.conn_per_minute_per_ip, 120);
+        assert_eq!(p.max_conns_per_ip, 128);
         assert_eq!(p.max_conns_global, 5000);
         assert_eq!(p.register_timeout, Duration::from_secs(10));
-        assert_eq!(p.max_peers_per_ip, 3);
+        assert_eq!(p.max_peers_per_ip, 64);
     }
 
     #[test]
-    fn env_overrides_and_stun_filter() {
+    fn env_overrides_and_stun_list() {
         let p = policy(&[
             ("RELAY_MAX_CONNS_PER_IP", "2"),
             ("RELAY_REGISTER_TIMEOUT_SECS", "1"),
-            ("RELAY_MAX_WS_MESSAGE_BYTES", "bogus"),
-            (
-                "STUN_URIS",
-                "stun:a.example:3478, turn:b.example:3478 ,stuns:c.example:5349,",
-            ),
+            ("STUN_URIS", "stun:a.example:3478, stuns:c.example:5349,"),
         ]);
         assert_eq!(p.max_conns_per_ip, 2);
         assert_eq!(p.register_timeout, Duration::from_secs(1));
         assert_eq!(p.max_ws_message_bytes, SIGNALING_MAX_WS_MESSAGE_BYTES);
         assert_eq!(
             p.stun_uris,
-            vec!["stun:a.example:3478", "stuns:c.example:5349"],
-            "TURN URIs are never served from the STUN list"
+            vec!["stun:a.example:3478", "stuns:c.example:5349"]
+        );
+    }
+
+    /// A malformed value refuses to start the relay rather than falling back to a default
+    /// (production-readiness S6): the error names the variable.
+    #[test]
+    fn malformed_values_are_refused_not_defaulted() {
+        let try_policy = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            RelayPolicy::from_lookup(|k| map.get(k).cloned())
+        };
+        let err = try_policy(&[("RELAY_MAX_WS_MESSAGE_BYTES", "bogus")]).unwrap_err();
+        assert!(err.contains("RELAY_MAX_WS_MESSAGE_BYTES"), "{err}");
+        let err = try_policy(&[("RELAY_MAX_PEERS_PER_IP", "-1")]).unwrap_err();
+        assert!(err.contains("RELAY_MAX_PEERS_PER_IP"), "{err}");
+        let err =
+            try_policy(&[("STUN_URIS", "stun:a.example:3478, turn:b.example:3478")]).unwrap_err();
+        assert!(err.contains("turn:b.example:3478"), "{err}");
+        assert!(
+            try_policy(&[("STUN_URIS", " , ")]).is_ok(),
+            "empty entries are skipped"
+        );
+        assert!(
+            try_policy(&[("RELAY_MAX_CONNS", "  7 ")]).is_ok(),
+            "whitespace is trimmed"
         );
     }
 
