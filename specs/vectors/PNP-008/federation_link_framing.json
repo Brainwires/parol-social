@@ -1,8 +1,19 @@
 {
-  "clauses": ["PNP-008-MUST-077", "PNP-008-MUST-078", "PNP-008-MUST-079"],
-  "description": "Federation-link on-wire framing: WSS path, length-prefixed CBOR frames, 2 MiB cap.",
+  "clauses": [
+    "PNP-008-MUST-077",
+    "PNP-008-MUST-078",
+    "PNP-008-MUST-079",
+    "PNP-008-MUST-080"
+  ],
+  "description": "Federation-link on-wire framing: WSS path, frames len_be32 || type || cbor with the length covering type and cbor, the payload type codes a link carries, 2 MiB cap. Whole frames are in federation_message_signing.json.",
   "wss_path": "/federation/v1",
   "length_prefix_bytes": 4,
   "length_prefix_encoding": "big-endian u32",
+  "type_bytes": 1,
+  "length_covers": "type || cbor",
+  "payload_types": {
+    "FederationSync": 6,
+    "FederationHeartbeat": 7
+  },
   "max_frame_bytes": 2097152
 }

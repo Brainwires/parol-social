@@ -587,10 +587,10 @@ fn federation_sync_id_replay_window_is_five_minutes() {
 
 #[clause("PNP-008-MUST-007")]
 #[test]
-fn federation_sync_signature_over_domain_separated_hash() {
-    // MUST-007: the FederationSync signature covers all preceding fields.
-    // Our signable_bytes prepends a domain-separation label so altering any
-    // field invalidates the signature.
+fn federation_sync_signature_covers_every_field() {
+    // MUST-007: the FederationSync signature is over the label and the
+    // deterministic CBOR of every field but the signature (§4.1.2), so altering
+    // any field, the timestamp included, invalidates it.
     use ed25519_dalek::SigningKey;
     use parolnet_protocol::federation::{FederationSync, SyncScope};
 
@@ -609,7 +609,7 @@ fn federation_sync_signature_over_domain_separated_hash() {
         timestamp: 200,
         signature: [0u8; 64],
     };
-    fs.sign(&signer);
+    fs.sign(&signer).unwrap();
     assert!(fs.verify(&pubkey).unwrap(), "valid signature verifies");
 
     for mutate in [
@@ -682,7 +682,7 @@ fn heartbeat_counter_must_strictly_increase_verified_via_sig() {
             timestamp: 1_000_000,
             signature: [0u8; 64],
         };
-        h.sign(&signer);
+        h.sign(&signer).unwrap();
         h
     };
     let h1 = mk(10);
@@ -1079,8 +1079,16 @@ fn federation_frame_length_prefix_is_big_endian_u32() {
     assert_eq!(v["length_prefix_bytes"].as_u64(), Some(4));
     assert_eq!(v["length_prefix_encoding"].as_str(), Some("big-endian u32"));
 
-    // Exercise the real codec: the 4-byte prefix MUST equal the CBOR body length
-    // in big-endian encoding.
+    assert_eq!(v["type_bytes"].as_u64(), Some(1));
+    assert_eq!(v["payload_types"]["FederationSync"].as_u64(), Some(0x06));
+    assert_eq!(
+        v["payload_types"]["FederationHeartbeat"].as_u64(),
+        Some(0x07)
+    );
+
+    // Exercise the real codec: `len_be32 || type || cbor`, the prefix the
+    // big-endian length of `type || cbor`, the type byte 0x07, and the CBOR the
+    // message's own deterministic encoding with nothing around it.
     let hb = FederationHeartbeat {
         counter: 42,
         load_hint: LoadHint::default(),
@@ -1088,10 +1096,15 @@ fn federation_frame_length_prefix_is_big_endian_u32() {
         timestamp: 1_700_000_000,
         signature: [0u8; 64],
     };
-    let bytes = encode_frame(&FederationFrame::Heartbeat(hb)).unwrap();
+    let bytes = encode_frame(&FederationFrame::Heartbeat(hb.clone())).unwrap();
     assert!(bytes.len() > FRAME_LEN_PREFIX_BYTES);
     let declared = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     assert_eq!(declared, bytes.len() - FRAME_LEN_PREFIX_BYTES);
+    assert_eq!(bytes[FRAME_LEN_PREFIX_BYTES], 0x07);
+    assert_eq!(
+        &bytes[FRAME_LEN_PREFIX_BYTES + 1..],
+        &hb.to_cbor().unwrap()[..]
+    );
 }
 
 #[clause("PNP-008-MUST-079")]
@@ -1135,6 +1148,32 @@ fn federation_unknown_type_closes_transport() {
     // Any CodecError::UnknownType MUST map to close code 4002 (MUST-084).
     let err = CodecError::UnknownType { byte: 0xFF };
     assert_eq!(err.close_code(), CLOSE_UNKNOWN_TYPE);
+
+    // Through the real decoder: a well-formed frame whose type byte (MUST-078)
+    // is anything but 0x06 / 0x07 is refused with 4002 before its CBOR is read.
+    use parolnet_protocol::federation::{FederationHeartbeat, HeartbeatFlags, LoadHint};
+    use parolnet_relay::federation_codec::{
+        FRAME_LEN_PREFIX_BYTES, FederationFrame, decode_frame, encode_frame,
+    };
+    let good = encode_frame(&FederationFrame::Heartbeat(FederationHeartbeat {
+        counter: 1,
+        load_hint: LoadHint::default(),
+        flags: HeartbeatFlags::empty(),
+        timestamp: 1_700_000_000,
+        signature: [0u8; 64],
+    }))
+    .unwrap();
+    assert!(decode_frame(&good).is_ok());
+    for code in [0x00u8, 0x01, 0x05, 0x08, 0x09, 0xFF] {
+        let mut bad = good.clone();
+        bad[FRAME_LEN_PREFIX_BYTES] = code;
+        let err = decode_frame(&bad).unwrap_err();
+        assert!(
+            matches!(err, CodecError::UnknownType { byte } if byte == code),
+            "0x{code:02x}"
+        );
+        assert_eq!(err.close_code(), CLOSE_UNKNOWN_TYPE);
+    }
 }
 
 #[clause("PNP-008-MUST-081")]
@@ -1609,6 +1648,200 @@ mod requested_digests_encoding {
         assert!(over.to_cbor().is_err());
         let dup = sync(Some(vec![[5u8; 32], [5u8; 32]]));
         assert!(dup.to_cbor().is_err());
+    }
+}
+
+// -- §4.1.1 / §4.1.2 digest, signing input, deterministic CBOR, frames --------
+
+mod federation_message_signing {
+    use ed25519_dalek::SigningKey;
+    use parolnet_clause::clause;
+    use parolnet_conformance::vectors;
+    use parolnet_protocol::address::PeerId;
+    use parolnet_protocol::federation::{
+        FederationHeartbeat, FederationSync, HeartbeatFlags, LoadHint, SyncScope, descriptor_digest,
+    };
+    use parolnet_relay::directory::RelayDescriptor;
+    use parolnet_relay::federation_codec::{FederationFrame, decode_frame, encode_frame};
+    use serde_json::Value;
+
+    fn vector() -> Value {
+        vectors::load("PNP-008", "federation_message_signing.json")
+    }
+
+    fn hex_of(v: &Value) -> Vec<u8> {
+        hex::decode(v.as_str().expect("hex string")).unwrap()
+    }
+
+    fn arr<const N: usize>(v: &Value) -> [u8; N] {
+        hex_of(v).try_into().unwrap()
+    }
+
+    fn signer(v: &Value) -> SigningKey {
+        let key = SigningKey::from_bytes(&arr(&v["relay_seed"]));
+        assert_eq!(
+            key.verifying_key().to_bytes().to_vec(),
+            hex_of(&v["relay_public_key"])
+        );
+        key
+    }
+
+    fn descriptor(v: &Value) -> RelayDescriptor {
+        let f = &v["descriptor"]["fields"];
+        RelayDescriptor {
+            peer_id: PeerId(arr(&f["peer_id"])),
+            identity_key: arr(&f["identity_key"]),
+            x25519_key: arr(&f["x25519_key"]),
+            addr: f["addr"].as_str().unwrap().parse().unwrap(),
+            bandwidth_class: f["bandwidth_class"].as_u64().unwrap() as u8,
+            uptime_secs: f["uptime_secs"].as_u64().unwrap(),
+            timestamp: f["timestamp"].as_u64().unwrap(),
+            signature: arr(&f["signature"]),
+            bandwidth_estimate: f["bandwidth_estimate"].as_u64().unwrap(),
+            next_pubkey: None,
+        }
+    }
+
+    fn sync(v: &Value) -> FederationSync {
+        let f = &v["sync"]["fields"];
+        FederationSync {
+            sync_id: arr(&f["sync_id"]),
+            since_timestamp: f["since_timestamp"].as_u64().unwrap(),
+            iblt: hex_of(&f["iblt"]),
+            scope: SyncScope::DescriptorsOnly,
+            requested_digests: Some(
+                f["requested_digests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(arr)
+                    .collect(),
+            ),
+            response_descriptors: Some(
+                f["response_descriptors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| serde_bytes::ByteBuf::from(hex_of(d)))
+                    .collect(),
+            ),
+            timestamp: f["timestamp"].as_u64().unwrap(),
+            signature: [0u8; 64],
+        }
+    }
+
+    fn heartbeat(v: &Value) -> FederationHeartbeat {
+        let f = &v["heartbeat"]["fields"];
+        FederationHeartbeat {
+            counter: f["counter"].as_u64().unwrap(),
+            load_hint: LoadHint {
+                circuits: f["circuits"].as_u64().unwrap() as u32,
+                bandwidth_bps: f["bandwidth_bps"].as_u64().unwrap(),
+            },
+            flags: HeartbeatFlags(f["flags"].as_u64().unwrap() as u32),
+            timestamp: f["timestamp"].as_u64().unwrap(),
+            signature: [0u8; 64],
+        }
+    }
+
+    /// MUST-106: the digest is SHA-256 of the label and the descriptor's
+    /// deterministic CBOR, and the relay computes exactly that.
+    #[clause("PNP-008-MUST-106")]
+    #[test]
+    fn descriptor_digest_vector() {
+        let v = vector();
+        assert_eq!(
+            v["descriptor"]["digest_label"].as_str(),
+            Some("PNP-008-descriptor-digest-v1")
+        );
+        let d = descriptor(&v);
+        let cbor = hex_of(&v["descriptor"]["cbor"]);
+        let digest: [u8; 32] = arr(&v["descriptor"]["digest"]);
+        assert_eq!(d.endorsement_signable_bytes(), cbor);
+        assert_eq!(descriptor_digest(&cbor), digest);
+        assert_eq!(d.digest(), digest);
+        // A response entry is hashed as received: the sync's descriptor blob
+        // hashes to the digest the sync requests.
+        let s = sync(&v);
+        let blob = &s.response_descriptors.as_ref().unwrap()[0];
+        assert!(
+            s.requested_digests
+                .as_ref()
+                .unwrap()
+                .contains(&descriptor_digest(blob))
+        );
+    }
+
+    /// MUST-007 / MUST-078: the FederationSync's signing input, signature,
+    /// deterministic CBOR and frame are the vector's, byte for byte.
+    #[clause("PNP-008-MUST-007", "PNP-008-MUST-078")]
+    #[test]
+    fn federation_sync_vector() {
+        let v = vector();
+        let key = signer(&v);
+        let pubkey = key.verifying_key().to_bytes();
+        let mut s = sync(&v);
+        assert_eq!(
+            s.signable_bytes().unwrap(),
+            hex_of(&v["sync"]["signing_input"])
+        );
+        s.sign(&key).unwrap();
+        assert_eq!(s.signature.to_vec(), hex_of(&v["sync"]["signature"]));
+        let cbor = hex_of(&v["sync"]["cbor"]);
+        assert_eq!(s.to_cbor().unwrap(), cbor);
+        let frame = hex_of(&v["sync"]["frame"]);
+        assert_eq!(
+            encode_frame(&FederationFrame::Sync(s.clone())).unwrap(),
+            frame
+        );
+
+        // Decoding the frame gives a message that verifies and re-encodes to
+        // the same bytes.
+        let FederationFrame::Sync(back) = decode_frame(&frame).unwrap() else {
+            panic!("not a FederationSync")
+        };
+        assert!(back.verify(&pubkey).unwrap());
+        assert_eq!(back.to_cbor().unwrap(), cbor);
+
+        // The timestamp is signed: moving it breaks the signature.
+        let mut moved = back.clone();
+        moved.timestamp += 1;
+        assert!(!moved.verify(&pubkey).unwrap());
+    }
+
+    /// MUST-107 / MUST-078: the same for the FederationHeartbeat.
+    #[clause("PNP-008-MUST-107", "PNP-008-MUST-078")]
+    #[test]
+    fn federation_heartbeat_vector() {
+        let v = vector();
+        let key = signer(&v);
+        let pubkey = key.verifying_key().to_bytes();
+        let mut h = heartbeat(&v);
+        assert_eq!(
+            h.signable_bytes().unwrap(),
+            hex_of(&v["heartbeat"]["signing_input"])
+        );
+        h.sign(&key).unwrap();
+        assert_eq!(h.signature.to_vec(), hex_of(&v["heartbeat"]["signature"]));
+        let cbor = hex_of(&v["heartbeat"]["cbor"]);
+        assert_eq!(h.to_cbor().unwrap(), cbor);
+        let frame = hex_of(&v["heartbeat"]["frame"]);
+        assert_eq!(
+            encode_frame(&FederationFrame::Heartbeat(h.clone())).unwrap(),
+            frame
+        );
+        let FederationFrame::Heartbeat(back) = decode_frame(&frame).unwrap() else {
+            panic!("not a FederationHeartbeat")
+        };
+        assert!(back.verify(&pubkey).unwrap());
+        assert_eq!(back.to_cbor().unwrap(), cbor);
+
+        let mut moved = back.clone();
+        moved.timestamp += 1;
+        assert!(!moved.verify(&pubkey).unwrap());
+        let mut bumped = back;
+        bumped.counter += 1;
+        assert!(!bumped.verify(&pubkey).unwrap());
     }
 }
 
