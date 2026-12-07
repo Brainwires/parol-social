@@ -15,6 +15,7 @@
 //!   with [`handshake`]), stores what changed ([`Action::Persist`]) and shows the user what the
 //!   spec says to show ([`Action::Event`]).
 //! - [`handshake`]: opening a Double Ratchet session between two devices (§9.2).
+//! - [`link`]: linking a new device to the account (§6), both roles.
 //!
 //! Sessions are keyed by `(PeerId, device_id)` in [`crate::session::SessionManager`]
 //! (PNP-014-MUST-066); a contact that does not implement PNP-014 keeps its one PeerId-keyed
@@ -23,14 +24,21 @@
 pub mod engine;
 pub mod handshake;
 pub mod hold;
+pub mod link;
 pub mod own;
 
 pub use engine::{
     Action, DLV_REPLY_INTERVAL_SECS, DeviceEngine, DeviceEvent, Discard, Fanout, FanoutBlocked,
     LIST_REQUEST_INTERVAL_SECS, Outbound, OutboundKind, Persist, Received, ReceivedKind, Rotation,
 };
-pub use handshake::{PendingDeviceHandshake, complete, initiate, initiator_device, respond};
+pub use handshake::{
+    PendingDeviceHandshake, complete, initiate, initiate_with_key, initiator_device, respond,
+};
 pub use hold::{HOLD_PER_CONTACT, HOLD_SECS, HOLD_TOTAL, HeldEnvelopes};
+pub use link::{
+    Granted, LinkError, LinkOutput, LinkSas, Linker, LinkerState, LinkerTimeout, NewDeviceLink,
+    NewDeviceState,
+};
 pub use own::{
     NamedGeneration, ONE_TIME_PREKEYS, OwnDevice, SPK_ROTATION_MAX_SECS, SPK_ROTATION_SECS,
     StoredDevice,

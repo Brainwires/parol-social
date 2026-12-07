@@ -147,6 +147,29 @@ pub fn initiate(
     listed_pq: Option<bool>,
     now_secs: u64,
 ) -> Result<(PendingDeviceHandshake, Vec<u8>), CoreError> {
+    initiate_with_key(
+        own.device_key(),
+        to,
+        bundle,
+        account_key,
+        policy,
+        listed_pq,
+        now_secs,
+    )
+}
+
+/// [`initiate`] with this device's key alone: a device being linked (PNP-014-MUST-112) has
+/// no certificate yet, and the handshake needs none of its own (the initiator's device key
+/// goes in `ik_a`; nothing of ours is verified by the responder but that key).
+pub fn initiate_with_key(
+    device: &DeviceKeyPair,
+    to: SessionKey,
+    bundle: &DevicePreKeyBundleKind,
+    account_key: &[u8; 32],
+    policy: PqPolicy,
+    listed_pq: Option<bool>,
+    now_secs: u64,
+) -> Result<(PendingDeviceHandshake, Vec<u8>), CoreError> {
     if to.device_id != Some(device_id(bundle.device_key())) {
         return Err(CoreError::SessionError(
             "the bundle is another device's".into(),
@@ -154,13 +177,13 @@ pub fn initiate(
     }
     let kind = initiator_session_kind(bundle.is_post_quantum(), policy, listed_pq)
         .map_err(CoreError::Crypto)?;
-    let our_dk = own.device_key().public_key_bytes();
+    let our_dk = device.public_key_bytes();
     let their_dk = *bundle.device_key();
     let nonce: [u8; 16] = random();
     let (sk, pq_ad, init) = match bundle {
         DevicePreKeyBundleKind::Classical(bundle) => {
             let agreement = DeviceX3dhKeyAgreement {
-                device: clone_device(own.device_key()),
+                device: clone_device(device),
             };
             let (sk, header) = agreement
                 .initiate(bundle, account_key)
@@ -178,7 +201,7 @@ pub fn initiate(
         }
         DevicePreKeyBundleKind::PostQuantum(bundle) => {
             let agreement = DevicePqxdhKeyAgreement {
-                device: clone_device(own.device_key()),
+                device: clone_device(device),
             };
             let (sk, header) = agreement
                 .initiate(bundle, account_key)

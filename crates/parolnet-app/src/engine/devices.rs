@@ -42,7 +42,7 @@ use parolnet_protocol::message::MessageType;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{Engine, Outgoing, Route, decode_32, dropped_owners, now_secs, peer_id_of};
-use crate::signaling::{Registration, Signer};
+use crate::signaling::{DeviceRegistration, Registration, Signer};
 use crate::store::{PendingContent, PendingRaw, QueuedEnvelope, State, Store};
 use crate::wire::{CertJson, DcFrame, DeviceIdentity, msg_type};
 use crate::{AppError, AppEvent, ChatMessage, DeliveryState, DeviceView, Direction, now_ms};
@@ -143,13 +143,15 @@ pub(super) fn registration(own: &OwnDevice) -> Registration {
     let cert = own.certificate();
     Registration {
         peer_id: hex::encode(own.peer_id().0),
-        device_id: hex::encode(own.device_id()),
         device_key_hex,
-        cert: CertJson {
-            ak: hex::encode(cert.ak),
-            created: cert.created,
-            sig: hex::encode(cert.sig),
-        },
+        device: Some(DeviceRegistration {
+            device_id: hex::encode(own.device_id()),
+            cert: CertJson {
+                ak: hex::encode(cert.ak),
+                created: cert.created,
+                sig: hex::encode(cert.sig),
+            },
+        }),
         signer,
     }
 }
@@ -631,11 +633,17 @@ impl Engine {
 
     /// Register at the relay again, as this device is now (PNP-014 §8.1: new PeerId and
     /// certificate after a rotation).
-    fn restart_signaling(&mut self) {
+    pub(super) fn restart_signaling(&mut self) {
+        self.restart_signaling_with(registration(self.devices.own()));
+    }
+
+    /// Register at the relay again as `registration` says: the device, or a device being
+    /// linked under its provisional PeerId (PNP-014-MUST-031).
+    pub(super) fn restart_signaling_with(&mut self, registration: Registration) {
         let new = crate::signaling::spawn(
             self.cfg.relay_url.clone(),
             self.cfg.relay_trust_anchors.clone(),
-            registration(self.devices.own()),
+            registration,
             self.sig_events.clone(),
         );
         let mut old = std::mem::replace(&mut self.sig, new);
@@ -958,9 +966,8 @@ impl Engine {
     }
 
     /// A DEVICE_LINK from a sibling that the engine left to the application: the `State`
-    /// of kind `contacts` a sibling sends when it adds a contact (so that this device knows
-    /// the account too; see the CHANGELOG's spec notes). The link flow's own messages are
-    /// phase 4b.
+    /// of kind `contacts` a sibling sends when it adds a contact (PNP-014-MAY-003, MUST-104).
+    /// The link flow's own messages travel on the link exchange's channel (`link`).
     fn on_link_message(&mut self, from_device: DeviceId, message: DeviceLinkMessage) {
         match message {
             DeviceLinkMessage::State {
@@ -978,7 +985,7 @@ impl Engine {
 
     /// The `contacts` state of PNP-014 §6.5 for `peers`: one entry per contact with its
     /// account key, name, verification and newest device list.
-    fn contacts_state(&self, peers: &[&str]) -> Option<Vec<u8>> {
+    pub(super) fn contacts_state(&self, peers: &[&str]) -> Option<Vec<u8>> {
         use ciborium::Value;
         let mut entries = Vec::new();
         for peer in peers {
@@ -1048,7 +1055,7 @@ impl Engine {
         }
     }
 
-    fn on_contacts_state(&mut self, data: &[u8]) {
+    pub(super) fn on_contacts_state(&mut self, data: &[u8]) {
         use ciborium::Value;
         let Ok(Value::Array(entries)) = ciborium::from_reader::<Value, _>(data) else {
             tracing::debug!("malformed contacts state");

@@ -327,6 +327,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "new_peer_id": new_peer_id
                     })),
                     AppEvent::PairingCodeClosed => out(json!({"event": "code_closed"})),
+                    AppEvent::LinkSas { digits, emoji } => {
+                        out(json!({"event": "link_sas", "digits": digits, "emoji": emoji}))
+                    }
+                    AppEvent::LinkFailed { reason } => {
+                        out(json!({"event": "link_failed", "reason": reason}))
+                    }
+                    AppEvent::DeviceLinked { peer_id, device_id, link_capable } => out(json!({
+                        "event": "device_linked", "peer_id": peer_id, "device_id": device_id,
+                        "link_capable": link_capable
+                    })),
+                    AppEvent::LinkComplete { device_id, confirmed } => out(json!({
+                        "event": "link_complete", "device_id": device_id, "confirmed": confirmed
+                    })),
                     AppEvent::ContactRemoved { peer_id } => {
                         out(json!({"event": "contact_removed", "peer_id": peer_id}))
                     }
