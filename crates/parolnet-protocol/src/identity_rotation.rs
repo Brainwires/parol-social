@@ -11,10 +11,12 @@
 //!
 //! The signed byte sequence is domain-separated by the constant
 //! [`IDENTITY_ROTATION_DOMAIN`] to prevent cross-protocol signature reuse,
+//! carries the new key's algorithm identifier (`alg`, PNP-002 §12, MUST-065)
 //! and uses big-endian length encoding consistent with PNP-001 conventions.
 
 use crate::address::PeerId;
 use ed25519_dalek::{Signer, Verifier};
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use parolnet_crypto::{CryptoError, IdentityKeyPair};
 use serde::{Deserialize, Serialize};
 
@@ -29,16 +31,19 @@ pub const GRACE_WINDOW_SECS: u64 = 7 * 24 * 3600;
 /// Including this prefix in the signed bytes prevents an Ed25519 signature
 /// produced for some other PNP-XXX protocol from being replayed as a valid
 /// rotation attestation.
-pub const IDENTITY_ROTATION_DOMAIN: &[u8] = b"ParolNet-IdentityRotation-v1";
+pub const IDENTITY_ROTATION_DOMAIN: &[u8] = b"ParolNet-IdentityRotation-v2";
 
 /// A signed attestation that `old_peer_id` has rotated to `new_peer_id`.
 ///
 /// Signed by the OLD Ed25519 secret key over
-/// `IDENTITY_ROTATION_DOMAIN || old_peer_id || new_peer_id ||
+/// `IDENTITY_ROTATION_DOMAIN || alg || old_peer_id || new_peer_id ||
 /// new_ed25519_pub || rotated_at.to_be_bytes() ||
 /// grace_expires_at.to_be_bytes()` (see [`canonical_signing_bytes`]).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IdentityRotationPayload {
+    /// `alg` (PNP-002 §12) of `new_ed25519_pub`: [`ED25519`] for every rotation this version
+    /// makes (PNP-002-MUST-065).
+    pub alg: u8,
     /// SHA-256 of the old Ed25519 public key.
     #[serde(with = "serde_bytes")]
     pub old_peer_id: [u8; 32],
@@ -63,14 +68,16 @@ pub struct IdentityRotationPayload {
 /// Callers MUST use this helper for both signing and verification so that
 /// the domain separator and field order remain consistent across the codebase.
 pub fn canonical_signing_bytes(
+    alg: u8,
     old_peer_id: &[u8; 32],
     new_peer_id: &[u8; 32],
     new_ed25519_pub: &[u8; 32],
     rotated_at: u64,
     grace_expires_at: u64,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(IDENTITY_ROTATION_DOMAIN.len() + 32 * 3 + 8 * 2);
+    let mut buf = Vec::with_capacity(IDENTITY_ROTATION_DOMAIN.len() + 1 + 32 * 3 + 8 * 2);
     buf.extend_from_slice(IDENTITY_ROTATION_DOMAIN);
+    buf.push(alg);
     buf.extend_from_slice(old_peer_id);
     buf.extend_from_slice(new_peer_id);
     buf.extend_from_slice(new_ed25519_pub);
@@ -103,6 +110,7 @@ pub fn rotate_identity(
     let grace_expires_at = rotated_at.saturating_add(GRACE_WINDOW_SECS);
 
     let signed_bytes = canonical_signing_bytes(
+        ED25519,
         &old_peer_id,
         &new_peer_id,
         &new_pub,
@@ -112,6 +120,7 @@ pub fn rotate_identity(
     let sig = old.signing_key.sign(&signed_bytes);
 
     let payload = IdentityRotationPayload {
+        alg: ED25519,
         old_peer_id,
         new_peer_id,
         new_ed25519_pub: new_pub,
@@ -127,6 +136,7 @@ pub fn rotate_identity(
 ///
 /// Returns `Ok(())` iff:
 ///
+/// 0. `alg` is an algorithm this version defines (PNP-002-MUST-065, MUST-064),
 /// 1. `grace_expires_at == rotated_at + GRACE_WINDOW_SECS` (604800s),
 /// 2. `old_peer_id == SHA-256(old_ed25519_pub)`,
 /// 3. `new_peer_id == SHA-256(new_ed25519_pub)`,
@@ -138,6 +148,9 @@ pub fn verify_identity_rotation(
     payload: &IdentityRotationPayload,
     old_ed25519_pub: &[u8; 32],
 ) -> Result<(), CryptoError> {
+    // PNP-002-MUST-065: the new key's algorithm is one this version defines, checked before
+    // anything else.
+    check_sig_alg(payload.alg, "rotation alg")?;
     // Grace window length MUST be exactly 7 days. (PNP-002-MUST-038)
     let expected_grace = payload
         .rotated_at
@@ -167,6 +180,7 @@ pub fn verify_identity_rotation(
         .map_err(|_| CryptoError::SignatureVerificationFailed)?;
 
     let signed = canonical_signing_bytes(
+        payload.alg,
         &payload.old_peer_id,
         &payload.new_peer_id,
         &payload.new_ed25519_pub,
@@ -187,6 +201,7 @@ mod tests {
     #[test]
     fn canonical_bytes_begin_with_domain_separator() {
         let bytes = canonical_signing_bytes(
+            ED25519,
             &[1u8; 32],
             &[2u8; 32],
             &[3u8; 32],
@@ -194,13 +209,23 @@ mod tests {
             100 + GRACE_WINDOW_SECS,
         );
         assert!(bytes.starts_with(IDENTITY_ROTATION_DOMAIN));
+        assert_eq!(bytes[IDENTITY_ROTATION_DOMAIN.len()], ED25519);
     }
 
     #[test]
     fn canonical_bytes_length_is_deterministic() {
-        let bytes =
-            canonical_signing_bytes(&[0u8; 32], &[0u8; 32], &[0u8; 32], 0, GRACE_WINDOW_SECS);
-        assert_eq!(bytes.len(), IDENTITY_ROTATION_DOMAIN.len() + 32 * 3 + 8 * 2);
+        let bytes = canonical_signing_bytes(
+            ED25519,
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            0,
+            GRACE_WINDOW_SECS,
+        );
+        assert_eq!(
+            bytes.len(),
+            IDENTITY_ROTATION_DOMAIN.len() + 1 + 32 * 3 + 8 * 2
+        );
     }
 
     #[test]
@@ -238,6 +263,36 @@ mod tests {
     }
 
     #[test]
+    fn alg_is_under_the_signature_and_unknown_values_are_refused() {
+        let old = IdentityKeyPair::generate();
+        let old_pub = old.public_key_bytes();
+        let (_new, payload) = rotate_identity(&old, 1_700_000_000).unwrap();
+        assert_eq!(payload.alg, ED25519);
+        // An unknown algorithm is refused before the signature is looked at
+        // (PNP-002-MUST-065, MUST-064) ...
+        let mut unknown = payload.clone();
+        unknown.alg = 0x02;
+        assert!(matches!(
+            verify_identity_rotation(&unknown, &old_pub),
+            Err(CryptoError::UnknownAlgorithm {
+                what: "rotation alg",
+                id: 0x02
+            })
+        ));
+        // ... and the byte is under the signature: the same payload signed with another
+        // value in that position is not this payload's signature.
+        let other = old.signing_key.sign(&canonical_signing_bytes(
+            0x02,
+            &payload.old_peer_id,
+            &payload.new_peer_id,
+            &payload.new_ed25519_pub,
+            payload.rotated_at,
+            payload.grace_expires_at,
+        ));
+        assert_ne!(other.to_bytes().to_vec(), payload.signature);
+    }
+
+    #[test]
     fn verify_rejects_signature_over_payload_without_domain_separator() {
         // A signature produced over just the field bytes (no domain tag) must
         // NOT be accepted by verify_identity_rotation, which requires the
@@ -261,6 +316,7 @@ mod tests {
         let sig = old.signing_key.sign(&undomained);
 
         let payload = IdentityRotationPayload {
+            alg: ED25519,
             old_peer_id: old_pid,
             new_peer_id: new_pid,
             new_ed25519_pub: new_pub,

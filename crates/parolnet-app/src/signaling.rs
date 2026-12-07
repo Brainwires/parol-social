@@ -14,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
+use parolnet_crypto::ED25519;
 use parolnet_protocol::device::device_register_signable;
 use parolnet_protocol::relay_auth::{REGISTER_NONCE_LEN, RelayName, register_signable};
 
@@ -352,6 +353,7 @@ async fn serve(
     ws.send(send(&ClientFrame::Register {
         peer_id: peer_id.to_owned(),
         device_id: device_id.clone(),
+        alg: None,
         pubkey: None,
         signature: None,
         nonce: None,
@@ -402,18 +404,20 @@ async fn serve(
                         // PNP-001 §10.7.
                         let signable = match &device_id_bytes {
                             Some(d) => device_register_signable(
+                                ED25519,
                                 &peer_id_bytes,
                                 d,
                                 &nonce_bytes,
                                 relay_name,
                                 None,
                             ),
-                            None => register_signable(&nonce_bytes, relay_name, None),
+                            None => register_signable(ED25519, &nonce_bytes, relay_name, None),
                         };
                         let sig = (reg.signer)(&signable);
                         ws.send(send(&ClientFrame::Register {
                             peer_id: peer_id.to_owned(),
                             device_id: device_id.clone(),
+                            alg: Some(ED25519),
                             pubkey: Some(reg.device_key_hex.clone()),
                             signature: Some(hex::encode(sig)),
                             nonce: Some(nonce),
@@ -493,7 +497,9 @@ mod tests {
             device: Some(DeviceRegistration {
                 device_id: "11".repeat(32),
                 cert: CertJson {
+                    alg: ED25519,
                     ak: "33".repeat(32),
+                    dk_alg: ED25519,
                     created: 0,
                     sig: "44".repeat(64),
                 },
@@ -843,9 +849,10 @@ mod tests {
             .unwrap();
         let signature = ed25519_dalek::Signature::from_bytes(&signature);
         let relay = RelayName::parse(&name).unwrap();
+        assert_eq!(answer["alg"], 1, "the key's algorithm goes with the answer");
         public
             .verify(
-                &device_register_signable(&peer_id, &dev_id, &nonce, &relay, None),
+                &device_register_signable(ED25519, &peer_id, &dev_id, &nonce, &relay, None),
                 &signature,
             )
             .expect("signed over the device register message for the dialed relay");
@@ -854,7 +861,7 @@ mod tests {
         assert!(
             public
                 .verify(
-                    &device_register_signable(&peer_id, &dev_id, &nonce, &other, None),
+                    &device_register_signable(ED25519, &peer_id, &dev_id, &nonce, &other, None),
                     &signature
                 )
                 .is_err()

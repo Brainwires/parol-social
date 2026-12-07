@@ -16,6 +16,7 @@
 use ed25519_dalek::Signer;
 use parolnet_clause::clause;
 use parolnet_crypto::IdentityKeyPair;
+use parolnet_crypto::{CryptoError, ED25519};
 use parolnet_protocol::address::PeerId;
 use parolnet_protocol::identity_rotation::{
     GRACE_WINDOW_SECS, IDENTITY_ROTATION_DOMAIN, IdentityRotationPayload, canonical_signing_bytes,
@@ -46,6 +47,7 @@ fn payload_signed_by_wrong_key_fails_verification() {
     let (new, mut payload) = rotate_identity(&old, 1_700_000_000).unwrap();
     // Re-sign with the NEW key so it looks like an attestation by the wrong party.
     let signed = canonical_signing_bytes(
+        payload.alg,
         &payload.old_peer_id,
         &payload.new_peer_id,
         &payload.new_ed25519_pub,
@@ -108,6 +110,7 @@ fn mismatched_grace_window_is_rejected() {
     // Re-sign over the tampered values so the failure is only due to the
     // grace-window invariant, not a naive signature check.
     let tampered = canonical_signing_bytes(
+        payload.alg,
         &payload.old_peer_id,
         &payload.new_peer_id,
         &payload.new_ed25519_pub,
@@ -180,9 +183,64 @@ fn successful_verify_returns_distinguishable_outcome_for_ui_surface() {
 
 #[test]
 fn domain_separator_prefix_is_exact_literal() {
-    assert_eq!(IDENTITY_ROTATION_DOMAIN, b"ParolNet-IdentityRotation-v1");
-    let bytes = canonical_signing_bytes(&[0u8; 32], &[0u8; 32], &[0u8; 32], 0, GRACE_WINDOW_SECS);
+    assert_eq!(IDENTITY_ROTATION_DOMAIN, b"ParolNet-IdentityRotation-v2");
+    let bytes = canonical_signing_bytes(
+        ED25519,
+        &[0u8; 32],
+        &[0u8; 32],
+        &[0u8; 32],
+        0,
+        GRACE_WINDOW_SECS,
+    );
     assert!(bytes.starts_with(IDENTITY_ROTATION_DOMAIN));
+    // §8.3: label, alg, old_peer_id, new_peer_id, new key, rotated_at, grace_expires_at.
+    assert_eq!(bytes.len(), 28 + 1 + 32 + 32 + 32 + 8 + 8);
+    assert_eq!(bytes[28], ED25519);
+}
+
+/// PNP-002-MUST-065 (v0.14): the payload names the new key's algorithm; an unknown value is
+/// refused before the signature is looked at, and the value is under the signature.
+#[clause("PNP-002-MUST-065", "PNP-002-MUST-064")]
+#[test]
+fn the_rotation_payload_names_the_new_keys_algorithm_under_the_signature() {
+    let old = IdentityKeyPair::generate();
+    let old_pub = old.public_key_bytes();
+    let (_new, payload) = rotate_identity(&old, 1_700_000_000).unwrap();
+    assert_eq!(payload.alg, ED25519);
+    verify_identity_rotation(&payload, &old_pub).unwrap();
+    // Rewritten to a value this version does not define: refused as such.
+    let mut unknown = payload.clone();
+    unknown.alg = 0x02;
+    assert!(matches!(
+        verify_identity_rotation(&unknown, &old_pub),
+        Err(CryptoError::UnknownAlgorithm {
+            what: "rotation alg",
+            id: 0x02
+        })
+    ));
+    // The byte is the second field of the signed bytes: a signature over the payload with
+    // another value there is not this payload's, so a later verifier that knew both values
+    // could not be made to read the key as the other algorithm's.
+    let under_other = canonical_signing_bytes(
+        0x02,
+        &payload.old_peer_id,
+        &payload.new_peer_id,
+        &payload.new_ed25519_pub,
+        payload.rotated_at,
+        payload.grace_expires_at,
+    );
+    let sig = ed25519_dalek::Signature::from_bytes(&payload.signature.clone().try_into().unwrap());
+    assert!(
+        old.verifying_key()
+            .verify_strict(&under_other, &sig)
+            .is_err()
+    );
+    // The JSON projection the clients exchange carries it too.
+    let json = serde_json::to_value(parolnet_core::identity_rotation::PayloadJson::from(
+        &payload,
+    ))
+    .unwrap();
+    assert_eq!(json["alg"], 1);
 }
 
 #[test]
@@ -208,6 +266,7 @@ fn signature_over_undomained_bytes_is_rejected() {
     let sig = old.signing_key.sign(&undomained);
 
     let payload = IdentityRotationPayload {
+        alg: ED25519,
         old_peer_id: old_pid,
         new_peer_id: new_pid,
         new_ed25519_pub: new_pub,

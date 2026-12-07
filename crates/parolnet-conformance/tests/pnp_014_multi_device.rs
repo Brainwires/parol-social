@@ -21,7 +21,7 @@ use parolnet_crypto::link::{
     verify_link_proof, verify_link_sas_confirm_mac,
 };
 use parolnet_crypto::x3dh::{DeviceX3dhKeyAgreement, X3dhKeyAgreement};
-use parolnet_crypto::{IdentityKeyPair, KeyAgreement, OneTimePreKey, PreKeyBundle};
+use parolnet_crypto::{ED25519, IdentityKeyPair, KeyAgreement, OneTimePreKey, PreKeyBundle};
 use parolnet_protocol::PeerId;
 use parolnet_protocol::codec::{decode_header, encode_header};
 use parolnet_protocol::device::merge_entries;
@@ -253,6 +253,8 @@ fn device_certificates_match_the_vector_and_verify_only_for_their_account() {
         assert_eq!(hex::encode(cert.signing_input()), str_at(e, &["input"]));
         assert_eq!(
             hex::encode(device_certificate_input(
+                ED25519,
+                ED25519,
                 &ak.peer_id(),
                 &dk.device_id(),
                 &dk.public_key_bytes(),
@@ -261,6 +263,9 @@ fn device_certificates_match_the_vector_and_verify_only_for_their_account() {
             str_at(e, &["input"])
         );
         assert_eq!(hex::encode(cert.sig), str_at(e, &["sig"]));
+        assert_eq!((cert.alg, cert.dk_alg), (ED25519, ED25519));
+        assert_eq!(u64_at(e, &["alg"]), 1);
+        assert_eq!(u64_at(e, &["dk_alg"]), 1);
 
         // A verifier derives peer_id and device_id, rebuilds the input and verifies.
         cert.verify(&ak.peer_id()).unwrap();
@@ -277,9 +282,63 @@ fn device_certificates_match_the_vector_and_verify_only_for_their_account() {
         let forged = DeviceCertificate::sign(&other, &dk.public_key_bytes(), created);
         assert!(forged.verify(&ak.peer_id()).is_err());
 
-        // The wire form carries ak, dk, created, sig and nothing derived.
+        // The wire form carries alg, ak, dk_alg, dk, created, sig and nothing derived.
         let cbor = encode_device_certificate(&cert).unwrap();
+        assert_eq!(hex::encode(&cbor), str_at(e, &["cbor"]));
         assert_eq!(decode_device_certificate(&cbor).unwrap(), cert);
+    }
+}
+
+/// PNP-014-MUST-004 (v0.7), PNP-002-MUST-064: the certificate names the algorithm of each
+/// key under the signature; a value this version does not define is refused before anything
+/// is computed, and a known value the account did not sign for fails the signature.
+#[clause("PNP-014-MUST-004", "PNP-002-MUST-064")]
+#[test]
+fn a_certificate_names_its_keys_algorithms_under_the_signature() {
+    let v = vector("device_certificate.json");
+    let ak = account(&v);
+    let dk = device(&v, "dk1_secret");
+    let created = u64_at(&v, &["input", "created_1"]);
+    let cert = DeviceCertificate::sign(&ak, &dk.public_key_bytes(), created);
+    cert.verify(&ak.peer_id()).unwrap();
+    // The two bytes follow the label in the signing input (§3.2).
+    let input = cert.signing_input();
+    assert_eq!(&input[..22], b"PNP-014-device-cert-v2");
+    assert_eq!((input[22], input[23]), (ED25519, ED25519));
+    assert_eq!(input.len(), 22 + 1 + 1 + 32 + 32 + 32 + 8);
+    type CertFlip = fn(&mut DeviceCertificate);
+    let flips: [(&str, CertFlip); 2] = [("alg", |c| c.alg = 0x02), ("dk_alg", |c| c.dk_alg = 0x02)];
+    for (what, flip) in flips {
+        // Unknown: refused as such, by both verifiers and by the decoder.
+        let mut unknown = cert.clone();
+        flip(&mut unknown);
+        assert!(
+            matches!(
+                unknown.verify(&ak.peer_id()),
+                Err(parolnet_crypto::CryptoError::UnknownAlgorithm { .. })
+            ),
+            "{what}"
+        );
+        assert!(matches!(
+            unknown.verify_under_account_key(&ak.public_key_bytes()),
+            Err(parolnet_crypto::CryptoError::UnknownAlgorithm { .. })
+        ));
+        assert!(decode_device_certificate(&encode_device_certificate(&unknown).unwrap()).is_err());
+        // And the byte is signed: the input with the other value is not what AK signed.
+        assert_ne!(
+            unknown.signing_input(),
+            input,
+            "{what} is in the signing input"
+        );
+        assert!(
+            ak.verifying_key()
+                .verify_strict(
+                    &unknown.signing_input(),
+                    &ed25519_dalek::Signature::from_bytes(&cert.sig)
+                )
+                .is_err(),
+            "{what}: the signature does not cover another algorithm byte"
+        );
     }
 }
 
@@ -327,6 +386,70 @@ fn device_lists_match_the_vector_byte_for_byte() {
     // Both verify under the account key (MUST-007) ...
     v1.verify(&ak.public_key_bytes()).unwrap();
     v2.verify(&ak.public_key_bytes()).unwrap();
+    // ... name their algorithms (v0.7: the list's and each entry's), under the signature ...
+    assert_eq!(v2.alg, ED25519);
+    assert!(v2.devices.iter().all(|d| d.alg == ED25519));
+    let input = v2.signing_input().unwrap();
+    assert_eq!(&input[..22], b"PNP-014-device-list-v2");
+    assert_eq!(input[22], ED25519, "the list's alg follows the label");
+    // entries start after label, alg, peer_id, version, created, prev_hash, count.
+    let first_entry = 22 + 1 + 32 + 8 + 8 + 32 + 1;
+    assert_eq!(
+        input[first_entry + 32],
+        ED25519,
+        "an entry's alg follows its id"
+    );
+    type ListFlip = fn(&mut DeviceList);
+    let flips: [(&str, ListFlip); 2] = [
+        ("list alg", |l| l.alg = 0x02),
+        ("entry alg", |l| l.devices[0].alg = 0x02),
+    ];
+    for (what, flip) in flips {
+        let mut other = v2.clone();
+        flip(&mut other);
+        assert_ne!(other.signing_input().unwrap(), input, "{what}");
+        assert_eq!(
+            other.verify(&ak.public_key_bytes()),
+            Err(DeviceListError::UnknownAlgorithm(0x02)),
+            "{what}: refused before the signature is looked at"
+        );
+        assert!(
+            ak.verifying_key()
+                .verify_strict(
+                    &other.signing_input().unwrap(),
+                    &ed25519_dalek::Signature::from_bytes(&v2.sig)
+                )
+                .is_err(),
+            "{what}: not what the account signed"
+        );
+        // Issuing with the value is refused too.
+        assert!(
+            DeviceList::issue(
+                &ak,
+                3,
+                created_2,
+                Some(v2.hash().unwrap()),
+                None,
+                other.devices
+            )
+            .map(|_| ())
+            .err()
+            .is_some_and(
+                |e| matches!(e, DeviceListError::UnknownAlgorithm(_)) || what == "list alg"
+            )
+        );
+    }
+    // `v` is 2; a list of the earlier format is refused at decode time.
+    let mut cbor = v2.to_cbor().unwrap();
+    assert_eq!(&cbor[..4], b"\xa8\x61v\x02");
+    cbor[3] = 0x01;
+    assert!(matches!(
+        DeviceList::from_cbor(&cbor),
+        Err(parolnet_protocol::ProtocolError::InvalidVersion {
+            expected: 2,
+            got: 1
+        })
+    ));
     // ... and a verifier sorts nothing: the same entries out of order are rejected.
     let mut unsorted = v2.clone();
     unsorted.devices.swap(0, 1);
@@ -1136,6 +1259,7 @@ fn the_over_limit_merge_vector_is_reproduced_and_checked() {
     nine.dedup_by(|x, y| x.id == y.id);
     assert_eq!(nine.len(), 9);
     let mut refused_nine = DeviceList {
+        alg: ED25519,
         peer_id: ak.peer_id(),
         version: 4,
         created: created[3],
@@ -1938,11 +2062,24 @@ fn the_device_register_message_and_signature_match_the_vector() {
     let nonce = arr::<32>(&v, &["input", "nonce"]);
     let relay_key = arr::<32>(&v, &["input", "relay_key"]);
 
-    let message = device_register_signable(&ak.peer_id(), &dk.device_id(), &nonce, &relay, None);
+    let message = device_register_signable(
+        ED25519,
+        &ak.peer_id(),
+        &dk.device_id(),
+        &nonce,
+        &relay,
+        None,
+    );
     assert_eq!(hex::encode(&message), str_at(&v, &["expected", "message"]));
+    assert_eq!(&message[..26], b"PNP-014-device-register-v2");
+    assert_eq!(
+        message[26], ED25519,
+        "the device key's alg follows the label"
+    );
     let sig = sign_device_register(&dk, &ak.peer_id(), &nonce, &relay, None);
     assert_eq!(hex::encode(sig), str_at(&v, &["expected", "signature"]));
     let pinned = device_register_signable(
+        ED25519,
         &ak.peer_id(),
         &dk.device_id(),
         &nonce,
@@ -1979,7 +2116,35 @@ fn the_device_register_message_and_signature_match_the_vector() {
     // its own nonce and name.
     assert_eq!(cert.peer_id(), ak.peer_id());
     cert.verify(&ak.peer_id()).unwrap();
+    assert_eq!(
+        hex::encode(cert.sig),
+        str_at(&v, &["expected", "cert", "sig"])
+    );
+    assert_eq!(u64_at(&v, &["expected", "cert", "alg"]), 1);
+    assert_eq!(u64_at(&v, &["expected", "cert", "dk_alg"]), 1);
+    // PNP-014-MUST-054 (v0.7): an unknown alg is refused first; a known one the device did
+    // not sign for fails the signature (the byte is in the message).
+    assert_eq!(
+        verify_device_register(
+            0x02,
+            &dk.public_key_bytes(),
+            &ak.peer_id(),
+            &dk.device_id(),
+            &nonce,
+            &relay,
+            None,
+            &sig,
+        ),
+        Err(parolnet_protocol::device::RegisterError::UnknownAlgorithm(
+            0x02
+        ))
+    );
+    assert_ne!(
+        device_register_signable(0x02, &ak.peer_id(), &dk.device_id(), &nonce, &relay, None),
+        message
+    );
     verify_device_register(
+        ED25519,
         &dk.public_key_bytes(),
         &ak.peer_id(),
         &dk.device_id(),
@@ -1990,6 +2155,7 @@ fn the_device_register_message_and_signature_match_the_vector() {
     )
     .unwrap();
     verify_device_register(
+        ED25519,
         &dk.public_key_bytes(),
         &ak.peer_id(),
         &dk.device_id(),
@@ -2005,6 +2171,7 @@ fn the_device_register_message_and_signature_match_the_vector() {
     let check =
         |device_id: [u8; 32], relay: &RelayName, pinned: Option<&[u8; 32]>, sig: &[u8; 64]| {
             verify_device_register(
+                ED25519,
                 &dk.public_key_bytes(),
                 &ak.peer_id(),
                 &device_id,

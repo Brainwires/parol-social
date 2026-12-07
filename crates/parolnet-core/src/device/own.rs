@@ -521,6 +521,7 @@ impl OwnDevice {
                 signed_prekey_sig: spk.signature,
                 one_time_prekeys: self.one_time_prekeys(),
                 pq: PqPreKeys {
+                    kem_id: KEM_ID,
                     pqspk: pqspk.public.clone(),
                     pqspk_id: pqspk.id,
                     pqopks: self.pqopks.iter().map(|o| o.published()).collect(),

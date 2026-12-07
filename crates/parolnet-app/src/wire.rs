@@ -128,13 +128,27 @@ pub fn on_restart_expiry(connected: bool, answered: bool) -> RestartExpiry {
     }
 }
 
-/// A device certificate in a `register` frame (PNP-014 §8.1): `ak`, `created`, `sig`; the
-/// device key is the frame's `pubkey`.
+/// A device certificate in a `register` frame (PNP-014 §8.1): `alg`, `ak`, `dk_alg`,
+/// `created`, `sig`; the device key is the frame's `pubkey`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CertJson {
+    pub alg: u8,
     pub ak: String,
+    pub dk_alg: u8,
     pub created: u64,
     pub sig: String,
+}
+
+impl From<&parolnet_crypto::DeviceCertificate> for CertJson {
+    fn from(cert: &parolnet_crypto::DeviceCertificate) -> Self {
+        Self {
+            alg: cert.alg,
+            ak: hex::encode(cert.ak),
+            dk_alg: cert.dk_alg,
+            created: cert.created,
+            sig: hex::encode(cert.sig),
+        }
+    }
 }
 
 /// A frame the client sends to the relay.
@@ -147,6 +161,10 @@ pub enum ClientFrame {
         /// device key's.
         #[serde(skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
+        /// The algorithm identifier of `pubkey` (PNP-001 §10.7, PNP-002 §12); under the
+        /// signature.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        alg: Option<u8>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pubkey: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,6 +590,7 @@ mod tests {
         let f = ClientFrame::Register {
             peer_id: "ab".into(),
             device_id: None,
+            alg: None,
             pubkey: None,
             signature: None,
             nonce: None,
@@ -582,19 +601,22 @@ mod tests {
         let f = ClientFrame::Register {
             peer_id: "ab".into(),
             device_id: Some("dd".into()),
+            alg: Some(1),
             pubkey: Some("cd".into()),
             signature: Some("ef".into()),
             nonce: Some("01".into()),
             relay: Some("relay.example:443".into()),
             cert: Some(CertJson {
+                alg: 1,
                 ak: "aa".into(),
+                dk_alg: 1,
                 created: 7,
                 sig: "55".into(),
             }),
         };
         assert_eq!(
             f.to_json(),
-            r#"{"type":"register","peer_id":"ab","device_id":"dd","pubkey":"cd","signature":"ef","nonce":"01","relay":"relay.example:443","cert":{"ak":"aa","created":7,"sig":"55"}}"#
+            r#"{"type":"register","peer_id":"ab","device_id":"dd","alg":1,"pubkey":"cd","signature":"ef","nonce":"01","relay":"relay.example:443","cert":{"alg":1,"ak":"aa","dk_alg":1,"created":7,"sig":"55"}}"#
         );
         let f = ClientFrame::Watch {
             peer_ids: vec!["a".into()],

@@ -339,6 +339,7 @@ fn prekey_bundles_are_exchanged_and_the_pnp002_handshake_follows() {
         let signed = prekeys_v2_input(
             &bundle.signed_prekey,
             bundle.signed_prekey_id,
+            bundle.pq.kem_id,
             bundle.pq.pqspk_id,
             &bundle.pq.pqspk,
         );

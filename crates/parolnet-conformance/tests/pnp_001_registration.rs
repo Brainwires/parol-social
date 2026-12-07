@@ -12,6 +12,7 @@
 use ed25519_dalek::{Signer, SigningKey, Verifier};
 use parolnet_clause::clause;
 use parolnet_conformance::vectors;
+use parolnet_crypto::ED25519;
 use parolnet_protocol::relay_auth::{
     MAX_RELAY_NAME_LEN, REGISTER_LABEL, REGISTER_NONCE_LEN, RelayName, register_signable,
 };
@@ -48,7 +49,7 @@ impl Client {
         let relay = RelayName::parse(relay).unwrap();
         hex::encode(
             self.key
-                .sign(&register_signable(nonce, &relay, pinned))
+                .sign(&register_signable(ED25519, nonce, &relay, pinned))
                 .to_bytes(),
         )
     }
@@ -56,6 +57,7 @@ impl Client {
     fn answer<'a>(&'a self, signature_hex: &'a str, relay: &'a str) -> RegisterAnswer<'a> {
         RegisterAnswer {
             peer_id: &self.peer_id,
+            alg: Some(ED25519),
             pubkey_hex: &self.pubkey_hex,
             signature_hex,
             relay: Some(relay),
@@ -128,20 +130,21 @@ fn a_challenge_is_32_random_bytes_answered_once_within_60_seconds_on_its_own_soc
 
 #[clause("PNP-001-MUST-084")]
 #[test]
-fn the_register_message_is_label_nonce_pin_key_and_length_prefixed_name() {
-    assert_eq!(REGISTER_LABEL, b"PNP-001-relay-register-v1");
+fn the_register_message_is_label_alg_nonce_pin_key_and_length_prefixed_name() {
+    assert_eq!(REGISTER_LABEL, b"PNP-001-relay-register-v2");
     assert_eq!(REGISTER_LABEL.len(), 25);
     assert_eq!(REGISTER_NONCE_LEN, 32);
 
     let relay = name("parol.social:443");
     let mut by_hand = Vec::new();
-    by_hand.extend_from_slice(b"PNP-001-relay-register-v1");
+    by_hand.extend_from_slice(b"PNP-001-relay-register-v2");
+    by_hand.push(ED25519);
     by_hand.extend_from_slice(&NONCE);
     by_hand.push(0x00);
     by_hand.extend_from_slice(&[0u8; 32]);
     by_hand.extend_from_slice(&16u16.to_be_bytes());
     by_hand.extend_from_slice(b"parol.social:443");
-    assert_eq!(register_signable(&NONCE, &relay, None), by_hand);
+    assert_eq!(register_signable(ED25519, &NONCE, &relay, None), by_hand);
 
     // It is not the nonce, and does not start with it: a signature over the
     // bare nonce (what clients sent before v0.17) is not a register answer.
@@ -150,16 +153,24 @@ fn the_register_message_is_label_nonce_pin_key_and_length_prefixed_name() {
     assert!(
         c.key
             .verifying_key()
-            .verify(&register_signable(&NONCE, &relay, None), &bare)
+            .verify(&register_signable(ED25519, &NONCE, &relay, None), &bare)
             .is_err()
     );
 
     // Every input changes the bytes; no two inputs share them.
-    let other_nonce = register_signable(&[0x5b; 32], &relay, None);
-    let other_relay = register_signable(&NONCE, &name("parol.social:8443"), None);
-    let pinned = register_signable(&NONCE, &relay, Some(&RELAY_KEY));
-    let pinned_zero = register_signable(&NONCE, &relay, Some(&[0u8; 32]));
-    let all = [by_hand, other_nonce, other_relay, pinned, pinned_zero];
+    let other_nonce = register_signable(ED25519, &[0x5b; 32], &relay, None);
+    let other_relay = register_signable(ED25519, &NONCE, &name("parol.social:8443"), None);
+    let pinned = register_signable(ED25519, &NONCE, &relay, Some(&RELAY_KEY));
+    let pinned_zero = register_signable(ED25519, &NONCE, &relay, Some(&[0u8; 32]));
+    let other_alg = register_signable(0x02, &NONCE, &relay, None);
+    let all = [
+        by_hand,
+        other_nonce,
+        other_relay,
+        pinned,
+        pinned_zero,
+        other_alg,
+    ];
     for (i, a) in all.iter().enumerate() {
         for b in &all[i + 1..] {
             assert_ne!(a, b);
@@ -167,9 +178,50 @@ fn the_register_message_is_label_nonce_pin_key_and_length_prefixed_name() {
     }
     // The name is last and length-prefixed: a name that is a prefix of
     // another does not give a prefix of its message.
-    let short = register_signable(&NONCE, &name("a.example:44"), None);
-    let long = register_signable(&NONCE, &name("a.example:443"), None);
+    let short = register_signable(ED25519, &NONCE, &name("a.example:44"), None);
+    let long = register_signable(ED25519, &NONCE, &name("a.example:443"), None);
     assert!(!long.starts_with(&short));
+}
+
+/// PNP-001-MUST-086 (v0.25), PNP-002-MUST-064: the relay requires `alg`, refuses a value it
+/// does not know before anything else, and builds the message from the value as received,
+/// so a signature made over another algorithm byte is not an answer.
+#[clause("PNP-001-MUST-086", "PNP-001-MUST-084", "PNP-002-MUST-064")]
+#[test]
+fn the_relay_requires_a_known_alg_and_verifies_under_it() {
+    let c = Client::new(1);
+    let r = names("relay-r.example");
+    let relay = "relay-r.example:443";
+    let sig = c.sign(&NONCE, relay, None);
+    assert_eq!(
+        verify_register(c.answer(&sig, relay), &NONCE, &r, &RELAY_KEY),
+        Ok(())
+    );
+    let mut missing = c.answer(&sig, relay);
+    missing.alg = None;
+    assert_eq!(
+        verify_register(missing, &NONCE, &r, &RELAY_KEY),
+        Err(RegisterError::Malformed("alg is missing"))
+    );
+    for id in [0x00u8, 0x02, 0xff] {
+        let mut unknown = c.answer(&sig, relay);
+        unknown.alg = Some(id);
+        assert_eq!(
+            verify_register(unknown, &NONCE, &r, &RELAY_KEY),
+            Err(RegisterError::UnknownAlgorithm(id))
+        );
+    }
+    // The byte is in the signed message: an answer signed with another value there,
+    // presented with `alg` 1, is not this client's answer under 1.
+    let signed_as_other = hex::encode(
+        c.key
+            .sign(&register_signable(0x02, &NONCE, &name(relay), None))
+            .to_bytes(),
+    );
+    assert_eq!(
+        verify_register(c.answer(&signed_as_other, relay), &NONCE, &r, &RELAY_KEY),
+        Err(RegisterError::BadSignature)
+    );
 }
 
 #[derive(serde::Deserialize)]
@@ -220,7 +272,7 @@ fn register_answer_vector() {
     let relay = RelayName::from_url(&v.input.relay_url).unwrap();
     assert_eq!(relay.as_str(), v.expected.relay_name);
 
-    let message = register_signable(&nonce, &relay, None);
+    let message = register_signable(ED25519, &nonce, &relay, None);
     assert_eq!(hex::encode(&message), v.expected.message);
     assert_eq!(
         hex::encode(key.sign(&message).to_bytes()),
@@ -228,7 +280,7 @@ fn register_answer_vector() {
     );
 
     let relay_key = bytes32(&v.input.relay_key);
-    let pinned = register_signable(&nonce, &relay, Some(&relay_key));
+    let pinned = register_signable(ED25519, &nonce, &relay, Some(&relay_key));
     assert_eq!(hex::encode(&pinned), v.expected.pinned.message);
     assert_eq!(
         hex::encode(key.sign(&pinned).to_bytes()),
@@ -240,6 +292,7 @@ fn register_answer_vector() {
     let peer_id = hex::encode(Sha256::digest(key.verifying_key().to_bytes()));
     let answer = RegisterAnswer {
         peer_id: &peer_id,
+        alg: Some(ED25519),
         pubkey_hex: &pubkey_hex,
         signature_hex: &v.expected.signature,
         relay: Some(&v.expected.relay_name),
@@ -487,11 +540,14 @@ fn a_pinned_relay_key_is_signed_and_has_to_be_the_relays_own() {
     let mut pinned = c.answer(&pinned_sig, relay);
     pinned.relay_key_hex = Some(&relay_key_hex);
     assert_eq!(verify_register(pinned, &NONCE, &r, &RELAY_KEY), Ok(()));
-    // The pin is in the signed bytes.
-    let message = register_signable(&NONCE, &name(relay), Some(&RELAY_KEY));
-    assert_eq!(message[57], 0x01);
-    assert_eq!(&message[58..90], &RELAY_KEY);
-    assert_eq!(register_signable(&NONCE, &name(relay), None)[57], 0x00);
+    // The pin is in the signed bytes (after the label, alg and nonce).
+    let message = register_signable(ED25519, &NONCE, &name(relay), Some(&RELAY_KEY));
+    assert_eq!(message[58], 0x01);
+    assert_eq!(&message[59..91], &RELAY_KEY);
+    assert_eq!(
+        register_signable(ED25519, &NONCE, &name(relay), None)[58],
+        0x00
+    );
 
     // A client that pinned another relay's key is refused here ...
     let other_key = [0x22; 32];

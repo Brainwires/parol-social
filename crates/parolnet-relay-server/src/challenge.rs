@@ -87,6 +87,9 @@ pub enum RegisterError {
     BadCertificate,
     /// The device id is not the hash of the device key (PNP-014-MUST-054).
     DeviceIdMismatch,
+    /// `alg`, `cert.alg` or `cert.dk_alg` is not an algorithm this relay knows (PNP-002 §12,
+    /// PNP-002-MUST-064; PNP-001-MUST-086, PNP-014-MUST-054).
+    UnknownAlgorithm(u8),
 }
 
 impl RegisterError {
@@ -102,6 +105,9 @@ impl RegisterError {
             RegisterError::BadSignature => "signature verification failed".into(),
             RegisterError::BadCertificate => "device certificate does not verify".into(),
             RegisterError::DeviceIdMismatch => "device_id does not match pubkey".into(),
+            RegisterError::UnknownAlgorithm(id) => {
+                format!("unknown algorithm identifier {id:#04x}")
+            }
         }
     }
 }
@@ -111,6 +117,9 @@ impl RegisterError {
 pub struct RegisterAnswer<'a> {
     /// The PeerId being registered (64 hex characters).
     pub peer_id: &'a str,
+    /// The algorithm identifier of `pubkey` (PNP-001 §10.7 `alg`); `None` when the frame
+    /// carried none, which is refused.
+    pub alg: Option<u8>,
     /// The client's Ed25519 public key (hex).
     pub pubkey_hex: &'a str,
     /// The signature over the register message (hex).
@@ -140,6 +149,8 @@ pub fn verify_register(
     use ed25519_dalek::Verifier;
     use sha2::{Digest, Sha256};
 
+    // PNP-001-MUST-086, PNP-002-MUST-064: the algorithm is checked before anything else.
+    let alg = check_alg(answer.alg, "alg is missing")?;
     let pubkey: [u8; 32] = hex::decode(answer.pubkey_hex)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -161,10 +172,19 @@ pub fn verify_register(
         .map_err(|_| RegisterError::Malformed("pubkey is not an Ed25519 key"))?;
     verifying_key
         .verify(
-            &register_signable(nonce, &relay, pinned),
+            &register_signable(alg, nonce, &relay, pinned),
             &ed25519_dalek::Signature::from_bytes(&signature),
         )
         .map_err(|_| RegisterError::BadSignature)
+}
+
+/// An `alg` field as the frame carried it: present and one this relay knows
+/// (PNP-002-MUST-064), else refused before anything is computed.
+fn check_alg(alg: Option<u8>, missing: &'static str) -> Result<u8, RegisterError> {
+    let alg = alg.ok_or(RegisterError::Malformed(missing))?;
+    parolnet_crypto::alg::check_sig_alg(alg, "alg")
+        .map_err(|_| RegisterError::UnknownAlgorithm(alg))?;
+    Ok(alg)
 }
 
 /// The relay name and pin of a register answer, checked against this relay (PNP-001-MUST-086,
@@ -203,8 +223,12 @@ fn check_relay<'k>(
 /// the frame's `pubkey`.
 #[derive(Debug, Clone, Copy)]
 pub struct CertAnswer<'a> {
+    /// `alg` of the account key and the signature (PNP-014 §3.2).
+    pub alg: Option<u8>,
     /// The account key (hex).
     pub ak_hex: &'a str,
+    /// `dk_alg`: the device key's algorithm (PNP-014 §3.2).
+    pub dk_alg: Option<u8>,
     /// Unix seconds at signing.
     pub created: u64,
     /// The account key's signature (hex).
@@ -218,6 +242,8 @@ pub struct DeviceRegisterAnswer<'a> {
     pub peer_id: &'a str,
     /// The device id (64 lowercase hex characters).
     pub device_id: &'a str,
+    /// The algorithm identifier of the device key (PNP-014 §8.1 `alg`).
+    pub alg: Option<u8>,
     /// The device key (hex).
     pub pubkey_hex: &'a str,
     /// The device key's signature over the device register message (hex).
@@ -267,6 +293,19 @@ pub fn verify_device_register(
     use parolnet_crypto::device::DeviceCertificate;
     use parolnet_protocol::device::{RegisterError as DevErr, verify_device_register as verify};
 
+    // PNP-014-MUST-054, PNP-002-MUST-064: the algorithms first; the certificate's dk_alg
+    // is the register's alg (both describe `pubkey`).
+    let alg = check_alg(answer.alg, "alg is missing")?;
+    let cert_fields = answer
+        .cert
+        .ok_or(RegisterError::Malformed("cert is missing"))?;
+    let cert_alg = check_alg(cert_fields.alg, "cert.alg is missing")?;
+    let dk_alg = check_alg(cert_fields.dk_alg, "cert.dk_alg is missing")?;
+    if dk_alg != alg {
+        return Err(RegisterError::Malformed(
+            "cert.dk_alg is not the register alg",
+        ));
+    }
     let peer_id = hex32(answer.peer_id, "peer_id must be 32 bytes of hex")?;
     let device_id = hex32(answer.device_id, "device_id must be 32 bytes of hex")?;
     if hex::encode(peer_id) != answer.peer_id || hex::encode(device_id) != answer.device_id {
@@ -281,11 +320,11 @@ pub fn verify_device_register(
         .ok_or(RegisterError::Malformed(
             "signature must be 64 bytes of hex",
         ))?;
-    let cert = answer
-        .cert
-        .ok_or(RegisterError::Malformed("cert is missing"))?;
+    let cert = cert_fields;
     let cert = DeviceCertificate {
+        alg: cert_alg,
         ak: hex32(cert.ak_hex, "cert.ak must be 32 bytes of hex")?,
+        dk_alg,
         dk: pubkey,
         created: cert.created,
         sig: hex::decode(cert.sig_hex)
@@ -303,12 +342,13 @@ pub fn verify_device_register(
     cert.verify(&peer_id)
         .map_err(|_| RegisterError::BadCertificate)?;
     verify(
-        &pubkey, &peer_id, &device_id, nonce, &relay, pinned, &signature,
+        alg, &pubkey, &peer_id, &device_id, nonce, &relay, pinned, &signature,
     )
     .map_err(|e| match e {
         DevErr::DeviceId => RegisterError::DeviceIdMismatch,
         DevErr::BadKey => RegisterError::Malformed("pubkey is not an Ed25519 key"),
         DevErr::PeerId | DevErr::BadSignature => RegisterError::BadSignature,
+        DevErr::UnknownAlgorithm(id) => RegisterError::UnknownAlgorithm(id),
     })?;
     Ok(VerifiedDevice {
         peer_id,
@@ -407,6 +447,7 @@ impl RegisterChallenge {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use parolnet_crypto::ED25519;
 
     const TTL: Duration = Duration::from_secs(60);
     const NONCE: [u8; CHALLENGE_NONCE_LEN] = [0x5a; CHALLENGE_NONCE_LEN];
@@ -435,7 +476,7 @@ mod tests {
             let relay = RelayName::parse(relay).unwrap();
             hex::encode(
                 self.key
-                    .sign(&register_signable(nonce, &relay, pinned))
+                    .sign(&register_signable(ED25519, nonce, &relay, pinned))
                     .to_bytes(),
             )
         }
@@ -443,6 +484,7 @@ mod tests {
         fn answer<'a>(&'a self, sig: &'a str, relay: &'a str) -> RegisterAnswer<'a> {
             RegisterAnswer {
                 peer_id: &self.peer_id,
+                alg: Some(ED25519),
                 pubkey_hex: &self.pubkey_hex,
                 signature_hex: sig,
                 relay: Some(relay),
@@ -665,6 +707,43 @@ mod tests {
             Err(RegisterError::Malformed(
                 "relay_key must be 32 bytes of hex"
             ))
+        );
+    }
+
+    /// PNP-001-MUST-084 / MUST-086: `alg` is required, must be known, and is under the
+    /// signature (the relay builds the message from the value as received).
+    #[test]
+    fn the_algorithm_identifier_is_required_known_and_signed() {
+        let c = Client::new(1);
+        let r = names("relay-r.example");
+        let sig = c.sign(&NONCE, "relay-r.example:443", None);
+        let mut missing = c.answer(&sig, "relay-r.example:443");
+        missing.alg = None;
+        assert_eq!(
+            verify_register(missing, &NONCE, &r, &RELAY_KEY),
+            Err(RegisterError::Malformed("alg is missing"))
+        );
+        let mut unknown = c.answer(&sig, "relay-r.example:443");
+        unknown.alg = Some(0x02);
+        assert_eq!(
+            verify_register(unknown, &NONCE, &r, &RELAY_KEY),
+            Err(RegisterError::UnknownAlgorithm(0x02))
+        );
+        // A signature made over another algorithm byte is not this answer's.
+        let relay = RelayName::parse("relay-r.example:443").unwrap();
+        let other = hex::encode(
+            c.key
+                .sign(&register_signable(0x02, &NONCE, &relay, None))
+                .to_bytes(),
+        );
+        assert_eq!(
+            verify_register(
+                c.answer(&other, "relay-r.example:443"),
+                &NONCE,
+                &r,
+                &RELAY_KEY
+            ),
+            Err(RegisterError::BadSignature)
         );
     }
 

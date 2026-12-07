@@ -469,10 +469,16 @@ fn signed_register(id: &Identity, nonce_hex: &str, relay_name: &str) -> Value {
     use ed25519_dalek::Signer;
     let nonce: [u8; 32] = hex::decode(nonce_hex).unwrap().try_into().unwrap();
     let relay = RelayName::parse(relay_name).unwrap();
-    let sig = id.key.sign(&register_signable(&nonce, &relay, None));
+    let sig = id.key.sign(&register_signable(
+        parolnet_crypto::ED25519,
+        &nonce,
+        &relay,
+        None,
+    ));
     json!({
         "type": "register",
         "peer_id": id.peer_id,
+        "alg": parolnet_crypto::ED25519,
         "pubkey": hex::encode(id.key.verifying_key().to_bytes()),
         "signature": hex::encode(sig.to_bytes()),
         "nonce": nonce_hex,
@@ -1008,10 +1014,16 @@ async fn a_pinned_relay_key_has_to_be_the_relays_own() {
     let name = RelayName::parse(&relay.name()).unwrap();
     let answer = |id: &Identity, nonce_hex: &str, pinned: &[u8; 32]| {
         let nonce: [u8; 32] = hex::decode(nonce_hex).unwrap().try_into().unwrap();
-        let sig = id.key.sign(&register_signable(&nonce, &name, Some(pinned)));
+        let sig = id.key.sign(&register_signable(
+            parolnet_crypto::ED25519,
+            &nonce,
+            &name,
+            Some(pinned),
+        ));
         json!({
             "type": "register",
             "peer_id": id.peer_id,
+            "alg": parolnet_crypto::ED25519,
             "pubkey": hex::encode(id.key.verifying_key().to_bytes()),
             "signature": hex::encode(sig.to_bytes()),
             "nonce": nonce_hex,

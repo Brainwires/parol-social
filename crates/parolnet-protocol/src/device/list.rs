@@ -10,6 +10,7 @@ use super::{fixed, from_cbor, to_cbor};
 use crate::ProtocolError;
 use ed25519_dalek::{Signer, Verifier};
 use parolnet_crypto::IdentityKeyPair;
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use parolnet_crypto::device::device_id;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -27,10 +28,10 @@ pub const MAX_LABEL_BYTES: usize = 64;
 pub const MIN_SUPERSEDES: usize = 2;
 /// `supersedes` names at most this many branches (PNP-014-MUST-091).
 pub const MAX_SUPERSEDES: usize = 8;
-/// Label of the signing input (PNP-014 §3.3): 22 ASCII bytes.
-pub const DEVICE_LIST_LABEL: &[u8; 22] = b"PNP-014-device-list-v1";
-/// The `v` of every device list.
-const LIST_FORMAT_VERSION: u8 = 1;
+/// Label of the signing input (PNP-014 §3.3, v0.7): 22 ASCII bytes.
+pub const DEVICE_LIST_LABEL: &[u8; 22] = b"PNP-014-device-list-v2";
+/// The `v` of every device list (PNP-014 v0.7: 2, with the algorithm identifiers).
+pub const LIST_FORMAT_VERSION: u8 = 2;
 
 /// Why a device list is invalid or does not verify.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -71,6 +72,10 @@ pub enum DeviceListError {
     /// The account key is not a valid Ed25519 public key.
     #[error("the account key is not a valid Ed25519 public key")]
     BadAccountKey,
+    /// The list's `alg` or an entry's `alg` is not one this version defines (PNP-002 §12,
+    /// PNP-002-MUST-064; PNP-014-MUST-005, MUST-007).
+    #[error("unknown algorithm identifier {0:#04x} in a device list")]
+    UnknownAlgorithm(u8),
 }
 
 /// One device on a list (PNP-014 §3.3, `DeviceEntry`).
@@ -78,7 +83,9 @@ pub enum DeviceListError {
 pub struct DeviceEntry {
     /// The device id (§3.1).
     pub id: [u8; 32],
-    /// The device's Ed25519 public key.
+    /// `alg` (PNP-002 §12) of `dk`: [`ED25519`] for every device this version lists.
+    pub alg: u8,
+    /// The device's public key.
     pub dk: [u8; 32],
     /// What the user named the device: 1 to 64 bytes of UTF-8, untrusted text.
     pub label: Option<String>,
@@ -93,10 +100,11 @@ pub struct DeviceEntry {
 }
 
 impl DeviceEntry {
-    /// An entry for `dk`, with the id derived and `pq` false.
+    /// An entry for an Ed25519 `dk`, with the id derived and `pq` false.
     pub fn new(dk: [u8; 32], label: Option<String>, added: u64, link: bool) -> Self {
         Self {
             id: device_id(&dk),
+            alg: ED25519,
             dk,
             label,
             added,
@@ -123,6 +131,8 @@ impl DeviceEntry {
     }
 
     fn validate(&self) -> Result<(), DeviceListError> {
+        check_sig_alg(self.alg, "device entry alg")
+            .map_err(|_| DeviceListError::UnknownAlgorithm(self.alg))?;
         if self.id != device_id(&self.dk) {
             return Err(DeviceListError::DeviceId);
         }
@@ -138,6 +148,9 @@ impl DeviceEntry {
 /// A signed device list (PNP-014 §3.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceList {
+    /// `alg` (PNP-002 §12) of the account key, and so of `sig`: [`ED25519`] for every list
+    /// this version issues.
+    pub alg: u8,
     /// The account: `SHA-256(AK public key)`.
     pub peer_id: [u8; 32],
     /// 1 for the first list; grows by at least 1 per list.
@@ -172,6 +185,7 @@ impl DeviceList {
             s
         });
         let mut list = Self {
+            alg: ED25519,
             peer_id: account_key.peer_id(),
             version,
             created,
@@ -258,6 +272,9 @@ impl DeviceList {
     /// Check rules 1, 2 and 4 of §3.3 (PNP-014-MUST-005, MUST-006, MUST-091) and the label
     /// bound (MUST-008) on the fields as they are, sorting nothing.
     pub fn validate(&self) -> Result<(), DeviceListError> {
+        // PNP-002-MUST-064: an algorithm this version does not define is refused first.
+        check_sig_alg(self.alg, "device list alg")
+            .map_err(|_| DeviceListError::UnknownAlgorithm(self.alg))?;
         if self.version < 1 || self.version > MAX_LIST_VERSION {
             return Err(DeviceListError::Version(self.version));
         }
@@ -295,8 +312,10 @@ impl DeviceList {
             .map_err(|_| DeviceListError::DeviceCount(self.devices.len()))?;
         let sup = self.supersedes.as_deref().unwrap_or(&[]);
         let sup_count = u8::try_from(sup.len()).map_err(|_| DeviceListError::Supersedes)?;
-        let mut out = Vec::with_capacity(22 + 32 + 8 + 8 + 32 + 1 + self.devices.len() * 140 + 1);
+        let mut out =
+            Vec::with_capacity(22 + 1 + 32 + 8 + 8 + 32 + 1 + self.devices.len() * 141 + 1);
         out.extend_from_slice(DEVICE_LIST_LABEL);
+        out.push(self.alg);
         out.extend_from_slice(&self.peer_id);
         out.extend_from_slice(&self.version.to_be_bytes());
         out.extend_from_slice(&self.created.to_be_bytes());
@@ -304,6 +323,7 @@ impl DeviceList {
         out.push(count);
         for d in &self.devices {
             out.extend_from_slice(&d.id);
+            out.push(d.alg);
             out.extend_from_slice(&d.dk);
             out.extend_from_slice(&d.added.to_be_bytes());
             out.push(d.flags());
@@ -376,11 +396,12 @@ impl DeviceList {
     }
 }
 
-/// The wire form of a [`DeviceEntry`]: keys `id`, `dk`, `label` (optional), `added`, `link`,
-/// `pq` (optional, written only when true).
+/// The wire form of a [`DeviceEntry`]: keys `id`, `alg`, `dk`, `label` (optional), `added`,
+/// `link`, `pq` (optional, written only when true).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireDeviceEntry {
     id: ByteBuf,
+    alg: u8,
     dk: ByteBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -390,11 +411,12 @@ pub(crate) struct WireDeviceEntry {
     pq: bool,
 }
 
-/// The wire form of a [`DeviceList`]: keys `v`, `peer_id`, `version`, `created`, `prev_hash`,
-/// `supersedes` (optional), `devices`, `sig`.
+/// The wire form of a [`DeviceList`]: keys `v`, `alg`, `peer_id`, `version`, `created`,
+/// `prev_hash`, `supersedes` (optional), `devices`, `sig`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireDeviceList {
     v: u8,
+    alg: u8,
     peer_id: ByteBuf,
     version: u64,
     created: u64,
@@ -409,6 +431,7 @@ impl From<&DeviceList> for WireDeviceList {
     fn from(l: &DeviceList) -> Self {
         Self {
             v: LIST_FORMAT_VERSION,
+            alg: l.alg,
             peer_id: ByteBuf::from(l.peer_id.to_vec()),
             version: l.version,
             created: l.created,
@@ -422,6 +445,7 @@ impl From<&DeviceList> for WireDeviceList {
                 .iter()
                 .map(|d| WireDeviceEntry {
                     id: ByteBuf::from(d.id.to_vec()),
+                    alg: d.alg,
                     dk: ByteBuf::from(d.dk.to_vec()),
                     label: d.label.clone(),
                     added: d.added,
@@ -461,6 +485,7 @@ impl TryFrom<WireDeviceList> for DeviceList {
             .map(|d| {
                 Ok(DeviceEntry {
                     id: fixed::<32>(&d.id, "device id")?,
+                    alg: d.alg,
                     dk: fixed::<32>(&d.dk, "dk")?,
                     label: d.label,
                     added: d.added,
@@ -470,6 +495,7 @@ impl TryFrom<WireDeviceList> for DeviceList {
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;
         Ok(Self {
+            alg: w.alg,
             peer_id: fixed::<32>(&w.peer_id, "peer_id")?,
             version: w.version,
             created: w.created,

@@ -146,11 +146,7 @@ pub(super) fn registration(own: &OwnDevice) -> Registration {
         device_key_hex,
         device: Some(DeviceRegistration {
             device_id: hex::encode(own.device_id()),
-            cert: CertJson {
-                ak: hex::encode(cert.ak),
-                created: cert.created,
-                sig: hex::encode(cert.sig),
-            },
+            cert: CertJson::from(cert),
         }),
         signer,
     }

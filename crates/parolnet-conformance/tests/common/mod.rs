@@ -449,12 +449,18 @@ pub async fn register(ws: &mut Ws, id: &Identity) -> Value {
         .try_into()
         .expect("a 32-byte nonce");
     let relay = RelayName::parse(&relay_name).unwrap();
-    let sig = id.key.sign(&register_signable(&nonce, &relay, None));
+    let sig = id.key.sign(&register_signable(
+        parolnet_crypto::ED25519,
+        &nonce,
+        &relay,
+        None,
+    ));
     ws_send(
         ws,
         json!({
             "type": "register",
             "peer_id": id.peer_id,
+            "alg": parolnet_crypto::ED25519,
             "pubkey": hex::encode(id.public),
             "signature": hex::encode(sig.to_bytes()),
             "nonce": hex::encode(nonce),

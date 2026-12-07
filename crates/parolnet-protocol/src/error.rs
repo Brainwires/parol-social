@@ -26,6 +26,11 @@ pub enum ProtocolError {
     #[error("duplicate map key in CBOR payload")]
     DuplicateMapKey,
 
+    /// An algorithm identifier (`alg`, `kem_id`; PNP-002 §12) this version does not define,
+    /// refused at decode time before anything is computed (PNP-002-MUST-064).
+    #[error("unknown algorithm identifier {id:#04x} in {what}")]
+    UnknownAlgorithm { what: &'static str, id: u8 },
+
     #[error("replay detected: message ID already seen")]
     ReplayDetected,
 

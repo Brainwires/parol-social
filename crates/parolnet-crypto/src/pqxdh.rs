@@ -23,6 +23,7 @@ use crate::device::verify_device_certificate;
 use crate::kdf::hkdf_sha256_fixed;
 use crate::mlkem::{
     KEM_ID, KemSharedSecret, ML_KEM_1024_EK_LEN, MlKemCiphertext, MlKemDecapsulationKey,
+    check_kem_id,
 };
 use crate::x3dh::{initiator_dh_ikm, responder_dh_ikm};
 use crate::{
@@ -32,6 +33,7 @@ use crate::{
 };
 use ed25519_dalek::{Signer, Verifier};
 use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
 use x25519_dalek::StaticSecret;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -47,16 +49,25 @@ pub const PREKEYS_V2_INPUT_LEN: usize = 19 + 32 + 4 + 1 + 4 + ML_KEM_1024_EK_LEN
 pub const PQOPK_INPUT_LEN: usize = 17 + 1 + 4 + ML_KEM_1024_EK_LEN;
 /// The most one-time PQ pre-keys a bundle carries (PNP-002-MUST-049).
 pub const MAX_PQOPKS_PER_BUNDLE: usize = 4;
-/// Length of `AD_init` (PNP-002 §11.5): `IK_a || IK_b || kem_id || PQPK_b`.
-pub const PQ_HANDSHAKE_AD_LEN: usize = 32 + 32 + 1 + ML_KEM_1024_EK_LEN;
+/// Length of a post-quantum `AD_init` (PNP-002 §11.5):
+/// `IK_a || IK_b || kem_id || PQPK_b || aead_algo || SHA-256(pq_ct)`.
+pub const PQ_HANDSHAKE_AD_LEN: usize = 32 + 32 + 1 + ML_KEM_1024_EK_LEN + 1 + 32;
+/// Length of a classical `AD_init` (PNP-002 §11.5): `IK_a || IK_b || aead_algo`.
+pub const CLASSICAL_HANDSHAKE_AD_LEN: usize = 32 + 32 + 1;
+/// `aead_algo` of ChaCha20-Poly1305 (PNP-002 §3.2), the value every `HandshakeInit` this
+/// version sends; `0x00` (absent) means the same cipher and is accepted. The byte is under
+/// the handshake's associated data (§11.5).
+pub const AEAD_ALGO_CHACHA20_POLY1305: u8 = 0x01;
 
 // ── Signature inputs (§11.2) ───────────────────────────────────────────────────
 
 /// `prekeys_v2_input = "ParolNet-PreKeys-v2" || spk || spk_id || kem_id || pqspk_id || pqspk`
-/// (PNP-002 §11.2): what `spk_sig` covers in a post-quantum bundle.
+/// (PNP-002 §11.2): what `spk_sig` covers in a post-quantum bundle. `kem_id` is the bundle's
+/// (PNP-002-MUST-052: the verifier builds the input from the value as received).
 pub fn prekeys_v2_input(
     spk: &[u8; 32],
     spk_id: u32,
+    kem_id: u8,
     pqspk_id: u32,
     pqspk: &MlKemEncapsulationKey,
 ) -> Vec<u8> {
@@ -64,7 +75,7 @@ pub fn prekeys_v2_input(
     v.extend_from_slice(PREKEYS_V2_LABEL);
     v.extend_from_slice(spk);
     v.extend_from_slice(&spk_id.to_be_bytes());
-    v.push(KEM_ID);
+    v.push(kem_id);
     v.extend_from_slice(&pqspk_id.to_be_bytes());
     v.extend_from_slice(pqspk.as_bytes());
     v
@@ -78,11 +89,12 @@ pub fn prekeys_v1_input(spk: &[u8; 32], spk_id: u32) -> [u8; 36] {
     v
 }
 
-/// `pqopk_signature_input = "ParolNet-PQOPK-v1" || kem_id || id || key` (PNP-002 §11.2).
-pub fn pqopk_signature_input(id: u32, key: &MlKemEncapsulationKey) -> Vec<u8> {
+/// `pqopk_signature_input = "ParolNet-PQOPK-v1" || kem_id || id || key` (PNP-002 §11.2), with
+/// the bundle's `kem_id`.
+pub fn pqopk_signature_input(kem_id: u8, id: u32, key: &MlKemEncapsulationKey) -> Vec<u8> {
     let mut v = Vec::with_capacity(PQOPK_INPUT_LEN);
     v.extend_from_slice(PQOPK_LABEL);
-    v.push(KEM_ID);
+    v.push(kem_id);
     v.extend_from_slice(&id.to_be_bytes());
     v.extend_from_slice(key.as_bytes());
     v
@@ -91,12 +103,15 @@ pub fn pqopk_signature_input(id: u32, key: &MlKemEncapsulationKey) -> Vec<u8> {
 /// Verify a bundle's pre-key signatures under `signer` (IK, or DK in a device bundle):
 /// `spk_sig` over `prekeys_v2_input` when the bundle carries the post-quantum fields and over
 /// `spk || spk_id` when it carries none, and every `pqopks[i].sig` over its
-/// `pqopk_signature_input` (PNP-002-MUST-052; MUST-003 for the classical input). Also the
-/// shape rules of PNP-002-MUST-049 (at most [`MAX_PQOPKS_PER_BUNDLE`] one-time PQ pre-keys;
-/// the key lengths are the types').
+/// `pqopk_signature_input` (PNP-002-MUST-052; MUST-003 for the classical input), both inputs
+/// built with the bundle's `kem_id`, which is refused first when it is not one this version
+/// defines (PNP-002-MUST-049, MUST-064). Also the shape rules of PNP-002-MUST-049 (at most
+/// [`MAX_PQOPKS_PER_BUNDLE`] one-time PQ pre-keys; the key lengths are the types').
 ///
 /// A bundle whose PQ fields were stripped in transit carries a v2 signature and no PQ fields,
-/// so it fails the v1 check here; one with PQ fields and a v1 signature fails the v2 check.
+/// so it fails the v1 check here; one with PQ fields and a v1 signature fails the v2 check;
+/// one whose `kem_id` was changed fails both the id check and, were the id known, the
+/// signatures.
 pub fn verify_prekey_signatures(
     signer: &ed25519_dalek::VerifyingKey,
     spk: &[u8; 32],
@@ -112,6 +127,7 @@ pub fn verify_prekey_signatures(
                 reason: "SPK signature verification failed".into(),
             }),
         Some(pq) => {
+            check_kem_id(pq.kem_id, "bundle kem_id")?;
             if pq.pqopks.len() > MAX_PQOPKS_PER_BUNDLE {
                 return Err(CryptoError::InvalidPreKeyBundle {
                     reason: format!(
@@ -121,14 +137,20 @@ pub fn verify_prekey_signatures(
                 });
             }
             signer
-                .verify(&prekeys_v2_input(spk, spk_id, pq.pqspk_id, &pq.pqspk), &sig)
+                .verify(
+                    &prekeys_v2_input(spk, spk_id, pq.kem_id, pq.pqspk_id, &pq.pqspk),
+                    &sig,
+                )
                 .map_err(|_| CryptoError::InvalidPreKeyBundle {
                     reason: "SPK signature (prekeys_v2_input) verification failed".into(),
                 })?;
             for opk in &pq.pqopks {
                 let opk_sig = ed25519_dalek::Signature::from_bytes(&opk.sig);
                 signer
-                    .verify(&pqopk_signature_input(opk.id, &opk.key), &opk_sig)
+                    .verify(
+                        &pqopk_signature_input(pq.kem_id, opk.id, &opk.key),
+                        &opk_sig,
+                    )
                     .map_err(|_| CryptoError::InvalidPreKeyBundle {
                         reason: format!("PQOPK {} signature verification failed", opk.id),
                     })?;
@@ -149,10 +171,14 @@ pub struct PqOneTimePreKey {
     pub sig: [u8; 64],
 }
 
-/// The three post-quantum fields of a bundle (PNP-002 §11.1): the last-resort PQ pre-key, its
-/// id, and the one-time PQ pre-keys (possibly none, at most [`MAX_PQOPKS_PER_BUNDLE`]).
+/// The four post-quantum fields of a bundle (PNP-002 §11.1): the KEM identifier, the
+/// last-resort PQ pre-key, its id, and the one-time PQ pre-keys (possibly none, at most
+/// [`MAX_PQOPKS_PER_BUNDLE`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqPreKeys {
+    /// `kem_id` (PNP-002 §12) as the bundle carries it: [`KEM_ID`] for every bundle this
+    /// version makes; verification refuses any other value before looking at the keys.
+    pub kem_id: u8,
     pub pqspk: MlKemEncapsulationKey,
     pub pqspk_id: u32,
     pub pqopks: Vec<PqOneTimePreKey>,
@@ -296,7 +322,9 @@ impl PqOneTimePreKeyPair {
         signer: &ed25519_dalek::SigningKey,
     ) -> Self {
         let public = secret.encapsulation_key();
-        let signature = signer.sign(&pqopk_signature_input(id, &public)).to_bytes();
+        let signature = signer
+            .sign(&pqopk_signature_input(KEM_ID, id, &public))
+            .to_bytes();
         Self {
             id,
             secret,
@@ -324,7 +352,13 @@ pub fn sign_prekeys_v2(
     pqspk: &PqSignedPreKey,
 ) -> [u8; 64] {
     signer
-        .sign(&prekeys_v2_input(spk, spk_id, pqspk.id, &pqspk.public))
+        .sign(&prekeys_v2_input(
+            spk,
+            spk_id,
+            KEM_ID,
+            pqspk.id,
+            &pqspk.public,
+        ))
         .to_bytes()
 }
 
@@ -569,35 +603,77 @@ pub fn responder_session_kind(
 #[derive(Clone, Debug)]
 pub struct PqxdhHeader {
     pub x3dh: X3dhHeader,
+    /// `kem_id` (PNP-002 §11.3, §12): the bundle's, as the init carries it.
+    pub kem_id: u8,
     /// `pqspk_id_b` / `pqopk_id_b`: exactly one is set (PNP-002-MUST-056).
     pub pq_prekey: PqPreKeyRef,
     /// `pq_ct`.
     pub pq_ciphertext: MlKemCiphertext,
 }
 
-/// `AD_init = IK_a || IK_b || kem_id || PQPK_b` (PNP-002 §11.5, MUST-055): the associated
-/// data of the initial payload's AEAD. Under PNP-014 the keys are the device keys.
+/// `AD_init = IK_a || IK_b || kem_id || PQPK_b || aead_algo || SHA-256(pq_ct)` (PNP-002
+/// §11.5, MUST-055): the associated data of a post-quantum handshake's initial payload.
+/// `kem_id` and `aead_algo` are the bytes the `HandshakeInit` carries, `pq_ct` its
+/// ciphertext: everything the init says about how it is to be read is under the AEAD, so a
+/// party on the path that changes any of it makes the payload fail to authenticate. Under
+/// PNP-014 the keys are the device keys.
 pub fn handshake_ad_init(
     ik_a: &[u8; 32],
     ik_b: &[u8; 32],
+    kem_id: u8,
     pqpk_b: &MlKemEncapsulationKey,
+    aead_algo: u8,
+    pq_ct: &MlKemCiphertext,
 ) -> Vec<u8> {
     let mut ad = Vec::with_capacity(PQ_HANDSHAKE_AD_LEN);
     ad.extend_from_slice(ik_a);
     ad.extend_from_slice(ik_b);
-    ad.push(KEM_ID);
+    ad.push(kem_id);
     ad.extend_from_slice(pqpk_b.as_bytes());
+    ad.push(aead_algo);
+    ad.extend_from_slice(&Sha256::digest(pq_ct.as_bytes()));
     ad
 }
 
-/// `AD_response = AD_init || ratchet_key` (PNP-002 §11.5, MUST-055).
+/// `AD_response = AD_init || ratchet_key` of a post-quantum handshake (PNP-002 §11.5,
+/// MUST-055).
 pub fn handshake_ad_response(
     ik_a: &[u8; 32],
     ik_b: &[u8; 32],
+    kem_id: u8,
     pqpk_b: &MlKemEncapsulationKey,
+    aead_algo: u8,
+    pq_ct: &MlKemCiphertext,
     ratchet_key: &[u8; 32],
 ) -> Vec<u8> {
-    let mut ad = handshake_ad_init(ik_a, ik_b, pqpk_b);
+    let mut ad = handshake_ad_init(ik_a, ik_b, kem_id, pqpk_b, aead_algo, pq_ct);
+    ad.extend_from_slice(ratchet_key);
+    ad
+}
+
+/// `AD_init = IK_a || IK_b || aead_algo` of a classical handshake (PNP-002 §11.5, MUST-055),
+/// `aead_algo` the byte the `HandshakeInit` carries (0x00 when absent). Under PNP-014 the
+/// keys are the device keys.
+pub fn handshake_ad_classical(
+    ik_a: &[u8; 32],
+    ik_b: &[u8; 32],
+    aead_algo: u8,
+) -> [u8; CLASSICAL_HANDSHAKE_AD_LEN] {
+    let mut ad = [0u8; CLASSICAL_HANDSHAKE_AD_LEN];
+    ad[..32].copy_from_slice(ik_a);
+    ad[32..64].copy_from_slice(ik_b);
+    ad[64] = aead_algo;
+    ad
+}
+
+/// `AD_response = AD_init || ratchet_key` of a classical handshake (PNP-002 §11.5).
+pub fn handshake_ad_classical_response(
+    ik_a: &[u8; 32],
+    ik_b: &[u8; 32],
+    aead_algo: u8,
+    ratchet_key: &[u8; 32],
+) -> Vec<u8> {
+    let mut ad = handshake_ad_classical(ik_a, ik_b, aead_algo).to_vec();
     ad.extend_from_slice(ratchet_key);
     ad
 }
@@ -641,6 +717,7 @@ fn initiate_pq_core(
         &MlKemEncapsulationKey,
     ) -> Result<(MlKemCiphertext, KemSharedSecret), CryptoError>,
 ) -> Result<(SharedSecret, PqxdhHeader), CryptoError> {
+    check_kem_id(pq.kem_id, "bundle kem_id")?;
     let (which, pqpk) = pq.choose();
     let (ct, ss) = encapsulate(pqpk)?;
     let (dh_ikm, x3dh) = initiator_dh_ikm(
@@ -656,6 +733,7 @@ fn initiate_pq_core(
         sk,
         PqxdhHeader {
             x3dh,
+            kem_id: pq.kem_id,
             pq_prekey: which,
             pq_ciphertext: ct,
         },
@@ -672,6 +750,7 @@ fn respond_pq_core(
     opk_secret: Option<&StaticSecret>,
     pq_secret: &MlKemDecapsulationKey,
 ) -> Result<SharedSecret, CryptoError> {
+    check_kem_id(header.kem_id, "HandshakeInit kem_id")?;
     let dh_ikm = responder_dh_ikm(our_key, &header.x3dh, spk_secret, opk_secret)?;
     let ss = pq_secret.decapsulate(&header.pq_ciphertext);
     pqxdh_secret(dh_ikm, ss)
@@ -851,6 +930,7 @@ mod tests {
                 })
                 .collect(),
             pq: PqPreKeys {
+                kem_id: KEM_ID,
                 pqspk: pqspk.public.clone(),
                 pqspk_id: pqspk.id,
                 pqopks: pqopk.iter().map(|o| o.published()).collect(),
@@ -973,13 +1053,13 @@ mod tests {
     #[test]
     fn signature_inputs_have_the_fixed_layout() {
         let pqspk = PqSignedPreKey::from_seed(3, &[0x46; 64]);
-        let v2 = prekeys_v2_input(&[0xaa; 32], 7, 3, &pqspk.public);
+        let v2 = prekeys_v2_input(&[0xaa; 32], 7, KEM_ID, 3, &pqspk.public);
         assert_eq!(v2.len(), PREKEYS_V2_INPUT_LEN);
         assert_eq!(&v2[..19], b"ParolNet-PreKeys-v2");
         // kem_id 0x02: ML-KEM-1024 (PNP-002 v0.12).
         assert_eq!(&v2[51..60], &[0, 0, 0, 7, 2, 0, 0, 0, 3]);
         assert_eq!(v2.len(), 19 + 32 + 4 + 1 + 4 + 1568);
-        let o = pqopk_signature_input(11, &pqspk.public);
+        let o = pqopk_signature_input(KEM_ID, 11, &pqspk.public);
         assert_eq!(o.len(), PQOPK_INPUT_LEN);
         assert_eq!(o.len(), 17 + 1 + 4 + 1568);
         assert_eq!(&o[..22], b"ParolNet-PQOPK-v1\x02\0\0\0\x0b");
@@ -1038,6 +1118,7 @@ mod tests {
             signed_prekey_sig: spk.signature,
             one_time_prekeys: vec![],
             pq: PqPreKeys {
+                kem_id: KEM_ID,
                 pqspk: pqspk.public.clone(),
                 pqspk_id: 3,
                 pqopks: vec![pqopk.published()],

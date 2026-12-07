@@ -1,13 +1,14 @@
 //! The pre-key bundle and `HandshakeInit` of PNP-002 §3.1 and §3.2 as CBOR maps, with the
 //! post-quantum fields of §11.1 and §11.3.
 //!
-//! A bundle or init either carries all three post-quantum fields or none (PNP-002-MUST-049,
+//! A bundle or init either carries all four post-quantum fields or none (PNP-002-MUST-049,
 //! MUST-056); [`WirePreKeyBundle::into_kind`] and [`WireHandshakeInit::pq`] make that
-//! decision and refuse anything in between. Nothing here verifies a signature: the result is
+//! decision and refuse anything in between, and refuse a `kem_id` this version does not
+//! define before reading the keys (PNP-002 §12, MUST-064). Nothing here verifies a signature: the result is
 //! handed to [`parolnet_crypto::x3dh`] or [`parolnet_crypto::pqxdh`], which do.
 
 use crate::ProtocolError;
-use parolnet_crypto::mlkem::{ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN};
+use parolnet_crypto::mlkem::{ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, check_kem_id};
 use parolnet_crypto::pqxdh::{
     MAX_PQOPKS_PER_BUNDLE, PqOneTimePreKey, PqPreKeyBundle, PqPreKeyRef, PqPreKeys, PqxdhHeader,
     PreKeyBundleKind,
@@ -54,8 +55,9 @@ pub(crate) struct WirePqOpk {
     pub(crate) sig: ByteBuf,
 }
 
-/// The three fields as they are written.
+/// The four fields as they are written.
 pub(crate) struct WirePqFields {
+    pub(crate) kem_id: u8,
     pub(crate) pqspk: ByteBuf,
     pub(crate) pqspk_id: u32,
     pub(crate) pqopks: Vec<WirePqOpk>,
@@ -64,6 +66,7 @@ pub(crate) struct WirePqFields {
 impl From<&PqPreKeys> for WirePqFields {
     fn from(pq: &PqPreKeys) -> Self {
         Self {
+            kem_id: pq.kem_id,
             pqspk: ByteBuf::from(pq.pqspk.as_bytes().to_vec()),
             pqspk_id: pq.pqspk_id,
             pqopks: pq
@@ -79,16 +82,22 @@ impl From<&PqPreKeys> for WirePqFields {
     }
 }
 
-/// The three fields as received: all present and well-formed (PNP-002-MUST-049), or none
-/// (a classical bundle); anything else is malformed.
+/// The four fields as received: all present and well-formed (PNP-002-MUST-049), or none
+/// (a classical bundle); anything else is malformed. `kem_id` is checked first: a value this
+/// version does not define is refused before the keys are read (PNP-002-MUST-064).
 pub(crate) fn pq_fields(
+    kem_id: Option<u8>,
     pqspk: Option<ByteBuf>,
     pqspk_id: Option<u32>,
     pqopks: Option<Vec<WirePqOpk>>,
 ) -> Result<Option<PqPreKeys>, ProtocolError> {
-    match (pqspk, pqspk_id, pqopks) {
-        (None, None, None) => Ok(None),
-        (Some(pqspk), Some(pqspk_id), Some(pqopks)) => {
+    match (kem_id, pqspk, pqspk_id, pqopks) {
+        (None, None, None, None) => Ok(None),
+        (Some(kem_id), Some(pqspk), Some(pqspk_id), Some(pqopks)) => {
+            check_kem_id(kem_id, "bundle kem_id").map_err(|_| ProtocolError::UnknownAlgorithm {
+                what: "bundle kem_id",
+                id: kem_id,
+            })?;
             if pqopks.len() > MAX_PQOPKS_PER_BUNDLE {
                 return Err(malformed(&format!(
                     "pqopks has {} entries; at most {MAX_PQOPKS_PER_BUNDLE}",
@@ -110,13 +119,14 @@ pub(crate) fn pq_fields(
                 })
                 .collect::<Result<Vec<_>, ProtocolError>>()?;
             Ok(Some(PqPreKeys {
+                kem_id,
                 pqspk,
                 pqspk_id,
                 pqopks,
             }))
         }
         _ => Err(malformed(
-            "a bundle carries all three of pqspk, pqspk_id and pqopks, or none",
+            "a bundle carries all four of kem_id, pqspk, pqspk_id and pqopks, or none",
         )),
     }
 }
@@ -131,7 +141,8 @@ struct WireOpk {
 }
 
 /// The pre-key bundle of PNP-002 §3.1 as its CBOR map: keys `ik`, `spk`, `spk_id`, `spk_sig`,
-/// `opks`, and in a post-quantum bundle `pqspk`, `pqspk_id`, `pqopks` (§11.1), in this order.
+/// `opks`, and in a post-quantum bundle `kem_id`, `pqspk`, `pqspk_id`, `pqopks` (§11.1), in
+/// this order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WirePreKeyBundle {
     pub ik: ByteBuf,
@@ -139,6 +150,8 @@ pub struct WirePreKeyBundle {
     pub spk_id: u32,
     pub spk_sig: ByteBuf,
     opks: Vec<WireOpk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kem_id: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pqspk: Option<ByteBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +180,7 @@ impl WirePreKeyBundle {
                     key: ByteBuf::from(o.key.to_vec()),
                 })
                 .collect(),
+            kem_id: None,
             pqspk: None,
             pqspk_id: None,
             pqopks: None,
@@ -194,6 +208,7 @@ impl WirePreKeyBundle {
             &b.one_time_prekeys,
         );
         let pq = WirePqFields::from(&b.pq);
+        w.kem_id = Some(pq.kem_id);
         w.pqspk = Some(pq.pqspk);
         w.pqspk_id = Some(pq.pqspk_id);
         w.pqopks = Some(pq.pqopks);
@@ -208,10 +223,13 @@ impl WirePreKeyBundle {
         }
     }
 
-    /// Whether the bundle carries the post-quantum fields (all three; a bundle with some is
+    /// Whether the bundle carries the post-quantum fields (all four; a bundle with some is
     /// malformed, which [`Self::into_kind`] reports).
     pub fn is_post_quantum(&self) -> bool {
-        self.pqspk.is_some() && self.pqspk_id.is_some() && self.pqopks.is_some()
+        self.kem_id.is_some()
+            && self.pqspk.is_some()
+            && self.pqspk_id.is_some()
+            && self.pqopks.is_some()
     }
 
     /// The bundle as one of the two kinds, its lengths checked (PNP-002-MUST-049); not
@@ -230,7 +248,7 @@ impl WirePreKeyBundle {
                 })
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;
-        match pq_fields(self.pqspk, self.pqspk_id, self.pqopks)? {
+        match pq_fields(self.kem_id, self.pqspk, self.pqspk_id, self.pqopks)? {
             None => Ok(PreKeyBundleKind::Classical(PreKeyBundle {
                 identity_key,
                 signed_prekey,
@@ -264,7 +282,8 @@ impl WirePreKeyBundle {
 pub const HANDSHAKE_INIT_TYPE: u8 = 0x01;
 
 /// The `HandshakeInit` of PNP-002 §3.2 as its CBOR map, with the post-quantum fields of §11.3
-/// (`pqspk_id_b`, `pqopk_id_b`, `pq_ct`) after `aead_algo` when the handshake is PQXDH.
+/// (`kem_id`, `pqspk_id_b`, `pqopk_id_b`, `pq_ct`) after `aead_algo` when the handshake is
+/// PQXDH. `aead_algo` and `kem_id` are bound into the handshake's associated data (§11.5).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireHandshakeInit {
     #[serde(rename = "type")]
@@ -277,6 +296,9 @@ pub struct WireHandshakeInit {
     pub ciphertext: ByteBuf,
     #[serde(default)]
     pub aead_algo: u8,
+    /// Absent in a classical init; the bundle's `kem_id` in a post-quantum one (§11.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kem_id: Option<u8>,
     /// Absent in a classical init; `null` or an id in a post-quantum one.
     #[serde(
         default,
@@ -305,6 +327,7 @@ impl WireHandshakeInit {
             nonce: ByteBuf::from(nonce.to_vec()),
             ciphertext: ByteBuf::from(ciphertext.to_vec()),
             aead_algo,
+            kem_id: None,
             pqspk_id_b: None,
             pqopk_id_b: None,
             pq_ct: None,
@@ -324,6 +347,7 @@ impl WireHandshakeInit {
         aead_algo: u8,
     ) -> Self {
         let mut w = Self::base(&h.x3dh, nonce, ciphertext, aead_algo);
+        w.kem_id = Some(h.kem_id);
         w.pqspk_id_b = Some(h.pq_prekey.pqspk_id_b());
         w.pqopk_id_b = Some(h.pq_prekey.pqopk_id_b());
         w.pq_ct = Some(ByteBuf::from(h.pq_ciphertext.as_bytes().to_vec()));
@@ -341,33 +365,47 @@ impl WireHandshakeInit {
     }
 
     /// The post-quantum fields (PNP-002-MUST-056): `None` for a classical init (none of the
-    /// three present); the pre-key named and the ciphertext for a post-quantum one (all three
-    /// present, exactly one id non-null, the ciphertext 1568 bytes); an error for anything
-    /// else.
-    pub fn pq(&self) -> Result<Option<(PqPreKeyRef, MlKemCiphertext)>, ProtocolError> {
-        match (&self.pqspk_id_b, &self.pqopk_id_b, &self.pq_ct) {
-            (None, None, None) => Ok(None),
-            (Some(pqspk), Some(pqopk), Some(ct)) => {
+    /// four present); the `kem_id`, the pre-key named and the ciphertext for a post-quantum
+    /// one (all four present, the `kem_id` one this version defines, exactly one id non-null,
+    /// the ciphertext 1568 bytes); an error for anything else.
+    pub fn pq(&self) -> Result<Option<(u8, PqPreKeyRef, MlKemCiphertext)>, ProtocolError> {
+        match (
+            &self.kem_id,
+            &self.pqspk_id_b,
+            &self.pqopk_id_b,
+            &self.pq_ct,
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(kem_id), Some(pqspk), Some(pqopk), Some(ct)) => {
+                check_kem_id(*kem_id, "HandshakeInit kem_id").map_err(|_| {
+                    ProtocolError::UnknownAlgorithm {
+                        what: "HandshakeInit kem_id",
+                        id: *kem_id,
+                    }
+                })?;
                 let which = PqPreKeyRef::from_ids(*pqspk, *pqopk)
                     .map_err(|e| malformed(&e.to_string()))?
                     .ok_or_else(|| malformed("pqspk_id_b and pqopk_id_b are both null"))?;
                 let ct = MlKemCiphertext::from_slice(ct)
                     .map_err(|_| malformed(&format!("pq_ct must be {ML_KEM_1024_CT_LEN} bytes")))?;
-                Ok(Some((which, ct)))
+                Ok(Some((*kem_id, which, ct)))
             }
             _ => Err(malformed(
-                "a HandshakeInit carries all three of pqspk_id_b, pqopk_id_b and pq_ct, or none",
+                "a HandshakeInit carries all four of kem_id, pqspk_id_b, pqopk_id_b and pq_ct, or none",
             )),
         }
     }
 
     /// The post-quantum header, if the init is one (see [`Self::pq`]).
     pub fn pqxdh_header(&self) -> Result<Option<PqxdhHeader>, ProtocolError> {
-        Ok(self.pq()?.map(|(pq_prekey, pq_ciphertext)| PqxdhHeader {
-            x3dh: self.x3dh_header().expect("checked by pq()"),
-            pq_prekey,
-            pq_ciphertext,
-        }))
+        Ok(self
+            .pq()?
+            .map(|(kem_id, pq_prekey, pq_ciphertext)| PqxdhHeader {
+                x3dh: self.x3dh_header().expect("checked by pq()"),
+                kem_id,
+                pq_prekey,
+                pq_ciphertext,
+            }))
     }
 
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
@@ -391,6 +429,7 @@ mod tests {
             spk_id: 1,
             spk_sig: ByteBuf::from(vec![3; 64]),
             opks: vec![],
+            kem_id: Some(parolnet_crypto::KEM_ID),
             pqspk: Some(ByteBuf::from(vec![0; 1568])),
             pqspk_id: None,
             pqopks: Some(vec![]),
@@ -409,8 +448,19 @@ mod tests {
         short.pqspk = Some(ByteBuf::from(vec![0; 1567]));
         assert!(short.into_kind().is_err());
         // The ML-KEM-768 size of PNP-002 v0.11 is refused (MUST-049: exactly 1568 bytes).
-        w.pqspk = Some(ByteBuf::from(vec![0; 1184]));
-        assert!(w.into_kind().is_err());
+        let mut v11 = w.clone();
+        v11.pqspk = Some(ByteBuf::from(vec![0; 1184]));
+        assert!(v11.into_kind().is_err());
+        // A kem_id this version does not define is refused before the keys are read
+        // (PNP-002-MUST-064): the retired ML-KEM-768 id and an unassigned one alike.
+        for id in [0x01u8, 0x03, 0xff] {
+            let mut other = w.clone();
+            other.kem_id = Some(id);
+            assert!(matches!(
+                other.into_kind(),
+                Err(ProtocolError::UnknownAlgorithm { what: "bundle kem_id", id: got }) if got == id
+            ));
+        }
     }
 
     #[test]
@@ -427,6 +477,7 @@ mod tests {
 
         let pq = PqxdhHeader {
             x3dh: h,
+            kem_id: parolnet_crypto::KEM_ID,
             pq_prekey: PqPreKeyRef::LastResort(3),
             pq_ciphertext: MlKemCiphertext([9; 1568]),
         };
@@ -434,9 +485,20 @@ mod tests {
         let decoded = WireHandshakeInit::from_cbor(&init.to_cbor().unwrap()).unwrap();
         assert_eq!(decoded.pqspk_id_b, Some(Some(3)));
         assert_eq!(decoded.pqopk_id_b, Some(None));
-        let (which, ct) = decoded.pq().unwrap().unwrap();
+        let (kem_id, which, ct) = decoded.pq().unwrap().unwrap();
+        assert_eq!(kem_id, parolnet_crypto::KEM_ID);
         assert_eq!(which, PqPreKeyRef::LastResort(3));
         assert_eq!(ct.0, [9; 1568]);
+        // An unknown kem_id is refused (PNP-002-MUST-064).
+        let mut other = init.clone();
+        other.kem_id = Some(0x01);
+        assert!(matches!(
+            other.pq(),
+            Err(ProtocolError::UnknownAlgorithm {
+                what: "HandshakeInit kem_id",
+                id: 0x01
+            })
+        ));
 
         // Both ids set, or both null: malformed.
         let mut both = init.clone();

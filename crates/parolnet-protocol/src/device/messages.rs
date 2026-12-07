@@ -616,6 +616,8 @@ struct WireBundle {
     spk_sig: ByteBuf,
     opks: Vec<WireOpk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    kem_id: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pqspk: Option<ByteBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pqspk_id: Option<u32>,
@@ -627,9 +629,14 @@ struct WireBundle {
 impl From<&LinkBundle> for WireBundle {
     fn from(b: &LinkBundle) -> Self {
         let pq = b.pq.as_ref().map(WirePqFields::from);
-        let (pqspk, pqspk_id, pqopks) = match pq {
-            Some(pq) => (Some(pq.pqspk), Some(pq.pqspk_id), Some(pq.pqopks)),
-            None => (None, None, None),
+        let (kem_id, pqspk, pqspk_id, pqopks) = match pq {
+            Some(pq) => (
+                Some(pq.kem_id),
+                Some(pq.pqspk),
+                Some(pq.pqspk_id),
+                Some(pq.pqopks),
+            ),
+            None => (None, None, None, None),
         };
         Self {
             dk: ByteBuf::from(b.dk.to_vec()),
@@ -644,6 +651,7 @@ impl From<&LinkBundle> for WireBundle {
                     key: ByteBuf::from(o.key.to_vec()),
                 })
                 .collect(),
+            kem_id,
             pqspk,
             pqspk_id,
             pqopks,
@@ -670,7 +678,7 @@ impl TryFrom<WireBundle> for LinkBundle {
                     })
                 })
                 .collect::<Result<Vec<_>, ProtocolError>>()?,
-            pq: pq_fields(w.pqspk, w.pqspk_id, w.pqopks)?,
+            pq: pq_fields(w.kem_id, w.pqspk, w.pqspk_id, w.pqopks)?,
             cert: match w.cert {
                 Some(c) => Some(c.try_into()?),
                 None => None,
