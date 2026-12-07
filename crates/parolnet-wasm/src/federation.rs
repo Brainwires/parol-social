@@ -3,10 +3,15 @@
 //! Mirror types from `parolnet-relay::authority` for CBOR deserialization,
 //! with verification implemented directly using `ed25519-dalek` and `sha2`.
 //! This avoids pulling `parolnet-relay` (which depends on tokio/transport)
-//! into the WASM build.
+//! into the WASM build. The signing inputs are `parolnet-protocol`'s, so the
+//! two crates sign and verify the same bytes.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use parolnet_crypto::alg::check_sig_alg;
 use parolnet_protocol::address::PeerId;
+use parolnet_protocol::federation::{
+    Endorsement, ResponseDescriptor, SIGNED_DIRECTORY_SIGNING_LABEL, signing_input,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -41,13 +46,15 @@ mod sig_bytes {
 }
 
 /// A single authority's endorsement of one relay descriptor (mirror of
-/// `parolnet_relay::authority::AuthorityEndorsement`). The signature covers
-/// the whole descriptor, the relay's own signature included
-/// (PNP-008-MUST-002). An unknown or a missing key does not decode
-/// (PNP-008-MUST-112).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `parolnet_relay::authority::AuthorityEndorsement`). The signature is over
+/// the endorsement's `alg` and key beside the whole descriptor's deterministic
+/// CBOR, the relay's own signature included (PNP-008-MUST-002). An unknown or
+/// a missing key does not decode (PNP-008-MUST-112).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityEndorsement {
+    /// The authority key's algorithm (PNP-002 §12, PNP-008-MUST-113).
+    pub alg: u8,
     #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     #[serde(with = "sig_bytes")]
@@ -60,6 +67,9 @@ pub struct AuthorityEndorsement {
 #[serde(deny_unknown_fields)]
 pub struct RelayDescriptor {
     pub peer_id: PeerId,
+    /// The algorithm of `identity_key`, `next_pubkey` and `signature`
+    /// (PNP-002 §12, PNP-008-MUST-113).
+    pub alg: u8,
     #[serde(with = "serde_bytes")]
     pub identity_key: [u8; 32],
     #[serde(with = "serde_bytes")]
@@ -75,41 +85,91 @@ pub struct RelayDescriptor {
     pub next_pubkey: Option<[u8; 32]>,
 }
 
-/// A relay descriptor with authority endorsements (mirror of `parolnet_relay::authority::EndorsedDescriptor`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A relay descriptor with authority endorsements (mirror of
+/// `parolnet_relay::authority::EndorsedDescriptor`). On the wire it is the
+/// `endorsed-descriptor` map of PNP-008 §3: the descriptor's deterministic
+/// CBOR as a byte string beside its endorsements; bytes that are not the
+/// deterministic CBOR of what they decode to are refused (PNP-008-MUST-109).
+#[derive(Clone, Debug)]
 pub struct EndorsedDescriptor {
     pub descriptor: RelayDescriptor,
     pub endorsements: Vec<AuthorityEndorsement>,
 }
 
-/// A complete signed directory snapshot from an authority (mirror of `parolnet_relay::authority::SignedDirectory`).
+impl Serialize for EndorsedDescriptor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ResponseDescriptor {
+            descriptor: self.descriptor.descriptor_cbor(),
+            endorsements: self
+                .endorsements
+                .iter()
+                .map(|e| Endorsement {
+                    alg: e.alg,
+                    authority_pubkey: e.authority_pubkey,
+                    signature: e.signature,
+                })
+                .collect(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EndorsedDescriptor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entry = ResponseDescriptor::deserialize(deserializer)?;
+        let descriptor: RelayDescriptor = ciborium::from_reader(entry.descriptor.as_slice())
+            .map_err(|e| serde::de::Error::custom(format!("descriptor does not decode: {e}")))?;
+        if descriptor.descriptor_cbor() != entry.descriptor {
+            return Err(serde::de::Error::custom(
+                "descriptor is not in deterministic CBOR",
+            ));
+        }
+        Ok(Self {
+            descriptor,
+            endorsements: entry
+                .endorsements
+                .into_iter()
+                .map(|e| AuthorityEndorsement {
+                    alg: e.alg,
+                    authority_pubkey: e.authority_pubkey,
+                    signature: e.signature,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// A complete signed directory snapshot from an authority (mirror of
+/// `parolnet_relay::authority::SignedDirectory`; PNP-008 §6.6).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedDirectory {
     pub descriptors: Vec<EndorsedDescriptor>,
     pub timestamp: u64,
+    /// The authority key's algorithm (PNP-002 §12, PNP-008-MUST-113).
+    pub alg: u8,
     #[serde(with = "serde_bytes")]
     pub authority_pubkey: [u8; 32],
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
 }
 
-/// Helper for CBOR-serializable directory content (without signature).
-#[derive(Serialize)]
-struct DirectorySignableContent<'a> {
-    descriptors: &'a Vec<EndorsedDescriptor>,
-    timestamp: u64,
-}
-
 impl AuthorityEndorsement {
     /// Whether this is `authority_pubkey`'s signature over `descriptor`
-    /// (PNP-008-MUST-002).
+    /// (PNP-008-MUST-002); an unknown `alg` is refused first (MUST-113).
     pub fn verify(&self, descriptor: &RelayDescriptor) -> Result<bool, String> {
-        let verifying_key = VerifyingKey::from_bytes(&self.authority_pubkey)
+        if check_sig_alg(self.alg, "endorsement alg").is_err() {
+            return Ok(false);
+        }
+        VerifyingKey::from_bytes(&self.authority_pubkey)
             .map_err(|e| format!("invalid authority pubkey: {e}"))?;
-        let signature = Signature::from_bytes(&self.signature);
-        Ok(verifying_key
-            .verify(&descriptor.endorsement_signable_bytes(), &signature)
-            .is_ok())
+        Endorsement {
+            alg: self.alg,
+            authority_pubkey: self.authority_pubkey,
+            signature: self.signature,
+        }
+        .verify(&descriptor.descriptor_cbor())
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -122,26 +182,30 @@ impl RelayDescriptor {
     /// `PNP-008-relay-descriptor-v1`, then the deterministic CBOR of the
     /// descriptor's map without `signature`.
     pub fn signable_bytes(&self) -> Vec<u8> {
-        parolnet_protocol::federation::signing_input(
+        signing_input(
             parolnet_protocol::federation::RELAY_DESCRIPTOR_SIGNING_LABEL,
             self,
         )
         .expect("a relay descriptor always encodes as CBOR")
     }
 
-    /// The bytes an authority signs to endorse this descriptor
-    /// (PNP-008-MUST-002): its deterministic CBOR encoding, the relay's own
-    /// signature included (mirror of
-    /// `parolnet_relay::directory::RelayDescriptor::endorsement_signable_bytes`).
-    pub fn endorsement_signable_bytes(&self) -> Vec<u8> {
+    /// `descriptor_cbor` (PNP-008 §3): the descriptor's deterministic CBOR,
+    /// the relay's own signature included and no endorsement; what every
+    /// endorsement's signing input holds (PNP-008-MUST-002) and the digest is
+    /// over (mirror of `parolnet_relay::directory::RelayDescriptor::descriptor_cbor`).
+    pub fn descriptor_cbor(&self) -> Vec<u8> {
         parolnet_protocol::det_cbor::to_deterministic_cbor(self)
             .expect("a relay descriptor always encodes as CBOR")
     }
 
     /// Whether this descriptor is its relay's own statement (PNP-008-MUST-027
-    /// item 1): `peer_id` is the hash of `identity_key`, and `signature` is that
-    /// key's over [`Self::signable_bytes`].
+    /// item 1): `alg` is known (MUST-113), `peer_id` is the hash of
+    /// `identity_key`, and `signature` is that key's over
+    /// [`Self::signable_bytes`].
     pub fn verify_self_signature(&self) -> bool {
+        if check_sig_alg(self.alg, "relay descriptor alg").is_err() {
+            return false;
+        }
         if PeerId::from_public_key(&self.identity_key) != self.peer_id {
             return false;
         }
@@ -194,23 +258,21 @@ impl EndorsedDescriptor {
 }
 
 impl SignedDirectory {
-    /// SHA-256 hash of CBOR-encoded (descriptors + timestamp).
+    /// The signing input (PNP-008 §6.6, MUST-114): the label
+    /// `PNP-008-signed-directory-v1`, then the deterministic CBOR of this map
+    /// without `signature`.
     pub fn signable_bytes(&self) -> Vec<u8> {
-        let content = DirectorySignableContent {
-            descriptors: &self.descriptors,
-            timestamp: self.timestamp,
-        };
-        let mut cbor_buf = Vec::new();
-        ciborium::into_writer(&content, &mut cbor_buf)
-            .expect("CBOR serialization should not fail for valid data");
-        let mut hasher = Sha256::new();
-        hasher.update(&cbor_buf);
-        hasher.finalize().to_vec()
+        signing_input(SIGNED_DIRECTORY_SIGNING_LABEL, self)
+            .expect("a signed directory always encodes as CBOR")
     }
 
-    /// Verify the signing authority is in the trusted set and signature is valid.
+    /// Verify the signing authority is in the trusted set, `alg` is known and
+    /// the signature is valid (PNP-008-MUST-114).
     pub fn verify(&self, authority_pubkeys: &[[u8; 32]]) -> Result<bool, String> {
         if !authority_pubkeys.contains(&self.authority_pubkey) {
+            return Ok(false);
+        }
+        if check_sig_alg(self.alg, "signed directory alg").is_err() {
             return Ok(false);
         }
 
@@ -226,11 +288,13 @@ impl SignedDirectory {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use parolnet_crypto::ED25519;
 
     fn descriptor(relay: &SigningKey, addr: &str, timestamp: u64) -> RelayDescriptor {
         let identity_key = relay.verifying_key().to_bytes();
         let mut d = RelayDescriptor {
             peer_id: PeerId::from_public_key(&identity_key),
+            alg: ED25519,
             identity_key,
             x25519_key: [0xBB; 32],
             addr: addr.parse().unwrap(),
@@ -245,6 +309,15 @@ mod tests {
         d
     }
 
+    fn endorse(authority: &SigningKey, d: &RelayDescriptor) -> AuthorityEndorsement {
+        let e = Endorsement::sign(&d.descriptor_cbor(), authority);
+        AuthorityEndorsement {
+            alg: e.alg,
+            authority_pubkey: e.authority_pubkey,
+            signature: e.signature,
+        }
+    }
+
     /// An endorsement is for one descriptor (PNP-008-MUST-002); it must not carry
     /// over to a descriptor with other keys or another address (PNP-008-MUST-027).
     #[test]
@@ -256,11 +329,7 @@ mod tests {
         let now = 1_800_000_000;
 
         let genuine = descriptor(&relay, "198.51.100.7:443", now);
-        let endorse = |d: &RelayDescriptor| AuthorityEndorsement {
-            authority_pubkey: trusted[0],
-            signature: authority.sign(&d.endorsement_signable_bytes()).to_bytes(),
-        };
-        let endorsement = endorse(&genuine);
+        let endorsement = endorse(&authority, &genuine);
         let accepted = |descriptor: RelayDescriptor, at: u64| {
             EndorsedDescriptor {
                 descriptor,
@@ -289,14 +358,24 @@ mod tests {
         // MUST-027 item 3: older than seven days, even when endorsed as such.
         let old = descriptor(&relay, "198.51.100.7:443", now - 7 * 86400);
         let old = EndorsedDescriptor {
-            endorsements: vec![endorse(&old)],
+            endorsements: vec![endorse(&authority, &old)],
             descriptor: old,
         };
         assert!(!old.verify_threshold(&trusted, 1, now).unwrap());
+
+        // PNP-008-MUST-113: an unknown `alg` on the descriptor or the
+        // endorsement is refused.
+        let mut unknown = genuine.clone();
+        unknown.alg = 0x02;
+        unknown.signature = relay.sign(&unknown.signable_bytes()).to_bytes();
+        assert!(!unknown.verify_self_signature());
+        let mut e = endorsement.clone();
+        e.alg = 0x02;
+        assert!(!e.verify(&genuine).unwrap());
     }
 
     /// PNP-008-MUST-001: the relay signs the label, then the deterministic CBOR
-    /// of the descriptor's map without `signature` (nine keys, `addr` first).
+    /// of the descriptor's map without `signature` (ten keys, `alg` first).
     #[test]
     fn descriptor_signing_input_is_label_then_map_without_signature() {
         let relay = SigningKey::from_bytes(&[7; 32]);
@@ -305,8 +384,9 @@ mod tests {
         let label = b"PNP-008-relay-descriptor-v1";
         assert!(input.starts_with(label));
         let body = &input[label.len()..];
-        assert_eq!(body[0], 0xa9);
-        assert_eq!(&body[1..6], b"\x64addr");
+        assert_eq!(body[0], 0xaa);
+        assert_eq!(&body[1..6], b"\x63alg\x01");
+        assert_eq!(&body[6..11], b"\x64addr");
         assert!(!body.windows(9).any(|w| w == b"signature"));
         assert!(d.verify_self_signature());
         let mut moved = d.clone();
@@ -320,11 +400,49 @@ mod tests {
     fn endorsement_bytes_are_the_deterministic_cbor_of_the_descriptor() {
         let relay = SigningKey::from_bytes(&[7; 32]);
         let d = descriptor(&relay, "198.51.100.7:443", 1_800_000_000);
-        let bytes = d.endorsement_signable_bytes();
+        let bytes = d.descriptor_cbor();
         let back: RelayDescriptor = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(back.endorsement_signable_bytes(), bytes);
-        // A map of the ten descriptor fields, shortest key first.
-        assert_eq!(bytes[0], 0xaa);
-        assert_eq!(&bytes[1..6], b"\x64addr");
+        assert_eq!(back.descriptor_cbor(), bytes);
+        // A map of the eleven descriptor fields, shortest key first.
+        assert_eq!(bytes[0], 0xab);
+        assert_eq!(&bytes[1..6], b"\x63alg\x01");
+    }
+
+    /// PNP-008-MUST-114: a signed directory verifies under its authority's key
+    /// over the label and the map without `signature`; the entries round-trip
+    /// as `endorsed-descriptor` maps.
+    #[test]
+    fn signed_directory_round_trip_and_verify() {
+        let authority = SigningKey::from_bytes(&[1; 32]);
+        let trusted = [authority.verifying_key().to_bytes()];
+        let relay = SigningKey::from_bytes(&[7; 32]);
+        let d = descriptor(&relay, "198.51.100.7:443", 1_800_000_000);
+        let mut dir = SignedDirectory {
+            descriptors: vec![EndorsedDescriptor {
+                endorsements: vec![endorse(&authority, &d)],
+                descriptor: d.clone(),
+            }],
+            timestamp: 1_800_000_010,
+            alg: ED25519,
+            authority_pubkey: trusted[0],
+            signature: [0u8; 64],
+        };
+        dir.signature = authority.sign(&dir.signable_bytes()).to_bytes();
+        assert!(dir.verify(&trusted).unwrap());
+        let bytes = parolnet_protocol::det_cbor::to_deterministic_cbor(&dir).unwrap();
+        let back: SignedDirectory = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(back.verify(&trusted).unwrap());
+        assert_eq!(back.descriptors.len(), 1);
+        assert!(
+            back.descriptors[0]
+                .verify_threshold(&trusted, 1, 1_800_000_020)
+                .unwrap()
+        );
+        let mut moved = back.clone();
+        moved.timestamp += 1;
+        assert!(!moved.verify(&trusted).unwrap());
+        let mut unknown = back.clone();
+        unknown.alg = 0x02;
+        assert!(!unknown.verify(&trusted).unwrap());
     }
 }

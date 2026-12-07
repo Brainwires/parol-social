@@ -5,7 +5,7 @@
 //! with no network access required.
 
 use clap::{Parser, Subcommand};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use parolnet_relay::authority::{
     AuthorityEndorsement, MAX_ENDORSED_DESCRIPTOR_AGE_SECS, SignedDirectory,
 };
@@ -336,18 +336,16 @@ fn cmd_sign_directory(
     let signing_key = read_signing_key(authority_key_path)?;
     let authority_pubkey = signing_key.verifying_key().to_bytes();
 
-    // Set authority pubkey and compute signature
-    dir.authority_pubkey = authority_pubkey;
-    dir.signature = [0u8; 64]; // Clear before computing signable bytes
-    let signable = dir.signable_bytes();
-    let sig = signing_key.sign(&signable);
-    dir.signature = sig.to_bytes();
+    // Sign: `alg`, `authority_pubkey` and `signature` are written
+    // (PNP-008 §6.6, MUST-114).
+    dir.sign(&signing_key);
 
     // signing_key dropped and zeroized here
 
-    // Encode signed directory
-    let mut cbor_buf = Vec::new();
-    ciborium::into_writer(&dir, &mut cbor_buf).map_err(|e| format!("CBOR encoding failed: {e}"))?;
+    // Encode signed directory (deterministic CBOR, PNP-008-MUST-078)
+    let cbor_buf = dir
+        .to_cbor()
+        .map_err(|e| format!("CBOR encoding failed: {e}"))?;
 
     if let Some(out_path) = output {
         std::fs::write(out_path, &cbor_buf).map_err(|e| format!("failed to write output: {e}"))?;

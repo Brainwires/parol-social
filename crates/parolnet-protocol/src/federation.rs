@@ -33,12 +33,33 @@
 //! required: a map with a key its definition does not give, or without one it
 //! gives, does not decode. The one open map is a pluggable transport's `args`.
 //!
+//! ## Algorithm identifiers (PNP-008-MUST-113)
+//!
+//! Every map that carries a signing key or a signature carries `alg`, the
+//! PNP-002 §12 identifier of its algorithm ([`parolnet_crypto::ED25519`] is
+//! the only value), under its signature. A verifier refuses a value it does
+//! not know ([`ProtocolError::UnknownAlgorithm`]) before any cryptographic
+//! operation; `sign` writes the value of the key it signs with.
+//!
 //! All values here are spec-normative constants, not implementation choices.
 
 use crate::ProtocolError;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Label that begins an authority endorsement's signing input (PNP-008 §3,
+/// PNP-008-MUST-002).
+pub const ENDORSEMENT_SIGNING_LABEL: &[u8] = b"PNP-008-endorsement-v1";
+
+/// Label that begins a signed directory snapshot's signing input (PNP-008
+/// §6.6, PNP-008-MUST-114).
+pub const SIGNED_DIRECTORY_SIGNING_LABEL: &[u8] = b"PNP-008-signed-directory-v1";
+
+/// Label that begins a bootstrap bundle's signing input (PNP-008 §8.3,
+/// PNP-008-MUST-043).
+pub const BOOTSTRAP_BUNDLE_SIGNING_LABEL: &[u8] = b"PNP-008-bootstrap-bundle-v1";
 
 /// Label that begins a `FederationSync`'s signing input (PNP-008 §4.1.2,
 /// PNP-008-MUST-007).
@@ -90,6 +111,43 @@ pub fn signing_input<T: Serialize>(label: &[u8], message: &T) -> Result<Vec<u8>,
     let mut out = label.to_vec();
     out.extend_from_slice(&crate::det_cbor::to_deterministic_cbor(&value)?);
     Ok(out)
+}
+
+/// Refuse a signature algorithm identifier this version does not define
+/// (PNP-008-MUST-113, PNP-002-MUST-064); `what` names the field.
+pub fn check_alg(alg: u8, what: &'static str) -> Result<(), ProtocolError> {
+    check_sig_alg(alg, what).map_err(|_| ProtocolError::UnknownAlgorithm { what, id: alg })
+}
+
+/// The signing input of an authority endorsement (PNP-008 §3,
+/// PNP-008-MUST-002): [`ENDORSEMENT_SIGNING_LABEL`], then the deterministic
+/// CBOR of `{ "alg": alg, "authority_pubkey": authority_pubkey, "descriptor":
+/// descriptor_cbor }`, where `descriptor_cbor` is the descriptor's
+/// deterministic CBOR, the relay's own signature included and no endorsement
+/// (the bytes a `response_descriptors` entry carries and the digest is over).
+pub fn endorsement_signing_input(
+    alg: u8,
+    authority_pubkey: &[u8; 32],
+    descriptor_cbor: &[u8],
+) -> Vec<u8> {
+    use ciborium::Value;
+    let map = Value::Map(vec![
+        (Value::Text("alg".into()), Value::Integer(alg.into())),
+        (
+            Value::Text("authority_pubkey".into()),
+            Value::Bytes(authority_pubkey.to_vec()),
+        ),
+        (
+            Value::Text("descriptor".into()),
+            Value::Bytes(descriptor_cbor.to_vec()),
+        ),
+    ]);
+    let mut out = ENDORSEMENT_SIGNING_LABEL.to_vec();
+    out.extend_from_slice(
+        &crate::det_cbor::to_deterministic_cbor(&map)
+            .expect("a map of an integer and two byte strings always encodes"),
+    );
+    out
 }
 
 /// Federation payload types (PNP-008 §4).
@@ -214,12 +272,49 @@ pub struct LoadHint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endorsement {
-    /// The authority's Ed25519 public key.
+    /// The authority key's algorithm (PNP-002 §12, PNP-008-MUST-113).
+    pub alg: u8,
+    /// The authority's public key.
     #[serde(with = "bytes32")]
     pub authority_pubkey: [u8; 32],
-    /// Its signature over the descriptor's deterministic CBOR.
+    /// Its signature over [`endorsement_signing_input`].
     #[serde(with = "sig64")]
     pub signature: [u8; 64],
+}
+
+impl Endorsement {
+    /// Endorse the descriptor whose deterministic CBOR is `descriptor_cbor`
+    /// with an authority's Ed25519 key (PNP-008-MUST-002).
+    pub fn sign(descriptor_cbor: &[u8], authority_key: &SigningKey) -> Self {
+        let authority_pubkey = authority_key.verifying_key().to_bytes();
+        let signature = authority_key
+            .sign(&endorsement_signing_input(
+                ED25519,
+                &authority_pubkey,
+                descriptor_cbor,
+            ))
+            .to_bytes();
+        Self {
+            alg: ED25519,
+            authority_pubkey,
+            signature,
+        }
+    }
+
+    /// Whether this is `authority_pubkey`'s signature over the descriptor
+    /// whose deterministic CBOR is `descriptor_cbor` (PNP-008-MUST-002). An
+    /// `alg` this version does not know is refused before anything is
+    /// verified (PNP-008-MUST-113).
+    pub fn verify(&self, descriptor_cbor: &[u8]) -> Result<bool, ProtocolError> {
+        check_alg(self.alg, "endorsement alg")?;
+        let Ok(vk) = VerifyingKey::from_bytes(&self.authority_pubkey) else {
+            return Ok(false);
+        };
+        let input = endorsement_signing_input(self.alg, &self.authority_pubkey, descriptor_cbor);
+        Ok(vk
+            .verify(&input, &Signature::from_bytes(&self.signature))
+            .is_ok())
+    }
 }
 
 /// One entry of `FederationSync::response_descriptors` (PNP-008 §4.1.1
@@ -287,7 +382,10 @@ pub struct FederationSync {
     pub response_descriptors: Option<Vec<ResponseDescriptor>>,
     /// Emission timestamp (Unix seconds). Must satisfy PNP-008-MUST-008.
     pub timestamp: u64,
-    /// Ed25519 signature by the sender's relay identity key over
+    /// The sender's relay identity key's algorithm (PNP-002 §12,
+    /// PNP-008-MUST-113); [`Self::sign`] writes it.
+    pub alg: u8,
+    /// Signature by the sender's relay identity key, under `alg`, over
     /// [`Self::signable_bytes`], which covers every other field.
     /// PNP-008-MUST-007.
     #[serde(with = "sig64")]
@@ -306,7 +404,10 @@ pub struct FederationHeartbeat {
     pub flags: HeartbeatFlags,
     /// Emission timestamp (Unix seconds). Must satisfy PNP-008-MUST-008.
     pub timestamp: u64,
-    /// Ed25519 signature by the sender's relay identity key over
+    /// The sender's relay identity key's algorithm (PNP-002 §12,
+    /// PNP-008-MUST-113); [`Self::sign`] writes it.
+    pub alg: u8,
+    /// Signature by the sender's relay identity key, under `alg`, over
     /// [`Self::signable_bytes`], which covers every other field.
     /// PNP-008-MUST-107.
     #[serde(with = "sig64")]
@@ -510,14 +611,19 @@ impl FederationSync {
         signing_input(FEDERATION_SYNC_SIGNING_LABEL, self)
     }
 
-    /// Sign this payload in place with `signing_key`.
+    /// Sign this payload in place with `signing_key`, an Ed25519 key: `alg`
+    /// becomes [`ED25519`] (PNP-008-MUST-113).
     pub fn sign(&mut self, signing_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.alg = ED25519;
         self.signature = signing_key.sign(&self.signable_bytes()?).to_bytes();
         Ok(())
     }
 
-    /// Verify the signature against `public_key`.
+    /// Verify the signature against `public_key`, an Ed25519 key. A message
+    /// whose `alg` is not Ed25519's is refused before anything is verified
+    /// (PNP-008-MUST-113, [`ProtocolError::UnknownAlgorithm`]).
     pub fn verify(&self, public_key: &[u8; 32]) -> Result<bool, ProtocolError> {
+        check_alg(self.alg, "FederationSync alg")?;
         let vk = VerifyingKey::from_bytes(public_key)
             .map_err(|e| ProtocolError::CborDecode(format!("bad pubkey: {e}")))?;
         let sig = Signature::from_bytes(&self.signature);
@@ -549,12 +655,17 @@ impl FederationHeartbeat {
         signing_input(FEDERATION_HEARTBEAT_SIGNING_LABEL, self)
     }
 
+    /// Sign in place with an Ed25519 key; `alg` becomes [`ED25519`].
     pub fn sign(&mut self, signing_key: &SigningKey) -> Result<(), ProtocolError> {
+        self.alg = ED25519;
         self.signature = signing_key.sign(&self.signable_bytes()?).to_bytes();
         Ok(())
     }
 
+    /// Verify against an Ed25519 key; an `alg` that is not Ed25519's is
+    /// refused first (PNP-008-MUST-113).
     pub fn verify(&self, public_key: &[u8; 32]) -> Result<bool, ProtocolError> {
+        check_alg(self.alg, "FederationHeartbeat alg")?;
         let vk = VerifyingKey::from_bytes(public_key)
             .map_err(|e| ProtocolError::CborDecode(format!("bad pubkey: {e}")))?;
         let sig = Signature::from_bytes(&self.signature);
@@ -606,7 +717,11 @@ pub struct PluggableTransport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicKeyBundle {
-    /// Ed25519 identity key; signs the descriptor and the announcement.
+    /// The identity key's algorithm (PNP-002 §12, PNP-008-MUST-113); the
+    /// descriptor's and the announcement's signatures are under it.
+    pub alg: u8,
+    /// Identity key of algorithm `alg`; signs the descriptor and the
+    /// announcement.
     #[serde(with = "bytes32")]
     pub identity_key: [u8; 32],
     /// X25519 key.
@@ -677,10 +792,14 @@ impl BridgeDescriptor {
         Ok(())
     }
 
-    /// PNP-008-MUST-110: `peer_id` is the hash of the identity key, there is at
-    /// least one transport and every `id` is a registry identifier, and
-    /// `signature` is the identity key's over [`Self::signable_bytes`].
+    /// PNP-008-MUST-110: `public_keys.alg` is known (PNP-008-MUST-113),
+    /// `peer_id` is the hash of the identity key, there is at least one
+    /// transport and every `id` is a registry identifier, and `signature` is
+    /// the identity key's over [`Self::signable_bytes`].
     pub fn verify(&self) -> bool {
+        if check_alg(self.public_keys.alg, "PublicKeyBundle alg").is_err() {
+            return false;
+        }
         let peer_id: [u8; 32] = Sha256::digest(self.public_keys.identity_key).into();
         if peer_id != self.peer_id {
             return false;
@@ -814,6 +933,7 @@ mod tests {
         ResponseDescriptor {
             descriptor,
             endorsements: vec![Endorsement {
+                alg: ED25519,
                 authority_pubkey: [0xA1; 32],
                 signature: [0xA2; 64],
             }],
@@ -829,8 +949,113 @@ mod tests {
             requested_digests: Some(vec![[1u8; 32], [2u8; 32]]),
             response_descriptors: None,
             timestamp: 1_700_000_100,
+            alg: ED25519,
             signature: [0u8; 64],
         }
+    }
+
+    /// PNP-008-MUST-113: `alg` is under every signature of the module, and a
+    /// value this version does not know is refused before any verification.
+    #[test]
+    fn alg_is_signed_and_an_unknown_one_is_refused_first() {
+        let signer = sk(11);
+        let pubkey = signer.verifying_key().to_bytes();
+
+        // The signing inputs carry the `alg` entry (sorted first: the shortest key).
+        let mut s = sample_sync();
+        s.sign(&signer).unwrap();
+        assert_eq!(s.alg, ED25519);
+        let body = &s.signable_bytes().unwrap()[FEDERATION_SYNC_SIGNING_LABEL.len()..];
+        assert!(
+            body.starts_with(&[0xA8, 0x63, b'a', b'l', b'g', 0x01]),
+            "{body:02x?}"
+        );
+        let mut h = sample_heartbeat();
+        h.sign(&signer).unwrap();
+        let body = &h.signable_bytes().unwrap()[FEDERATION_HEARTBEAT_SIGNING_LABEL.len()..];
+        assert!(
+            body.starts_with(&[0xA5, 0x63, b'a', b'l', b'g', 0x01]),
+            "{body:02x?}"
+        );
+
+        // Changing `alg` changes the input; the only other values are unknown ones,
+        // which are refused without a verification.
+        for bad in [0x00u8, 0x02, 0x7f, 0xff] {
+            let mut m = s.clone();
+            m.alg = bad;
+            assert_ne!(m.signable_bytes().unwrap(), s.signable_bytes().unwrap());
+            assert!(matches!(
+                m.verify(&pubkey),
+                Err(ProtocolError::UnknownAlgorithm { id, .. }) if id == bad
+            ));
+            let mut m = h.clone();
+            m.alg = bad;
+            assert!(matches!(
+                m.verify(&pubkey),
+                Err(ProtocolError::UnknownAlgorithm { id, .. }) if id == bad
+            ));
+            // A bridge whose key bundle names an unknown algorithm, even re-signed.
+            let mut a = sample_announcement();
+            a.bridge_descriptor.public_keys.alg = bad;
+            a.bridge_descriptor.sign(&sk(9)).unwrap();
+            a.sign(&sk(9)).unwrap();
+            assert!(!a.bridge_descriptor.verify());
+            assert!(!a.verify());
+            // An endorsement with an unknown `alg`.
+            let mut e = Endorsement::sign(b"descriptor bytes", &signer);
+            e.alg = bad;
+            assert!(matches!(
+                e.verify(b"descriptor bytes"),
+                Err(ProtocolError::UnknownAlgorithm { id, .. }) if id == bad
+            ));
+        }
+        // The values round-trip through CBOR.
+        let back = FederationSync::from_cbor(&s.to_cbor().unwrap()).unwrap();
+        assert_eq!(back.alg, ED25519);
+        assert!(back.verify(&pubkey).unwrap());
+        let back = FederationHeartbeat::from_cbor(&h.to_cbor().unwrap()).unwrap();
+        assert_eq!(back.alg, ED25519);
+        assert!(back.verify(&pubkey).unwrap());
+    }
+
+    /// PNP-008-MUST-002: the endorsement's input is the label, then the
+    /// deterministic CBOR of `{alg, authority_pubkey, descriptor}`, built here
+    /// by hand; the endorsement covers its own key and algorithm.
+    #[test]
+    fn endorsement_signing_input_layout() {
+        let authority = sk(12);
+        let pk = authority.verifying_key().to_bytes();
+        let descriptor = vec![0xD0u8; 70];
+        let e = Endorsement::sign(&descriptor, &authority);
+        assert_eq!(e.alg, ED25519);
+        assert_eq!(e.authority_pubkey, pk);
+        assert!(e.verify(&descriptor).unwrap());
+        assert!(!e.verify(&descriptor[1..]).unwrap());
+
+        let mut expect = ENDORSEMENT_SIGNING_LABEL.to_vec();
+        assert_eq!(ENDORSEMENT_SIGNING_LABEL.len(), 22);
+        expect.push(0xA3); // map(3)
+        expect.extend_from_slice(&[0x63, b'a', b'l', b'g', 0x01]);
+        expect.extend_from_slice(&[0x6A]);
+        expect.extend_from_slice(b"descriptor");
+        expect.extend_from_slice(&[0x58, 70]);
+        expect.extend_from_slice(&descriptor);
+        expect.extend_from_slice(&[0x70]);
+        expect.extend_from_slice(b"authority_pubkey");
+        expect.extend_from_slice(&[0x58, 32]);
+        expect.extend_from_slice(&pk);
+        assert_eq!(endorsement_signing_input(ED25519, &pk, &descriptor), expect);
+        assert!(
+            authority
+                .verifying_key()
+                .verify(&expect, &Signature::from_bytes(&e.signature))
+                .is_ok()
+        );
+
+        // Another authority's key under the same signature does not verify.
+        let mut other = e.clone();
+        other.authority_pubkey = sk(13).verifying_key().to_bytes();
+        assert!(!other.verify(&descriptor).unwrap());
     }
 
     #[test]
@@ -861,6 +1086,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "alg",
                 "iblt",
                 "scope",
                 "sync_id",
@@ -893,7 +1119,7 @@ mod tests {
             panic!("not a map")
         };
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_text().unwrap()).collect();
-        assert_eq!(keys, ["flags", "counter", "load_hint", "timestamp"]);
+        assert_eq!(keys, ["alg", "flags", "counter", "load_hint", "timestamp"]);
     }
 
     /// MUST-007 / MUST-107: `timestamp` is signed. A message whose timestamp
@@ -980,7 +1206,7 @@ mod tests {
         s.sign(&signer).unwrap();
         let bytes = s.to_cbor().unwrap();
         let keys = encoded_keys(&bytes);
-        assert_eq!(keys.len(), 8);
+        assert_eq!(keys.len(), 9);
         assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:02x?}");
         let again = FederationSync::from_cbor(&bytes)
             .unwrap()
@@ -992,7 +1218,7 @@ mod tests {
         h.sign(&signer).unwrap();
         let bytes = h.to_cbor().unwrap();
         let keys = encoded_keys(&bytes);
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 6);
         assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:02x?}");
         let ciborium::Value::Map(entries) = ciborium::from_reader(&bytes[..]).unwrap() else {
             panic!("not a map")
@@ -1076,6 +1302,7 @@ mod tests {
             },
             flags: HeartbeatFlags::ACCEPTING_CIRCUITS,
             timestamp: 1_700_000_000,
+            alg: ED25519,
             signature: [0u8; 64],
         }
     }
@@ -1393,7 +1620,12 @@ mod tests {
         let sync = s.to_cbor().unwrap();
         assert!(FederationSync::from_cbor(&sync).is_ok());
         assert!(FederationSync::from_cbor(&edited(&sync, extra_key)).is_err());
-        for key in ["requested_digests", "response_descriptors", "timestamp"] {
+        for key in [
+            "requested_digests",
+            "response_descriptors",
+            "timestamp",
+            "alg",
+        ] {
             let without = edited(&sync, |e| e.retain(|(k, _)| k.as_text() != Some(key)));
             assert!(FederationSync::from_cbor(&without).is_err(), "{key}");
         }
@@ -1480,6 +1712,7 @@ mod tests {
                 args,
             }],
             public_keys: PublicKeyBundle {
+                alg: ED25519,
                 identity_key,
                 x25519_key: [0x55; 32],
             },

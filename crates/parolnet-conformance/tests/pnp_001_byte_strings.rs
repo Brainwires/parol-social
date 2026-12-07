@@ -313,11 +313,13 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
         response_descriptors: Some(vec![ResponseDescriptor {
             descriptor: vec![0x55; 40],
             endorsements: vec![Endorsement {
+                alg: parolnet_crypto::ED25519,
                 authority_pubkey: [0x58; 32],
                 signature: [0x59; 64],
             }],
         }]),
         timestamp: 1_700_000_100,
+        alg: parolnet_crypto::ED25519,
         signature: [0x56; 64],
     };
     check(
@@ -370,6 +372,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
             load_hint: LoadHint::default(),
             flags: HeartbeatFlags::empty(),
             timestamp: 1_700_000_000,
+            alg: parolnet_crypto::ED25519,
             signature: [0x57; 64],
         },
         &[(&["signature"], 64)],

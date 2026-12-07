@@ -1,12 +1,14 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.14
+### Version: 0.15
 ### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.15 (2026-12-07) — No clause changes.** §12's list of where the identifiers appear adds the relay federation maps (PNP-008 v0.14, MUST-113) and the sender-key and group-operation formats (PNP-009 v0.4, MUST-084), which carry `alg` from this revision of those specifications on.
 
 **v0.14 (2026-12-07) — Algorithm identifiers: `kem_id` on the wire, `alg` in the rotation payload, the handshake's AEAD and ciphertext in the associated data (wire-incompatible)**
 
@@ -728,7 +730,7 @@ kem_id (key encapsulation; one byte)
   other values: reserved for a later version.
 ```
 
-Where they appear: `kem_id` in the pre-key bundle (§11.1), the `HandshakeInit` (§11.3) and the associated data (§11.5); `alg` in the identity rotation payload (§8.2), the device certificate, device list and device register message (PNP-014 §3.2, §3.3, §8.1) and the relay register message (PNP-001 §10.7). The identifier of a key stands before the key it describes, so that a decoder knows the key's length before it reads it.
+Where they appear: `kem_id` in the pre-key bundle (§11.1), the `HandshakeInit` (§11.3) and the associated data (§11.5); `alg` in the identity rotation payload (§8.2), the device certificate, device list and device register message (PNP-014 §3.2, §3.3, §8.1), the relay register message (PNP-001 §10.7), every signed map of relay federation (PNP-008 §3, §4.1.1, §4.3.1, §6.6, §8.3; PNP-008-MUST-113) and the sender-key and group-operation formats (PNP-009 §5.2, §5.6, §6.2; PNP-009-MUST-084). The identifier of a key stands before the key it describes, so that a decoder knows the key's length before it reads it.
 
 1. An implementation MUST reject, before any cryptographic operation on it, an object whose `alg` or `kem_id` is a value it does not know, and MUST NOT negotiate either: a sender puts the one algorithm it uses in the field, and a receiver either knows that algorithm or rejects the object. Every format that carries an identifier MUST cover it with the signature or the associated data of that format, built from the identifier as received, so that a party on the path cannot have a key or a ciphertext read as another algorithm's. **PNP-002-MUST-064**
 

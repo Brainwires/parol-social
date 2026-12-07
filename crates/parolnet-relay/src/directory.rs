@@ -1,10 +1,11 @@
 //! Relay directory — gossip-based discovery (PNP-004 Section 5.6).
 
 use crate::RelayInfo;
-use crate::authority::{EndorsedDescriptor, SignedDirectory};
+use crate::authority::{AuthorityEndorsement, EndorsedDescriptor, SignedDirectory};
 use crate::health::{ObservationEvent, RelayReputation};
 use crate::trust_roots;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use parolnet_crypto::alg::{ED25519, check_sig_alg};
 use parolnet_protocol::address::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,6 +42,9 @@ pub struct RelayDescriptor {
     /// The byte fields are CBOR byte strings (PNP-008 §3, v0.9): the PeerId (its own serde)
     /// and the two keys.
     pub peer_id: PeerId,
+    /// The algorithm of `identity_key`, `next_pubkey` and `signature` (PNP-002 §12,
+    /// PNP-008-MUST-113); under the relay's signature and every endorsement.
+    pub alg: u8,
     #[serde(with = "serde_bytes")]
     pub identity_key: [u8; 32],
     #[serde(with = "serde_bytes")]
@@ -111,11 +115,12 @@ impl RelayDescriptor {
         .expect("a relay descriptor always encodes as CBOR")
     }
 
-    /// The bytes an authority signs to endorse this descriptor
-    /// (PNP-008-MUST-002): its deterministic CBOR encoding, the relay's own
-    /// signature included. The `endorsements` array is not part of a
-    /// descriptor, so it is not covered.
-    pub fn endorsement_signable_bytes(&self) -> Vec<u8> {
+    /// `descriptor_cbor` (PNP-008 §3, §4.1.1): this descriptor's deterministic
+    /// CBOR encoding, the relay's own signature included and no endorsement.
+    /// It is what an endorsement's signing input holds (PNP-008-MUST-002),
+    /// what the digest is over (MUST-106), what an `endorsed-descriptor`
+    /// carries and what the tie-break of MUST-030 compares.
+    pub fn descriptor_cbor(&self) -> Vec<u8> {
         parolnet_protocol::det_cbor::to_deterministic_cbor(self)
             .expect("a relay descriptor always encodes as CBOR")
     }
@@ -123,16 +128,20 @@ impl RelayDescriptor {
     /// The descriptor digest that `FederationSync.requested_digests` and the
     /// federation IBLT carry (PNP-008-MUST-106):
     /// `SHA-256("PNP-008-descriptor-digest-v1" || det_cbor)` over the same
-    /// bytes [`Self::endorsement_signable_bytes`] gives.
+    /// bytes [`Self::descriptor_cbor`] gives.
     pub fn digest(&self) -> [u8; 32] {
-        parolnet_protocol::federation::descriptor_digest(&self.endorsement_signable_bytes())
+        parolnet_protocol::federation::descriptor_digest(&self.descriptor_cbor())
     }
 
     /// Whether this descriptor is its relay's own statement (PNP-008-MUST-027 item 1):
-    /// `peer_id` is the hash of `identity_key`, and `signature` is that key's over
-    /// [`Self::signable_bytes`]. Without the first half a descriptor signed with any key
+    /// `alg` is known (PNP-008-MUST-113, refused before anything is verified), `peer_id`
+    /// is the hash of `identity_key`, and `signature` is that key's over
+    /// [`Self::signable_bytes`]. Without the PeerId check a descriptor signed with any key
     /// could claim any relay's PeerId, endorsements and directory entry with it.
     pub fn verify_self_signature(&self) -> bool {
+        if check_sig_alg(self.alg, "relay descriptor alg").is_err() {
+            return false;
+        }
         if PeerId::from_public_key(&self.identity_key) != self.peer_id {
             return false;
         }
@@ -198,9 +207,38 @@ pub struct ResponseIngest {
     pub refused: Vec<([u8; 32], crate::authority::ResponseEntryError)>,
 }
 
+/// What [`RelayDirectory::insert_resolved`] did with a descriptor under the
+/// conflict rules of PNP-008-MUST-030.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// No descriptor of that relay was held: stored.
+    New,
+    /// Newer than the one held, or the same timestamp and the smaller
+    /// encoding: it replaced the one held.
+    Replaced,
+    /// The same descriptor as the one held (same timestamp, same bytes): kept,
+    /// with any endorsement of the received one it did not hold yet.
+    Same,
+    /// Older than the one held, or the same timestamp and the larger
+    /// encoding: discarded.
+    Discarded,
+}
+
+impl Resolution {
+    /// Whether the received descriptor is the one held now.
+    pub fn stored(self) -> bool {
+        matches!(self, Self::New | Self::Replaced)
+    }
+}
+
 /// Local cache of relay descriptors.
 pub struct RelayDirectory {
     descriptors: HashMap<PeerId, RelayDescriptor>,
+    /// The authority endorsements held for the descriptor in `descriptors`
+    /// (PNP-008-MUST-108: a relay returns a descriptor with the endorsements it
+    /// holds; MUST-030: they go with the descriptor they endorse). A relay
+    /// without an entry here has an unendorsed descriptor (gossip, PNP-004).
+    endorsements: HashMap<PeerId, Vec<AuthorityEndorsement>>,
     /// Guard set: 2-3 stable relays reused across circuits.
     guards: Vec<PeerId>,
     /// When the guard set was chosen (unix seconds).
@@ -225,6 +263,7 @@ impl RelayDirectory {
     pub fn new() -> Self {
         Self {
             descriptors: HashMap::new(),
+            endorsements: HashMap::new(),
             guards: Vec::new(),
             guards_chosen_at: None,
             health: HashMap::new(),
@@ -360,9 +399,58 @@ impl RelayDirectory {
         pool.last().map(|d| d.to_relay_info())
     }
 
-    /// Add or update a relay descriptor.
+    /// Add or update a relay descriptor, with no endorsement: whatever was
+    /// held for that relay, endorsements included, is replaced.
     pub fn insert(&mut self, descriptor: RelayDescriptor) {
+        self.endorsements.remove(&descriptor.peer_id);
         self.descriptors.insert(descriptor.peer_id, descriptor);
+    }
+
+    /// The descriptor held for `peer_id` with the endorsements held for it.
+    pub fn endorsed(&self, peer_id: &PeerId) -> Option<EndorsedDescriptor> {
+        let descriptor = self.descriptors.get(peer_id)?.clone();
+        Some(EndorsedDescriptor {
+            endorsements: self.endorsements.get(peer_id).cloned().unwrap_or_default(),
+            descriptor,
+        })
+    }
+
+    /// The digests (PNP-008-MUST-106) of every descriptor held: the set a
+    /// `FederationSync`'s IBLT summarizes (MUST-023).
+    pub fn digests(&self) -> Vec<[u8; 32]> {
+        self.descriptors
+            .values()
+            .map(RelayDescriptor::digest)
+            .collect()
+    }
+
+    /// Answer a `FederationSync`'s `requested_digests` (PNP-008-MUST-009,
+    /// MUST-108): for each digest, the held descriptor it is the digest of,
+    /// with its endorsements, when at least `threshold` of `authority_pubkeys`
+    /// endorse it as of `now`; a digest of no such descriptor is left out, and
+    /// nothing is made up.
+    pub fn response_entries(
+        &self,
+        requested: &[[u8; 32]],
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now: u64,
+    ) -> Vec<parolnet_protocol::federation::ResponseDescriptor> {
+        let by_digest: HashMap<[u8; 32], &PeerId> = self
+            .descriptors
+            .iter()
+            .map(|(id, d)| (d.digest(), id))
+            .collect();
+        requested
+            .iter()
+            .filter_map(|digest| by_digest.get(digest))
+            .filter_map(|peer_id| self.endorsed(peer_id))
+            .filter(|e| {
+                e.verify_threshold_at(authority_pubkeys, threshold, now)
+                    .unwrap_or(false)
+            })
+            .map(|e| e.to_response_entry())
+            .collect()
     }
 
     /// Get the number of known relays.
@@ -388,6 +476,9 @@ impl RelayDirectory {
     pub fn prune_stale(&mut self, now: u64) {
         self.descriptors
             .retain(|_, d| now.saturating_sub(d.timestamp) < MAX_DESCRIPTOR_AGE_SECS);
+        let descriptors = &self.descriptors;
+        self.endorsements
+            .retain(|id, _| descriptors.contains_key(id));
     }
 
     /// Select guard nodes (PNP-004 Section 5.7).
@@ -482,6 +573,7 @@ impl RelayDirectory {
     ) -> RelayDescriptor {
         let mut desc = RelayDescriptor {
             peer_id,
+            alg: ED25519,
             identity_key,
             x25519_key,
             addr,
@@ -553,9 +645,9 @@ impl RelayDirectory {
     ///
     /// Verifies the descriptor (its relay's signature and its age) and that it
     /// has sufficient authority endorsements (meeting the configured threshold),
-    /// then inserts it into the directory unless a descriptor at least as recent
-    /// is already there (PNP-008-MUST-030): an endorsed descriptor stays
-    /// valid for seven days, and an older one must not replace a newer one.
+    /// then stores it under the conflict rules of PNP-008-MUST-030 with the
+    /// endorsements that verified: an endorsed descriptor stays valid for seven
+    /// days, and an older one must not replace a newer one.
     pub fn handle_endorsed_descriptor(
         &mut self,
         desc: EndorsedDescriptor,
@@ -568,7 +660,11 @@ impl RelayDirectory {
                 "endorsed descriptor did not pass validation or meet authority threshold".into(),
             ));
         }
-        self.insert_if_newer(desc.descriptor);
+        let endorsements = desc.valid_endorsements(trust_roots::AUTHORITY_PUBKEYS);
+        self.insert_resolved(EndorsedDescriptor {
+            descriptor: desc.descriptor,
+            endorsements,
+        });
         Ok(())
     }
 
@@ -618,7 +714,14 @@ impl RelayDirectory {
                         now,
                     );
                     out.valid.push(entry.digest());
-                    if self.insert_if_newer(endorsed.descriptor) {
+                    let endorsements = endorsed.valid_endorsements(authority_pubkeys);
+                    if self
+                        .insert_resolved(EndorsedDescriptor {
+                            descriptor: endorsed.descriptor,
+                            endorsements,
+                        })
+                        .stored()
+                    {
                         out.stored += 1;
                     }
                 }
@@ -635,36 +738,130 @@ impl RelayDirectory {
         out
     }
 
-    /// Insert a validated descriptor unless one with the same PeerId and an equal or
-    /// later timestamp is held. Returns whether it was inserted.
-    fn insert_if_newer(&mut self, descriptor: RelayDescriptor) -> bool {
-        if let Some(existing) = self.descriptors.get(&descriptor.peer_id)
-            && existing.timestamp >= descriptor.timestamp
-        {
-            return false;
+    /// Store a validated descriptor with its endorsements under the conflict
+    /// rules of PNP-008-MUST-030: a newer descriptor of the relay replaces the
+    /// one held; one with the same `timestamp` is kept or replaced by the
+    /// bytewise order of `descriptor_cbor` (the smaller encoding is retained,
+    /// whichever arrived first); the same descriptor adds the endorsements it
+    /// brings that are not held yet; an older one is discarded. Endorsements go
+    /// with the descriptor they endorse. The caller has verified the
+    /// endorsements it passes (MUST-002); none is checked here.
+    pub fn insert_resolved(&mut self, received: EndorsedDescriptor) -> Resolution {
+        let peer_id = received.descriptor.peer_id;
+        let resolution = match self.descriptors.get(&peer_id) {
+            None => Resolution::New,
+            Some(held) => match received.descriptor.timestamp.cmp(&held.timestamp) {
+                std::cmp::Ordering::Greater => Resolution::Replaced,
+                std::cmp::Ordering::Less => Resolution::Discarded,
+                std::cmp::Ordering::Equal => {
+                    match received
+                        .descriptor
+                        .descriptor_cbor()
+                        .cmp(&held.descriptor_cbor())
+                    {
+                        std::cmp::Ordering::Less => Resolution::Replaced,
+                        std::cmp::Ordering::Equal => Resolution::Same,
+                        std::cmp::Ordering::Greater => Resolution::Discarded,
+                    }
+                }
+            },
+        };
+        match resolution {
+            Resolution::New | Resolution::Replaced => {
+                self.descriptors.insert(peer_id, received.descriptor);
+                self.endorsements.insert(peer_id, Vec::new());
+                self.merge_endorsements(&peer_id, received.endorsements);
+            }
+            Resolution::Same => self.merge_endorsements(&peer_id, received.endorsements),
+            Resolution::Discarded => {}
         }
-        self.insert(descriptor);
-        true
+        resolution
     }
 
-    /// Process a signed directory snapshot from an authority.
+    /// Add the endorsements of `incoming` whose authority is not among those
+    /// held for `peer_id`.
+    fn merge_endorsements(&mut self, peer_id: &PeerId, incoming: Vec<AuthorityEndorsement>) {
+        let held = self.endorsements.entry(*peer_id).or_default();
+        for e in incoming {
+            if !held
+                .iter()
+                .any(|h| h.authority_pubkey == e.authority_pubkey)
+            {
+                held.push(e);
+            }
+        }
+        if held.is_empty() {
+            self.endorsements.remove(peer_id);
+        }
+    }
+
+    /// Process a signed directory snapshot from an authority (PNP-008 §6.6,
+    /// MUST-114) against the compiled-in authorities.
     ///
-    /// Verifies the directory signature, then replaces all known descriptors
-    /// with those from the signed directory.
+    /// Verifies the directory's signature, then runs PNP-008-MUST-027 on every
+    /// entry with that entry's endorsements and stores the ones that pass under
+    /// MUST-030; an entry that fails is dropped and the rest is used.
     pub fn handle_signed_directory(
         &mut self,
         dir: SignedDirectory,
-    ) -> Result<(), crate::RelayError> {
-        if !dir.verify(trust_roots::AUTHORITY_PUBKEYS)? {
-            return Err(crate::RelayError::CellError(
-                "signed directory verification failed".into(),
-            ));
+    ) -> Result<ResponseIngest, crate::RelayError> {
+        self.handle_signed_directory_with(
+            dir,
+            trust_roots::AUTHORITY_PUBKEYS,
+            trust_roots::AUTHORITY_THRESHOLD,
+            unix_now(),
+        )
+    }
+
+    /// [`Self::handle_signed_directory`] against the given authorities as of `now`.
+    pub fn handle_signed_directory_with(
+        &mut self,
+        dir: SignedDirectory,
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now: u64,
+    ) -> Result<ResponseIngest, crate::RelayError> {
+        dir.check(authority_pubkeys)
+            .map_err(|e| crate::RelayError::CellError(e.to_string()))?;
+        Ok(self.ingest_endorsed(&dir.descriptors, authority_pubkeys, threshold, now))
+    }
+
+    /// Store the entries of a bootstrap bundle (PNP-008-MUST-115) or a signed
+    /// directory (MUST-114) that pass PNP-008-MUST-027 with their own
+    /// endorsements, under MUST-030. The bundle's or directory's own signature
+    /// is the caller's to check first. Nothing is counted against a federation
+    /// peer: an authority is not one.
+    pub fn ingest_endorsed(
+        &mut self,
+        entries: &[EndorsedDescriptor],
+        authority_pubkeys: &[[u8; 32]],
+        threshold: usize,
+        now: u64,
+    ) -> ResponseIngest {
+        let mut out = ResponseIngest::default();
+        for entry in entries {
+            let digest = entry.descriptor.digest();
+            if entry
+                .verify_threshold_at(authority_pubkeys, threshold, now)
+                .unwrap_or(false)
+            {
+                out.valid.push(digest);
+                let endorsements = entry.valid_endorsements(authority_pubkeys);
+                if self
+                    .insert_resolved(EndorsedDescriptor {
+                        descriptor: entry.descriptor.clone(),
+                        endorsements,
+                    })
+                    .stored()
+                {
+                    out.stored += 1;
+                }
+            } else {
+                out.refused
+                    .push((digest, crate::authority::ResponseEntryError::Invalid));
+            }
         }
-        self.descriptors.clear();
-        for endorsed in dir.descriptors {
-            self.insert(endorsed.descriptor);
-        }
-        Ok(())
+        out
     }
 
     /// Pick a random relay weighted by PNP-008 reputation score.
@@ -761,6 +958,7 @@ mod tests {
         let peer_id = PeerId([index; 32]);
         RelayDescriptor {
             peer_id,
+            alg: ED25519,
             identity_key: [index; 32],
             x25519_key: [index; 32],
             // Each descriptor gets a unique /16 subnet
