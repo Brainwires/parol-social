@@ -195,22 +195,19 @@ fn admin_token_matches(presented: &str, expected: &str) -> bool {
         .into()
 }
 
-/// Extract the real client IP, respecting X-Forwarded-For when the connecting
-/// IP is in the set of trusted proxy IPs (e.g., CDN edge servers).
+/// The address every per-client limit is keyed on: the proxy-reported client address when
+/// the connection comes from a trusted proxy (`client_ip::client_ip`, PNP-001-MUST-075),
+/// the connecting address otherwise; IPv6 on its /64 (`client_ip::limiter_key`).
 fn get_client_ip(
     connecting_ip: IpAddr,
     headers: &axum::http::HeaderMap,
     trusted_proxies: &HashSet<IpAddr>,
 ) -> IpAddr {
-    if trusted_proxies.contains(&connecting_ip)
-        && let Some(xff) = headers.get("x-forwarded-for")
-        && let Ok(xff_str) = xff.to_str()
-        && let Some(first_ip) = xff_str.split(',').next()
-        && let Ok(ip) = first_ip.trim().parse::<IpAddr>()
-    {
-        return ip;
-    }
-    connecting_ip
+    parolnet_relay_server::client_ip::limiter_key(parolnet_relay_server::client_ip::client_ip(
+        connecting_ip,
+        headers,
+        trusted_proxies,
+    ))
 }
 
 /// GET /bridge-info — returns bridge configuration JSON, rate-limited per
@@ -1442,7 +1439,7 @@ async fn main() {
             .collect();
         if !ips.is_empty() {
             info!(
-                "Configured {} trusted proxy IPs for X-Forwarded-For",
+                "Configured {} trusted proxy IPs (X-Real-IP, else the rightmost untrusted X-Forwarded-For entry)",
                 ips.len()
             );
         }

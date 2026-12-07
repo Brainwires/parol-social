@@ -49,3 +49,50 @@ async fn the_outbound_queue_is_bounded_and_a_run_of_drops_closes_the_socket() {
     }
     assert_eq!(held, OUTBOUND_QUEUE_FRAMES);
 }
+
+// -- §10.6 — the client address behind a trusted proxy is the proxy's, never the client's --
+
+#[clause("PNP-001-MUST-075")]
+#[test]
+fn the_client_address_comes_from_the_trusted_proxy_not_the_client() {
+    use parolnet_relay_server::client_ip::{client_ip, limiter_key};
+    use std::collections::HashSet;
+    use std::net::IpAddr;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let trusted = HashSet::from([ip("127.0.0.1")]);
+    let mut headers = parolnet_relay_server::client_ip::HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        "203.0.113.9, 198.51.100.7".parse().unwrap(),
+    );
+    // Through the trusted proxy, which appended the real address: the rightmost untrusted
+    // entry, not the one the client wrote.
+    assert_eq!(
+        client_ip(ip("127.0.0.1"), &headers, &trusted),
+        ip("198.51.100.7")
+    );
+    // Directly, with the same header: the connecting address, the header ignored.
+    assert_eq!(
+        client_ip(ip("198.51.100.7"), &headers, &trusted),
+        ip("198.51.100.7")
+    );
+    assert_eq!(
+        client_ip(ip("203.0.113.9"), &headers, &trusted),
+        ip("203.0.113.9")
+    );
+    // The proxy's single-valued header wins over X-Forwarded-For.
+    headers.insert("x-real-ip", "192.0.2.4".parse().unwrap());
+    assert_eq!(
+        client_ip(ip("127.0.0.1"), &headers, &trusted),
+        ip("192.0.2.4")
+    );
+    // IPv6 limits are keyed on the /64.
+    assert_eq!(
+        limiter_key(ip("2001:db8:a:b:1:2:3:4")),
+        limiter_key(ip("2001:db8:a:b:ffff::"))
+    );
+    assert_ne!(
+        limiter_key(ip("2001:db8:a:b::1")),
+        limiter_key(ip("2001:db8:a:c::1"))
+    );
+}
