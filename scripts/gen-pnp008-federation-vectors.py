@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Generate the PNP-008 v0.11 federation known answers (§4.1.1, §4.1.2, §5.5).
+
+Writes specs/vectors/PNP-008/federation_message_signing.json and
+specs/vectors/PNP-008/federation_link_framing.json. Everything here is computed
+independently of the Rust code: a small deterministic-CBOR encoder (RFC 8949
+§4.2.1), hashlib's SHA-256 and the Ed25519 of RFC 8032 §6, checked against
+RFC 8032 §7.1 TEST 1 before use. Nothing is transcribed by hand.
+
+Usage, from the repository root:
+
+    python3 -I scripts/gen-pnp008-federation-vectors.py
+"""
+
+import hashlib
+import json
+import os
+import struct
+
+# -- Ed25519 (RFC 8032 §6, reference arithmetic) ------------------------------
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    A = (y1 - x1) * (y2 - x2) % P
+    B = (y1 + x1) * (y2 + x2) % P
+    C = t1 * 2 * D * t2 % P
+    Dd = z1 * 2 * z2 % P
+    E, F, G, H = B - A, Dd - C, Dd + C, B + A
+    return (E * F % P, G * H % P, F * G % P, E * H % P)
+
+
+def _mul(s, pt):
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _add(q, pt)
+        pt = _add(pt, pt)
+        s >>= 1
+    return q
+
+
+def _recover_x(y, sign):
+    x2 = (y * y - 1) * pow(D * y * y + 1, P - 2, P)
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P != 0:
+        x = x * SQRT_M1 % P
+    if x & 1 != sign:
+        x = P - x
+    return x
+
+
+_GY = 4 * pow(5, P - 2, P) % P
+_GX = _recover_x(_GY, 0)
+G = (_GX, _GY, 1, _GX * _GY % P)
+
+
+def _compress(pt):
+    zinv = pow(pt[2], P - 2, P)
+    x, y = pt[0] * zinv % P, pt[1] * zinv % P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _sha512_int(*parts):
+    return int.from_bytes(hashlib.sha512(b"".join(parts)).digest(), "little")
+
+
+def _expand(secret):
+    h = hashlib.sha512(secret).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(secret):
+    a, _ = _expand(secret)
+    return _compress(_mul(a, G))
+
+
+def ed25519_sign(secret, msg):
+    a, prefix = _expand(secret)
+    A = _compress(_mul(a, G))
+    r = _sha512_int(prefix, msg) % L
+    R = _compress(_mul(r, G))
+    h = _sha512_int(R, A, msg) % L
+    s = (r + h * a) % L
+    return R + int.to_bytes(s, 32, "little")
+
+
+def _self_check():
+    # RFC 8032 §7.1 TEST 1 (empty message).
+    sk = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    sig = (
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555"
+        "fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    assert ed25519_public(sk).hex() == pk, "Ed25519 public key self-check"
+    assert ed25519_sign(sk, b"").hex() == sig, "Ed25519 signature self-check"
+
+
+# -- Deterministic CBOR (RFC 8949 §4.2.1) -------------------------------------
+
+
+class Map:
+    """A CBOR map; entries are sorted by encoded key when written."""
+
+    def __init__(self, entries):
+        self.entries = list(entries)
+
+
+def _head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    if n < 2**8:
+        return bytes([major << 5 | 24, n])
+    if n < 2**16:
+        return bytes([major << 5 | 25]) + struct.pack(">H", n)
+    if n < 2**32:
+        return bytes([major << 5 | 26]) + struct.pack(">I", n)
+    return bytes([major << 5 | 27]) + struct.pack(">Q", n)
+
+
+def cbor(v):
+    if v is None:
+        return b"\xf6"
+    if isinstance(v, bool):
+        return b"\xf5" if v else b"\xf4"
+    if isinstance(v, int):
+        assert v >= 0
+        return _head(0, v)
+    if isinstance(v, (bytes, bytearray)):
+        return _head(2, len(v)) + bytes(v)
+    if isinstance(v, str):
+        b = v.encode("utf-8")
+        return _head(3, len(b)) + b
+    if isinstance(v, list):
+        return _head(4, len(v)) + b"".join(cbor(x) for x in v)
+    if isinstance(v, Map):
+        enc = sorted((cbor(k), cbor(x)) for k, x in v.entries)
+        keys = [k for k, _ in enc]
+        assert len(set(keys)) == len(keys), "duplicate map key"
+        return _head(5, len(enc)) + b"".join(k + x for k, x in enc)
+    raise TypeError(type(v))
+
+
+# -- PNP-008 constructions ----------------------------------------------------
+
+SYNC_LABEL = b"PNP-008-federation-sync-v1"
+HEARTBEAT_LABEL = b"PNP-008-federation-heartbeat-v1"
+DIGEST_LABEL = b"PNP-008-descriptor-digest-v1"
+TYPE_SYNC = 0x06
+TYPE_HEARTBEAT = 0x07
+
+
+def without_signature(m):
+    return Map((k, v) for k, v in m.entries if k != "signature")
+
+
+def signing_input(label, m):
+    return label + cbor(without_signature(m))
+
+
+def frame(type_code, body):
+    payload = bytes([type_code]) + body
+    return struct.pack(">I", len(payload)) + payload
+
+
+def main():
+    _self_check()
+    assert (len(SYNC_LABEL), len(HEARTBEAT_LABEL), len(DIGEST_LABEL)) == (26, 31, 28)
+
+    seed = bytes(range(32))
+    relay_pub = ed25519_public(seed)
+
+    # A relay descriptor (PNP-008 §3, note on MUST-002). Its `signature` is a
+    # placeholder: the digest is over the bytes, whatever they sign.
+    descriptor = Map(
+        [
+            ("peer_id", hashlib.sha256(relay_pub).digest()),
+            ("identity_key", relay_pub),
+            ("x25519_key", b"\x33" * 32),
+            ("addr", Map([("V4", [[198, 51, 100, 7], 443])])),
+            ("bandwidth_class", 2),
+            ("uptime_secs", 86400),
+            ("timestamp", 1_800_000_000),
+            ("signature", b"\x44" * 64),
+            ("bandwidth_estimate", 1_000_000),
+            ("next_pubkey", None),
+        ]
+    )
+    descriptor_cbor = cbor(descriptor)
+    digest = hashlib.sha256(DIGEST_LABEL + descriptor_cbor).digest()
+
+    sync_fields = [
+        ("sync_id", b"\x11" * 16),
+        ("since_timestamp", 1_799_913_600),
+        ("iblt", b"\x22" * 16),
+        ("scope", "DescriptorsOnly"),
+        ("requested_digests", [b"\x01" * 32, digest]),
+        ("response_descriptors", [descriptor_cbor]),
+        ("timestamp", 1_800_000_100),
+    ]
+    sync_in = signing_input(SYNC_LABEL, Map(sync_fields))
+    sync_sig = ed25519_sign(seed, sync_in)
+    sync_cbor = cbor(Map(sync_fields + [("signature", sync_sig)]))
+
+    hb_fields = [
+        ("counter", 42),
+        ("load_hint", Map([("circuits", 10), ("bandwidth_bps", 1_000_000)])),
+        ("flags", 2),
+        ("timestamp", 1_800_000_000),
+    ]
+    hb_in = signing_input(HEARTBEAT_LABEL, Map(hb_fields))
+    hb_sig = ed25519_sign(seed, hb_in)
+    hb_cbor = cbor(Map(hb_fields + [("signature", hb_sig)]))
+
+    signing = {
+        "clauses": [
+            "PNP-008-MUST-007",
+            "PNP-008-MUST-078",
+            "PNP-008-MUST-106",
+            "PNP-008-MUST-107",
+        ],
+        "description": (
+            "PNP-008 v0.11 known answers, generated by scripts/gen-pnp008-federation-vectors.py. "
+            "A relay descriptor's deterministic CBOR and its digest SHA-256(label || cbor) "
+            "(section 4.1.1, MUST-106; the descriptor's `signature` is a placeholder, not a valid "
+            "signature). A FederationSync and a FederationHeartbeat signed by the Ed25519 key with "
+            "seed `relay_seed`: `signing_input` is label || deterministic CBOR of the map without "
+            "`signature` (section 4.1.2, MUST-007, MUST-107), `cbor` the whole message's "
+            "deterministic CBOR and `frame` len_be32 || type || cbor (MUST-078). The sync requests "
+            "the descriptor's digest and carries the descriptor."
+        ),
+        "relay_seed": seed.hex(),
+        "relay_public_key": relay_pub.hex(),
+        "descriptor": {
+            "fields": {
+                "peer_id": hashlib.sha256(relay_pub).hexdigest(),
+                "identity_key": relay_pub.hex(),
+                "x25519_key": ("33" * 32),
+                "addr": "198.51.100.7:443",
+                "bandwidth_class": 2,
+                "uptime_secs": 86400,
+                "timestamp": 1_800_000_000,
+                "signature": ("44" * 64),
+                "bandwidth_estimate": 1_000_000,
+                "next_pubkey": None,
+            },
+            "digest_label": DIGEST_LABEL.decode(),
+            "cbor": descriptor_cbor.hex(),
+            "digest": digest.hex(),
+        },
+        "sync": {
+            "fields": {
+                "sync_id": ("11" * 16),
+                "since_timestamp": 1_799_913_600,
+                "iblt": ("22" * 16),
+                "scope": "DescriptorsOnly",
+                "requested_digests": [("01" * 32), digest.hex()],
+                "response_descriptors": [descriptor_cbor.hex()],
+                "timestamp": 1_800_000_100,
+            },
+            "label": SYNC_LABEL.decode(),
+            "type": TYPE_SYNC,
+            "signing_input": sync_in.hex(),
+            "signature": sync_sig.hex(),
+            "cbor": sync_cbor.hex(),
+            "frame": frame(TYPE_SYNC, sync_cbor).hex(),
+        },
+        "heartbeat": {
+            "fields": {
+                "counter": 42,
+                "circuits": 10,
+                "bandwidth_bps": 1_000_000,
+                "flags": 2,
+                "timestamp": 1_800_000_000,
+            },
+            "label": HEARTBEAT_LABEL.decode(),
+            "type": TYPE_HEARTBEAT,
+            "signing_input": hb_in.hex(),
+            "signature": hb_sig.hex(),
+            "cbor": hb_cbor.hex(),
+            "frame": frame(TYPE_HEARTBEAT, hb_cbor).hex(),
+        },
+    }
+
+    framing = {
+        "clauses": ["PNP-008-MUST-077", "PNP-008-MUST-078", "PNP-008-MUST-079", "PNP-008-MUST-080"],
+        "description": (
+            "Federation-link on-wire framing: WSS path, frames len_be32 || type || cbor with the "
+            "length covering type and cbor, the payload type codes a link carries, 2 MiB cap. "
+            "Whole frames are in federation_message_signing.json."
+        ),
+        "wss_path": "/federation/v1",
+        "length_prefix_bytes": 4,
+        "length_prefix_encoding": "big-endian u32",
+        "type_bytes": 1,
+        "length_covers": "type || cbor",
+        "payload_types": {"FederationSync": TYPE_SYNC, "FederationHeartbeat": TYPE_HEARTBEAT},
+        "max_frame_bytes": 2 * 1024 * 1024,
+    }
+
+    out = os.path.join("specs", "vectors", "PNP-008")
+    for name, doc in [
+        ("federation_message_signing.json", signing),
+        ("federation_link_framing.json", framing),
+    ]:
+        with open(os.path.join(out, name), "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+
+
+if __name__ == "__main__":
+    main()
