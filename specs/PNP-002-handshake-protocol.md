@@ -1,12 +1,16 @@
 # PNP-002: ParolNet Handshake Protocol
 
 ### Status: CANDIDATE
-### Version: 0.12
-### Date: 2026-12-05
+### Version: 0.13
+### Date: 2026-12-07
 
 ---
 
 ## Changelog
+
+**v0.13 (2026-12-07) — A one-time pre-key is spent by a handshake that verified, not by one that named it**
+
+- §5.3 step 2 and §11.6 rule 9 (**PNP-002-MUST-013** and **PNP-002-MUST-057** restated, same clause IDs; new **PNP-002-MUST-063**): "delete after use" said nothing about an init that names a one-time pre-key and then fails step 4. The reference implementation removed the classical and the PQ one-time pre-key before verifying the ciphertext, so a party that can deliver inits (a hostile relay, a listed contact) could name each published id with garbage and empty a device's pools: honest initiators then failed with "unknown one-time pre-key" and, once the device republished without them, new sessions had only the signed pre-keys' freshness (security review M-4). A one-time pre-key, classical or post-quantum, is now spent only when the init that named it has verified (step 4); a failing init leaves every pre-key as it was. No wire change.
 
 **v0.12 (2026-12-05) — ML-KEM-1024 (wire-incompatible with v0.9 to v0.11)**
 
@@ -316,7 +320,7 @@ When Bob's bundle carries post-quantum pre-keys, §11.4 replaces this derivation
 ### 5.3 Handshake Response (Bob)
 
 1. Bob MUST verify that `spk_id_b` matches a current or recent SPK. **PNP-002-MUST-012** Bob SHOULD accept SPKs from the previous rotation period (to handle race conditions). **PNP-002-SHOULD-002**
-2. If `opk_id_b` is present, Bob MUST verify it matches an unused OPK and MUST delete that OPK after use (one-time property). **PNP-002-MUST-013**
+2. If `opk_id_b` is present, Bob MUST verify it matches an unused OPK and MUST delete that OPK once this handshake has used it (one-time property): after step 4 has verified Alice's ciphertext, and not before. **PNP-002-MUST-013** Bob MUST NOT delete, mark used or otherwise spend a one-time pre-key, classical or post-quantum (§11.6 rule 9), on account of a `HandshakeInit` that names it but fails any check of steps 1 to 4; such an init leaves every pre-key as it was, so that a party that can deliver inits cannot empty the pools by naming each published id. **PNP-002-MUST-063**
 3. Bob MUST perform the X3DH computation (DH operations are symmetric). **PNP-002-MUST-014**
 4. Bob MUST derive the same `init_key` and `init_iv` and verify Alice's ciphertext. **PNP-002-MUST-015**
 5. Bob MUST generate a fresh ephemeral key (EK_b) and a Double Ratchet initial keypair. **PNP-002-MUST-016**
@@ -643,7 +647,7 @@ AD_response = AD_init || ratchet_key (32)
 
 Bob processes a post-quantum `HandshakeInit` as §5.3 says, with these additions at step 2:
 
-9. If `pqopk_id_b` is set, Bob MUST verify it names an unused one-time PQ pre-key of his, and MUST delete that pre-key's decapsulation key after the handshake, used once like a classical OPK (§5.3 step 2); if `pqspk_id_b` is set, Bob MUST verify it names his current last-resort PQ pre-key or the one of the previous rotation period (§5.3 step 1, SHOULD-002); an init naming no such key MUST be rejected. **PNP-002-MUST-057** This includes a post-quantum init whose `spk_id_b` names an SPK of a classical bundle generation (one signed over `spk || spk_id`, with no PQSPK): that generation has no PQ pre-key for `pqspk_id_b` or `pqopk_id_b` to name, so the init names no such key and is rejected, whatever ids it carries. A classical generation is answered only by a classical init, and a post-quantum generation only by a post-quantum one (rule 10).
+9. If `pqopk_id_b` is set, Bob MUST verify it names an unused one-time PQ pre-key of his, and MUST delete that pre-key's decapsulation key once the init has verified (§5.3 step 4), used once like a classical OPK (§5.3 step 2, MUST-063: an init that fails spends nothing); if `pqspk_id_b` is set, Bob MUST verify it names his current last-resort PQ pre-key or the one of the previous rotation period (§5.3 step 1, SHOULD-002); an init naming no such key MUST be rejected. **PNP-002-MUST-057** This includes a post-quantum init whose `spk_id_b` names an SPK of a classical bundle generation (one signed over `spk || spk_id`, with no PQSPK): that generation has no PQ pre-key for `pqspk_id_b` or `pqopk_id_b` to name, so the init names no such key and is rejected, whatever ids it carries. A classical generation is answered only by a classical init, and a post-quantum generation only by a post-quantum one (rule 10).
 10. Bob MUST NOT accept a classical `HandshakeInit` (one without the three fields of §11.3) for a bundle generation he published with PQ pre-keys: a `HandshakeInit` whose `spk_id_b` names an SPK that was signed under `prekeys_v2_input` and which carries no `pq_ct` MUST be rejected. **PNP-002-MUST-058** An honest initiator that saw the PQ fields used them (rule 11); one that did not see them saw a bundle that does not verify (§11.2). So a classical init against a post-quantum bundle is either a downgrade attempt or a bug, and it is refused either way.
 
 ### 11.7 Policy: when a session is classical

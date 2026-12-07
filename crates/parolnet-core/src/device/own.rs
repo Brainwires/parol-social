@@ -639,6 +639,18 @@ impl OwnDevice {
 
     /// Take the one-time pre-key `id` out of the pool: it is used for one handshake and
     /// deleted with it (PNP-002 §5.3).
+    /// The one-time pre-key `id`, still in the pool: what a `HandshakeInit` naming it is
+    /// computed with before it verifies (PNP-002-MUST-063); [`Self::take_one_time_prekey`]
+    /// spends it once the init has.
+    pub fn one_time_prekey(&self, id: u32) -> Option<&OneTimePreKeyPair> {
+        self.opks.iter().find(|o| o.id == id)
+    }
+
+    /// The one-time PQ pre-key `id`, still in the pool (see [`Self::one_time_prekey`]).
+    pub fn pq_one_time_prekey(&self, id: u32) -> Option<&PqOneTimePreKeyPair> {
+        self.pqopks.iter().find(|o| o.id == id)
+    }
+
     pub fn take_one_time_prekey(&mut self, id: u32) -> Option<OneTimePreKeyPair> {
         let at = self.opks.iter().position(|o| o.id == id)?;
         Some(self.opks.remove(at))

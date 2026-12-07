@@ -1363,9 +1363,9 @@ impl Pairing {
         // a post-quantum init against a classical one names keys we never published.
         let pq = msg.pq()?;
         let kind = responder_session_kind(pq.is_some(), self.pqspk.is_some())?;
-        // The one-time pre-key is used for this handshake and deleted with it.
-        let opk = self.opk.take();
-        let opk_secret = match (x3dh.one_time_prekey_id, &opk) {
+        // The one-time pre-key is used for this handshake and deleted with it, once the init
+        // has verified (PNP-002-MUST-063): looked up here, taken out below.
+        let opk_secret = match (x3dh.one_time_prekey_id, &self.opk) {
             (None, _) => None,
             (Some(id), Some(opk)) if opk.id == id => Some(&opk.private_key),
             _ => return Err(bad("unknown one-time pre-key")),
@@ -1374,10 +1374,10 @@ impl Pairing {
         let pq_secret = match pq {
             None => None,
             Some((PqPreKeyRef::OneTime(id), _)) => {
-                // Taken out: used once, deleted with the handshake (PNP-002-MUST-062).
+                // Used once, deleted with the handshake (PNP-002-MUST-062) once it verified.
                 let opk = self
                     .pqopk
-                    .take()
+                    .as_ref()
                     .filter(|o| o.id == id)
                     .ok_or_else(|| bad("unknown one-time PQ pre-key"))?;
                 Some((
@@ -1439,6 +1439,10 @@ impl Pairing {
         ChaCha20Poly1305Cipher::new(&key)?
             .decrypt(&iv, &msg.ciphertext, &ad_init)
             .map_err(|_| bad("HandshakeInit does not verify"))?;
+        // Verified: the one-time pre-keys this init used are spent now (PNP-002-MUST-013,
+        // MUST-057, MUST-063); a failing init above left them in place.
+        self.opk = None;
+        self.pqopk = None;
 
         let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();

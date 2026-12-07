@@ -361,3 +361,75 @@ fn a_pairing_bundle_lives_for_its_pairing_only() {
     second.abort();
     assert!(!second.holds_prekeys(), "erased at the abort");
 }
+
+// A HandshakeInit that names a one-time pre-key (classical and PQ) and then fails to verify
+// spends nothing: the keys it named are still in the pools and the genuine init that names
+// them succeeds afterwards (PNP-002 v0.13; security review M-4).
+#[clause("PNP-002-MUST-063", "PNP-002-MUST-013", "PNP-002-MUST-057")]
+#[test]
+fn a_failing_init_does_not_spend_the_one_time_prekeys_it_names() {
+    let (a, mut b) = devices();
+    let bundle = b.bundle();
+    let (pending, init) = initiate(
+        &a,
+        key_of(&b),
+        &bundle,
+        &b.account_public(),
+        PqPolicy::Required,
+        None,
+        T0,
+    )
+    .unwrap();
+    let parsed = HandshakeInit::from_cbor(&init).unwrap();
+    let opk_id = parsed
+        .x3dh_header()
+        .unwrap()
+        .one_time_prekey_id
+        .expect("the init names a classical one-time pre-key");
+    let Some((PqPreKeyRef::OneTime(pqopk_id), _)) = parsed.pq().unwrap() else {
+        panic!("the init names a one-time PQ pre-key");
+    };
+    assert!(b.one_time_prekey(opk_id).is_some());
+    assert!(b.pq_one_time_prekey(pqopk_id).is_some());
+
+    // The same init with one ciphertext bit flipped: every lookup passes, the AEAD fails.
+    let mut forged = HandshakeInit::from_cbor(&init).unwrap();
+    forged.ciphertext[0] ^= 0x01;
+    let err = match respond(&mut b, key_of(&a), &forged.to_cbor().unwrap(), T0) {
+        Err(e) => e,
+        Ok(_) => panic!("a forged init is refused"),
+    };
+    assert!(err.to_string().contains("does not verify"), "{err}");
+    assert!(
+        b.one_time_prekey(opk_id).is_some(),
+        "the classical one-time pre-key is still there"
+    );
+    assert!(
+        b.pq_one_time_prekey(pqopk_id).is_some(),
+        "the one-time PQ pre-key is still there"
+    );
+    // Many such inits, the ids of the whole published pool: nothing is spent.
+    for _ in 0..8 {
+        let mut forged = HandshakeInit::from_cbor(&init).unwrap();
+        forged.ciphertext[3] ^= 0x80;
+        assert!(respond(&mut b, key_of(&a), &forged.to_cbor().unwrap(), T0).is_err());
+    }
+    assert!(b.one_time_prekey(opk_id).is_some());
+    assert!(b.pq_one_time_prekey(pqopk_id).is_some());
+
+    // The genuine init with the same ids succeeds, and only then are they spent.
+    let (session, resp) = respond(&mut b, key_of(&a), &init, T0).unwrap();
+    assert_eq!(session.kind(), SessionKind::PostQuantum);
+    assert!(
+        b.one_time_prekey(opk_id).is_none(),
+        "spent by the handshake"
+    );
+    assert!(
+        b.pq_one_time_prekey(pqopk_id).is_none(),
+        "spent by the handshake"
+    );
+    let (_, a_session) = complete(pending, &resp).unwrap();
+    assert_eq!(a_session.kind(), SessionKind::PostQuantum);
+    // Replayed now, the genuine init names spent keys and is refused (MUST-013, MUST-057).
+    assert!(respond(&mut b, key_of(&a), &init, T0).is_err());
+}
