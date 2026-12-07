@@ -422,22 +422,21 @@ fn device_lists_match_the_vector_byte_for_byte() {
                 .is_err(),
             "{what}: not what the account signed"
         );
-        // Issuing with the value is refused too.
-        assert!(
-            DeviceList::issue(
-                &ak,
-                3,
-                created_2,
-                Some(v2.hash().unwrap()),
-                None,
-                other.devices
-            )
-            .map(|_| ())
-            .err()
-            .is_some_and(
-                |e| matches!(e, DeviceListError::UnknownAlgorithm(_)) || what == "list alg"
-            )
-        );
+        // An entry with the value is refused at issue time too (the list's own alg is always
+        // the issuer's).
+        if what == "entry alg" {
+            assert!(matches!(
+                DeviceList::issue(
+                    &ak,
+                    3,
+                    created_2,
+                    Some(v2.hash().unwrap()),
+                    None,
+                    other.devices
+                ),
+                Err(DeviceListError::UnknownAlgorithm(0x02))
+            ));
+        }
     }
     // `v` is 2; a list of the earlier format is refused at decode time.
     let mut cbor = v2.to_cbor().unwrap();
@@ -624,11 +623,12 @@ fn supersedes_is_two_to_eight_distinct_ascending_hashes_in_the_trailer() {
         bad.verify(&ak.public_key_bytes()),
         Err(DeviceListError::BadSignature)
     );
-    // The CBOR has the key only on a merge, between prev_hash and devices.
+    // The CBOR has the key only on a merge, between prev_hash and devices (nine keys with it
+    // under v0.7, eight without: v, alg, peer_id, version, created, prev_hash, devices, sig).
     let cbor = merge.to_cbor().unwrap();
-    assert_eq!(cbor[0], 0xa8);
+    assert_eq!(cbor[0], 0xa9);
     assert!(cbor.windows(11).any(|w| w == b"\x6asupersedes"));
-    assert_eq!(v1.to_cbor().unwrap()[0], 0xa7);
+    assert_eq!(v1.to_cbor().unwrap()[0], 0xa8);
 }
 
 // ── §5.2 accepting ────────────────────────────────────────────────────────────

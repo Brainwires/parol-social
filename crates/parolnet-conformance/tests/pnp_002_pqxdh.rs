@@ -851,7 +851,8 @@ fn bundle_and_init_cbor_match_the_vector_and_land_in_the_stated_buckets() {
     let largest_cbor = WirePreKeyBundle::from_post_quantum(&largest)
         .to_cbor()
         .unwrap();
-    assert_eq!(largest_cbor.len(), 8710);
+    // PNP-002 v0.14 §11.1: 8718 bytes with the kem_id (8710 before it).
+    assert_eq!(largest_cbor.len(), 8718);
     assert!(largest_cbor.len() < 9 * 1024, "{}", largest_cbor.len());
     assert_eq!(select_bucket(largest_cbor.len()), Some(16384));
 }
@@ -1413,7 +1414,8 @@ fn a_stripped_device_bundle_is_refused_on_both_the_crypto_and_the_wire_path() {
     assert_eq!(
         keys,
         [
-            "dk", "spk", "spk_id", "spk_sig", "opks", "pqspk", "pqspk_id", "pqopks", "cert"
+            "dk", "spk", "spk_id", "spk_sig", "opks", "kem_id", "pqspk", "pqspk_id", "pqopks",
+            "cert"
         ]
     );
     let mut stripped_link = link.clone();
@@ -1521,9 +1523,18 @@ proptest! {
         };
         let alice = PqxdhKeyAgreement { identity: alice_id };
         let (sk_a, header) = alice.initiate(&bundle).unwrap();
-        let expected = if pqopks > 0 { PqPreKeyRef::OneTime(10) } else { PqPreKeyRef::LastResort(1) };
-        prop_assert_eq!(header.pq_prekey, expected);
-        let pq_secret = if pqopks > 0 { &pqopk_pairs[0].secret } else { &pqspk.secret };
+        // A one-time key when there is one, any of those offered (security review I-5), else
+        // the last-resort key; Bob decapsulates with the key the init names.
+        let pq_secret = match header.pq_prekey {
+            PqPreKeyRef::OneTime(id) => {
+                prop_assert!(pqopks > 0);
+                &pqopk_pairs.iter().find(|p| p.id == id).expect("a published key").secret
+            }
+            PqPreKeyRef::LastResort(id) => {
+                prop_assert_eq!((pqopks, id), (0, 1));
+                &pqspk.secret
+            }
+        };
         let bob = PqxdhKeyAgreement { identity: bob_id };
         let sk_b = bob.respond(&header, &spk_key.private_key, opk.as_ref().map(|o| &o.private_key), pq_secret).unwrap();
         prop_assert_eq!(sk_a.0, sk_b.0);

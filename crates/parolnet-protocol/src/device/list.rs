@@ -674,7 +674,10 @@ mod tests {
         let ak = ak();
         let v1 = DeviceList::first(&ak, 10, entry(2, Some("Studio desktop"), true)).unwrap();
         let bytes = v1.to_cbor().unwrap();
-        assert_eq!(bytes[0], 0xa7, "seven keys without supersedes");
+        assert_eq!(
+            bytes[0], 0xa8,
+            "eight keys without supersedes (v, alg, ...)"
+        );
         let back = DeviceList::from_cbor(&bytes).unwrap();
         assert_eq!(back, v1);
 

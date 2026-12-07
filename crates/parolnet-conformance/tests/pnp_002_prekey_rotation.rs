@@ -265,11 +265,23 @@ fn one_time_pq_prekeys_are_used_once_and_replenished() {
     let Some((_, PqPreKeyRef::OneTime(used), _)) = init.pq().unwrap() else {
         panic!("a one-time PQ pre-key was in the bundle");
     };
-    // The same bundle again names the same, now used, key: refused.
-    let err = handshake(&a, &mut b, &bundle, PqPolicy::Required, T0).expect_err("refused");
+    let used_opk = init
+        .x3dh_header()
+        .unwrap()
+        .one_time_prekey_id
+        .expect("a classical one-time pre-key was in the bundle");
+    // A bundle that offers only the used keys (an initiator takes one of those offered at
+    // random, security review I-5, so the bundle as published might name a fresh one): the
+    // used classical key is refused ...
+    let mut used_only = bundle.clone();
+    if let DevicePreKeyBundleKind::PostQuantum(b) = &mut used_only {
+        b.one_time_prekeys.retain(|o| o.id == used_opk);
+        b.pq.pqopks.retain(|o| o.id == used);
+    }
+    let err = handshake(&a, &mut b, &used_only, PqPolicy::Required, T0).expect_err("refused");
     assert!(err.contains("unknown one-time"), "{err}");
-    // Named alone (the classical one-time pre-key left out), the used PQOPK is refused too.
-    let mut pq_only = bundle.clone();
+    // ... and so is the used PQOPK named alone (the classical one left out).
+    let mut pq_only = used_only.clone();
     if let DevicePreKeyBundleKind::PostQuantum(b) = &mut pq_only {
         b.one_time_prekeys.clear();
     }

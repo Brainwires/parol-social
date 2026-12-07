@@ -93,10 +93,12 @@ proptest! {
     }
 
     /// The cleartext header (PNP-001 §3.2) in both shapes (with and without
-    /// `dest_device_id`): encode, decode, re-encode gives the same bytes.
+    /// `dest_device_id`): encode, decode, re-encode gives the same bytes. The version is 1:
+    /// the decoder refuses every other (PNP-001-MUST-002), which `other_versions_are_refused`
+    /// checks.
     #[test]
     fn cleartext_header_round_trips(
-        version in any::<u8>(), msg_type in any::<u8>(), dest in any::<[u8; 32]>(),
+        version in Just(1u8), msg_type in any::<u8>(), dest in any::<[u8; 32]>(),
         id in any::<[u8; 16]>(), ts in any::<u64>(), ttl in any::<u16>(),
         hint in proptest::option::of(any::<[u8; 32]>()),
         device in proptest::option::of(any::<[u8; 32]>()),
@@ -160,10 +162,12 @@ proptest! {
         back.verify(&ak.public_key_bytes()).unwrap();
     }
 
-    /// The link code (PNP-014 §6.1): payload, text, payload.
+    /// The link code (PNP-014 §6.1): payload, text, payload. `net` is one of the three the
+    /// specification defines (0x01 internet relay, 0x02 LAN, 0x03 Bluetooth); the decoder
+    /// refuses any other.
     #[test]
     fn link_code_round_trips(
-        dk in any::<[u8; 32]>(), ls in any::<[u8; 32]>(), now in 0u64..(1u64 << 40), net in any::<u8>(),
+        dk in any::<[u8; 32]>(), ls in any::<[u8; 32]>(), now in 0u64..(1u64 << 40), net in 1u8..=3,
         relay in proptest::option::of("[a-z0-9.-]{1,40}:[0-9]{1,5}"),
     ) {
         let payload = LinkPayload::new(dk, parolnet_crypto::link::LinkSeed(ls), relay, now, net);
@@ -172,16 +176,36 @@ proptest! {
         prop_assert_eq!(back, payload);
     }
 
-    /// The channel binding (PNP-001 §10.5.1): fingerprints in, the same out.
+    /// The channel binding (PNP-001 §10.5.1): the decoder canonicalises (normalised,
+    /// sorted, no duplicates), so a canonical binding round-trips as it is and any other
+    /// decodes to its canonical form, which then round-trips.
     #[test]
     fn channel_binding_round_trips(
         local in proptest::collection::vec("sha-256 [0-9A-F]{2}(:[0-9A-F]{2}){31}", 1..3),
         remote in proptest::collection::vec("sha-256 [0-9A-F]{2}(:[0-9A-F]{2}){31}", 1..3),
     ) {
-        let b = ChannelBinding { v: parolnet_protocol::channel_binding::CHANNEL_BINDING_VERSION, local, remote };
-        let bytes = b.encode();
-        let back = ChannelBinding::decode(&bytes).unwrap();
-        prop_assert_eq!(back, b);
+        let v = parolnet_protocol::channel_binding::CHANNEL_BINDING_VERSION;
+        let canonical = |mut l: Vec<String>| { l.sort(); l.dedup(); l };
+        let b = ChannelBinding { v, local: local.clone(), remote: remote.clone() };
+        let back = ChannelBinding::decode(&b.encode()).unwrap();
+        prop_assert_eq!(&back, &ChannelBinding { v, local: canonical(local), remote: canonical(remote) });
+        prop_assert_eq!(ChannelBinding::decode(&back.encode()).unwrap(), back);
+    }
+
+    /// A cleartext header of another version is refused, whatever else it carries.
+    #[test]
+    fn other_versions_are_refused(version in 2u8..=255, msg_type in any::<u8>()) {
+        let h = CleartextHeader {
+            version,
+            msg_type,
+            dest_peer_id: PeerId([1; 32]),
+            message_id: [2; 16],
+            timestamp: 300,
+            ttl_and_hops: 0,
+            source_hint: None,
+            dest_device_id: None,
+        };
+        prop_assert!(decode_header(&encode_header(&h).unwrap()).is_err());
     }
 }
 

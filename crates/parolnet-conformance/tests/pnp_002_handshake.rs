@@ -677,12 +677,21 @@ fn ed25519_to_x25519_conversion_uses_audited_library() {
     ikm.extend_from_slice(opk.private_key.diffie_hellman(&ek_a).as_bytes());
     let by_hand = hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, b"ParolNet_X3DH_v1").unwrap();
     assert_eq!(by_hand, sk_b.0, "SK from the library's conversion");
-    // The map is a function of the point, not of its encoding: the key with its sign bit
-    // flipped is another point and gives another u-coordinate (or none).
-    let mut other = alice.public_key_bytes();
-    other[31] ^= 0x80;
+    // The map u = (1 + y) / (1 - y) depends on y alone: the encoding with the sign bit of x
+    // flipped is the point (-x, y) and gives the same u, and a key with another y is another
+    // point with another u (or no point at all).
+    let mut negated = alice.public_key_bytes();
+    negated[31] ^= 0x80;
+    assert_eq!(
+        CompressedEdwardsY(negated)
+            .decompress()
+            .map(|p| p.to_montgomery().to_bytes()),
+        Some(*ik_a_x.as_bytes())
+    );
+    let mut other_y = alice.public_key_bytes();
+    other_y[0] ^= 0x01;
     assert!(
-        CompressedEdwardsY(other)
+        CompressedEdwardsY(other_y)
             .decompress()
             .is_none_or(|p| p.to_montgomery().to_bytes() != *ik_a_x.as_bytes())
     );
