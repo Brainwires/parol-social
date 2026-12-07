@@ -106,8 +106,11 @@ successful pull.
 On the secondary VPS:
 
 ```
-docker compose up -d --build
+scripts/deploy.sh
 ```
+
+(It builds with the commit stamped in, and fails unless `/health` reports that commit; see
+`server/README.md`.)
 
 Note: the repo ships the secondary service as a profiled entry
 (`docker compose --profile secondary up -d relay-secondary`) intended

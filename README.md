@@ -152,12 +152,17 @@ and cache rules, the relay behind it at the same origin. Nothing has to be built
 first. To deploy or update:
 
 ```bash
-git pull && docker compose up -d --build
+scripts/deploy.sh
 ```
 
+It refuses a checkout with local changes, runs `git pull --ff-only`, builds with `BUILD_COMMIT`
+(the full commit), `BUILD_VERSION` and `BUILD_DATE`, has the image build check every source
+file in the context against that commit (`build-manifest.sha256`; a stale context or layer fails
+the build), restarts the service, and fails unless `/health` then reports the commit it built.
 Build arguments: `AUTHORITY_PUBKEYS` (comma-separated hex Ed25519 keys) and
 `AUTHORITY_THRESHOLD` are baked into the wasm core (the dev placeholder keys when empty);
-`BUILD_COMMIT`, `BUILD_VERSION`, `BUILD_DATE` are printed by the container at startup. The
+`BUILD_COMMIT`, `BUILD_VERSION`, `BUILD_DATE` are printed by the container at startup, and
+`/health` reports `commit` and `built`. The
 first build takes a while (Rust twice: the relay and the wasm core); later builds reuse the
 Rust and Denext layers when only the app changes. `scripts/image-smoke.sh http://127.0.0.1:1411`
 checks a running container (CI's `image` job runs it). See [server/README.md](server/README.md).

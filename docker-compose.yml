@@ -3,9 +3,11 @@ services:
     build:
       context: .
       args:
-        # What is running, in the startup banner and /health (S12): set them in the shell
-        # (`BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build`) or in
-        # .env. Empty means a build whose origin was not recorded.
+        # What is running, in the startup banner and /health (S12). Deploy with
+        # scripts/deploy.sh: it sets all three (BUILD_COMMIT is the full `git rev-parse HEAD`),
+        # writes the build manifest the Dockerfile's source check verifies, and fails unless
+        # /health then reports the commit it built. Empty means a build whose origin was not
+        # recorded; the banner warns about it.
         BUILD_COMMIT: ${BUILD_COMMIT:-}
         BUILD_VERSION: ${BUILD_VERSION:-}
         BUILD_DATE: ${BUILD_DATE:-}

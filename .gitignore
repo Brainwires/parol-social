@@ -14,3 +14,5 @@ docker-compose.override.yml
 dist/
 dist-verify/
 relay-data/
+# Written by scripts/deploy.sh for the image build, removed after.
+build-manifest.sha256

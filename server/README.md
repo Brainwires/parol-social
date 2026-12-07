@@ -35,7 +35,7 @@ docker build -t parolnet .
 docker run -d -p 1411:80 parolnet
 ```
 
-The image builds the relay and the web app from source (multi-stage `Dockerfile`: no host-side build step) and runs them on `nginx:alpine`: the distribution landing page at `/`, the web app's static export (`web/out`) at `/pwa/`, the relay behind nginx at the same origin (`/ws`, `/turn-credentials`, ...). Deploy or update with `git pull && docker compose up -d --build`; check a running container with `scripts/image-smoke.sh http://127.0.0.1:1411`.
+The image builds the relay and the web app from source (multi-stage `Dockerfile`: no host-side build step) and runs them on `nginx:alpine`: the distribution landing page at `/`, the web app's static export (`web/out`) at `/pwa/`, the relay behind nginx at the same origin (`/ws`, `/turn-credentials`, ...). Deploy or update with `scripts/deploy.sh` from the checkout: it refuses local changes, runs `git pull --ff-only`, builds with `BUILD_COMMIT` / `BUILD_VERSION` / `BUILD_DATE`, has the Dockerfile verify the build context file by file against the commit (`build-manifest.sha256`), restarts the service, and fails loudly unless `/health` then reports the commit it built (`"commit": "<sha>"`; the startup banner prints it too). `NO_PULL=1 scripts/deploy.sh` deploys the checked-out commit (a rollback). A plain `docker compose up -d --build` still works, but records no commit and verifies nothing. Check a running container with `EXPECT_COMMIT=$(git rev-parse HEAD) scripts/image-smoke.sh http://127.0.0.1:1411`.
 
 The legacy PWA that was in `pwa/` has been removed from the repository. The new app's service worker at `/pwa/sw.js` takes over from the old one at the same scope and deletes its caches.
 

@@ -419,6 +419,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+      - name: Build manifest (the Dockerfile's source check, as scripts/deploy.sh writes it)
+        run: |
+          {
+            echo "# commit ${{ github.sha }}"
+            git ls-files -z -- rust-toolchain.toml Cargo.toml Cargo.lock .cargo crates xtask web server \
+              | xargs -0 sha256sum
+          } > build-manifest.sha256
       - name: Build the image
         uses: docker/build-push-action@v7
         with:
@@ -452,6 +459,8 @@ jobs:
           docker logs parolnet-ci
           exit 1
       - name: Smoke checks
+        env:
+          EXPECT_COMMIT: ${{ github.sha }}
         run: scripts/image-smoke.sh http://127.0.0.1:8080
       - name: Container log
         if: always()
