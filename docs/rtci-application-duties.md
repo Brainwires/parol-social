@@ -47,10 +47,9 @@ defaults to 5 MiB (was 1 MiB). ParolNet sets neither, so it takes both. 0.6.13 c
 often the engine works, not what it does: a pipeline pass runs only when some handler has
 something to do, `PeerDriver` runs a deadline that is already due at once instead of on the
 next 1 ms timer tick (connection setup is a few milliseconds shorter), and an idle connection
-holds less memory. It also fixes two things ParolNet's calls do not reach today: a codec of
-another clock rate sent with `with_ssrc_per_clock_rate(true)` kept its header extensions
-(ParolNet keeps one SSRC per stream), and an interceptor reached through a `Box` is told when
-a stream moves to another RTP session rather than that it ended.
+holds less memory. It also fixes one thing ParolNet's calls do not reach today: an interceptor
+reached through a `Box` is told when a stream moves to another RTP session rather than that it
+ended.
 
 ## How the rows were chosen
 
