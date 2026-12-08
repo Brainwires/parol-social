@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — rtci 0.6.13 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
+
+- The engine moves from 0.6.12 to 0.6.13: the same behaviour with less work per packet and per
+  wake (allocations per media packet down about two thirds), a slightly shorter connection setup
+  and less memory per idle connection. `docs/rtci-application-duties.md` lists what reaches
+  ParolNet.
+
 ### Changed — rtci 0.6.12 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
 
 - The engine moves from 0.6.11 to 0.6.12. What ParolNet runs on changes: the stream driver runs
