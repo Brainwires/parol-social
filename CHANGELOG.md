@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — rtci 0.6.12 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
+
+- The engine moves from 0.6.11 to 0.6.12. What ParolNet runs on changes: the stream driver runs
+  timers only when due and idles up to 1 s between steps (far less CPU per idle connection), and
+  the SCTP receive window defaults to 5 MiB (more data-channel throughput on long paths). 0.6.12
+  also adds a frame API, a TURN server, WHIP/WHEP and LossBasedBweV2, none of which ParolNet uses.
+
 ### Changed — rtci 0.6.11 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
 
 - The engine moves from 0.6.10 to 0.6.11 (only the rtci crates change in the lock files). 0.6.11

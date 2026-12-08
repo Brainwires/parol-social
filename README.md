@@ -44,7 +44,7 @@ keeps is in [PRIVACY.md](PRIVACY.md).
   pre-keys rotate weekly, `pq_policy` (default `required`) is a stored setting, and no session is
   ever in a backup. Calls between two native clients are keyed post-quantum too: DTLS 1.3 with
   the hybrid `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, RFC 10024), which the engine
-  (`rtci` 0.6.11) offers first at ParolNet's setting, with `X25519MLKEM768` second for browser
+  (`rtci` 0.6.12) offers first at ParolNet's setting, with `X25519MLKEM768` second for browser
   peers; a callee whose caller lists `pq-dtls` (another native client) requires the hybrid, so
   such a call fails rather than key classically (PNP-011 §5.2). Not post-quantum:
   signatures (Ed25519); a call with a browser peer is as the browser's DTLS is, and is not
