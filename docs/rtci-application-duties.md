@@ -22,8 +22,8 @@ in the engine (ParolNet keeps its own 300 ms limit in `parolnet-rtc` for now), a
 `RTCRtpSender::send_codec` gives the codec an encoding is sent with, with the remote description's
 parameters.
 
-ParolNet is now on rtci 0.6.12 (`Cargo.lock`). The rows below have not been re-audited against
-0.6.4 to 0.6.12. What those releases added at the boundary with the application: the
+ParolNet is now on rtci 0.6.13 (`Cargo.lock`). The rows below have not been re-audited against
+0.6.4 to 0.6.13. What those releases added at the boundary with the application: the
 post-quantum DTLS 1.3 key exchange (`X25519MLKEM768` first by default in 0.6.5;
 `SettingEngineBuilder::with_prefer_post_quantum_1024`, which ParolNet turns on in
 `parolnet-rtc`, in 0.6.7), the negotiated group as a statistic (`RTCStatsReport::tls_group`,
@@ -43,7 +43,14 @@ DTLS roles, which ParolNet's own web-to-native call has not been checked against
 `THREAT_MODEL.md` still claims nothing for a call with the web app. 0.6.12 changes two things ParolNet runs on:
 `rtci-stream-driver`'s `PeerDriver` runs the connection's timers only when they are due and an
 idle task waits up to 1 s between steps (was 20 ms), and the data channel's SCTP receive window
-defaults to 5 MiB (was 1 MiB). ParolNet sets neither, so it takes both.
+defaults to 5 MiB (was 1 MiB). ParolNet sets neither, so it takes both. 0.6.13 changes how
+often the engine works, not what it does: a pipeline pass runs only when some handler has
+something to do, `PeerDriver` runs a deadline that is already due at once instead of on the
+next 1 ms timer tick (connection setup is a few milliseconds shorter), and an idle connection
+holds less memory. It also fixes two things ParolNet's calls do not reach today: a codec of
+another clock rate sent with `with_ssrc_per_clock_rate(true)` kept its header extensions
+(ParolNet keeps one SSRC per stream), and an interceptor reached through a `Box` is told when
+a stream moves to another RTP session rather than that it ended.
 
 ## How the rows were chosen
 
