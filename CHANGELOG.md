@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — rtci 0.6.11 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
+
+- The engine moves from 0.6.10 to 0.6.11 (only the rtci crates change in the lock files). 0.6.11
+  adds opt-in observability (event log, plaintext capture), a STUN server, memory-safety and
+  platform CI, and documentation; nothing ParolNet uses changes. Its CI records that Chromium 156
+  and Firefox 157 key DTLS 1.3 with X25519MLKEM768 with rtci; ParolNet's web-to-native call is not
+  yet checked against that, so the threat model's claims are unchanged.
+
 ### Changed — rtci 0.6.10 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `TURN-SELF-HOST.md`, `specs/PNP-011-calls.md`)
 
 - The engine moves from 0.6.9 to 0.6.10: the pause/resume interceptor's per-source map is bounded,
