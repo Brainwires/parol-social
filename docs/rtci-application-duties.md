@@ -22,8 +22,8 @@ in the engine (ParolNet keeps its own 300 ms limit in `parolnet-rtc` for now), a
 `RTCRtpSender::send_codec` gives the codec an encoding is sent with, with the remote description's
 parameters.
 
-ParolNet is now on rtci 0.6.10 (`Cargo.lock`). The rows below have not been re-audited against
-0.6.4 to 0.6.10. What those releases added at the boundary with the application: the
+ParolNet is now on rtci 0.6.11 (`Cargo.lock`). The rows below have not been re-audited against
+0.6.4 to 0.6.11. What those releases added at the boundary with the application: the
 post-quantum DTLS 1.3 key exchange (`X25519MLKEM768` first by default in 0.6.5;
 `SettingEngineBuilder::with_prefer_post_quantum_1024`, which ParolNet turns on in
 `parolnet-rtc`, in 0.6.7), the negotiated group as a statistic (`RTCStatsReport::tls_group`,
@@ -36,7 +36,11 @@ when the caller lists `pq-dtls`, PNP-011 section 5.2: `RtcConfig::require_post_q
 TURN server without one is not used). ParolNet refuses `turns:` and runs TURN over UDP only
 (`with_turn_over_streams(false)`), so 0.6.10 changes nothing for it; when `turns:` is accepted, a
 callee that requires the hybrid needs a TURN server whose TLS offers X25519MLKEM768 or
-SecP384r1MLKEM1024 (`TURN-SELF-HOST.md`).
+SecP384r1MLKEM1024 (`TURN-SELF-HOST.md`). 0.6.11 adds nothing at this boundary that ParolNet uses (an
+opt-in event log and plaintext capture, a STUN server, a `tracing` feature); its interop run
+records that Chromium 156 and Firefox 157 negotiate DTLS 1.3 with X25519MLKEM768 with rtci in both
+DTLS roles, which ParolNet's own web-to-native call has not been checked against, so
+`THREAT_MODEL.md` still claims nothing for a call with the web app.
 
 ## How the rows were chosen
 
