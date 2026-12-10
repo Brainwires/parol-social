@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use parolnet_rtc::rtci::media_stream::MediaStreamTrackId;
 use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
@@ -37,7 +38,7 @@ async fn description(rx: &mut Receiver<RtcEvent>, seen: &mut Seen) -> RTCSession
 #[derive(Default)]
 struct Seen {
     connected: bool,
-    kinds: HashMap<String, RtpCodecKind>,
+    kinds: HashMap<MediaStreamTrackId, RtpCodecKind>,
     packets: HashMap<RtpCodecKind, usize>,
     /// The peer's Opus parameters, as reported.
     opus: Vec<String>,

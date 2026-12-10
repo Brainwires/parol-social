@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use parolnet_rtc::rtci::media_stream::MediaStreamTrackId;
 use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
 use parolnet_rtc::rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
@@ -20,7 +21,7 @@ pub struct Seen {
     pub states: Vec<RTCPeerConnectionState>,
     pub channel: Option<usize>,
     pub messages: Vec<Vec<u8>>,
-    pub kinds: HashMap<String, RtpCodecKind>,
+    pub kinds: HashMap<MediaStreamTrackId, RtpCodecKind>,
     pub rtp: HashMap<MediaKind, usize>,
     pub remote_media: Vec<(MediaKind, bool)>,
     /// The peer's Opus parameters, as reported.
