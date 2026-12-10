@@ -98,7 +98,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use rtci;
 pub use rtci_stream_driver;
 
-pub mod jitter;
+pub use rtci_audio::jitter;
 pub mod monitor;
 #[cfg(feature = "test-turn")]
 pub mod test_turn;

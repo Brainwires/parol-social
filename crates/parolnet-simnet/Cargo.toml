@@ -4,22 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Test-only: a deterministic in-memory network (loss, jitter, reordering, a rate cap) that runs parolnet-rtc in virtual time, and the call scenarios checked on it"
+description = "Test-only: ParolNet PNP-011 call scenarios on rtci-simnet in virtual time"
 publish = false
 
 [features]
-# The video scenarios with the real encoder: the test pattern through the system's libvpx
-# (as the desktop app sends it) instead of the model encoder. Needs libvpx installed.
-vpx = ["parolnet-media/vpx"]
+# The video scenarios with the real encoder: the test pattern through libvpx (dlopen via
+# rtci-video) instead of the model encoder. Needs libvpx installed at runtime.
+vpx = ["dep:rtci-capture", "dep:rtci-video"]
 
 [dependencies]
 parolnet-rtc.workspace = true
+rtci-simnet = { workspace = true, features = ["mock-runtime"] }
 # The virtual-time runtime and in-memory network (`MockRuntime`) the simulation runs on;
-# `runtime-mock` also turns on rtci's test-only `deterministic` feature
-# (`MockRuntime::deterministic`: the engine's randomness and wall clock from the seed).
+# `runtime-mock` also turns on rtci's test-only `deterministic` feature.
 rtci-stream-driver = { workspace = true, features = ["runtime-mock"] }
-# Default features only (pure Rust): the tone, Opus, the playout buffer.
-parolnet-media = { workspace = true, features = ["opus"] }
+# Pure-Rust audio: tone, Opus, playout buffer.
+rtci-audio = { workspace = true, features = ["opus"] }
+rtci-capture = { workspace = true, features = ["synthetic"], optional = true }
+rtci-video = { workspace = true, features = ["libvpx"], optional = true }
 # Channels and `select!` only: the simulation's clock and tasks are the mock runtime's.
 tokio = { workspace = true, features = ["sync", "macros"] }
 bytes = "1.12"

@@ -132,7 +132,7 @@ fn main() -> anyhow::Result<()> {
 
 fn spike_main() -> anyhow::Result<()> {
     let args = parse_args()?;
-    eprintln!("libvpx {}", parolnet_media::vp8::libvpx_version());
+    eprintln!("libvpx via rtci-video");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

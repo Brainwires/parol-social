@@ -26,19 +26,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use parolnet_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
-use parolnet_media::duplex::{AudioDuplex, DuplexError, PlayoutBuffer};
-use parolnet_media::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
-use parolnet_media::processing::{ProcessingConfig, new_processor};
-use parolnet_media::source::{NullSink, PatternPixel, PatternSource, ToneSource};
-use parolnet_media::vp8::Vp8Encoder;
-use parolnet_media::{
-    AudioSink, AudioSource, DeviceInfo, FRAME_20MS, I420Frame, MediaError, SAMPLE_RATE,
-    VideoFormat, VideoSource, audio_io, camera,
-};
 use parolnet_rtc::rtci::media::io::sample_builder::SampleBuilder;
 use parolnet_rtc::rtci::rtp::codec::vp8::Vp8Packet;
+use rtci_audio::duplex::{AudioDuplex, DuplexError, PlayoutBuffer};
+use rtci_audio::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
+use rtci_audio::processing::{ProcessingConfig, new_processor};
+use rtci_audio::source::{NullSink, ToneSource};
+use rtci_audio::{
+    AudioSink, AudioSource, DeviceInfo, FRAME_20MS, MediaError, SAMPLE_RATE, audio_io,
+};
+use rtci_capture::{I420Frame, PatternPixel, PatternSource, VideoFormat, VideoSource, camera};
+use rtci_video::codec::libvpx::{VpxCodec, VpxEncoder};
+use rtci_video::encoder::VideoEncoder as _;
 
-use crate::frame::{FrameSlot, Presentable};
+use crate::frame::{FrameSlot, Presentable, i420_view};
 use crate::receiver::{Stats, decode_loop};
 
 /// The audio thread's cadence.
@@ -86,7 +87,13 @@ pub struct DeviceLists {
 /// List the devices. Slow on some systems: call it off the UI thread.
 pub fn list_devices() -> DeviceLists {
     DeviceLists {
-        cameras: camera::cameras(),
+        cameras: camera::cameras()
+            .into_iter()
+            .map(|d| DeviceInfo {
+                id: d.id,
+                name: d.name,
+            })
+            .collect(),
         microphones: audio_io::input_devices(),
         speakers: audio_io::output_devices(),
     }
@@ -376,7 +383,13 @@ struct VideoSender {
 impl VideoSender {
     fn run(mut self) {
         let (format, kbps) = send_format();
-        let mut encoder = match Vp8Encoder::new(format.width, format.height, format.fps, kbps) {
+        let mut encoder = match VpxEncoder::new(
+            VpxCodec::Vp8,
+            format.width,
+            format.height,
+            format.fps,
+            kbps * 1000,
+        ) {
             Ok(e) => e,
             Err(e) => {
                 tracing::warn!("{e}");
@@ -407,10 +420,8 @@ impl VideoSender {
             // than it carries.
             let wanted = encoder_kbps(self.shared.target_bps.load(Ordering::Relaxed), kbps);
             if wanted != encoder_rate {
-                match encoder.set_bitrate(wanted) {
-                    Ok(()) => encoder_rate = wanted,
-                    Err(e) => tracing::debug!("{e}"),
-                }
+                encoder.set_bitrate(wanted * 1000);
+                encoder_rate = wanted;
             }
             let off = self.shared.camera_off.load(Ordering::Relaxed);
             if off && self.shared.renegotiated.load(Ordering::Relaxed) {
@@ -468,7 +479,8 @@ impl VideoSender {
             };
             let Some(picture) = picture else { continue };
             let key = self.shared.force_keyframe.swap(false, Ordering::Relaxed);
-            match encoder.encode(&picture, key) {
+            let pic = i420_view(&picture);
+            match encoder.encode(&pic, key) {
                 Ok(Some(e)) => {
                     // The RTP clock follows the real frame times (a camera in low light
                     // slows down; black frames come once a second), not a nominal 30 fps.
@@ -502,7 +514,8 @@ impl VideoSender {
         // camera (CI) run the same conversion and scaling as calls with one.
         let pattern = |why: &str| {
             self.shared.set_status(|s| s.camera = why.to_owned());
-            let source = PatternSource::new(VideoFormat::P720).with_pixel(PatternPixel::Yuyv);
+            let source =
+                PatternSource::with_pixel(VideoFormat::P720, PatternPixel::Yuyv).with_pacing(true);
             VideoInput::Open(Box::new(source))
         };
         if self.synthetic {
@@ -522,7 +535,7 @@ impl VideoSender {
             Err(e) => {
                 tracing::warn!("camera: {e}");
                 let why = match e {
-                    MediaError::PermissionDenied => {
+                    rtci_capture::MediaError::PermissionDenied => {
                         "Camera access was refused (allow it in the system's privacy settings)"
                             .to_owned()
                     }
@@ -558,7 +571,12 @@ impl AudioWorker {
         if self.synthetic {
             self.shared
                 .set_status(|s| s.microphone = "Test tone".into());
-            return Some(Box::new(ToneSource::new()));
+            return Some(Box::new(ToneSource::with_clock(
+                SAMPLE_RATE,
+                440.0,
+                0.1,
+                Instant::now,
+            )));
         }
         match audio_io::Microphone::open(id) {
             Ok(mic) => {
@@ -586,7 +604,7 @@ impl AudioWorker {
         if self.synthetic {
             self.shared
                 .set_status(|s| s.speaker = "None (headless)".into());
-            return Some(Box::new(NullSink::new(SAMPLE_RATE)));
+            return Some(Box::new(NullSink::with_clock(SAMPLE_RATE, Instant::now)));
         }
         match audio_io::Speaker::open(id) {
             Ok(speaker) => {

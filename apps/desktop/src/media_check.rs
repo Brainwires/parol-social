@@ -14,13 +14,15 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use parolnet_media::processing::{ProcessingConfig, echo_cancellation_available, new_processor};
-use parolnet_media::selftest::{duplex_echo_test, echo_test};
-use parolnet_media::source::{PatternPixel, PatternSource};
-use parolnet_media::vp8::{Vp8Decoder, Vp8Encoder, libvpx_version};
-use parolnet_media::{VideoFormat, VideoSource as _};
+use rtci_audio::processing::{ProcessingConfig, echo_cancellation_available, new_processor};
+use rtci_audio::selftest::{duplex_echo_test, echo_test};
+use rtci_capture::{PatternPixel, PatternSource, VideoFormat, VideoSource as _};
+use rtci_video::codec::libvpx::{VpxCodec, VpxDecoder, VpxEncoder};
+use rtci_video::decoder::VideoDecoder as _;
+use rtci_video::encoder::VideoEncoder as _;
 
 use crate::call::send_format;
+use crate::frame::{i420_from_picture, i420_view};
 
 pub fn main() -> anyhow::Result<()> {
     echo()?;
@@ -31,7 +33,7 @@ pub fn main() -> anyhow::Result<()> {
 
 fn echo() -> anyhow::Result<()> {
     if !echo_cancellation_available() {
-        bail!("this build has no echo canceller (parolnet-media without `aec3`)");
+        bail!("this build has no echo canceller (rtci-audio without `aec3`)");
     }
     let mut processor = new_processor(ProcessingConfig::ECHO_ONLY);
     let report = echo_test(processor.as_mut());
@@ -58,7 +60,6 @@ fn echo() -> anyhow::Result<()> {
 
 fn camera() -> anyhow::Result<()> {
     let (send, kbps) = send_format();
-    println!("media-check libvpx {}", libvpx_version());
     let cases = [
         (PatternPixel::Yuyv, VideoFormat::P720),
         (PatternPixel::Nv12, VideoFormat::P720),
@@ -75,13 +76,21 @@ fn camera() -> anyhow::Result<()> {
     ];
     for (pixel, capture) in cases {
         // 120 fps so that the check does not wait on the pattern's pacing.
-        let mut source = PatternSource::new(VideoFormat {
-            fps: 120,
-            ..capture
-        })
-        .with_pixel(pixel);
-        let mut encoder = Vp8Encoder::new(send.width, send.height, send.fps, kbps)?;
-        let mut decoder = Vp8Decoder::new(1)?;
+        let mut source = PatternSource::with_pixel(
+            VideoFormat {
+                fps: 120,
+                ..capture
+            },
+            pixel,
+        );
+        let mut encoder = VpxEncoder::new(
+            VpxCodec::Vp8,
+            send.width,
+            send.height,
+            send.fps,
+            kbps * 1000,
+        )?;
+        let mut decoder = VpxDecoder::new(VpxCodec::Vp8)?;
         let (mut frames, mut decoded, mut spread) = (0u32, 0u32, 0.0f64);
         while frames < 30 {
             let Some(frame) = source.next_frame(Duration::from_millis(100))? else {
@@ -92,10 +101,14 @@ fn camera() -> anyhow::Result<()> {
                 .into_i420()
                 .context("converting the camera's picture")?
                 .scaled_to(send.width, send.height);
-            let Some(encoded) = encoder.encode(&picture, false)? else {
+            let pic = i420_view(&picture);
+            let Some(encoded) = encoder.encode(&pic, false)? else {
                 continue;
             };
-            for out in decoder.decode(&encoded.data)? {
+            if decoder.decode_bytes(&encoded.data)?.is_some()
+                && let Some(dec) = decoder.picture()
+            {
+                let out = i420_from_picture(&dec);
                 if (out.width, out.height) != (send.width, send.height) {
                     bail!("decoded {}x{}", out.width, out.height);
                 }

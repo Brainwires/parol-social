@@ -115,8 +115,7 @@ pub fn path_text(path: PathState, route: Option<PathRoute>, name: &str, queued: 
                 "Connected through your TURN server, end-to-end encrypted and verified".to_owned()
             }
             Some(PathRoute::PeerTurn) => {
-                "Connected through their TURN server, end-to-end encrypted and verified"
-                    .to_owned()
+                "Connected through their TURN server, end-to-end encrypted and verified".to_owned()
             }
             Some(PathRoute::Direct) | None => {
                 "Direct connection, end-to-end encrypted and verified".to_owned()

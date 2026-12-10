@@ -94,7 +94,7 @@ async fn call_on(profile: LinkProfile, config: CallConfig) -> (SimCall, Duration
         net.host(&config.addresses[1]),
     ];
     for host in &hosts {
-        host.set_profile(profile);
+        host.set_profile(profile.clone());
     }
     let call = SimCall::start_on(net, hosts, config).await;
     let connected = call.until_connected(secs(10)).await;
@@ -427,12 +427,12 @@ async fn stall_after_a_gap() -> Stall {
         loss: 1.0,
         ..Default::default()
     };
-    call.caller.host.set_profile(dead);
+    call.caller.host.set_profile(dead.clone());
     run_to(&call, t0 + ms(200)).await;
     // Nothing after the gap has arrived yet: no NACK can name it.
     let nacks_unknown = video_nacks_sent(&call.callee).await;
     call.caller.host.set_profile(LinkProfile::default());
-    call.callee.host.set_profile(dead);
+    call.callee.host.set_profile(dead.clone());
     run_to(&call, t0 + ms(300)).await;
     call.caller.host.set_profile(dead);
     call.callee.host.set_profile(LinkProfile::default());
@@ -1135,7 +1135,7 @@ fn the_estimate_follows_a_cap_that_comes_and_goes() {
 /// the previous ones (their closing connections, the ports taken).
 fn sweep(name: &str, link: LinkProfile, seeds: std::ops::RangeInclusive<u64>) {
     for seed in seeds {
-        parolnet_simnet::run_seeded(seed, sweep_seed(name, link, seed));
+        parolnet_simnet::run_seeded(seed, sweep_seed(name, link.clone(), seed));
     }
 }
 
@@ -1251,7 +1251,7 @@ fn sweep_profile_300_kbps_cap() {
 /// Each seed on a fresh virtual-time runtime, as [`sweep`].
 fn profile(name: &str, link: LinkProfile, source: VideoSourceKind) {
     for seed in [1, 2, 3] {
-        parolnet_simnet::run_seeded(seed, profile_seed(name, link, source, seed));
+        parolnet_simnet::run_seeded(seed, profile_seed(name, link.clone(), source, seed));
     }
 }
 

@@ -3,7 +3,41 @@
 
 use std::sync::{Arc, Mutex};
 
-pub use parolnet_media::I420Frame;
+pub use rtci_capture::I420Frame;
+
+/// View a tightly-packed [`I420Frame`] as an [`rtci_video::picture::I420`] for encoding.
+pub fn i420_view(frame: &I420Frame) -> rtci_video::picture::I420<'_> {
+    let (cw, _) = frame.chroma_dims();
+    rtci_video::picture::I420 {
+        width: frame.width,
+        height: frame.height,
+        y: frame.plane(0),
+        u: frame.plane(1),
+        v: frame.plane(2),
+        y_stride: frame.width as usize,
+        uv_stride: cw,
+    }
+}
+
+/// Copy a (possibly padded-stride) decoded [`rtci_video::picture::I420`] into a tightly-packed
+/// [`I420Frame`].
+pub fn i420_from_picture(pic: &rtci_video::picture::I420<'_>) -> I420Frame {
+    let mut out = I420Frame::new(pic.width, pic.height);
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let (cw, ch) = out.chroma_dims();
+    let (y_dst, u_dst, v_dst) = out.planes_mut();
+    for row in 0..h {
+        let src = &pic.y[row * pic.y_stride..row * pic.y_stride + w];
+        y_dst[row * w..row * w + w].copy_from_slice(src);
+    }
+    for row in 0..ch {
+        let u_src = &pic.u[row * pic.uv_stride..row * pic.uv_stride + cw];
+        let v_src = &pic.v[row * pic.uv_stride..row * pic.uv_stride + cw];
+        u_dst[row * cw..row * cw + cw].copy_from_slice(u_src);
+        v_dst[row * cw..row * cw + cw].copy_from_slice(v_src);
+    }
+    out
+}
 
 /// What the UI shows: the newest picture, already in the form the platform draws.
 pub enum Presentable {
