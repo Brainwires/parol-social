@@ -33,10 +33,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use parolnet_media::duplex::PlayoutBuffer;
-use parolnet_media::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
-use parolnet_media::source::Tone;
-use parolnet_media::{FRAME_10MS, FRAME_20MS, SAMPLE_RATE};
 use parolnet_rtc::rtci::media::io::sample_builder::SampleBuilder;
 use parolnet_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use parolnet_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
@@ -45,6 +41,10 @@ use parolnet_rtc::{
     CongestionConfig, ConnectionQuality, Gather, MediaConfig, MediaKind, RtcConfig, RtcEvent,
     RtcHandle,
 };
+use rtci_audio::duplex::PlayoutBuffer;
+use rtci_audio::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
+use rtci_audio::source::Tone;
+use rtci_audio::{FRAME_10MS, FRAME_20MS, SAMPLE_RATE};
 use std::time::Instant;
 
 use parolnet_rtc::rtci_stream_driver::runtime::JoinHandle;
@@ -659,9 +659,9 @@ enum VideoEncoder {
     Model(VideoModel),
     #[cfg(feature = "vpx")]
     Pattern {
-        pattern: parolnet_media::pattern::TestPattern,
-        encoder: parolnet_media::vp8::Vp8Encoder,
-        kbps: u32,
+        pattern: rtci_capture::pattern::TestPattern,
+        encoder: rtci_video::codec::libvpx::VpxEncoder,
+        bps: u32,
     },
 }
 
@@ -671,10 +671,16 @@ impl VideoEncoder {
             VideoSourceKind::Model => VideoEncoder::Model(VideoModel::default()),
             #[cfg(feature = "vpx")]
             VideoSourceKind::Pattern => VideoEncoder::Pattern {
-                pattern: parolnet_media::pattern::TestPattern::new(320, 180),
-                encoder: parolnet_media::vp8::Vp8Encoder::new(320, 180, VIDEO_FPS, 250)
-                    .expect("libvpx"),
-                kbps: 250,
+                pattern: rtci_capture::pattern::TestPattern::new(320, 180),
+                encoder: rtci_video::codec::libvpx::VpxEncoder::new(
+                    rtci_video::codec::libvpx::VpxCodec::Vp8,
+                    320,
+                    180,
+                    VIDEO_FPS,
+                    250_000,
+                )
+                .expect("libvpx"),
+                bps: 250_000,
             },
         }
     }
@@ -687,15 +693,26 @@ impl VideoEncoder {
             VideoEncoder::Pattern {
                 pattern,
                 encoder,
-                kbps,
+                bps,
             } => {
-                let wanted = (bitrate / 1000).max(30);
-                if wanted != *kbps {
-                    *kbps = wanted;
-                    let _ = encoder.set_bitrate(wanted);
+                use rtci_video::encoder::VideoEncoder as _;
+                let wanted = bitrate.max(30_000);
+                if wanted != *bps {
+                    *bps = wanted;
+                    encoder.set_bitrate(wanted);
                 }
                 let frame = pattern.next_frame();
-                let encoded = encoder.encode(&frame, key).ok()??;
+                let (cw, _) = frame.chroma_dims();
+                let pic = rtci_video::picture::I420 {
+                    width: frame.width,
+                    height: frame.height,
+                    y: frame.plane(0),
+                    u: frame.plane(1),
+                    v: frame.plane(2),
+                    y_stride: frame.width as usize,
+                    uv_stride: cw,
+                };
+                let encoded = encoder.encode(&pic, key).ok()??;
                 Some((encoded.data, encoded.keyframe))
             }
         }
@@ -715,7 +732,7 @@ enum VideoDecoder {
     Model(ModelDecoder),
     #[cfg(feature = "vpx")]
     Pattern {
-        decoder: parolnet_media::vp8::Vp8Decoder,
+        decoder: rtci_video::codec::libvpx::VpxDecoder,
         has_reference: bool,
     },
 }
@@ -726,7 +743,10 @@ impl VideoDecoder {
             VideoSourceKind::Model => VideoDecoder::Model(ModelDecoder::default()),
             #[cfg(feature = "vpx")]
             VideoSourceKind::Pattern => VideoDecoder::Pattern {
-                decoder: parolnet_media::vp8::Vp8Decoder::new(1).expect("libvpx"),
+                decoder: rtci_video::codec::libvpx::VpxDecoder::new(
+                    rtci_video::codec::libvpx::VpxCodec::Vp8,
+                )
+                .expect("libvpx"),
                 has_reference: false,
             },
         }
@@ -741,11 +761,11 @@ impl VideoDecoder {
                 decoder,
                 has_reference,
             } => {
-                let key = parolnet_media::vp8::is_keyframe(data);
+                let key = data.first().is_some_and(|b| b & 1 == 0);
                 if !key && !*has_reference {
                     return Some(false);
                 }
-                let ok = decoder.decode(data).is_ok_and(|frames| !frames.is_empty());
+                let ok = decoder.decode_bytes(data).is_ok_and(|pic| pic.is_some());
                 *has_reference = ok;
                 Some(ok)
             }

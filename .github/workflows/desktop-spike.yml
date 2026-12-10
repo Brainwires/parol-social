@@ -118,13 +118,6 @@ jobs:
         working-directory: apps/desktop
         run: cargo test --release --locked
 
-      - name: Media crate tests (libvpx, camera and audio backends compiled in)
-        # parolnet-media with the features the desktop enables: the VP8 round trip, pixel
-        # conversion, camera mode selection, the echo-cancellation measurement. No device is
-        # opened.
-        working-directory: apps/desktop
-        run: cargo test --release --locked -p parolnet-media
-
       - name: Media check (echo cancellation ERLE, synthetic camera through libvpx)
         run: |
           bin=apps/desktop/target/release/parolnet-desktop

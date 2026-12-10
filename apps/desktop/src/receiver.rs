@@ -19,9 +19,10 @@ use parolnet_rtc::{MediaConfig, RtcConfig, RtcEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::frame::{FrameSlot, I420Frame, Presentable};
-use parolnet_media::opus::OpusDecoder;
-use parolnet_media::vp8::{Vp8Decoder, is_keyframe};
+use crate::frame::{FrameSlot, I420Frame, Presentable, i420_from_picture};
+use rtci_audio::opus::OpusDecoder;
+use rtci_video::codec::libvpx::{VpxCodec, VpxDecoder};
+use rtci_video::decoder::VideoDecoder as _;
 
 /// Counters the headless mode and the status line read.
 #[derive(Default)]
@@ -329,7 +330,7 @@ pub(crate) fn decode_loop(
     force_bgra: bool,
     on_frame: Option<FrameHook>,
 ) {
-    let mut decoder = match Vp8Decoder::new(2) {
+    let mut decoder = match VpxDecoder::new(VpxCodec::Vp8) {
         Ok(decoder) => decoder,
         Err(err) => {
             slot.set_status(format!("decoder: {err}"));
@@ -339,15 +340,16 @@ pub(crate) fn decode_loop(
     let mut synced = false;
     while let Ok(sample) = samples.recv() {
         if !synced {
-            if !is_keyframe(&sample) {
+            if !sample.first().is_some_and(|b| b & 1 == 0) {
                 let _ = want_keyframe.send(());
                 continue;
             }
             synced = true;
         }
-        match decoder.decode(&sample) {
-            Ok(frames) => {
-                for frame in frames {
+        match decoder.decode_bytes(&sample) {
+            Ok(Some(_)) => {
+                if let Some(pic) = decoder.picture() {
+                    let frame = i420_from_picture(&pic);
                     stats.decoded.fetch_add(1, Ordering::Relaxed);
                     if let Some(on_frame) = &on_frame {
                         on_frame(&frame);
@@ -356,6 +358,7 @@ pub(crate) fn decode_loop(
                     slot.publish(presentable, frame.width, frame.height);
                 }
             }
+            Ok(None) => {}
             Err(err) => {
                 stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!("{err}");

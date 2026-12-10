@@ -13,8 +13,11 @@ description = "ParolNet desktop client (GPUI): M1 chat UI v0, plus the M0 video 
 parolnet-rtc = { path = "../../crates/parolnet-rtc" }
 # `keychain`: the encrypted store's key lives in the OS keychain (parolnet-store).
 parolnet-app = { path = "../../crates/parolnet-app", features = ["keychain"] }
-# Call media: VP8 (system libvpx), Opus, AEC3, camera, microphone and speakers.
-parolnet-media = { path = "../../crates/parolnet-media", features = ["vpx", "audio-io", "camera"] }
+# Call media: VP8 (libvpx dlopen via rtci-video), Opus + AEC3 + audio I/O (rtci-audio),
+# camera + pixel conversion + synthetic patterns (rtci-capture).
+rtci-audio = { version = "0.8.0", default-features = false, features = ["opus", "aec3", "audio-io"] }
+rtci-capture = { version = "0.8.0", default-features = false, features = ["synthetic", "convert", "camera"] }
+rtci-video = { version = "0.8.0", default-features = false, features = ["libvpx"] }
 
 # GPUI: exact pins, Cargo.lock committed; upgrades are their own train. gpui-pre is the
 # snapshot of zed@main that gpui-component publishes against (docs/m0-spike.md, "GPUI pin").

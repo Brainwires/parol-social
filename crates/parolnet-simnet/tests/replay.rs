@@ -98,7 +98,7 @@ fn run_call(link: LinkProfile, seed: u64, length: Duration) -> Run {
             net.host(&config.addresses[1]),
         ];
         for host in &hosts {
-            host.set_profile(link);
+            host.set_profile(link.clone());
         }
         let call = SimCall::start_on(net, hosts, config).await;
         let connected = call.until_connected(secs(10)).await;
@@ -180,7 +180,7 @@ fn first_difference(a: &Run, b: &Run) -> Option<String> {
 #[test]
 fn a_seed_replays_exactly() {
     let link = LinkProfile::lossy();
-    let first = run_call(link, 2, secs(30));
+    let first = run_call(link.clone(), 2, secs(30));
     let second = run_call(link, 2, secs(30));
     for (n, run) in [(1, &first), (2, &second)] {
         eprintln!(
@@ -339,6 +339,7 @@ fn fate(sent: &Sent) -> &'static str {
         SentFate::Lost => "  LOST",
         SentFate::Unroutable => "  unroutable",
         SentFate::Foreign => "  foreign",
+        SentFate::FirewallBlocked => "  firewall",
     }
 }
 
