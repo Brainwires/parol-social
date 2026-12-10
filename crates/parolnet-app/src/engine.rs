@@ -3750,7 +3750,7 @@ impl Engine {
             {
                 return;
             }
-            let mut kinds: HashMap<String, MediaKind> = HashMap::new();
+            let mut kinds: HashMap<_, MediaKind> = HashMap::new();
             while let Some(event) = events.recv().await {
                 match event {
                     RtcEvent::Track {

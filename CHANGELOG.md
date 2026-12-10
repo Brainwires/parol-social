@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — rtci 0.7.0 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
+
+- The engine and `rtci-stream-driver` move from 0.6.13 to 0.7.0: in-place DTLS 1.3 / SRTP /
+  SRTCP / Cryptex hot paths, concrete default media chain, direct single-transport routing,
+  `RecvSlab` in `PeerDriver::read_loop`, `Arc<str>` `MediaStreamTrackId` (zero-alloc track-ID
+  clones in `parolnet-rtc`), ~76% lower idle memory per peer, faster setup and media/data-channel
+  throughput with unchanged WebRTC/PQ behaviour. `docs/rtci-application-duties.md` lists what
+  reaches ParolNet.
+
 ### Changed — rtci 0.6.13 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
 
 - The engine moves from 0.6.12 to 0.6.13: the same behaviour with less work per packet and per

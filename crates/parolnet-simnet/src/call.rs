@@ -852,7 +852,7 @@ impl PeerTask {
         let playout = PlayoutBuffer::new();
         let mut played: Vec<f32> = Vec::with_capacity(FRAME_20MS);
         let mut playing = false;
-        let mut kinds: HashMap<String, MediaKind> = HashMap::new();
+        let mut kinds: HashMap<_, MediaKind> = HashMap::new();
         let mut connected = false;
 
         loop {

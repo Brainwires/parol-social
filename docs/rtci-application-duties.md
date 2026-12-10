@@ -22,8 +22,8 @@ in the engine (ParolNet keeps its own 300 ms limit in `parolnet-rtc` for now), a
 `RTCRtpSender::send_codec` gives the codec an encoding is sent with, with the remote description's
 parameters.
 
-ParolNet is now on rtci 0.6.13 (`Cargo.lock`). The rows below have not been re-audited against
-0.6.4 to 0.6.13. What those releases added at the boundary with the application: the
+ParolNet is now on rtci 0.7.0 (`Cargo.lock`). The rows below have not been re-audited against
+0.6.4 to 0.7.0. What those releases added at the boundary with the application: the
 post-quantum DTLS 1.3 key exchange (`X25519MLKEM768` first by default in 0.6.5;
 `SettingEngineBuilder::with_prefer_post_quantum_1024`, which ParolNet turns on in
 `parolnet-rtc`, in 0.6.7), the negotiated group as a statistic (`RTCStatsReport::tls_group`,
@@ -49,7 +49,12 @@ something to do, `PeerDriver` runs a deadline that is already due at once instea
 next 1 ms timer tick (connection setup is a few milliseconds shorter), and an idle connection
 holds less memory. It also fixes one thing ParolNet's calls do not reach today: an interceptor
 reached through a `Box` is told when a stream moves to another RTP session rather than that it
-ended.
+ended. 0.7.0 is the engine, protocol-crate, and driver performance release (in-place DTLS 1.3 /
+SRTP / SRTCP / Cryptex hot paths, inline RTP extensions and SCTP chunks, concrete 18-stage default
+media chain, direct single-transport routing, `PeerDriver::read_loop` `RecvSlab`, and ~76% lower
+idle memory per peer connection); `MediaStreamTrackId` becomes an `Arc<str>` newtype (removing
+per-packet track-ID heap clones in `parolnet-rtc`), with no protocol behaviour change ParolNet
+relies on.
 
 ## How the rows were chosen
 
