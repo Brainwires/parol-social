@@ -8,6 +8,7 @@ import {
   type Contact,
   type ContactView,
   EngineError,
+  type Reaction,
   type Snapshot,
   type TransferInfo,
   type TurnSettings,
@@ -85,6 +86,7 @@ class FakeEngine implements EnginePort {
     pqPolicy: "required",
   };
   history = new Map<string, ChatMessage[]>();
+  reactionHistory = new Map<string, Reaction[]>();
   files = new Map<string, TransferInfo[]>();
   blobs = new Map<string, Blob>();
   persist = true;
@@ -118,6 +120,7 @@ class FakeEngine implements EnginePort {
   }
   snapshot = () => this.snap;
   messages = (peerId: string) => Promise.resolve(this.history.get(peerId) ?? []);
+  reactions = (peerId: string) => Promise.resolve(this.reactionHistory.get(peerId) ?? []);
   createPairingCode() {
     this.calls.push("createPairingCode");
     return Promise.resolve({ code: "C0 DE", text: "C0_DE", expiresAtMs: 1 });
@@ -142,10 +145,22 @@ class FakeEngine implements EnginePort {
     this.calls.push(`pair:${code}:${how.via}`);
     return Promise.resolve(contact(ALICE, "New contact"));
   }
-  sendText(peerId: string, text: string) {
+  sendText(peerId: string, text: string, replyToId?: string) {
     if (text === "too long") return Promise.reject(new EngineError("TooLong", "too long"));
-    this.calls.push(`send:${peerId.slice(0, 2)}:${text}`);
+    this.calls.push(
+      replyToId
+        ? `send:${peerId.slice(0, 2)}:${text}:reply=${replyToId}`
+        : `send:${peerId.slice(0, 2)}:${text}`,
+    );
     return Promise.resolve(message(99, peerId, text, true));
+  }
+  sendReaction(peerId: string, targetMessageId: string, emoji: string, remove: boolean) {
+    this.calls.push(`react:${peerId.slice(0, 2)}:${targetMessageId}:${emoji}:${remove}`);
+    return Promise.resolve();
+  }
+  setEphemeralTimer(peerId: string, expiresInSecs: number | null) {
+    this.calls.push(`ephemeral:${peerId.slice(0, 2)}:${expiresInSecs}`);
+    return Promise.resolve();
   }
   takeBack(id: number) {
     this.calls.push(`takeBack:${id}`);
@@ -1069,4 +1084,39 @@ Deno.test("store: a backup can be restored on first run, before any identity is 
   assertEquals(h.store.phase.value.kind, "first-run");
   await h.store.restore(new Uint8Array([1]), "of the backup");
   assertEquals([started, h.reloads], [0, 1]);
+});
+
+Deno.test("store: reactions, replies, disappearing timer and expiry events", async () => {
+  const h = harness();
+  h.engine.view(ALICE, "Alice");
+  await h.store.start();
+  const wireId = "ab".repeat(16);
+  h.engine.emit({
+    kind: "Message",
+    message: { ...message(10, ALICE, "secret", true), wireId, expiresAtMs: 5000 },
+  });
+  h.engine.emit({
+    kind: "ReactionUpdated",
+    peerId: ALICE,
+    messageId: wireId,
+    senderPeerId: ALICE,
+    emoji: "👍",
+    removed: false,
+  });
+  assertEquals(h.store.reactions.value.get(ALICE)?.map((r) => [r.messageId, r.emoji]), [
+    [wireId, "👍"],
+  ]);
+
+  await h.store.send(ALICE, "reply", wireId);
+  await h.store.sendReaction(ALICE, wireId, "🔥", false);
+  await h.store.setEphemeralTimer(ALICE, 300);
+  assertEquals(h.engine.calls, [
+    `send:a1:reply:reply=${wireId}`,
+    `react:a1:${wireId}:🔥:false`,
+    "ephemeral:a1:300",
+  ]);
+
+  h.engine.emit({ kind: "MessagesExpired", peerId: ALICE, ids: [10] });
+  assertEquals(h.store.messages.value.get(ALICE), []);
+  assertEquals(h.store.reactions.value.get(ALICE), []);
 });

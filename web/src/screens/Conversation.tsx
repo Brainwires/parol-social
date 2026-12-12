@@ -16,14 +16,16 @@ import { type MessageKey, t } from "../i18n/index.ts";
 import { hrefOf, navigate } from "../router.ts";
 import { useStore } from "../state/context.ts";
 import {
+  type ChatMessage,
   type ContactView,
   isVerified,
   type LineState,
   lineState,
+  type Reaction,
   type TransferInfo,
 } from "../state/model.ts";
 import { asksForName, shownName } from "../state/names.ts";
-import { type AppStore, contactOf, messagesOf, transfersOf } from "../state/store.ts";
+import { type AppStore, contactOf, messagesOf, reactionsOf, transfersOf } from "../state/store.ts";
 import { ContactDetailsSheet, RemoveContactSheet, VerifySheet } from "./ContactSheets.tsx";
 import { errorText } from "./errors.ts";
 import { NamePrompt } from "./NamePrompt.tsx";
@@ -34,6 +36,49 @@ const CAPTION: Record<Caption, MessageKey> = {
   delivered: "caption.delivered",
   dropped: "caption.dropped",
 };
+
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥"] as const;
+
+const EPHEMERAL_PRESETS: ReadonlyArray<{ secs: number | null; key: MessageKey; id: string }> = [
+  { secs: null, key: "ephemeral.preset.off", id: "off" },
+  { secs: 30, key: "ephemeral.preset.30s", id: "30s" },
+  { secs: 300, key: "ephemeral.preset.5m", id: "5m" },
+  { secs: 3600, key: "ephemeral.preset.1h", id: "1h" },
+  { secs: 86400, key: "ephemeral.preset.24h", id: "24h" },
+  { secs: 604800, key: "ephemeral.preset.7d", id: "7d" },
+];
+
+function formatEphemeralDuration(secs: number): string {
+  const match = EPHEMERAL_PRESETS.find((p) => p.secs === secs);
+  if (match) return t(match.key);
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.round(secs / 60)}m`;
+  if (secs < 86400) return `${Math.round(secs / 3600)}h`;
+  return `${Math.round(secs / 86400)}d`;
+}
+
+function summarizeReply(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > 60 ? `${oneLine.slice(0, 60)}…` : oneLine;
+}
+
+function groupReactions(
+  list: readonly Reaction[],
+  peerId: string,
+): Array<{ emoji: string; count: number; mine: boolean }> {
+  const map = new Map<string, { emoji: string; count: number; mine: boolean }>();
+  for (const r of list) {
+    const existing = map.get(r.emoji);
+    const mine = r.senderPeerId !== peerId;
+    if (existing) {
+      existing.count += 1;
+      if (mine) existing.mine = true;
+    } else {
+      map.set(r.emoji, { emoji: r.emoji, count: 1, mine });
+    }
+  }
+  return [...map.values()];
+}
 
 /** Why calls are unavailable on this line, or null when they are available. */
 function callBlocker(line: LineState): MessageKey | null {
@@ -78,19 +123,33 @@ export function runTransferAction(
   }
 }
 
-function Thread({ view, onEdit, onProblem }: {
+function Thread({ view, onEdit, onReply, onProblem }: {
   view: ContactView;
   onEdit: (id: number, text: string) => void;
+  onReply: (wireId: string, preview: string) => void;
   onProblem: (error: unknown) => void;
 }) {
   const store = useStore();
   const { contact } = view;
   const messages = messagesOf(store, contact.peerId);
+  const reactions = reactionsOf(store, contact.peerId);
   const transfers = transfersOf(store, contact.peerId);
   const { stillOutlined, animated } = useFillSequence(messages);
   const items = timelineItems(messages, transfers, stillOutlined);
   const caption = timelineCaption(items);
   const scroller = useRef<HTMLDivElement>(null);
+  const [pickerFor, setPickerFor] = useState<string | null>(null);
+
+  const byWireId = new Map<string, ChatMessage>();
+  for (const m of messages) {
+    if (m.wireId) byWireId.set(m.wireId, m);
+  }
+  const reactionsByMessage = new Map<string, Reaction[]>();
+  for (const r of reactions) {
+    let list = reactionsByMessage.get(r.messageId);
+    if (!list) reactionsByMessage.set(r.messageId, list = []);
+    list.push(r);
+  }
 
   // Keep the newest message in view.
   useEffect(() => {
@@ -143,6 +202,21 @@ function Thread({ view, onEdit, onProblem }: {
           // Only a message that is really still here has actions; one that is delivered and
           // merely waiting for its turn in the fill animation does not.
           const actionable = kind === "held" && message.state === "Queued";
+          const replyTarget = message.replyToId ? byWireId.get(message.replyToId) : undefined;
+          const replyPreview = replyTarget
+            ? summarizeReply(replyTarget.text)
+            : message.replyToId
+            ? `${message.replyToId.slice(0, 8)}…`
+            : undefined;
+          const wireId = message.wireId;
+          const grouped = wireId
+            ? groupReactions(reactionsByMessage.get(wireId) ?? [], contact.peerId)
+            : [];
+          const toggleReaction = (emoji: string, alreadyMine: boolean) => {
+            if (!wireId) return;
+            setPickerFor(null);
+            store.sendReaction(contact.peerId, wireId, emoji, alreadyMine).catch(onProblem);
+          };
           return (
             <li
               key={message.id}
@@ -157,6 +231,8 @@ function Thread({ view, onEdit, onProblem }: {
                   <HeldBubble
                     content={message}
                     tail={tail}
+                    replyPreview={replyPreview}
+                    ephemeral={message.expiresAtMs !== undefined}
                     testId={testId}
                     onTakeBack={() => {
                       store.takeBack(message.id).then(
@@ -173,9 +249,76 @@ function Thread({ view, onEdit, onProblem }: {
                     content={message}
                     tail={tail}
                     fill={animated.has(message.id)}
+                    replyPreview={replyPreview}
+                    ephemeral={message.expiresAtMs !== undefined}
                     testId={testId}
                   />
                 )}
+              {grouped.length > 0 && (
+                <div
+                  className="reactions"
+                  role="group"
+                  aria-label={t("message.reactionsLabel")}
+                  data-testid={`reactions-${message.id}`}
+                >
+                  {grouped.map((g) => (
+                    <button
+                      key={g.emoji}
+                      type="button"
+                      className={g.mine ? "reaction-chip reaction-chip--mine" : "reaction-chip"}
+                      aria-pressed={g.mine ? "true" : "false"}
+                      onClick={() => toggleReaction(g.emoji, g.mine)}
+                    >
+                      <span>{g.emoji}</span>
+                      {g.count > 1 && <span className="reaction-chip__count">{g.count}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {wireId && !message.attachment && (
+                <div className="message-actions">
+                  <button
+                    type="button"
+                    className="message-actions__btn"
+                    data-testid={`reply-${message.id}`}
+                    onClick={() => onReply(wireId, summarizeReply(message.text))}
+                  >
+                    {t("message.reply")}
+                  </button>
+                  <button
+                    type="button"
+                    className="message-actions__btn"
+                    aria-expanded={pickerFor === wireId ? "true" : "false"}
+                    data-testid={`react-${message.id}`}
+                    onClick={() => setPickerFor(pickerFor === wireId ? null : wireId)}
+                  >
+                    {t("message.react")}
+                  </button>
+                  {pickerFor === wireId && (
+                    <div
+                      className="reaction-picker"
+                      role="group"
+                      aria-label={t("message.react")}
+                      data-testid={`reaction-picker-${message.id}`}
+                    >
+                      {QUICK_REACTIONS.map((emoji) => {
+                        const mine = grouped.some((g) => g.emoji === emoji && g.mine);
+                        return (
+                          <button
+                            key={emoji}
+                            type="button"
+                            className="reaction-picker__btn"
+                            aria-pressed={mine ? "true" : "false"}
+                            onClick={() => toggleReaction(emoji, mine)}
+                          >
+                            {emoji}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
               {caption?.after === index && (
                 <p
                   className={`thread__caption thread__caption--${caption.caption}`}
@@ -199,6 +342,8 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
   const store = useStore();
   const view = contactOf(store, peerId);
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(null);
+  const [replying, setReplying] = useState<{ wireId: string; preview: string } | null>(null);
+  const [ephemeralOpen, setEphemeralOpen] = useState(false);
   const [sheet, setSheet] = useState<OpenSheet>(null);
   const [callHint, setCallHint] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -375,10 +520,63 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
         </div>
       )}
 
+      <div className="conversation__ephemeral-bar">
+        <button
+          type="button"
+          className={view.ephemeralSecs !== undefined
+            ? "ephemeral-toggle ephemeral-toggle--active"
+            : "ephemeral-toggle"}
+          aria-expanded={ephemeralOpen ? "true" : "false"}
+          data-testid="ephemeral-toggle"
+          onClick={() => setEphemeralOpen(!ephemeralOpen)}
+        >
+          {view.ephemeralSecs !== undefined
+            ? t("ephemeral.active", { duration: formatEphemeralDuration(view.ephemeralSecs) })
+            : `${t("ephemeral.label")}: ${t("ephemeral.off")}`}
+        </button>
+        {ephemeralOpen && (
+          <div
+            className="ephemeral-presets"
+            role="group"
+            aria-label={t("ephemeral.label")}
+            data-testid="ephemeral-presets"
+          >
+            {EPHEMERAL_PRESETS.map((preset) => {
+              const active = (view.ephemeralSecs ?? null) === preset.secs;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="ephemeral-presets__btn"
+                  aria-pressed={active ? "true" : "false"}
+                  data-testid={`ephemeral-preset-${preset.id}`}
+                  onClick={() => {
+                    setEphemeralOpen(false);
+                    store.setEphemeralTimer(peerId, preset.secs).then(
+                      () => setProblem(null),
+                      fail,
+                    );
+                  }}
+                >
+                  {t(preset.key)}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <Thread
         key={peerId}
         view={view}
-        onEdit={(id, text) => setEditing({ id, text })}
+        onEdit={(id, text) => {
+          setReplying(null);
+          setEditing({ id, text });
+        }}
+        onReply={(wireId, preview) => {
+          setEditing(null);
+          setReplying({ wireId, preview });
+        }}
         onProblem={fail}
       />
 
@@ -464,9 +662,11 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
         name={name}
         state={composerState(line)}
         editingText={editing?.text ?? null}
+        replyingText={replying?.preview ?? null}
         onSend={async (text) => {
           try {
-            await store.send(peerId, text);
+            await store.send(peerId, text, replying?.wireId);
+            setReplying(null);
             setProblem(null);
           } catch (error) {
             fail(error);
@@ -486,6 +686,7 @@ export function Conversation({ peerId, showBack = true }: { peerId: string; show
           setEditing(null);
         }}
         onCancelEdit={() => setEditing(null)}
+        onCancelReply={() => setReplying(null)}
         onAttach={offer}
         preparing={preparing}
       />

@@ -374,5 +374,21 @@
   "restore.error.newer": "이 백업은 더 새로운 버전의 RTCI Chat에서 만들어졌습니다. 앱을 업데이트한 다음 다시 시도하세요.",
   "restore.error.wrong": "암호 문구가 틀렸거나 파일이 손상되었습니다.",
   "restore.error.invalid": "이 백업은 사용할 수 없습니다. 안에 든 내용이 불완전합니다.",
-  "restore.failed": "백업을 복원하지 못했습니다. 이 기기에서는 아무것도 변경되지 않았습니다."
+  "restore.failed": "백업을 복원하지 못했습니다. 이 기기에서는 아무것도 변경되지 않았습니다.",
+  "composer.replying": "답장 대상: {text}",
+  "composer.cancelReply": "취소",
+  "message.reply": "답장",
+  "message.react": "반응",
+  "message.replyLabel": "{text}에 대한 답장",
+  "message.disappearing": "사라지는 메시지",
+  "message.reactionsLabel": "반응",
+  "ephemeral.label": "사라지는 메시지",
+  "ephemeral.off": "끄기",
+  "ephemeral.active": "사라짐: {duration}",
+  "ephemeral.preset.off": "끄기",
+  "ephemeral.preset.30s": "30초",
+  "ephemeral.preset.5m": "5분",
+  "ephemeral.preset.1h": "1시간",
+  "ephemeral.preset.24h": "24시간",
+  "ephemeral.preset.7d": "7일"
 }

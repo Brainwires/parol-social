@@ -43,6 +43,9 @@ pub enum ProtocolError {
     #[error("invalid bridge address: {0}")]
     InvalidBridgeAddress(String),
 
+    #[error("invalid payload: {0}")]
+    InvalidPayload(String),
+
     #[error("crypto error: {0}")]
     Crypto(#[from] rtci_chat_crypto::CryptoError),
 }

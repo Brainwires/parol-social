@@ -10,6 +10,7 @@ import type {
   ChatMessage,
   ContactView,
   PairingCode,
+  Reaction,
   RelayState,
   SasCheck,
   TransferInfo,
@@ -30,9 +31,12 @@ export type EnginePort = Pick<
   | "rejectSas"
   | "stopPairing"
   | "sendText"
+  | "sendReaction"
+  | "setEphemeralTimer"
   | "takeBack"
   | "editQueued"
   | "messages"
+  | "reactions"
   | "markRead"
   | "renameContact"
   | "setVerification"
@@ -168,6 +172,7 @@ export function createEngineStore(env: StoreEnv): EngineStore {
   const selfOnline = signal(false);
   const contacts = signal<readonly ContactView[]>([]);
   const messages = signal<ReadonlyMap<string, readonly ChatMessage[]>>(new Map());
+  const reactions = signal<ReadonlyMap<string, readonly Reaction[]>>(new Map());
   const transfers = signal<ReadonlyMap<string, readonly TransferInfo[]>>(new Map());
   const filesPersist = signal(true);
   const call = signal<CallInfo | null>(null);
@@ -207,6 +212,12 @@ export function createEngineStore(env: StoreEnv): EngineStore {
     const next = new Map(messages.value);
     next.set(peerId, change(next.get(peerId) ?? []));
     messages.value = next;
+  }
+
+  function reactionThread(peerId: string, change: (list: readonly Reaction[]) => Reaction[]): void {
+    const next = new Map(reactions.value);
+    next.set(peerId, change(next.get(peerId) ?? []));
+    reactions.value = next;
   }
 
   /** Oldest first, as the engine lists them. */
@@ -292,7 +303,12 @@ export function createEngineStore(env: StoreEnv): EngineStore {
       case "MessageState":
         thread(
           event.peerId,
-          (list) => list.map((m) => (m.id === event.id ? { ...m, state: event.state } : m)),
+          (list) =>
+            list.map((m) =>
+              m.id === event.id
+                ? { ...m, state: event.state, ...(event.wireId ? { wireId: event.wireId } : {}) }
+                : m
+            ),
         );
         break;
       case "MessageEdited":
@@ -304,13 +320,48 @@ export function createEngineStore(env: StoreEnv): EngineStore {
       case "MessageRemoved":
         thread(event.peerId, (list) => list.filter((m) => m.id !== event.id));
         break;
+      case "ReactionUpdated":
+        reactionThread(event.peerId, (list) => {
+          const filtered = list.filter(
+            (r) =>
+              !(r.messageId === event.messageId && r.senderPeerId === event.senderPeerId &&
+                r.emoji === event.emoji),
+          );
+          if (event.removed) return filtered;
+          return [
+            ...filtered,
+            {
+              messageId: event.messageId,
+              senderPeerId: event.senderPeerId,
+              emoji: event.emoji,
+              timestampMs: Date.now(),
+            },
+          ];
+        });
+        break;
+      case "MessagesExpired": {
+        const gone = new Set(event.ids);
+        const goneWireIds = new Set(
+          (messages.value.get(event.peerId) ?? [])
+            .filter((m) => gone.has(m.id) && m.wireId)
+            .map((m) => m.wireId!),
+        );
+        thread(event.peerId, (list) => list.filter((m) => !gone.has(m.id)));
+        if (goneWireIds.size > 0) {
+          reactionThread(event.peerId, (list) => list.filter((r) => !goneWireIds.has(r.messageId)));
+        }
+        break;
+      }
       case "ContactRemoved": {
         const next = new Map(messages.value);
         next.delete(event.peerId);
+        const nextReactions = new Map(reactions.value);
+        nextReactions.delete(event.peerId);
         const files = new Map(transfers.value);
         files.delete(event.peerId);
         batch(() => {
           messages.value = next;
+          reactions.value = nextReactions;
           transfers.value = files;
         });
         break;
@@ -364,6 +415,17 @@ export function createEngineStore(env: StoreEnv): EngineStore {
       if (engine !== started) return;
       const have = new Set(stored.map((m) => m.id));
       thread(peer, (list) => [...stored, ...list.filter((m) => !have.has(m.id))]);
+      const storedReactions = await started.reactions(peer);
+      if (engine !== started) return;
+      reactionThread(peer, (live) => {
+        const seen = new Set(live.map((r) => `${r.messageId}:${r.senderPeerId}:${r.emoji}`));
+        return [
+          ...storedReactions.filter((r) =>
+            !seen.has(`${r.messageId}:${r.senderPeerId}:${r.emoji}`)
+          ),
+          ...live,
+        ];
+      });
       // The same for its file transfers; one an event delivered meanwhile is newer, so the
       // event's copy wins, and one removed meanwhile stays removed.
       const files = await started.transfers(peer);
@@ -453,6 +515,7 @@ export function createEngineStore(env: StoreEnv): EngineStore {
     selfOnline,
     contacts,
     messages,
+    reactions,
     transfers,
     filesPersist,
     call,
@@ -556,8 +619,14 @@ export function createEngineStore(env: StoreEnv): EngineStore {
 
     takeOver,
 
-    async send(peerId, text) {
-      await live().sendText(peerId, text);
+    async send(peerId, text, replyToId) {
+      await live().sendText(peerId, text, replyToId);
+    },
+    async sendReaction(peerId, targetMessageId, emoji, remove) {
+      await live().sendReaction(peerId, targetMessageId, emoji, remove);
+    },
+    async setEphemeralTimer(peerId, expiresInSecs) {
+      await live().setEphemeralTimer(peerId, expiresInSecs);
     },
     takeBack: (messageId) => live().takeBack(messageId),
     async edit(messageId, text) {

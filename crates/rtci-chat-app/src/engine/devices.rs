@@ -252,7 +252,7 @@ impl Engine {
         msg_type: u8,
         body: &[u8],
         message_id: Option<u64>,
-    ) -> Result<(), AppError> {
+    ) -> Result<[u8; 16], AppError> {
         let pid = peer_id_of(peer).ok_or_else(|| AppError::UnknownContact(peer.to_owned()))?;
         let fanout = self
             .devices
@@ -263,6 +263,7 @@ impl Engine {
                 }
                 other => core_err(other),
             })?;
+        let logical_id = fanout.message_id;
         let now = now_ms();
         for out in fanout.envelopes {
             self.enqueue_outbound(out, message_id, now);
@@ -279,7 +280,7 @@ impl Engine {
             self.state.pending.push(PendingContent {
                 peer_id: peer.to_owned(),
                 message_id,
-                logical_id: hex::encode(fanout.message_id),
+                logical_id: hex::encode(logical_id),
                 msg_type,
                 body: hex::encode(body),
                 created_ms: now,
@@ -292,7 +293,7 @@ impl Engine {
         }
         self.save();
         self.arm_probe_wake();
-        Ok(())
+        Ok(logical_id)
     }
 
     /// Put an encrypted envelope of the device layer in the stored queue of the device it is
@@ -844,39 +845,62 @@ impl Engine {
     }
 
     /// A copy of a message this account sent from another device (RCP-014-MUST-012,
-    /// MUST-071): recorded as sent to `sent.to`, never as received from it. Only text is
-    /// shown in this phase (file transfers and controls are phase 4c).
+    /// MUST-071): recorded as sent to `sent.to`, never as received from it.
     fn on_synced(&mut self, sent: DeviceSyncSent) {
         let peer = hex::encode(sent.to);
+        if sent.mt == msg_type::SYSTEM {
+            let sender = self.me.clone();
+            self.on_control_message(&peer, &sender, &sent.body);
+            return;
+        }
         if sent.mt != msg_type::CHAT {
             tracing::debug!(mt = sent.mt, "a synced message of a type not shown yet");
             return;
         }
+        let decoded = match rtci_chat_protocol::envelope::decode_text_body(&sent.body) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::debug!(%e, "malformed synced text body");
+                return;
+            }
+        };
         if !self.is_contact(&peer) {
             // A contact the sibling added that has not reached this device yet.
             let (contact, _) = self.upsert_contact(&peer, None);
             self.emit(AppEvent::ContactAdded(contact));
             self.send_watch();
         }
+        let ts_ms = sent.ts.saturating_mul(1000);
+        let expires_at_ms =
+            rtci_chat_protocol::ephemeral::expires_at_ms(ts_ms, decoded.expires_in_secs);
         let id = self.state.alloc_message_id();
         let msg = ChatMessage {
             id,
             peer_id: peer,
             direction: Direction::Sent,
-            text: String::from_utf8_lossy(&sent.body).into_owned(),
-            timestamp_ms: sent.ts.saturating_mul(1000),
+            text: decoded.text,
+            timestamp_ms: ts_ms,
             state: DeliveryState::Sent,
+            wire_id: Some(hex::encode(sent.id)),
+            expires_at_ms,
+            reply_to_id: decoded.reply_to_id.map(hex::encode),
         };
         self.state.push_message(msg.clone());
         self.save();
         self.emit(AppEvent::Message(msg));
+        if expires_at_ms.is_some() {
+            self.arm_expiry_sweep();
+        }
     }
 
     /// A copy of a message a sibling received from a single-device contact
-    /// (RCP-014-MUST-110): recorded as received from `received.from`. Only text is shown in
-    /// this phase.
+    /// (RCP-014-MUST-110): recorded as received from `received.from`.
     fn on_synced_received(&mut self, received: DeviceSyncReceived) {
         let peer = hex::encode(received.from);
+        if received.mt == msg_type::SYSTEM {
+            self.on_control_message(&peer, &peer, &received.body);
+            return;
+        }
         if received.mt != msg_type::CHAT {
             tracing::debug!(
                 mt = received.mt,
@@ -884,23 +908,39 @@ impl Engine {
             );
             return;
         }
+        let decoded = match rtci_chat_protocol::envelope::decode_text_body(&received.body) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::debug!(%e, "malformed synced received text body");
+                return;
+            }
+        };
         if !self.is_contact(&peer) {
             let (contact, _) = self.upsert_contact(&peer, None);
             self.emit(AppEvent::ContactAdded(contact));
             self.send_watch();
         }
+        let ts_ms = received.ts.saturating_mul(1000);
+        let expires_at_ms =
+            rtci_chat_protocol::ephemeral::expires_at_ms(ts_ms, decoded.expires_in_secs);
         let id = self.state.alloc_message_id();
         let msg = ChatMessage {
             id,
             peer_id: peer,
             direction: Direction::Received,
-            text: String::from_utf8_lossy(&received.body).into_owned(),
-            timestamp_ms: received.ts.saturating_mul(1000),
+            text: decoded.text,
+            timestamp_ms: ts_ms,
             state: DeliveryState::Received,
+            wire_id: Some(hex::encode(received.id)),
+            expires_at_ms,
+            reply_to_id: decoded.reply_to_id.map(hex::encode),
         };
         self.state.push_message(msg.clone());
         self.save();
         self.emit(AppEvent::Message(msg));
+        if expires_at_ms.is_some() {
+            self.arm_expiry_sweep();
+        }
     }
 
     /// A content message arrived from a single-device contact (§9.7), whose session this
@@ -1775,6 +1815,9 @@ impl Engine {
                 m.peer_id = new.to_owned();
             }
             self.state.messages.insert(new.to_owned(), list);
+        }
+        if let Some(secs) = self.state.ephemeral_timers.remove(old) {
+            self.state.ephemeral_timers.insert(new.to_owned(), secs);
         }
         for t in self.state.transfers.iter_mut() {
             if t.peer_id == old {

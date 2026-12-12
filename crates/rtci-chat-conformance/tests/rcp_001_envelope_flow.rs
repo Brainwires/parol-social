@@ -346,6 +346,7 @@ fn plaintext_len_of(body: &[u8], device_form: bool, dlv: Option<u64>) -> usize {
         flags: rtci_chat_protocol::message::MessageFlags::default(),
         pad: Vec::new(),
         seq: 0,
+        ..Default::default()
     };
     let mut out = Vec::new();
     ciborium::into_writer(&content, &mut out).unwrap();

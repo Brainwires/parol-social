@@ -23,6 +23,7 @@ export type {
   PairingCode,
   PairingFailure,
   PathState,
+  Reaction,
   RelayState,
   SasCheck,
   TransferInfo,

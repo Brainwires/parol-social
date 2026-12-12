@@ -374,5 +374,21 @@
   "restore.error.newer": "Dieses Backup wurde mit einer neueren Version von RTCI Chat erstellt. Aktualisiere die App und versuch es dann noch einmal.",
   "restore.error.wrong": "Die Passphrase ist falsch, oder die Datei ist beschädigt.",
   "restore.error.invalid": "Dieses Backup kann nicht verwendet werden. Sein Inhalt ist unvollständig.",
-  "restore.failed": "Das Backup konnte nicht wiederhergestellt werden. Auf diesem Gerät wurde nichts geändert."
+  "restore.failed": "Das Backup konnte nicht wiederhergestellt werden. Auf diesem Gerät wurde nichts geändert.",
+  "composer.replying": "Antwort auf: {text}",
+  "composer.cancelReply": "Abbrechen",
+  "message.reply": "Antworten",
+  "message.react": "Reagieren",
+  "message.replyLabel": "Antwort auf {text}",
+  "message.disappearing": "Verschwindende Nachricht",
+  "message.reactionsLabel": "Reaktionen",
+  "ephemeral.label": "Verschwindende Nachrichten",
+  "ephemeral.off": "Aus",
+  "ephemeral.active": "Verschwindend: {duration}",
+  "ephemeral.preset.off": "Aus",
+  "ephemeral.preset.30s": "30 s",
+  "ephemeral.preset.5m": "5 Min.",
+  "ephemeral.preset.1h": "1 Std.",
+  "ephemeral.preset.24h": "24 Std.",
+  "ephemeral.preset.7d": "7 T."
 }

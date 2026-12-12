@@ -8,7 +8,7 @@ This index is the authoritative registry of RTCI Chat Protocol (RCP) specificati
 
 | Spec | Title | Version | Status | MUST | SHOULD | MAY | Total | Coverage |
 |------|-------|---------|--------|------|--------|-----|-------|----------|
-| RCP-001 | Wire Protocol & Message Format | 0.26 | CANDIDATE | 93 | 19 | 6 | 118 | M 92/93 · S 18/19 · MAY 2/6 |
+| RCP-001 | Wire Protocol & Message Format | 0.27 | CANDIDATE | 93 | 19 | 6 | 118 | M 92/93 · S 18/19 · MAY 2/6 |
 | RCP-002 | Handshake Protocol | 0.15 | CANDIDATE | 65 | 15 | 5 | 85 | M 65/65 · S 15/15 · MAY 1/5 |
 | RCP-003 | Bootstrap Protocol | 0.7 | CANDIDATE | 53 | 8 | 3 | 64 | M 42/53 · S 5/8 · MAY 3/3 |
 | RCP-004 | Relay Circuit Construction | 0.3 | CANDIDATE | 59 | 7 | 1 | 67 | M 59/59 · S 7/7 · MAY 0/1 |

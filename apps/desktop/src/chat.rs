@@ -24,8 +24,8 @@ use gpui_component::progress::Progress;
 use rtci_chat_app::KeyStorage;
 use rtci_chat_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
-    DeliveryState, DeviceView, Direction, LINK_DEVICE_WARNING, PathRoute, PathState, RelayState,
-    TransferInfo, link_code_for_copying, pairing_code_text,
+    DeliveryState, DeviceView, Direction, EphemeralPreset, LINK_DEVICE_WARNING, PathRoute,
+    PathState, Reaction, RelayState, TransferInfo, link_code_for_copying, pairing_code_text,
 };
 
 use crate::call::{CallSession, DeviceLists, MediaOptions};
@@ -316,6 +316,51 @@ struct ContactRow {
     device_notice: Option<String>,
     /// Whether the contact's device lists forked with no common device (RCP-014-MUST-094).
     devices_in_conflict: bool,
+    /// Per-conversation disappearing-messages timer in seconds (`None` = off).
+    ephemeral_secs: Option<u32>,
+}
+
+/// Quick-reaction emojis offered in the message reaction picker.
+const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
+/// Compact label for the disappearing-messages button in the chat header.
+pub fn timer_button_label(secs: Option<u32>) -> String {
+    match EphemeralPreset::from_secs(secs) {
+        Ok(EphemeralPreset::Off) | Err(_) => "Timer: Off".to_owned(),
+        Ok(preset) => format!("Timer: {}", preset.label()),
+    }
+}
+
+/// Truncated single-line preview of a message for reply quotes.
+pub fn reply_snippet(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 60 {
+        line.to_owned()
+    } else {
+        let mut s: String = line.chars().take(59).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Aggregated reaction chips for a message: `(emoji, count, reacted_by_me)`.
+pub fn aggregate_reactions(
+    reactions: &[Reaction],
+    message_id: &str,
+    my_peer_id: &str,
+) -> Vec<(String, usize, bool)> {
+    let mut out: Vec<(String, usize, bool)> = Vec::new();
+    for r in reactions.iter().filter(|r| r.message_id == message_id) {
+        if let Some(entry) = out.iter_mut().find(|(e, _, _)| e == &r.emoji) {
+            entry.1 += 1;
+            if r.sender_peer_id == my_peer_id {
+                entry.2 = true;
+            }
+        } else {
+            out.push((r.emoji.clone(), 1, r.sender_peer_id == my_peer_id));
+        }
+    }
+    out
 }
 
 /// The marker on a conversation whose session is classical (RCP-002-SHOULD-015).
@@ -355,6 +400,14 @@ pub struct ChatView {
     contacts: Vec<ContactRow>,
     selected: Option<String>,
     messages: HashMap<String, Vec<ChatMessage>>,
+    /// Emoji reactions grouped by conversation `peer_id`.
+    reactions: HashMap<String, Vec<Reaction>>,
+    /// Active reply target `(peer_id, wire_id, snippet)`.
+    reply_to: Option<(String, String, String)>,
+    /// Message `wire_id` whose quick-reaction picker is currently open.
+    reacting_to: Option<String>,
+    /// Whether the disappearing-timer preset bar is expanded in the chat header.
+    show_timer_picker: bool,
     /// Each conversation's file transfers, oldest first (`transfer.rs`).
     transfers: HashMap<String, Vec<TransferInfo>>,
     /// Files being prepared for an offer, in the order they were picked.
@@ -466,9 +519,13 @@ impl ChatView {
                 return;
             };
             let mut loaded = HashMap::new();
+            let mut loaded_reactions = HashMap::new();
             for c in &snapshot.contacts {
                 if let Ok(list) = app2.messages(&c.contact.peer_id).await {
                     loaded.insert(c.contact.peer_id.clone(), list);
+                }
+                if let Ok(list) = app2.reactions(&c.contact.peer_id).await {
+                    loaded_reactions.insert(c.contact.peer_id.clone(), list);
                 }
             }
             let mut files: HashMap<String, Vec<TransferInfo>> = HashMap::new();
@@ -489,9 +546,11 @@ impl ChatView {
                         devices: c.devices,
                         device_notice: None,
                         devices_in_conflict: false,
+                        ephemeral_secs: c.ephemeral_secs,
                     })
                     .collect();
                 view.messages = loaded;
+                view.reactions = loaded_reactions;
                 for (peer, list) in files {
                     transfer::merge_loaded(view.transfers.entry(peer).or_default(), list);
                 }
@@ -506,6 +565,10 @@ impl ChatView {
             contacts: Vec::new(),
             selected: None,
             messages: HashMap::new(),
+            reactions: HashMap::new(),
+            reply_to: None,
+            reacting_to: None,
+            show_timer_picker: false,
             transfers: HashMap::new(),
             preparing: Vec::new(),
             next_token: 0,
@@ -560,6 +623,7 @@ impl ChatView {
                             devices: Vec::new(),
                             device_notice: None,
                             devices_in_conflict: false,
+                            ephemeral_secs: None,
                         });
                         // A contact who just scanned our code: open the chat.
                         if matches!(self.pane, Pane::Pair) {
@@ -616,6 +680,61 @@ impl ChatView {
                     .and_then(|l| l.iter_mut().find(|m| m.id == id))
                 {
                     m.state = state;
+                }
+            }
+            AppEvent::ReactionUpdated {
+                peer_id,
+                message_id,
+                sender_peer_id,
+                emoji,
+                remove,
+                timestamp_ms,
+            } => {
+                let list = self.reactions.entry(peer_id).or_default();
+                list.retain(|r| {
+                    !(r.message_id == message_id
+                        && r.sender_peer_id == sender_peer_id
+                        && r.emoji == emoji)
+                });
+                if !remove {
+                    list.push(Reaction {
+                        message_id,
+                        sender_peer_id,
+                        emoji,
+                        timestamp_ms,
+                    });
+                }
+            }
+            AppEvent::EphemeralTimerChanged {
+                peer_id,
+                expires_in_secs,
+            } => {
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.ephemeral_secs = expires_in_secs;
+                }
+            }
+            AppEvent::MessagesExpired {
+                peer_id,
+                message_ids,
+            } => {
+                let mut expired_wires = Vec::new();
+                if let Some(list) = self.messages.get_mut(&peer_id) {
+                    list.retain(|m| {
+                        let gone = message_ids.contains(&m.id);
+                        if gone && let Some(wid) = &m.wire_id {
+                            expired_wires.push(wid.clone());
+                        }
+                        !gone
+                    });
+                }
+                if !expired_wires.is_empty()
+                    && let Some(rlist) = self.reactions.get_mut(&peer_id)
+                {
+                    rlist.retain(|r| !expired_wires.contains(&r.message_id));
                 }
             }
             AppEvent::Notice(n) => self.notice = Some(n),
@@ -892,9 +1011,13 @@ impl ChatView {
                 return;
             };
             let mut loaded = HashMap::new();
+            let mut loaded_reactions = HashMap::new();
             for c in &snapshot.contacts {
                 if let Ok(list) = app.messages(&c.contact.peer_id).await {
                     loaded.insert(c.contact.peer_id.clone(), list);
+                }
+                if let Ok(list) = app.reactions(&c.contact.peer_id).await {
+                    loaded_reactions.insert(c.contact.peer_id.clone(), list);
                 }
             }
             let _ = this.update(cx, |view, cx| {
@@ -911,9 +1034,11 @@ impl ChatView {
                         devices: c.devices,
                         device_notice: None,
                         devices_in_conflict: false,
+                        ephemeral_secs: c.ephemeral_secs,
                     })
                     .collect();
                 view.messages = loaded;
+                view.reactions = loaded_reactions;
                 cx.notify();
             });
         })
@@ -1074,6 +1199,11 @@ impl ChatView {
         self.selected = Some(peer.clone());
         self.pane = Pane::Chat;
         self.notice = None;
+        self.reacting_to = None;
+        self.show_timer_picker = false;
+        if self.reply_to.as_ref().is_some_and(|(p, _, _)| p != &peer) {
+            self.reply_to = None;
+        }
         self.load_transfers(peer, cx);
         cx.notify();
     }
@@ -1673,11 +1803,16 @@ impl ChatView {
         if text.is_empty() {
             return;
         }
+        let reply_to_id = self
+            .reply_to
+            .take()
+            .filter(|(p, _, _)| p == &peer)
+            .map(|(_, wid, _)| wid);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         let app = self.app.clone();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = app.send_text(&peer, &text).await {
+            if let Err(e) = app.send_message(&peer, &text, reply_to_id.as_deref()).await {
                 let _ = this.update(cx, |view, cx| {
                     view.notice = Some(format!("Not sent: {e}"));
                     cx.notify();
@@ -1685,6 +1820,51 @@ impl ChatView {
             }
         })
         .detach();
+    }
+
+    fn toggle_reaction(
+        &mut self,
+        peer: String,
+        target_message_id: String,
+        emoji: String,
+        remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reacting_to = None;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app
+                .send_reaction(&peer, &target_message_id, &emoji, remove)
+                .await
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Reaction not sent: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_ephemeral_timer(
+        &mut self,
+        peer: String,
+        expires_in_secs: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_timer_picker = false;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.set_ephemeral_timer(&peer, expires_in_secs).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Could not update disappearing timer: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn clear_pairing_code(&mut self) {
@@ -2342,6 +2522,7 @@ impl ChatView {
         let contact_device_count = row.map(|r| r.devices.len()).unwrap_or(0);
         let device_notice = row.and_then(|r| r.device_notice.clone());
         let devices_in_conflict = row.is_some_and(|r| r.devices_in_conflict);
+        let ephemeral_secs = row.and_then(|r| r.ephemeral_secs);
         let status = path_text(path, route, &name, self.queued(peer));
         let peer_owned = peer.to_owned();
 
@@ -2401,6 +2582,14 @@ impl ChatView {
                     cx.listener(move |this, _, _, cx| this.start_call(v.clone(), true, cx)),
                 ))
             })
+            .child(
+                Button::new("ephemeral-timer")
+                    .label(timer_button_label(ephemeral_secs))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_timer_picker = !this.show_timer_picker;
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("verify")
                     .label(if self.show_safety {
@@ -2485,6 +2674,42 @@ impl ChatView {
                 )
         });
 
+        let timer_bar = self.show_timer_picker.then(|| {
+            let mut presets = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(0x30363d))
+                .bg(rgb(0x161b22))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8b949e))
+                        .child("Disappearing messages:"),
+                );
+            for preset in EphemeralPreset::PRESETS {
+                let secs = preset.as_secs();
+                let target_peer = peer.to_owned();
+                let mut btn = Button::new(SharedString::from(format!(
+                    "timer-preset-{}",
+                    preset.label()
+                )))
+                .label(preset.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ephemeral_timer(target_peer.clone(), secs, cx)
+                }));
+                if ephemeral_secs == secs {
+                    btn = btn.primary();
+                }
+                presets = presets.child(btn);
+            }
+            presets
+        });
+
         let safety = self
             .show_safety
             .then(|| self.app.safety_number(peer))
@@ -2518,9 +2743,11 @@ impl ChatView {
                     )
             });
 
-        let (no_msgs, no_files) = (Vec::new(), Vec::new());
+        let (no_msgs, no_files, no_reactions) = (Vec::new(), Vec::new(), Vec::new());
         let msgs = self.messages.get(peer).unwrap_or(&no_msgs);
         let files = self.transfers.get(peer).unwrap_or(&no_files);
+        let peer_reactions = self.reactions.get(peer).unwrap_or(&no_reactions);
+        let my_peer_id = self.app.peer_id();
         let mut list = div().flex().flex_col().gap_2().p_3();
         for item in transfer::timeline(msgs, files, 300) {
             let m = match item {
@@ -2536,21 +2763,136 @@ impl ChatView {
                 (Direction::Sent, DeliveryState::Dropped) => " · not sent",
                 _ => "",
             };
-            list = list.child(
-                div().flex().when(sent, |d| d.justify_end()).child(
+            let reply_quote = m.reply_to_id.as_deref().map(|target_id| {
+                let quoted = msgs
+                    .iter()
+                    .find(|orig| orig.wire_id.as_deref() == Some(target_id))
+                    .map(|orig| reply_snippet(&orig.text))
+                    .unwrap_or_else(|| "Original message expired".to_owned());
+                div()
+                    .px_2()
+                    .py_1()
+                    .mb_1()
+                    .rounded_sm()
+                    .border_l_2()
+                    .border_color(rgb(0x8b949e))
+                    .bg(rgb(if sent { 0x1857bd } else { 0x21262d }))
+                    .text_xs()
+                    .text_color(rgb(0xc9d1d9))
+                    .child(quoted)
+            });
+
+            let mut bubble = div()
+                .max_w(px(520.))
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(rgb(if sent { 0x1f6feb } else { 0x30363d }))
+                .text_color(rgb(0xffffff))
+                .children(reply_quote)
+                .child(m.text.clone());
+
+            let mut meta = div().flex().items_center().gap_2();
+            if m.expires_at_ms.is_some() {
+                meta = meta.child(
                     div()
-                        .max_w(px(520.))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(if sent { 0x1f6feb } else { 0x30363d }))
-                        .text_color(rgb(0xffffff))
-                        .child(m.text.clone())
-                        .when(!state.is_empty(), |d| {
-                            d.child(div().text_xs().text_color(rgb(0xc9d1d9)).child(state))
-                        }),
-                ),
-            );
+                        .text_xs()
+                        .text_color(rgb(0xc9d1d9))
+                        .child("⏱ disappearing"),
+                );
+            }
+            if !state.is_empty() {
+                meta = meta.child(div().text_xs().text_color(rgb(0xc9d1d9)).child(state));
+            }
+            if m.expires_at_ms.is_some() || !state.is_empty() {
+                bubble = bubble.child(meta);
+            }
+
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(sent, |d| d.items_end())
+                .child(bubble);
+
+            if let Some(wid) = m.wire_id.as_ref() {
+                let chips = aggregate_reactions(peer_reactions, wid, my_peer_id);
+                if !chips.is_empty() {
+                    let mut chip_row = div().flex().flex_wrap().gap_1();
+                    for (emoji, count, mine) in chips {
+                        let p = peer.to_owned();
+                        let w = wid.clone();
+                        let em = emoji.clone();
+                        let mut btn =
+                            Button::new(SharedString::from(format!("react-chip-{}-{emoji}", m.id)))
+                                .label(format!("{emoji} {count}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reaction(p.clone(), w.clone(), em.clone(), mine, cx)
+                                }));
+                        if mine {
+                            btn = btn.primary();
+                        }
+                        chip_row = chip_row.child(btn);
+                    }
+                    col = col.child(chip_row);
+                }
+
+                let mut actions_row = div().flex().gap_1();
+                let reply_peer = peer.to_owned();
+                let reply_wid = wid.clone();
+                let reply_preview = reply_snippet(&m.text);
+                actions_row = actions_row.child(
+                    Button::new(SharedString::from(format!("reply-btn-{}", m.id)))
+                        .label("Reply")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reply_to = Some((
+                                reply_peer.clone(),
+                                reply_wid.clone(),
+                                reply_preview.clone(),
+                            ));
+                            cx.notify();
+                        })),
+                );
+                let picker_wid = wid.clone();
+                let picker_open = self.reacting_to.as_deref() == Some(wid.as_str());
+                actions_row = actions_row.child(
+                    Button::new(SharedString::from(format!("react-btn-{}", m.id)))
+                        .label(if picker_open { "Close" } else { "React" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.reacting_to.as_deref() == Some(picker_wid.as_str()) {
+                                this.reacting_to = None;
+                            } else {
+                                this.reacting_to = Some(picker_wid.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+                col = col.child(actions_row);
+
+                if picker_open {
+                    let mut picker = div().flex().gap_1();
+                    for &emoji in QUICK_REACTIONS {
+                        let mine = peer_reactions.iter().any(|r| {
+                            r.message_id == *wid
+                                && r.sender_peer_id == my_peer_id
+                                && r.emoji == emoji
+                        });
+                        let p = peer.to_owned();
+                        let w = wid.clone();
+                        let em = emoji.to_owned();
+                        picker = picker.child(
+                            Button::new(SharedString::from(format!("pick-{}-{emoji}", m.id)))
+                                .label(emoji)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reaction(p.clone(), w.clone(), em.clone(), mine, cx)
+                                })),
+                        );
+                    }
+                    col = col.child(picker);
+                }
+            }
+
+            list = list.child(div().flex().when(sent, |d| d.justify_end()).child(col));
         }
         for p in self.preparing.iter().filter(|p| p.peer == peer) {
             list = list.child(
@@ -2572,6 +2914,37 @@ impl ChatView {
             );
         }
 
+        let reply_bar =
+            self.reply_to
+                .as_ref()
+                .filter(|(p, _, _)| p == peer)
+                .map(|(_, _, snippet)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(rgb(0x30363d))
+                        .bg(rgb(0x161b22))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xc9d1d9))
+                                .child(format!("Replying to: {snippet}")),
+                        )
+                        .child(
+                            Button::new("cancel-reply")
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reply_to = None;
+                                    cx.notify();
+                                })),
+                        )
+                });
+
         let drop_peer = peer.to_owned();
         div()
             .id("conversation")
@@ -2583,6 +2956,7 @@ impl ChatView {
                 this.offer_paths(drop_peer.clone(), paths.paths().to_vec(), cx)
             }))
             .child(header)
+            .children(timer_bar)
             .children(device_banner)
             .children(safety)
             .child(
@@ -2593,6 +2967,7 @@ impl ChatView {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .children(reply_bar)
             .child(
                 div()
                     .flex()
@@ -3064,5 +3439,48 @@ mod tests {
         let o = parse_args(&["--key-storage".into(), "file".into()]).unwrap();
         assert!(matches!(o.key_storage, KeyStorage::File));
         assert!(parse_args(&["--key-storage".into(), "none".into()]).is_err());
+    }
+
+    #[test]
+    fn messaging_ux_helpers_format_timers_replies_and_reactions() {
+        assert_eq!(timer_button_label(None), "Timer: Off");
+        assert_eq!(timer_button_label(Some(300)), "Timer: 5m");
+        assert_eq!(timer_button_label(Some(86_400)), "Timer: 24h");
+
+        assert_eq!(reply_snippet("  hello\nsecond line  "), "hello");
+        let long = "a".repeat(80);
+        assert_eq!(reply_snippet(&long).chars().count(), 60);
+        assert!(reply_snippet(&long).ends_with('…'));
+
+        let reactions = vec![
+            Reaction {
+                message_id: "m1".into(),
+                sender_peer_id: "me".into(),
+                emoji: "👍".into(),
+                timestamp_ms: 1,
+            },
+            Reaction {
+                message_id: "m1".into(),
+                sender_peer_id: "peer".into(),
+                emoji: "👍".into(),
+                timestamp_ms: 2,
+            },
+            Reaction {
+                message_id: "m1".into(),
+                sender_peer_id: "peer".into(),
+                emoji: "🔥".into(),
+                timestamp_ms: 3,
+            },
+            Reaction {
+                message_id: "other".into(),
+                sender_peer_id: "me".into(),
+                emoji: "❤️".into(),
+                timestamp_ms: 4,
+            },
+        ];
+        assert_eq!(
+            aggregate_reactions(&reactions, "m1", "me"),
+            vec![("👍".into(), 2, true), ("🔥".into(), 1, false)]
+        );
     }
 }

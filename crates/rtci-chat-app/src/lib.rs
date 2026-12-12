@@ -92,6 +92,8 @@ pub use rtci_chat_crypto::SessionKind;
 pub use rtci_chat_crypto::pq_ratchet::PqSchedule;
 pub use rtci_chat_crypto::pqxdh::PqPolicy;
 pub use rtci_chat_protocol::device::link_code_for_copying;
+pub use rtci_chat_protocol::envelope::validate_reaction_emoji;
+pub use rtci_chat_protocol::ephemeral::{EphemeralPreset, validate_ttl_secs};
 pub use rtci_chat_protocol::shaping::BandwidthMode;
 pub use rtci_chat_rtc::{CandidateKind, ConnectionQuality, MediaKind};
 pub use store::KeyStorage;
@@ -334,6 +336,24 @@ pub struct ChatMessage {
     pub text: String,
     pub timestamp_ms: u64,
     pub state: DeliveryState,
+    /// Logical 128-bit wire message ID (32 lowercase hex chars), used for replies & reactions.
+    #[serde(default)]
+    pub wire_id: Option<String>,
+    /// Unix-millisecond expiry timestamp when disappearing messages were enabled.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// Logical 128-bit wire message ID (hex) that this message replies to.
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+/// An emoji reaction on a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub message_id: String,
+    pub sender_peer_id: String,
+    pub emoji: String,
+    pub timestamp_ms: u64,
 }
 
 /// The direct path to a contact.
@@ -520,6 +540,25 @@ pub enum AppEvent {
         id: u64,
         state: DeliveryState,
     },
+    /// An emoji reaction was added or removed on a message in a conversation.
+    ReactionUpdated {
+        peer_id: String,
+        message_id: String,
+        sender_peer_id: String,
+        emoji: String,
+        remove: bool,
+        timestamp_ms: u64,
+    },
+    /// The per-conversation disappearing-messages timer changed (locally or from the peer).
+    EphemeralTimerChanged {
+        peer_id: String,
+        expires_in_secs: Option<u32>,
+    },
+    /// One or more disappearing messages expired and were securely purged from the store.
+    MessagesExpired {
+        peer_id: String,
+        message_ids: Vec<u64>,
+    },
     /// Something the user should know (a failed pairing, an unsupported message).
     Notice(String),
     /// A call started, changed state or ended, or its video changed.
@@ -648,6 +687,8 @@ pub struct ContactView {
     /// these (RCP-014-MUST-075). Empty for a contact of the single-device kind, whose one
     /// connection is the contact's `path`.
     pub connected_devices: Vec<String>,
+    /// Per-conversation disappearing-messages timer in seconds (`None` = off).
+    pub ephemeral_secs: Option<u32>,
 }
 
 /// A consistent picture of the core's state.
@@ -740,12 +781,26 @@ pub(crate) enum Command {
     CancelPairingCode,
     ConfirmSas(String, oneshot::Sender<Result<(), AppError>>),
     RejectSas(String),
-    SendText(
-        String,
-        String,
-        oneshot::Sender<Result<ChatMessage, AppError>>,
-    ),
+    SendMessage {
+        peer_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        reply: oneshot::Sender<Result<ChatMessage, AppError>>,
+    },
+    SendReaction {
+        peer_id: String,
+        target_message_id: String,
+        emoji: String,
+        remove: bool,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    SetEphemeralTimer {
+        peer_id: String,
+        expires_in_secs: Option<u32>,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
     Messages(String, oneshot::Sender<Vec<ChatMessage>>),
+    Reactions(String, oneshot::Sender<Vec<Reaction>>),
     Snapshot(oneshot::Sender<Snapshot>),
     RenameContact(String, String, oneshot::Sender<Result<Contact, AppError>>),
     Connect(String),
@@ -874,14 +929,84 @@ impl AppHandle {
     /// Send a text. A text longer than [`MAX_TEXT_BYTES`] is refused at once with
     /// [`AppError::TextTooLong`], before anything is stored or queued.
     pub async fn send_text(&self, peer_id: &str, text: &str) -> Result<ChatMessage, AppError> {
+        self.send_message(peer_id, text, None).await
+    }
+
+    /// Send a text message, optionally replying to an earlier message identified by its
+    /// 32-char hex logical `reply_to_id`. Inherits the conversation's disappearing timer if
+    /// one is active.
+    pub async fn send_message(
+        &self,
+        peer_id: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+    ) -> Result<ChatMessage, AppError> {
         check_text_len(text)?;
-        let (p, t) = (peer_id.to_owned(), text.to_owned());
-        self.ask(|tx| Command::SendText(p, t, tx)).await?
+        let (peer_id, text, reply_to_id) = (
+            peer_id.to_owned(),
+            text.to_owned(),
+            reply_to_id.map(str::to_owned),
+        );
+        self.ask(|reply| Command::SendMessage {
+            peer_id,
+            text,
+            reply_to_id,
+            reply,
+        })
+        .await?
+    }
+
+    /// Add or remove an emoji reaction on a message (identified by its 32-char hex logical
+    /// `target_message_id`). The emoji must be 1..=32 UTF-8 bytes without control characters.
+    pub async fn send_reaction(
+        &self,
+        peer_id: &str,
+        target_message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<(), AppError> {
+        validate_reaction_emoji(emoji).map_err(|e| AppError::Config(e.to_string()))?;
+        let (peer_id, target_message_id, emoji) = (
+            peer_id.to_owned(),
+            target_message_id.to_owned(),
+            emoji.to_owned(),
+        );
+        self.ask(|reply| Command::SendReaction {
+            peer_id,
+            target_message_id,
+            emoji,
+            remove,
+            reply,
+        })
+        .await?
+    }
+
+    /// Set or disable the per-conversation disappearing-messages timer (`None` = off; otherwise
+    /// 5 seconds to 30 days). Sends an encrypted timer-update control message to the peer.
+    pub async fn set_ephemeral_timer(
+        &self,
+        peer_id: &str,
+        expires_in_secs: Option<u32>,
+    ) -> Result<(), AppError> {
+        validate_ttl_secs(expires_in_secs).map_err(|e| AppError::Config(e.to_string()))?;
+        let peer_id = peer_id.to_owned();
+        self.ask(|reply| Command::SetEphemeralTimer {
+            peer_id,
+            expires_in_secs,
+            reply,
+        })
+        .await?
     }
 
     pub async fn messages(&self, peer_id: &str) -> Result<Vec<ChatMessage>, AppError> {
         let p = peer_id.to_owned();
         self.ask(|tx| Command::Messages(p, tx)).await
+    }
+
+    /// Return all emoji reactions for messages in the conversation with `peer_id`.
+    pub async fn reactions(&self, peer_id: &str) -> Result<Vec<Reaction>, AppError> {
+        let p = peer_id.to_owned();
+        self.ask(|tx| Command::Reactions(p, tx)).await
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, AppError> {

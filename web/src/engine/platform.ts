@@ -10,6 +10,8 @@ export interface DecodedEnvelope {
   msg_type: number;
   plaintext_hex: string;
   timestamp: number | bigint;
+  /** 16-byte wire message id (32 lower-case hex characters), when the wasm core provides it. */
+  message_id?: string;
   /**
    * The envelope is under the next epoch of a post-quantum session and waits in the session
    * for its key (RCP-015 §6.3): nothing else here means anything, and nothing changed.
@@ -21,6 +23,18 @@ export interface DecodedEnvelope {
    */
   released?: DecodedEnvelope[];
 }
+
+/** What `decode_text_body` returns for a `TEXT` message body. */
+export interface DecodedTextBody {
+  text: string;
+  expires_in_secs?: number | null;
+  reply_to_id?: string | null;
+}
+
+/** What `decode_control_body` returns for a non-empty `CONTROL` message body. */
+export type DecodedControlBody =
+  | { kind: "reaction"; target_message_id: string; emoji: string; remove: boolean }
+  | { kind: "ephemeral_timer"; expires_in_secs?: number | null };
 
 /** `pairing_create_code`: a code to show, with its pending half kept in wasm memory. */
 export interface CreatedCode {
@@ -115,6 +129,26 @@ export interface WasmApi {
     sourcePeerIdHex: string,
     envelopeHex: string,
   ): DecodedEnvelope;
+  /** Extract the 16-byte wire message id (32 lower-case hex chars) from a sealed envelope. */
+  envelope_message_id?(envelopeHex: string): string;
+  /** Encode a `TEXT` body with optional disappearing TTL and reply target (RCP-001 §3.3). */
+  encode_text_body?(
+    text: string,
+    expiresInSecs?: number | null,
+    replyToIdHex?: string | null,
+  ): Uint8Array;
+  /** Decode a `TEXT` body (plain UTF-8 or rich text). */
+  decode_text_body?(body: Uint8Array): DecodedTextBody;
+  /** Encode a `CONTROL` emoji reaction body. */
+  encode_reaction_control?(
+    targetMessageIdHex: string,
+    emoji: string,
+    remove: boolean,
+  ): Uint8Array;
+  /** Encode a `CONTROL` disappearing-messages timer update body. */
+  encode_ephemeral_timer_control?(expiresInSecs?: number | null): Uint8Array;
+  /** Decode a non-empty `CONTROL` body; returns undefined for empty carriers. */
+  decode_control_body?(body: Uint8Array): DecodedControlBody | undefined;
   has_session(peerIdHex: string): boolean;
   /** JSON `{peerHex: sessionHex}`, or `""` with no sessions. Secret. */
   export_sessions(): string;

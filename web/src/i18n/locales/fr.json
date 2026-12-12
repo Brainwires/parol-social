@@ -374,5 +374,21 @@
   "restore.error.newer": "Cette sauvegarde a été faite par une version plus récente de RTCI Chat. Mettez l’application à jour, puis réessayez.",
   "restore.error.wrong": "La phrase secrète est incorrecte, ou le fichier est endommagé.",
   "restore.error.invalid": "Cette sauvegarde ne peut pas être utilisée. Son contenu est incomplet.",
-  "restore.failed": "La sauvegarde n’a pas pu être restaurée. Rien n’a été modifié sur cet appareil."
+  "restore.failed": "La sauvegarde n’a pas pu être restaurée. Rien n’a été modifié sur cet appareil.",
+  "composer.replying": "Réponse à : {text}",
+  "composer.cancelReply": "Annuler",
+  "message.reply": "Répondre",
+  "message.react": "Réagir",
+  "message.replyLabel": "Réponse à {text}",
+  "message.disappearing": "Message éphémère",
+  "message.reactionsLabel": "Réactions",
+  "ephemeral.label": "Messages éphémères",
+  "ephemeral.off": "Désactivé",
+  "ephemeral.active": "Éphémères : {duration}",
+  "ephemeral.preset.off": "Non",
+  "ephemeral.preset.30s": "30 s",
+  "ephemeral.preset.5m": "5 min",
+  "ephemeral.preset.1h": "1 h",
+  "ephemeral.preset.24h": "24 h",
+  "ephemeral.preset.7d": "7 j"
 }

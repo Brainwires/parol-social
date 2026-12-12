@@ -102,6 +102,7 @@ fn encode_device_plaintext(body: &[u8], dlv: Option<u64>) -> Result<Vec<u8>, Cor
         flags: MessageFlags::default(),
         pad: Vec::new(), // never written: RCP-001 §3.3
         seq: 0,
+        ..PayloadContent::default()
     };
     let mut out = Vec::with_capacity(body.len() + 24);
     ciborium::into_writer(&content, &mut out).map_err(|e| {

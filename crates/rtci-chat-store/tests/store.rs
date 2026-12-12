@@ -70,6 +70,9 @@ fn message(peer_id: &str, id: u64, text: &str) -> MessageRecord {
         } else {
             DeliveryState::Received
         },
+        wire_id: None,
+        expires_at_ms: None,
+        reply_to_id: None,
     }
 }
 
@@ -921,4 +924,113 @@ fn debug_output_shows_no_secrets() {
     let shown = format!("{db:?} {provider:?}");
     assert!(!shown.contains("ee"), "{shown}");
     assert!(!shown.contains("238"), "{shown}");
+}
+
+#[test]
+fn ephemeral_timers_reactions_replies_and_expiry_purge_roundtrip() {
+    use rtci_chat_store::ReactionRecord;
+
+    let dir = TempDir::new("messaging-v7");
+    let provider = Arc::new(MemoryKeyProvider::new());
+    let mut db = Database::open(dir.path(), provider.clone()).unwrap();
+    assert_eq!(
+        db.schema_version().unwrap(),
+        rtci_chat_store::SCHEMA_VERSION
+    );
+
+    // 1. Per-conversation disappearing timer round-trip & clearing.
+    assert_eq!(db.conversation_ephemeral_timer(ALICE).unwrap(), None);
+    db.set_conversation_ephemeral_timer(ALICE, Some(300))
+        .unwrap();
+    assert_eq!(db.conversation_ephemeral_timer(ALICE).unwrap(), Some(300));
+    db.set_conversation_ephemeral_timer(BOB, Some(86_400))
+        .unwrap();
+    assert_eq!(
+        db.conversation_ephemeral_timers().unwrap(),
+        vec![(ALICE.into(), 300), (BOB.into(), 86_400)]
+    );
+
+    // 2. Messages with wire_id, reply_to_id, and expires_at_ms.
+    let mut m1 = message(ALICE, 1, "original");
+    m1.wire_id = Some("11".repeat(16));
+    m1.expires_at_ms = Some(5_000);
+
+    let mut m2 = message(ALICE, 2, "reply that expires later");
+    m2.wire_id = Some("22".repeat(16));
+    m2.expires_at_ms = Some(20_000);
+    m2.reply_to_id = Some("11".repeat(16));
+
+    let mut m3 = message(ALICE, 3, "permanent message");
+    m3.wire_id = Some("33".repeat(16));
+
+    db.apply(&[
+        Op::PutMessage(m1.clone()),
+        Op::PutMessage(m2.clone()),
+        Op::PutMessage(m3.clone()),
+    ])
+    .unwrap();
+
+    // 3. Emoji reactions: add, dedup/replace, query, remove.
+    let r1 = ReactionRecord {
+        message_id: "11".repeat(16),
+        sender_peer_id: ALICE.into(),
+        emoji: "👍".into(),
+        timestamp_ms: 1_000,
+    };
+    let r2 = ReactionRecord {
+        message_id: "22".repeat(16),
+        sender_peer_id: BOB.into(),
+        emoji: "🔥".into(),
+        timestamp_ms: 1_500,
+    };
+    let r3 = ReactionRecord {
+        message_id: "22".repeat(16),
+        sender_peer_id: ALICE.into(),
+        emoji: "❤️".into(),
+        timestamp_ms: 1_600,
+    };
+    db.add_reaction(&r1).unwrap();
+    db.add_reaction(&r2).unwrap();
+    db.add_reaction(&r3).unwrap();
+    // Adding the same (message_id, sender, emoji) updates timestamp rather than duplicating.
+    let mut r2_updated = r2.clone();
+    r2_updated.timestamp_ms = 1_700;
+    db.add_reaction(&r2_updated).unwrap();
+
+    let fetched = db
+        .reactions_for_messages(&[&"11".repeat(16), &"22".repeat(16)])
+        .unwrap();
+    assert_eq!(fetched.len(), 3);
+    assert!(fetched.contains(&r1));
+    assert!(fetched.contains(&r2_updated));
+    assert!(fetched.contains(&r3));
+
+    assert!(db.remove_reaction(&"22".repeat(16), ALICE, "❤️").unwrap());
+    assert!(!db.remove_reaction(&"22".repeat(16), ALICE, "❤️").unwrap());
+
+    // 4. Reopen encrypted database to verify durability across restart.
+    drop(db);
+    let mut db = Database::open(dir.path(), provider.clone()).unwrap();
+    assert_eq!(db.conversation_ephemeral_timer(ALICE).unwrap(), Some(300));
+    let loaded = db.messages_for(ALICE).unwrap();
+    assert_eq!(loaded, vec![m1.clone(), m2.clone(), m3.clone()]);
+
+    // 5. Purge expired messages at t = 10_000ms: only m1 (expires at 5_000) and its reaction go.
+    assert_eq!(db.purge_expired_messages(4_999).unwrap(), 0);
+    assert_eq!(db.purge_expired_messages(10_000).unwrap(), 1);
+    let remaining = db.messages_for(ALICE).unwrap();
+    assert_eq!(remaining, vec![m2.clone(), m3.clone()]);
+    assert!(
+        db.reactions_for_messages(&[&"11".repeat(16)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.reactions_for_messages(&[&"22".repeat(16)]).unwrap(),
+        vec![r2_updated]
+    );
+
+    // Disable timer cleanly.
+    db.set_conversation_ephemeral_timer(ALICE, None).unwrap();
+    assert_eq!(db.conversation_ephemeral_timer(ALICE).unwrap(), None);
 }

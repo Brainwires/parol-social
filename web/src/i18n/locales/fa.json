@@ -374,5 +374,21 @@
   "restore.error.newer": "این نسخهٔ پشتیبان با نسخهٔ جدیدتری از RTCI Chat ساخته شده است. برنامه را به‌روز کنید، سپس دوباره تلاش کنید.",
   "restore.error.wrong": "عبارت عبور نادرست است، یا فایل آسیب دیده است.",
   "restore.error.invalid": "این نسخهٔ پشتیبان قابل استفاده نیست. محتوای آن ناقص است.",
-  "restore.failed": "نسخهٔ پشتیبان بازیابی نشد. هیچ چیز روی این دستگاه تغییر نکرد."
+  "restore.failed": "نسخهٔ پشتیبان بازیابی نشد. هیچ چیز روی این دستگاه تغییر نکرد.",
+  "composer.replying": "پاسخ به: {text}",
+  "composer.cancelReply": "لغو",
+  "message.reply": "پاسخ",
+  "message.react": "واکنش",
+  "message.replyLabel": "پاسخ به {text}",
+  "message.disappearing": "پیام موقت",
+  "message.reactionsLabel": "واکنش‌ها",
+  "ephemeral.label": "پیام‌های موقت",
+  "ephemeral.off": "خاموش",
+  "ephemeral.active": "موقت: {duration}",
+  "ephemeral.preset.off": "خاموش",
+  "ephemeral.preset.30s": "۳۰ ث",
+  "ephemeral.preset.5m": "۵ د",
+  "ephemeral.preset.1h": "۱ س",
+  "ephemeral.preset.24h": "۲۴ س",
+  "ephemeral.preset.7d": "۷ ر"
 }

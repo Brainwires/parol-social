@@ -106,6 +106,9 @@ export interface MessageRow {
   timestampMs: number;
   state: DeliveryState;
   editedMs?: number;
+  wireId?: string;
+  expiresAtMs?: number;
+  replyToId?: string;
 }
 
 /**
@@ -122,6 +125,8 @@ export interface OutboxRow {
   messageId: number;
   text: string;
   createdMs: number;
+  replyToId?: string;
+  expiresInSecs?: number;
 }
 
 /** store `contactState`, key `peerId`. */

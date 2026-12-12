@@ -500,3 +500,65 @@ Deno.test(
     assertEquals(a.engine.snapshot().turnConfigured, true);
   }),
 );
+
+Deno.test(
+  "messaging UX: replies, emoji reactions, and disappearing messages sync and expire",
+  withWorld(async (w) => {
+    const a = await w.device("a");
+    const b = await w.device("b");
+    await w.pair(a, b);
+
+    // 1. Send an initial message and verify wireId matches on both ends.
+    const first = await a.engine.sendText(b.id, "hello world");
+    await w.settle();
+    assert(first.wireId && /^[0-9a-f]{32}$/.test(first.wireId), "sent message has 16-byte wireId");
+    const bMsgs1 = await b.engine.messages(a.id);
+    assertEquals(bMsgs1.length, 1);
+    assertEquals(bMsgs1[0].wireId, first.wireId);
+
+    // 2. Reply to the initial message.
+    const reply = await b.engine.sendText(a.id, "right back at you", first.wireId);
+    await w.settle();
+    assertEquals(reply.replyToId, first.wireId);
+    const aMsgs2 = await a.engine.messages(b.id);
+    assertEquals(aMsgs2.at(-1)?.text, "right back at you");
+    assertEquals(aMsgs2.at(-1)?.replyToId, first.wireId);
+
+    // 3. Emoji reaction add and remove (encrypted inside CONTROL envelope).
+    await b.engine.sendReaction(a.id, first.wireId, "🔥", false);
+    await w.settle();
+    assertEquals((await a.engine.reactions(b.id)).map((r) => [r.messageId, r.emoji]), [
+      [first.wireId, "🔥"],
+    ]);
+    await b.engine.sendReaction(a.id, first.wireId, "🔥", true);
+    await w.settle();
+    assertEquals(await a.engine.reactions(b.id), []);
+
+    // 4. Disappearing messages: set 5s timer, sync to peer, send message, advance clock -> purged.
+    await a.engine.setEphemeralTimer(b.id, 5);
+    await w.settle();
+    assertEquals(
+      b.engine.snapshot().contacts.find((c) => c.contact.peerId === a.id)?.ephemeralSecs,
+      5,
+    );
+    const ephemeral = await a.engine.sendText(b.id, "burn after reading");
+    await w.settle();
+    assert(ephemeral.expiresAtMs !== undefined, "ephemeral message carries expiresAtMs");
+    const bEph = (await b.engine.messages(a.id)).find((m) => m.text === "burn after reading");
+    assert(bEph && bEph.expiresAtMs !== undefined, "peer received ephemeral message");
+
+    // Advance virtual clock by 6 seconds and settle: both sides purge the expired message.
+    await w.advance(6_000);
+    await w.settle();
+    assertEquals(
+      (await a.engine.messages(b.id)).some((m) => m.text === "burn after reading"),
+      false,
+    );
+    assertEquals(
+      (await b.engine.messages(a.id)).some((m) => m.text === "burn after reading"),
+      false,
+    );
+    assert(a.eventsOf("MessagesExpired").length >= 1);
+    assert(b.eventsOf("MessagesExpired").length >= 1);
+  }),
+);

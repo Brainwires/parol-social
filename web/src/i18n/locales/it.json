@@ -374,5 +374,21 @@
   "restore.error.newer": "Questo backup è stato fatto con una versione più recente di RTCI Chat. Aggiorna l'app, poi riprova.",
   "restore.error.wrong": "La frase segreta è sbagliata, oppure il file è danneggiato.",
   "restore.error.invalid": "Questo backup non si può usare. Il suo contenuto è incompleto.",
-  "restore.failed": "Non è stato possibile ripristinare il backup. Su questo dispositivo non è stato modificato nulla."
+  "restore.failed": "Non è stato possibile ripristinare il backup. Su questo dispositivo non è stato modificato nulla.",
+  "composer.replying": "Risposta a: {text}",
+  "composer.cancelReply": "Annulla",
+  "message.reply": "Rispondi",
+  "message.react": "Reagisci",
+  "message.replyLabel": "Risposta a {text}",
+  "message.disappearing": "Messaggio temporaneo",
+  "message.reactionsLabel": "Reazioni",
+  "ephemeral.label": "Messaggi temporanei",
+  "ephemeral.off": "Disattivato",
+  "ephemeral.active": "Temporanei: {duration}",
+  "ephemeral.preset.off": "No",
+  "ephemeral.preset.30s": "30 s",
+  "ephemeral.preset.5m": "5 min",
+  "ephemeral.preset.1h": "1 h",
+  "ephemeral.preset.24h": "24 h",
+  "ephemeral.preset.7d": "7 g"
 }
