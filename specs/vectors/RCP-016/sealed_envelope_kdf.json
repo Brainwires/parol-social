@@ -1,0 +1,43 @@
+{
+  "clauses": [
+    "RCP-016-MUST-009",
+    "RCP-016-MUST-010",
+    "RCP-016-MUST-012"
+  ],
+  "description": "Deterministic hybrid X25519 + ML-KEM-1024 outer SealedEnvelope KDF (HKDF-SHA256 with info \"rtci-chat-sealed-sender-v1\"), AAD digest, and 256-byte bucket-padded wire framing (RCP-016 §6).",
+  "input": {
+    "version": 1,
+    "kem_id": 2,
+    "delivery_key_id": 7,
+    "recipient_x25519_secret": "1111111111111111111111111111111111111111111111111111111111111111",
+    "recipient_ml_kem_seed": "22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+    "mailbox_target": "3333333333333333333333333333333333333333333333333333333333333333",
+    "ephemeral_x25519_secret": "4444444444444444444444444444444444444444444444444444444444444444",
+    "ml_kem_m": "5555555555555555555555555555555555555555555555555555555555555555",
+    "sender_ak_secret": "0101010101010101010101010101010101010101010101010101010101010101",
+    "sender_dk_secret": "0202020202020202020202020202020202020202020202020202020202020202",
+    "not_before_ms": 1796342400000,
+    "not_after_ms": 1796947200000,
+    "inner_envelope_ascii": "sealed-sender-kat-v1",
+    "inner_envelope_hex": "7365616c65642d73656e6465722d6b61742d7631",
+    "pad_byte": "a5",
+    "kdf_info_ascii": "rtci-chat-sealed-sender-v1",
+    "salt_prefix_ascii": "rtci-chat-sealed-sender-salt-v1",
+    "aad_prefix_ascii": "RCP-016-sealed-aad-v1"
+  },
+  "expected": {
+    "recipient_x25519_pub": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+    "recipient_ml_kem_ek_sha256": "be1b3740975af6e6ec31bbe961cef908a998b2d3d60390bada18d214b3a11d3d",
+    "ephemeral_x25519_pub": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b",
+    "ml_kem_ct_sha256": "5650cb93fdee4ebe13d57e2ecfb91fcb2a6250210b8d687f2148738e166ac338",
+    "dh_ss": "b21afd23cc289c5c693adc6d9c7198657e590320fa4dd7a0aaf606e441a2ea46",
+    "kem_ss": "e8737ba44ad1dfa6497f8427f411142bbe9c112af23b6ef4c8f06314a509f386",
+    "salt": "266f38b0c1f5d24a214dea1053164bbbe58239ab6ca2c9f51403a37cdfa5975a",
+    "aead_key": "27fdb728e4e8a7519ea1bee7a4ba393e1f6ade6cfec2308fa009b224a782577e",
+    "aead_nonce": "25e3b4fbce906b303c48dd2f",
+    "aad_sha256": "3df4c123f9d83162876a55354539e6f785c0ed3c5d3b201e13d2bcfd5707a6df",
+    "bucket_size": 256,
+    "wire_len": 1914,
+    "wire_sha256": "da141f9f6fc5d67552882cc682c72fb64faedef8f7953648c41d81493db6767d"
+  }
+}
