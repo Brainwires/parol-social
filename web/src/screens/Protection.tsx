@@ -354,11 +354,11 @@ export function LockSetting() {
 
 // ── Backup ───────────────────────────────────────────────────────
 
-/** "parolnet-backup-2026-11-21.pnbackup", by this device's calendar. */
+/** "rtci-chat-backup-2026-11-21.rcbackup", by this device's calendar. */
 export function backupFileName(madeMs: number): string {
   const date = new Date(madeMs);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `parolnet-backup-${date.getFullYear()}-${pad(date.getMonth() + 1)}-${
+  return `rtci-chat-backup-${date.getFullYear()}-${pad(date.getMonth() + 1)}-${
     pad(date.getDate())
   }${BACKUP_EXTENSION}`;
 }

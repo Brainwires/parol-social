@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible Build Script for ParolNet
+# Reproducible Build Script for RTCI Chat
 # Builds artifacts in Docker and verifies reproducibility.
 #
 # Usage:
@@ -11,9 +11,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$PROJECT_DIR/dist"
-IMAGE_NAME="parolnet-reproducible-build"
+IMAGE_NAME="rtci-chat-reproducible-build"
 
-echo "=== ParolNet Reproducible Build ==="
+echo "=== RTCI Chat Reproducible Build ==="
 echo "Project: $PROJECT_DIR"
 echo ""
 

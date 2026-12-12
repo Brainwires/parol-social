@@ -9,7 +9,7 @@ import {
 Deno.test("postexport: which files are cached forever", () => {
   assertEquals(isImmutable("assets/index-I2UQPTMK.js"), true);
   assertEquals(isImmutable("assets/chunk-V2ZSXF7R.js"), true);
-  assertEquals(isImmutable("wasm/parolnet_wasm_bg-b7b5d83b.wasm"), true);
+  assertEquals(isImmutable("wasm/rtci_chat_wasm_bg-b7b5d83b.wasm"), true);
   assertEquals(isImmutable("fonts/atkinson-hyperlegible-next-latin-5.3.0.woff2"), true);
   // Names that can change content without changing name are revalidated.
   assertEquals(isImmutable("index.html"), false);
@@ -30,7 +30,7 @@ Deno.test("postexport: the worker never precaches itself", () => {
 
 Deno.test("postexport: what marks a test build", () => {
   // The names the test hooks put on `window`; a production export with either fails.
-  assertEquals(TEST_ONLY_MARKERS, ["__parolnetTest", "parolnet:test"]);
+  assertEquals(TEST_ONLY_MARKERS, ["__rtciChatTest", "rtci-chat:test"]);
 });
 
 Deno.test("postexport: static imports of a chunk", () => {

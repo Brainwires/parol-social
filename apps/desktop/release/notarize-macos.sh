@@ -7,11 +7,11 @@
 #
 # Needs, on this Mac:
 #   - gh, logged in with write access to the repository
-#   - PAROLNET_SIGN_ID: a "Developer ID Application: <name> (<team>)" identity in the keychain
+#   - RTCI_CHAT_SIGN_ID: a "Developer ID Application: <name> (<team>)" identity in the keychain
 #     (`security find-identity -v -p codesigning` lists them)
-#   - a notarytool keychain profile: PAROLNET_NOTARY_PROFILE, default brainwires-terminal
+#   - a notarytool keychain profile: RTCI_CHAT_NOTARY_PROFILE, default brainwires-terminal
 #     (made once with `xcrun notarytool store-credentials <profile> --apple-id ... --team-id ...`)
-#   - the release signing key (~/.parolnet/minisign.key, or PAROLNET_MINISIGN_KEY) and rsign2
+#   - the release signing key (~/.rtci-chat/minisign.key, or RTCI_CHAT_MINISIGN_KEY) and rsign2
 #   - an unlocked screen: notarytool and codesign cannot reach a locked login keychain
 #
 # It does not publish the release: check it, then `gh release edit <tag> --draft=false`.
@@ -19,9 +19,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 TAG="${1:?usage: notarize-macos.sh <tag>}"
 VERSION="$(resolve_version "$TAG")"
-PROFILE="${PAROLNET_NOTARY_PROFILE:-brainwires-terminal}"
+PROFILE="${RTCI_CHAT_NOTARY_PROFILE:-brainwires-terminal}"
 [[ "$(uname -s)" == Darwin ]] || die "run this on macOS"
-[[ -n "${PAROLNET_SIGN_ID:-}" ]] || die "set PAROLNET_SIGN_ID to a Developer ID Application identity"
+[[ -n "${RTCI_CHAT_SIGN_ID:-}" ]] || die "set RTCI_CHAT_SIGN_ID to a Developer ID Application identity"
 [[ -f "$MINISIGN_KEY" ]] || die "no release signing key at $MINISIGN_KEY"
 require_cmd gh
 require_cmd rsign "cargo install --locked rsign2"
@@ -36,12 +36,12 @@ gh release download "$TAG" --repo "$GH_REPO" --dir "$ASSETS"
 rm -f "$ASSETS"/*.minisig
 
 shopt -s nullglob
-dmgs=("$ASSETS"/ParolNet-"$VERSION"-macos-*.dmg)
-[[ ${#dmgs[@]} -gt 0 ]] || die "no ParolNet-$VERSION-macos-*.dmg in $TAG"
+dmgs=("$ASSETS"/RTCI Chat-"$VERSION"-macos-*.dmg)
+[[ ${#dmgs[@]} -gt 0 ]] || die "no RTCI Chat-$VERSION-macos-*.dmg in $TAG"
 
 for dmg in "${dmgs[@]}"; do
   name="$(basename "$dmg")"
-  log "$name: re-sign with $PAROLNET_SIGN_ID"
+  log "$name: re-sign with $RTCI_CHAT_SIGN_ID"
   mnt="$WORK/mnt"
   root="$WORK/root-$name"
   mkdir -p "$mnt" "$root"
@@ -50,15 +50,15 @@ for dmg in "${dmgs[@]}"; do
   ditto "$mnt" "$root"
   hdiutil detach -quiet "$mnt"
 
-  app="$root/ParolNet.app"
+  app="$root/RtciChat.app"
   codesign --force --timestamp --options runtime \
     --entitlements "$DESKTOP_DIR/macos/entitlements.plist" \
-    --sign "$PAROLNET_SIGN_ID" "$app"
+    --sign "$RTCI_CHAT_SIGN_ID" "$app"
   codesign --verify --strict --deep "$app"
 
   rm -f "$dmg"
-  hdiutil create -quiet -volname "ParolNet $VERSION" -srcfolder "$root" -fs HFS+ -format UDZO "$dmg"
-  codesign --force --timestamp --sign "$PAROLNET_SIGN_ID" "$dmg"
+  hdiutil create -quiet -volname "RTCI Chat $VERSION" -srcfolder "$root" -fs HFS+ -format UDZO "$dmg"
+  codesign --force --timestamp --sign "$RTCI_CHAT_SIGN_ID" "$dmg"
 
   log "$name: notarize (profile $PROFILE; this waits for Apple)"
   xcrun notarytool submit "$dmg" --keychain-profile "$PROFILE" --wait

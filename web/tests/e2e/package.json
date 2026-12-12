@@ -1,5 +1,5 @@
 {
-  "name": "parolnet-web-e2e",
+  "name": "rtci-chat-web-e2e",
   "private": true,
   "type": "module",
   "description": "Browser tests of the exported web app (Chromium, Firefox, WebKit).",

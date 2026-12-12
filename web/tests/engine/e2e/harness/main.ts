@@ -22,9 +22,9 @@ w.__harness = { state: "starting" };
 
 async function main(): Promise<void> {
   // Loaded at run time, next to the page: the bundle does not contain the wasm glue.
-  const glue = new URL("./pkg/parolnet_wasm.js", location.href).href;
+  const glue = new URL("./pkg/rtci_chat_wasm.js", location.href).href;
   const module = await import(glue);
-  await module.default({ module_or_path: new URL("./pkg/parolnet_wasm_bg.wasm", location.href) });
+  await module.default({ module_or_path: new URL("./pkg/rtci_chat_wasm_bg.wasm", location.href) });
   const platform = await browserPlatform({ wasm: wasmApi(module) });
   const engine = await Engine.start(platform, { relayUrl: sameOriginRelayUrl() });
   engine.subscribe((ev) => w.__events.push(ev));

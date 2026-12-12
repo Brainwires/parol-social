@@ -6,7 +6,7 @@
 // browser (else puppeteer's own Chrome for Testing). The picture is a canvas: colour bars, a
 // moving box and a frame counter, so a receiver can tell decoded video from a flat fill. The
 // audio is a 1000 Hz sine (Opus, Chromium's libopus), for the opus-rs interop check.
-// Test scaffolding only: in ParolNet the offer and answer travel inside the E2EE session.
+// Test scaffolding only: in RTCI Chat the offer and answer travel inside the E2EE session.
 
 import puppeteer from "puppeteer";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,7 +15,7 @@ import { join } from "node:path";
 
 const endpoint = process.argv[2] ?? "http://127.0.0.1:8189/whip";
 const seconds = Number(process.argv[3] ?? 30);
-const profile = mkdtempSync(join(tmpdir(), "parolnet-spike-chrome-"));
+const profile = mkdtempSync(join(tmpdir(), "rtci-chat-spike-chrome-"));
 
 const browser = await puppeteer.launch({
   headless: true,

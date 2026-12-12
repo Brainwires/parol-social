@@ -1,11 +1,11 @@
-# ParolNet Distribution Server
+# RTCI Chat Distribution Server
 
-Static HTML landing pages for the ParolNet web app (`web/`, served at `/pwa/`): what ParolNet is, how to add it to a device, and what to know before relying on it.
+Static HTML landing pages for the RTCI Chat web app (`web/`, served at `/pwa/`): what RTCI Chat is, how to add it to a device, and what to know before relying on it.
 
 ## Files
 
-- **`index.html`** (+ `index.css`, `index.js`) — The front page: one line on what ParolNet is, the "Open ParolNet" button, install steps per platform (`index.js` puts the steps for the visitor's device first; without it all of them show), the facts to know before relying on it, and the licence and source link.
-- **`privacy.html`** (+ `privacy.css`, and `index.css`) — The privacy notice: what parol.social, Cloudflare in front of it and the STUN server see, and what the operator keeps (the 14-day abuse log, the container log). The same text as `PRIVACY.md` at the repository root; change both together. Linked from the front page and from the web app's Settings, About.
+- **`index.html`** (+ `index.css`, `index.js`) — The front page: one line on what RTCI Chat is, the "Open RTCI Chat" button, install steps per platform (`index.js` puts the steps for the visitor's device first; without it all of them show), the facts to know before relying on it, and the licence and source link.
+- **`privacy.html`** (+ `privacy.css`, and `index.css`) — The privacy notice: what rtci.chat, Cloudflare in front of it and the STUN server see, and what the operator keeps (the 14-day abuse log, the container log). The same text as `PRIVACY.md` at the repository root; change both together. Linked from the front page and from the web app's Settings, About.
 - **`install.html`** (+ `install.css`, and `index.css`) — Kept so old links keep working: says the install steps are on the front page and links to `/` and `/pwa/`.
 - **`nginx.conf`** — Nginx configuration (signaling-only profile): the web app under `/pwa/` with its cache rules, WASM and manifest MIME types, the service worker, gzip, and the relay endpoints.
 - **`nginx.relay.conf`** — The same for the relay profile (`SIGNALING_ONLY=0`); the entrypoint installs it in place of `nginx.conf`.
@@ -27,13 +27,13 @@ docker compose up -d
 docker compose down
 ```
 
-The compose file is the parol.social deployment: it sets `RELAY_PUBLIC_NAMES=parol.social`, the name clients dial the relay under. A client signs its registration for the name it dialed and the relay refuses any other (PNP-001 §10.7), so to use the app on a local run of the compose file start it with `RELAY_PUBLIC_NAMES=localhost:1411 docker compose up -d`. On your own host set it to your host name. (`docker run` below sets no name, and a relay without one accepts loopback clients, so `http://localhost:1411` works there as it is.)
+The compose file is the rtci.chat deployment: it sets `RELAY_PUBLIC_NAMES=rtci.chat`, the name clients dial the relay under. A client signs its registration for the name it dialed and the relay refuses any other (RCP-001 §10.7), so to use the app on a local run of the compose file start it with `RELAY_PUBLIC_NAMES=localhost:1411 docker compose up -d`. On your own host set it to your host name. (`docker run` below sets no name, and a relay without one accepts loopback clients, so `http://localhost:1411` works there as it is.)
 
 ### Using Docker directly
 
 ```bash
-docker build -t parolnet .
-docker run -d -p 1411:80 parolnet
+docker build -t rtci-chat .
+docker run -d -p 1411:80 rtci-chat
 ```
 
 The image builds the relay and the web app from source (multi-stage `Dockerfile`: no host-side build step) and runs them on `nginx:alpine`: the distribution landing page at `/`, the web app's static export (`web/out`) at `/pwa/`, the relay behind nginx at the same origin (`/ws`, `/turn-credentials`, ...). Deploy or update with `scripts/deploy.sh` from the checkout: it refuses local changes, runs `git pull --ff-only`, builds with `BUILD_COMMIT` / `BUILD_VERSION` / `BUILD_DATE`, has the Dockerfile verify the build context file by file against the commit (`build-manifest.sha256`), restarts the service, and fails loudly unless `/health` then reports the commit it built (`"commit": "<sha>"`; the startup banner prints it too). `NO_PULL=1 scripts/deploy.sh` deploys the checked-out commit (a rollback). A plain `docker compose up -d --build` still works, but records no commit and verifies nothing. Check a running container with `EXPECT_COMMIT=$(git rev-parse HEAD) scripts/image-smoke.sh http://127.0.0.1:1411`.

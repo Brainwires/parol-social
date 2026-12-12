@@ -12,7 +12,7 @@
 //   0x01 | salt (16 bytes) | chunk 0 | chunk 1 | … | chunk n-1
 //
 // - The segment's key is HKDF-SHA-256(file key, salt, info) as an AES-256-GCM key, where
-//   info = "parolnet-web-file" ‖ 0x00 ‖ format ‖ transfer id (32 hex digits) ‖ segment index
+//   info = "rtci-chat-web-file" ‖ 0x00 ‖ format ‖ transfer id (32 hex digits) ‖ segment index
 //   (4 bytes, big-endian). The salt is new every time a segment is written, so a segment that
 //   is written again (an attempt that did not finish, a file started over) never reuses a
 //   key and nonce pair, whatever the sender sends the second time.
@@ -84,7 +84,7 @@ export async function segmentKey(
   if (!Number.isInteger(segment) || segment < 0 || segment > 0xffff_ffff) {
     throw new FileSealError("bad segment index");
   }
-  const label = utf8("parolnet-web-file");
+  const label = utf8("rtci-chat-web-file");
   const info = new Uint8Array(label.length + 2 + 32 + 4);
   info.set(label);
   info[label.length] = 0;
@@ -139,7 +139,7 @@ export async function openChunk(
 
 /**
  * The transfers' view of a `FileStore`: the same segments, sealed under each transfer's
- * storage key. `chunkSize` is the size of every chunk but a segment's last (a PNP-010
+ * storage key. `chunkSize` is the size of every chunk but a segment's last (a RCP-010
  * record's plaintext).
  */
 export class SealedFiles {

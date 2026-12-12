@@ -157,7 +157,7 @@ Deno.test("catalogue: plain words in the primary interface", () => {
 });
 
 Deno.test("catalogue: sentence case, no all-caps labels", () => {
-  const acronyms = new Set(["IP", "TURN"]);
+  const acronyms = new Set(["IP", "RTCI", "TURN"]);
   for (const [key, message] of Object.entries(en)) {
     const words = message.replace(/\{[^}]*\}/g, "").split(/[^A-Za-z]+/).filter((w) =>
       w.length >= 2 && !acronyms.has(w)

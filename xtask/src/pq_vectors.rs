@@ -1,12 +1,12 @@
-//! `pq-vectors`: regenerate the post-quantum test vectors of PNP-002 §11 and PNP-015 from the
-//! implementation's deterministic hooks (`parolnet-crypto`'s `test-hooks`: ML-KEM key pairs
+//! `pq-vectors`: regenerate the post-quantum test vectors of RCP-002 §11 and RCP-015 from the
+//! implementation's deterministic hooks (`rtci-chat-crypto`'s `test-hooks`: ML-KEM key pairs
 //! from fixed `d || z` seeds through `ML-KEM.KeyGen_internal`, encapsulation with a fixed `m`
-//! through `ML-KEM.Encaps_internal`), and print the bucket table of PNP-001 §3.6 for every
+//! through `ML-KEM.Encaps_internal`), and print the bucket table of RCP-001 §3.6 for every
 //! message kind the post-quantum material touches.
 //!
-//! Writes `specs/vectors/PNP-002/{pqxdh,pq_prekey_signatures,pq_bundle}.json` and
-//! `specs/vectors/PNP-015/pq_ratchet.json`. The conformance tests
-//! (`crates/parolnet-conformance/tests/pnp_002_pqxdh.rs`, `pnp_015_pq_ratchet.rs`) reproduce
+//! Writes `specs/vectors/RCP-002/{pqxdh,pq_prekey_signatures,pq_bundle}.json` and
+//! `specs/vectors/RCP-015/pq_ratchet.json`. The conformance tests
+//! (`crates/rtci-chat-conformance/tests/rcp_002_pqxdh.rs`, `rcp_015_pq_ratchet.rs`) reproduce
 //! every value from the same inputs; this command is how the files are made, not how they
 //! are checked. Built only with the xtask feature `pq-vectors` (it enables `test-hooks`,
 //! which no production build may have):
@@ -17,30 +17,30 @@
 
 use anyhow::{Context, Result, anyhow};
 use ed25519_dalek::Signer as _;
-use parolnet_core::bootstrap::pairing::{BootstrapBundle, BootstrapHandshake};
-use parolnet_core::envelope::encrypt_into_device_envelope;
-use parolnet_crypto::aead::ChaCha20Poly1305Cipher;
-use parolnet_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
-use parolnet_crypto::kdf::hkdf_sha256_fixed;
-use parolnet_crypto::mlkem::KEM_ID;
-use parolnet_crypto::mlkem::MlKemDecapsulationKey;
-use parolnet_crypto::pq_ratchet::{epoch0_key, hybrid_message_key, next_epoch_key};
-use parolnet_crypto::pqxdh::{
+use rtci_chat_core::bootstrap::pairing::{BootstrapBundle, BootstrapHandshake};
+use rtci_chat_core::envelope::encrypt_into_device_envelope;
+use rtci_chat_crypto::aead::ChaCha20Poly1305Cipher;
+use rtci_chat_crypto::identity::{OneTimePreKeyPair, SignedPreKey};
+use rtci_chat_crypto::kdf::hkdf_sha256_fixed;
+use rtci_chat_crypto::mlkem::KEM_ID;
+use rtci_chat_crypto::mlkem::MlKemDecapsulationKey;
+use rtci_chat_crypto::pq_ratchet::{epoch0_key, hybrid_message_key, next_epoch_key};
+use rtci_chat_crypto::pqxdh::{
     AEAD_ALGO_CHACHA20_POLY1305, PqOneTimePreKeyPair, PqPreKeyBundle, PqPreKeys, PqSignedPreKey,
     PqxdhKeyAgreement, handshake_ad_init, init_key_iv, pqopk_signature_input, prekeys_v1_input,
     prekeys_v2_input, sign_prekeys_v2,
 };
-use parolnet_crypto::{
+use rtci_chat_crypto::{
     Aead as _, IdentityKeyPair, OneTimePreKey, PqHeader, PqRatchetSession, PreKeyBundle,
     RatchetHeader, SharedSecret,
 };
-use parolnet_protocol::codec::CborCodec;
-use parolnet_protocol::device::LinkBundle;
-use parolnet_protocol::envelope::{PayloadContent, encode_ratchet_header};
-use parolnet_protocol::message::MessageFlags;
-use parolnet_protocol::padding::{envelope_payload_length, select_bucket};
-use parolnet_protocol::prekey::{WireHandshakeInit, WirePreKeyBundle};
-use parolnet_protocol::{BUCKET_SIZES, PeerId, ProtocolCodec as _};
+use rtci_chat_protocol::codec::CborCodec;
+use rtci_chat_protocol::device::LinkBundle;
+use rtci_chat_protocol::envelope::{PayloadContent, encode_ratchet_header};
+use rtci_chat_protocol::message::MessageFlags;
+use rtci_chat_protocol::padding::{envelope_payload_length, select_bucket};
+use rtci_chat_protocol::prekey::{WireHandshakeInit, WirePreKeyBundle};
+use rtci_chat_protocol::{BUCKET_SIZES, PeerId, ProtocolCodec as _};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 use std::path::Path;
@@ -205,7 +205,7 @@ pub fn run(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `pqxdh.json`; returns the SK of case `one_time_pq_with_opk` (the input of PNP-015's).
+/// `pqxdh.json`; returns the SK of case `one_time_pq_with_opk` (the input of RCP-015's).
 fn pqxdh(root: &Path, f: &Fixed) -> Result<[u8; 32]> {
     let ik_a_x = ed_to_x_secret(&[0x41; 32]);
     let ik_b_x = ed_to_x_secret(&[0x42; 32]);
@@ -239,11 +239,11 @@ fn pqxdh(root: &Path, f: &Fixed) -> Result<[u8; 32]> {
         if with_opk {
             dh.extend_from_slice(dh4.as_bytes());
         }
-        let classical_sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &dh, b"ParolNet_X3DH_v1")?;
+        let classical_sk = hkdf_sha256_fixed::<32>(&[0u8; 32], &dh, b"RtciChat_X3DH_v1")?;
         let mut ikm = dh.clone();
         ikm.extend_from_slice(&ss.0);
         let sk_formula =
-            hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, parolnet_crypto::pqxdh::PQXDH_INFO)?;
+            hkdf_sha256_fixed::<32>(&[0u8; 32], &ikm, rtci_chat_crypto::pqxdh::PQXDH_INFO)?;
         assert_eq!(
             sk_formula, sk.0,
             "{name}: the implementation's SK is the formula's"
@@ -284,8 +284,8 @@ fn pqxdh(root: &Path, f: &Fixed) -> Result<[u8; 32]> {
     }
 
     let v = json!({
-        "description": "PQXDH (PNP-002 §11.4, §11.5). Fixed keys: IK_a and IK_b are Ed25519 seeds 0x41*32 and 0x42*32, converted to X25519 as PNP-002-MUST-032; SPK_b, OPK_b and EK_a are X25519 scalars 0x43*32, 0x44*32, 0x45*32 as x25519-dalek clamps them. The ML-KEM-1024 pre-keys are ML-KEM.KeyGen_internal(d, z) (FIPS 203 Algorithm 16) with d || z = pqspk_seed_dz (last-resort) and pqopk_seed_dz (one-time); encapsulation is ML-KEM.Encaps_internal(ek, m) (Algorithm 17) with m = encaps_m. SK = HKDF-SHA-256(salt 0^32, ikm 0xFF*32 || DH1 || DH2 || DH3 [|| DH4] || SS, info \"ParolNet_PQXDH_v1\"); init_key / init_iv as §5.2 step 3; AD = IK_a || IK_b || 0x02 || PQPK_b || 0x01 || SHA-256(pq_ct) (PNP-002 v0.14 §11.5: kem_id 0x02 = ML-KEM-1024, the pre-key encapsulated to, aead_algo 0x01 = ChaCha20-Poly1305, the hash of the ciphertext the init carries). `empty_payload_ciphertext` is ChaCha20-Poly1305(init_key, init_iv, AD, \"\") (the tag of an empty initial payload). `classical_sk_same_dh_for_comparison` is the v0.8 X3DH secret of the same DH values: it differs in label and input and must never be used by a PQXDH session. Generated by `cargo xtask pq-vectors` (PNP-002 v0.14).",
-        "clauses": ["PNP-002-MUST-053", "PNP-002-MUST-054", "PNP-002-MUST-055", "PNP-002-MUST-007"],
+        "description": "PQXDH (RCP-002 §11.4, §11.5). Fixed keys: IK_a and IK_b are Ed25519 seeds 0x41*32 and 0x42*32, converted to X25519 as RCP-002-MUST-032; SPK_b, OPK_b and EK_a are X25519 scalars 0x43*32, 0x44*32, 0x45*32 as x25519-dalek clamps them. The ML-KEM-1024 pre-keys are ML-KEM.KeyGen_internal(d, z) (FIPS 203 Algorithm 16) with d || z = pqspk_seed_dz (last-resort) and pqopk_seed_dz (one-time); encapsulation is ML-KEM.Encaps_internal(ek, m) (Algorithm 17) with m = encaps_m. SK = HKDF-SHA-256(salt 0^32, ikm 0xFF*32 || DH1 || DH2 || DH3 [|| DH4] || SS, info \"RtciChat_PQXDH_v1\"); init_key / init_iv as §5.2 step 3; AD = IK_a || IK_b || 0x02 || PQPK_b || 0x01 || SHA-256(pq_ct) (RCP-002 v0.14 §11.5: kem_id 0x02 = ML-KEM-1024, the pre-key encapsulated to, aead_algo 0x01 = ChaCha20-Poly1305, the hash of the ciphertext the init carries). `empty_payload_ciphertext` is ChaCha20-Poly1305(init_key, init_iv, AD, \"\") (the tag of an empty initial payload). `classical_sk_same_dh_for_comparison` is the v0.8 X3DH secret of the same DH values: it differs in label and input and must never be used by a PQXDH session. Generated by `cargo xtask pq-vectors` (RCP-002 v0.14).",
+        "clauses": ["RCP-002-MUST-053", "RCP-002-MUST-054", "RCP-002-MUST-055", "RCP-002-MUST-007"],
         "input": common_input(),
         "expected": {
             "ik_a": h(&f.ik_a.public_key_bytes()),
@@ -304,7 +304,7 @@ fn pqxdh(root: &Path, f: &Fixed) -> Result<[u8; 32]> {
             "cases": Value::Object(cases),
         },
     });
-    write(root, "specs/vectors/PNP-002/pqxdh.json", &v)?;
+    write(root, "specs/vectors/RCP-002/pqxdh.json", &v)?;
     Ok(sk_ratchet)
 }
 
@@ -313,8 +313,8 @@ fn signatures(root: &Path, f: &Fixed) -> Result<()> {
     let v1 = prekeys_v1_input(f.spk.public_key.as_bytes(), 7);
     let o = pqopk_signature_input(KEM_ID, 11, &f.pqopk.public);
     let v = json!({
-        "description": "Pre-key signatures of a post-quantum bundle (PNP-002 §11.2). IK_b is the Ed25519 seed 0x42*32; SPK_b the X25519 scalar 0x43*32; the ML-KEM-1024 keys are from the seeds of pqxdh.json. `spk_sig` of a bundle with PQ pre-keys is over prekeys_v2_input = \"ParolNet-PreKeys-v2\" || spk || spk_id (u32 BE) || 0x02 || pqspk_id (u32 BE) || pqspk (kem_id 0x02 = ML-KEM-1024); the v1 input (spk || spk_id, PNP-002 §3.1) and its signature are given for comparison: a bundle with PQ fields whose spk_sig verifies only under v1, or one without PQ fields whose spk_sig verifies only under v2, is rejected. Each one-time PQ pre-key carries sig = Ed25519(IK_b, \"ParolNet-PQOPK-v1\" || 0x02 || id (u32 BE) || key). The kem_id in both inputs is the one the bundle carries (PNP-002 v0.14 §11.2). Generated by `cargo xtask pq-vectors` (PNP-002 v0.14).",
-        "clauses": ["PNP-002-MUST-050", "PNP-002-MUST-051", "PNP-002-MUST-052"],
+        "description": "Pre-key signatures of a post-quantum bundle (RCP-002 §11.2). IK_b is the Ed25519 seed 0x42*32; SPK_b the X25519 scalar 0x43*32; the ML-KEM-1024 keys are from the seeds of pqxdh.json. `spk_sig` of a bundle with PQ pre-keys is over prekeys_v2_input = \"RtciChat-PreKeys-v2\" || spk || spk_id (u32 BE) || 0x02 || pqspk_id (u32 BE) || pqspk (kem_id 0x02 = ML-KEM-1024); the v1 input (spk || spk_id, RCP-002 §3.1) and its signature are given for comparison: a bundle with PQ fields whose spk_sig verifies only under v1, or one without PQ fields whose spk_sig verifies only under v2, is rejected. Each one-time PQ pre-key carries sig = Ed25519(IK_b, \"RtciChat-PQOPK-v1\" || 0x02 || id (u32 BE) || key). The kem_id in both inputs is the one the bundle carries (RCP-002 v0.14 §11.2). Generated by `cargo xtask pq-vectors` (RCP-002 v0.14).",
+        "clauses": ["RCP-002-MUST-050", "RCP-002-MUST-051", "RCP-002-MUST-052"],
         "input": common_input(),
         "expected": {
             "ik_b": h(&f.ik_b.public_key_bytes()),
@@ -331,7 +331,7 @@ fn signatures(root: &Path, f: &Fixed) -> Result<()> {
             "pqopk_sig": h(&f.pqopk.signature),
         },
     });
-    write(root, "specs/vectors/PNP-002/pq_prekey_signatures.json", &v)
+    write(root, "specs/vectors/RCP-002/pq_prekey_signatures.json", &v)
 }
 
 fn bundle(root: &Path, f: &Fixed) -> Result<()> {
@@ -350,8 +350,8 @@ fn bundle(root: &Path, f: &Fixed) -> Result<()> {
     let cl_init =
         WireHandshakeInit::classical(&header.x3dh, &[0u8; 16], &[0u8; 16], 0x01).to_cbor()?;
     let v = json!({
-        "description": "A post-quantum PreKeyBundle and HandshakeInit as CBOR (PNP-002 §11.1, §11.3), from the keys of pqxdh.json (ML-KEM-1024), with one classical OPK and one one-time PQ pre-key, next to the classical bundle and init of the same keys; the sizes are what PNP-001 §3.6 buckets see. Both carry kem_id 0x02 (PNP-002 v0.14). The HandshakeInit here has a zero nonce and a 16-byte zero ciphertext (an empty payload's tag) to show the size; it is not a valid message. Generated by `cargo xtask pq-vectors` (PNP-002 v0.14).",
-        "clauses": ["PNP-002-MUST-049", "PNP-002-MUST-056"],
+        "description": "A post-quantum PreKeyBundle and HandshakeInit as CBOR (RCP-002 §11.1, §11.3), from the keys of pqxdh.json (ML-KEM-1024), with one classical OPK and one one-time PQ pre-key, next to the classical bundle and init of the same keys; the sizes are what RCP-001 §3.6 buckets see. Both carry kem_id 0x02 (RCP-002 v0.14). The HandshakeInit here has a zero nonce and a 16-byte zero ciphertext (an empty payload's tag) to show the size; it is not a valid message. Generated by `cargo xtask pq-vectors` (RCP-002 v0.14).",
+        "clauses": ["RCP-002-MUST-049", "RCP-002-MUST-056"],
         "input": common_input(),
         "expected": {
             "pq_bundle_cbor": h(&pq_cbor),
@@ -366,7 +366,7 @@ fn bundle(root: &Path, f: &Fixed) -> Result<()> {
             "handshake_init_growth": pq_init.len() - cl_init.len(),
         },
     });
-    write(root, "specs/vectors/PNP-002/pq_bundle.json", &v)
+    write(root, "specs/vectors/RCP-002/pq_bundle.json", &v)
 }
 
 fn ratchet(root: &Path, sk: &[u8; 32]) -> Result<()> {
@@ -414,8 +414,8 @@ fn ratchet(root: &Path, sk: &[u8; 32]) -> Result<()> {
     let w_classical = encode_ratchet_header(&classical)?;
     let w_plain = encode_ratchet_header(&plain)?;
     let v = json!({
-        "description": "The PQ ratchet's keys (PNP-015 §4, §5). SK is the PQXDH secret of vectors/PNP-002/pqxdh.json, case one_time_pq_with_opk. K_0 = HKDF-SHA-256(salt 0^32, ikm SK, info \"ParolNet_PQ_epoch_v1\" || 0x00000000). Epoch 1 (holder: the initiator): ML-KEM-1024 key from d || z = epoch1_seed_dz (FIPS 203 Algorithm 16), the responder encapsulates with m = epoch1_m (Algorithm 17); K_1 = HKDF-SHA-256(salt K_0, ikm SS_1, info \"ParolNet_PQ_epoch_v1\" || 0x00000001). Epoch 2 (holder: the responder) likewise with K_1 as salt. A Double Ratchet message key mk = 0x50*32 gives the final key HKDF-SHA-256(salt 0^32, ikm mk || K_e, info \"ParolNet_PQ_msg_key_v1\") under epoch 0 and epoch 1. The associated-data prefixes are for a header with ratchet key 0x51*32, previous_chain_length 2, message_number 5: pq_header_bytes = pq_epoch (u32 BE) || pq_flags || [ek] || [ct] after the 40-byte Double Ratchet header (flags bit 0: ek present, bit 1: ct present). The wire ratchet headers are the CBOR arrays of PNP-001 §3.1 as PNP-015 §3.1 extends them. Generated by `cargo xtask pq-vectors` (PNP-015 v0.4).",
-        "clauses": ["PNP-015-MUST-003", "PNP-015-MUST-004", "PNP-015-MUST-005", "PNP-015-MUST-006", "PNP-015-MUST-012"],
+        "description": "The PQ ratchet's keys (RCP-015 §4, §5). SK is the PQXDH secret of vectors/RCP-002/pqxdh.json, case one_time_pq_with_opk. K_0 = HKDF-SHA-256(salt 0^32, ikm SK, info \"RtciChat_PQ_epoch_v1\" || 0x00000000). Epoch 1 (holder: the initiator): ML-KEM-1024 key from d || z = epoch1_seed_dz (FIPS 203 Algorithm 16), the responder encapsulates with m = epoch1_m (Algorithm 17); K_1 = HKDF-SHA-256(salt K_0, ikm SS_1, info \"RtciChat_PQ_epoch_v1\" || 0x00000001). Epoch 2 (holder: the responder) likewise with K_1 as salt. A Double Ratchet message key mk = 0x50*32 gives the final key HKDF-SHA-256(salt 0^32, ikm mk || K_e, info \"RtciChat_PQ_msg_key_v1\") under epoch 0 and epoch 1. The associated-data prefixes are for a header with ratchet key 0x51*32, previous_chain_length 2, message_number 5: pq_header_bytes = pq_epoch (u32 BE) || pq_flags || [ek] || [ct] after the 40-byte Double Ratchet header (flags bit 0: ek present, bit 1: ct present). The wire ratchet headers are the CBOR arrays of RCP-001 §3.1 as RCP-015 §3.1 extends them. Generated by `cargo xtask pq-vectors` (RCP-015 v0.4).",
+        "clauses": ["RCP-015-MUST-003", "RCP-015-MUST-004", "RCP-015-MUST-005", "RCP-015-MUST-006", "RCP-015-MUST-012"],
         "input": {
             "sk": h(&sk.0),
             "epoch1_seed_dz": h(&seed1),
@@ -446,16 +446,16 @@ fn ratchet(root: &Path, sk: &[u8; 32]) -> Result<()> {
             "wire_header_with_ct_len": encode_ratchet_header(&with_ct)?.len(),
         },
     });
-    write(root, "specs/vectors/PNP-015/pq_ratchet.json", &v)
+    write(root, "specs/vectors/RCP-015/pq_ratchet.json", &v)
 }
 
-/// The bucket an envelope of unpadded length `l0` lands in (PNP-001 §3.6 steps 4 and 5),
+/// The bucket an envelope of unpadded length `l0` lands in (RCP-001 §3.6 steps 4 and 5),
 /// or `None` above the largest.
 /// Print, for each ratchet-header kind of a post-quantum session (and the classical one),
 /// the unpadded envelope length for an empty CONTROL body, a 50-byte and a 1000-byte text, the
 /// bucket each lands in, and the longest text body (bytes 0x61) that still fits the 16384
-/// bucket; once for a PNP-014 device envelope (`dest_device_id`, the §3.3 map with `dlv`) and
-/// once for the single-device form (§9.7). Measured on real envelopes from `parolnet-core`
+/// bucket; once for a RCP-014 device envelope (`dest_device_id`, the §3.3 map with `dlv`) and
+/// once for the single-device form (§9.7). Measured on real envelopes from `rtci-chat-core`
 /// whose ratchet header is then swapped for each kind.
 fn buckets(f: &Fixed) -> Result<()> {
     let bob_ratchet = StaticSecret::from([0x61u8; 32]);
@@ -503,11 +503,11 @@ fn buckets(f: &Fixed) -> Result<()> {
     for device in [true, false] {
         println!();
         println!(
-            "PNP-001 §3.6 buckets, {} envelope, ML-KEM-1024 (unpadded length -> bucket):",
+            "RCP-001 §3.6 buckets, {} envelope, ML-KEM-1024 (unpadded length -> bucket):",
             if device {
-                "PNP-014 device (dest_device_id, dlv)"
+                "RCP-014 device (dest_device_id, dlv)"
             } else {
-                "single-device (PNP-014 §9.7)"
+                "single-device (RCP-014 §9.7)"
             }
         );
         println!(
@@ -517,7 +517,7 @@ fn buckets(f: &Fixed) -> Result<()> {
         for (name, pq) in &kinds {
             // One real envelope as the skeleton; its payload is then replaced by one of the
             // length the AEAD gives for each body (plaintext + 16-byte tag), the plaintext
-            // being what `parolnet-core` encrypts: the §3.3 map for a device envelope, the
+            // being what `rtci-chat-core` encrypts: the §3.3 map for a device envelope, the
             // body itself in the single-device form.
             let (bytes, _) = encrypt_into_device_envelope(
                 &mut a,
@@ -532,7 +532,7 @@ fn buckets(f: &Fixed) -> Result<()> {
             let mut skeleton = CborCodec.decode(&bytes)?;
             skeleton.ratchet_header.pq = pq.clone();
             skeleton.encrypted_payload = Vec::new();
-            // PNP-001 v0.23: the padding is inside the AEAD, so the bucket follows from the
+            // RCP-001 v0.23: the padding is inside the AEAD, so the bucket follows from the
             // skeleton (an empty `encrypted_payload`, `L0`) and the plaintext length.
             let skeleton_len = CborCodec.encode(&skeleton)?.len();
             let l0 = |body_len: usize| -> Result<(usize, usize)> {
@@ -582,11 +582,11 @@ fn buckets(f: &Fixed) -> Result<()> {
 
     println!();
     println!(
-        "With the carrier rule (PNP-015 §5.7) a text up to the plain limit is sent whatever is \
+        "With the carrier rule (RCP-015 §5.7) a text up to the plain limit is sent whatever is \
          due: the key or ciphertext goes first in an empty CONTROL (the CONTROL(0) rows: 4096)."
     );
 
-    // Fixed-size messages: the bundle and HandshakeInit CBOR (as PNP-002 states them).
+    // Fixed-size messages: the bundle and HandshakeInit CBOR (as RCP-002 states them).
     let b = f.bundle(true, true);
     let pq_cbor = WirePreKeyBundle::from_post_quantum(&b).to_cbor()?;
     let mut largest = b.clone();
@@ -626,10 +626,10 @@ fn buckets(f: &Fixed) -> Result<()> {
         select_bucket(pq_init.len())
     );
 
-    // The PNP-003 BootstrapHandshake envelope (HANDSHAKE, the single-device form, as a pairing
+    // The RCP-003 BootstrapHandshake envelope (HANDSHAKE, the single-device form, as a pairing
     // sends it): a device bundle of a pairing (1 OPK, PQSPK, 1 PQOPK, certificate) and the
     // single-device bundle, each with ik, ek, proof, nonce and `sas`.
-    let (own, _) = parolnet_core::device::OwnDevice::create_account(1_700_000_000, None)?;
+    let (own, _) = rtci_chat_core::device::OwnDevice::create_account(1_700_000_000, None)?;
     let device_bundle = LinkBundle {
         dk: own.device_key().public_key_bytes(),
         spk: b.signed_prekey,

@@ -1,7 +1,7 @@
 # Web port: the engine
 
 `web/src/engine` is the UI-free core of the web client: the TypeScript counterpart of
-`crates/parolnet-app`. Commands go in, events and immutable snapshots come out. It imports no
+`crates/rtci-chat-app`. Commands go in, events and immutable snapshots come out. It imports no
 DOM global and no framework; every platform dependency is injected. It follows the
 [porting inventory](inventory.md), and where the old PWA disagreed with the specs or the native
 core it follows the specs and the native core (the list is in "Deviations from the old PWA").
@@ -28,7 +28,7 @@ this engine is in [app.md](app.md).
 | `sealed-storage.ts` | `SealedStorage`: the engine's `Storage` over a `RawStorage`, sealing every row |
 | `backup.ts` | The backup file and what a restored device starts with ([backup.md](backup.md)) |
 | `browser.ts` | The browser implementations of the platform interfaces. The only module that touches browser globals, each at call time |
-| `test-hooks.ts` | The optional `__parolnetTest` contract ([interop.md](interop.md) §11.4) |
+| `test-hooks.ts` | The optional `__rtciChatTest` contract ([interop.md](interop.md) §11.4) |
 
 ## Starting it
 
@@ -62,7 +62,7 @@ class Engine {
   subscribe(listener: (event: AppEvent) => void): () => void;
   snapshot(): Snapshot; // synchronous, immutable
 
-  // Pairing (PNP-003)
+  // Pairing (RCP-003)
   createPairingCode(): Promise<PairingCode>; // { code (base45, for the QR), text, expiresAtMs }
   cancelPairing(): Promise<void>;
   pairWithCode(code: string, how: { via: "scan" | "paste" }): Promise<Contact>; // contact.pairing
@@ -81,7 +81,7 @@ class Engine {
   renameContact(peerId: string, name: string): Promise<Contact>; // local only
   removeContact(peerId: string): Promise<void>; // with its history, queue and session
   setVerification(peerId: string, verified: "compared" | "no"): Promise<Contact>;
-  safetyNumber(peerId: string): string | null; // PNP-002 §10, 60 digits
+  safetyNumber(peerId: string): string | null; // RCP-002 §10, 60 digits
   connect(peerId: string): void; // the user opened the chat or pressed retry
 
   // Calls
@@ -153,10 +153,10 @@ instead of "could not connect".
 - Adding a contact is `pairWithCode(code, { via })` and returns the contact; the name comes later
   through `renameContact`. The presenter side gets its contact through `ContactAdded`.
 - A contact that is being added carries `pairing` (`"new"`, or `"again"` for one that existed
-  before) until `PairingComplete`. The pairing is the PNP-003 exchange of the native core
-  (`parolnet_core::bootstrap::pairing`, reached through `crates/parolnet-wasm/src/pairing.rs`):
+  before) until `PairingComplete`. The pairing is the RCP-003 exchange of the native core
+  (`rtci_chat_core::bootstrap::pairing`, reached through `crates/rtci-chat-wasm/src/pairing.rs`):
   BootstrapHandshake both ways, the verification code (`snapshot().sas`, the `Sas` event,
-  `confirmSas` / `rejectSas`), then the PNP-002 handshake whose session replaces the bootstrap
+  `confirmSas` / `rejectSas`), then the RCP-002 handshake whose session replaces the bootstrap
   session. Until it completes nothing but the pairing's own messages and the channel binding
   crosses the channel; texts wait in the queue. `PairingFailed` (a rejected or mismatched code,
   a timeout, a lost connection) removes a contact the pairing had added. A pairing lives in
@@ -171,7 +171,7 @@ instead of "could not connect".
 
 ## Storage schema
 
-Database `parolnet-web`, version 2. Nothing is migrated from the old PWA's `parolnet` database.
+Database `rtci-chat-web`, version 2. Nothing is migrated from the old PWA's `rtci-chat` database.
 
 This is the schema the engine sees through `Storage`. In the browser every row is sealed
 before it is stored (`SealedStorage`), text keys are replaced by tags, and a `vault` store
@@ -309,34 +309,34 @@ the connection at once.
 | Old PWA | Engine | Reference |
 |---|---|---|
 | Relay socket in the service worker | In the page | inventory §9 |
-| Extra unauthenticated `register` at boot | Exactly two per socket | PNP-001-MUST-075 |
-| Fallback `https://parol.social/turn-credentials` | Removed: only the app's own relay is ever asked | PNP-001-MUST-082, `ice.rs` |
+| Extra unauthenticated `register` at boot | Exactly two per socket | RCP-001-MUST-075 |
+| Fallback `https://rtci.chat/turn-credentials` | Removed: only the app's own relay is ever asked | RCP-001-MUST-082, `ice.rs` |
 | STUN and TURN taken from a `relay` profile answer | `stun:` only, whatever the profile | `ice.rs:43-58` |
 | `turns:`, arbitrary `RTCIceServer` JSON as "own servers" | One `turn:` server (UDP or TCP), username, password, `relayOnly` | `lib.rs` `TurnSettings` |
 | `trial_decrypt` for every envelope, on any channel | The channel peer's session only | `engine.rs:1850-1860`, inventory §12.1 #3 |
-| Content accepted before the binding | Dropped until verified | PNP-001-MUST-081, SHOULD-018 |
+| Content accepted before the binding | Dropped until verified | RCP-001-MUST-081, SHOULD-018 |
 | Gossip broadcast and `gossip` frames | Not sent, ignored | inventory §12.1 #2, `wire.rs:230-237` |
 | Contact row rewritten on every incoming chat | Upsert that never overwrites a name, key or verification | inventory §12.1 #1 |
-| Presenter stores `source_hint` (actually the PeerId) as the identity key | Stores the real key, read from the envelope header | PNP-001-MUST-063 |
+| Presenter stores `source_hint` (actually the PeerId) as the identity key | Stores the real key, read from the envelope header | RCP-001-MUST-063 |
 | No check of the bootstrap key against the signalling peer | SHA-256(source_hint) must be the channel's peer | `engine.rs:1862-1866` |
 | Pairing window 30 min or 24 h, any render replaces the code | The code's own lifetime; a new code only on request; closed once used | inventory §12.1 #8 |
-| Any data channel label accepted | Only `parolnet`, only one | `engine.rs:1516` |
+| Any data channel label accepted | Only `rtci-chat`, only one | `engine.rs:1516` |
 | Queue of envelopes; no delivery state | Plaintext outbox; `Queued` / `Sent` / `Dropped`; edit and take-back | this document |
 | Queue limit 50 MiB of payload | The native limits (30 d, 500, 2000) | `store.rs:34-36` |
 | Sessions saved fire-and-forget after sending | Saved before sending, in one transaction with what they decrypted | inventory §2.1 |
 | `rate_limited` count never resets | Resets on `registered`, exponent capped at 4 | `engine.rs:1118-1125` |
-| No re-probing after `peer_offline` | The native schedule | PNP-001-SHOULD-019, `reconnect.rs` |
+| No re-probing after `peer_offline` | The native schedule | RCP-001-SHOULD-019, `reconnect.rs` |
 | Calls trickle; `ice` before accept dropped; `reject` only a toast; `callId` ignored | Non-trickle; `ice` buffered; teardown on both sides; `callId` and peer checked; busy → `reject` | inventory §12.1 #4-6, `engine.rs:2302-2370` |
 | `navigator.storage.persist()` at boot | Never called by the engine (`requestPersistentStorage()` for the UI): Firefox answers with a prompt | found in the Firefox run |
 | Decoy, duress, cover traffic, tokens, onion, telemetry, relay `message`, groups, identity rotation | Not ported | inventory DROP / DEFER |
-| Files as PNP-007 §7 envelopes of 4096-byte chunks (never interoperable) | PNP-010: see "File transfer" below | `specs/PNP-010-file-transfer.md` |
+| Files as RCP-007 §7 envelopes of 4096-byte chunks (never interoperable) | RCP-010: see "File transfer" below | `specs/RCP-010-file-transfer.md` |
 
 One deviation from the **native core**: the web client keeps the spec's keepalive (20 s / 40 s);
 the desktop pings every 25 s and has no silence timeout (inventory §12.1 #10).
 
 ## wasm API gaps
 
-The engine works with today's `crates/parolnet-wasm`, but these would make it simpler or safer:
+The engine works with today's `crates/rtci-chat-wasm`, but these would make it simpler or safer:
 
 1. ~~Export and import of the pending bootstrap.~~ Now `export_pending_bootstrap` /
    `import_pending_bootstrap`; the engine stores the blob with the code (feature-detected).
@@ -344,7 +344,7 @@ The engine works with today's `crates/parolnet-wasm`, but these would make it si
    use.
 3. ~~`bootstrap_decrypt(envelope, expected_peer_id)`: the §5.3.1 fallback alone, bound to one
    peer.~~ Now `pairing_respond(expected_peer_id, envelope, ...)`, which also checks that the
-   envelope carries the scanner's BootstrapHandshake (PNP-003 §5.4); `trial_decrypt` no longer
+   envelope carries the scanner's BootstrapHandshake (RCP-003 §5.4); `trial_decrypt` no longer
    touches a pending pairing and the engine no longer calls it.
 4. **A transactional decrypt** in the core (see "Defects found"). The engine's rollback through
    `import_sessions` would then be unnecessary.
@@ -353,19 +353,19 @@ The engine works with today's `crates/parolnet-wasm`, but these would make it si
    every envelope.
 7. `envelope_decode` is marked "unused" in the inventory; the engine depends on it.
 8. ~~A memory-hard function for passphrases.~~ Now `argon2id` in the core
-   (`parolnet_crypto::kdf::argon2id`); the passphrase lock and the backup file use it.
+   (`rtci_chat_crypto::kdf::argon2id`); the passphrase lock and the backup file use it.
 
 Editing queued messages needed no wasm change (plaintext outbox).
 
 ## Defects found
 
-**The Double Ratchet advances before it authenticates** (`crates/parolnet-crypto/src/double_ratchet.rs:428-476`).
+**The Double Ratchet advances before it authenticates** (`crates/rtci-chat-crypto/src/double_ratchet.rs:428-476`).
 `decrypt` removes skipped keys, runs `dh_ratchet` on the header's ratchet key and steps the chain
 before the AEAD check, and nothing is undone when that check fails. One envelope that does not
 decrypt, carrying a ratchet key the session has not seen, leaves the session unable to decrypt
 or encrypt for its peer again. Consequences:
 
-- `parolnet-wasm` `trial_decrypt` (`lib.rs:506-578`) runs `decrypt_for_peer` over **every**
+- `rtci-chat-wasm` `trial_decrypt` (`lib.rs:506-578`) runs `decrypt_for_peer` over **every**
   session, so each incoming envelope from contact B damages the session with contact A when A's
   session is tried first. The old PWA decrypts everything this way.
 - The native core calls the same `decrypt_for_peer` for whatever arrives on a contact's data
@@ -378,7 +378,7 @@ Evidence (wasm, which wraps the same core): with a session between A and B worki
 `envelope_decode(B, <an envelope from a third device>)` on A throws, and afterwards neither A
 nor B can decrypt the other's next message. `web/tests/engine/engine_chat_test.ts`, "sessions:
 pairing a new contact, or an undecryptable envelope, leaves other sessions intact", fails
-without the engine's rollback. The fix belongs in `parolnet-crypto`: decrypt on a copy of the
+without the engine's rollback. The fix belongs in `rtci-chat-crypto`: decrypt on a copy of the
 session and commit on success.
 
 **WebKit on Linux: a track that ends while an element plays it can freeze the page.** In
@@ -410,12 +410,12 @@ not freeze (app.md, "Browsers"; the numbers are in `web/tests/e2e/repro/README.m
 The engine's tests are part of the web app's tooling (`web/deno.json`). From `web/`:
 
 ```sh
-denext task build-wasm     # crates/parolnet-wasm into public/wasm and .wasm-pkg (once)
+denext task build-wasm     # crates/rtci-chat-wasm into public/wasm and .wasm-pkg (once)
 denext task test:engine    # unit tests: real wasm, fake socket / peer connection / clock
 denext task check && denext task lint && denext task fmt:check   # the app and the engine
 
 # The engine alone in real browsers, against the real relay and the native bot:
-cargo build -p parolnet-relay-server --bin parolnet-relay -p parolnet-app --example bot
+cargo build -p rtci-chat-relay-server --bin rtci-chat-relay -p rtci-chat-app --example bot
 denext task engine:e2e:build
 (cd tests/engine/e2e && npm ci && npx playwright install chromium firefox)
 E2E_BROWSER=chromium node tests/engine/e2e/run.mjs   # or firefox; webkit in the Playwright Linux image
@@ -428,11 +428,11 @@ scenarios of `e2e/run.mjs` are covered there through the app instead: `web/tests
 (web ↔ web) and `apps/desktop/interop/pwa-interop.mjs` (web ↔ desktop),
 both in job `pwa-interop`.
 
-## File transfer (PNP-010)
+## File transfer (RCP-010)
 
-`transfers.ts` and `files.ts`, with `crates/parolnet-app/src/engine/transfers.rs` and
+`transfers.ts` and `files.ts`, with `crates/rtci-chat-app/src/engine/transfers.rs` and
 `transfer.rs` as the reference; everything that decides what is valid or touches a key is in the
-wasm core (`crates/parolnet-wasm/src/transfer.rs` over `crates/parolnet-transfer`).
+wasm core (`crates/rtci-chat-wasm/src/transfer.rs` over `crates/rtci-chat-transfer`).
 
 - **API**: `offerFile(peerId, file)` (a browser `File`; it is read once for its SHA-256 before
   the offer exists, outside the mailbox), `acceptTransfer`, `declineTransfer`, `cancelTransfer`,
@@ -445,7 +445,7 @@ wasm core (`crates/parolnet-wasm/src/transfer.rs` over `crates/parolnet-transfer
   channel verifies (`TransferInfo.pending` is what a UI shows as "waiting on this device").
 - **The record stream**: the receiver opens `pn-file/<id>` on the contact's connection after
   its accept has left, at most four at once. The engine now handles `ondatachannel` on both
-  sides of a connection: the `parolnet` channel as before, a `pn-file/` channel the wasm core
+  sides of a connection: the `rtci-chat` channel as before, a `pn-file/` channel the wasm core
   admits (an accepted transfer this device sends, a verified connection), anything else is
   closed. A channel's handlers are attached in the task that announces it (`adopt`), because
   the receiver's RESUME can arrive before the mailbox has looked at the channel.
@@ -462,7 +462,7 @@ wasm core (`crates/parolnet-wasm/src/transfer.rs` over `crates/parolnet-transfer
   file starts over. `MemoryFileStore` (Blobs, of ciphertext) is the fallback: a reload starts
   that file over. `Platform.subtle` is the WebCrypto the sealing uses.
 - **A reload of the sending page** loses the `File`, so its unfinished outgoing transfers are
-  cancelled with reason `Unavailable` at the next start (PNP-010-MAY-001) and the contact is
+  cancelled with reason `Unavailable` at the next start (RCP-010-MAY-001) and the contact is
   told when it is next reachable.
 - **Storage**: one row per transfer in the `settings` store under `transfer:<id>` (no schema
   change): the offer with the file key until the transfer is over, the phase, the segment

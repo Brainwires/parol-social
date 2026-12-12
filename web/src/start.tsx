@@ -37,11 +37,11 @@ function tell(event: AppEvent, store: AppStore): void {
       document.visibilityState === "visible";
     // In the open conversation the message itself is read out; elsewhere, only who wrote.
     announce(reading ? `${name}: ${event.message.text}` : t("notify.message", { name }));
-    notify("ParolNet", t("notify.message", { name }), `message-${peerId}`);
+    notify("RTCI Chat", t("notify.message", { name }), `message-${peerId}`);
   } else if (event.kind === "Call" && event.call.state.kind === "Incoming") {
     const name = nameOf(store, event.call.peerId);
     announce(t("notify.call", { name }));
-    notify("ParolNet", t("notify.call", { name }), "call");
+    notify("RTCI Chat", t("notify.call", { name }), "call");
   }
 }
 

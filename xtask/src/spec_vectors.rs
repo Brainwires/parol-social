@@ -1,19 +1,19 @@
-//! `spec-vectors`: regenerate the PNP-014 certificate, list and register vectors
-//! (`specs/vectors/PNP-014/{device_certificate,device_list,device_list_merge,
-//! device_list_mutual_removal,device_list_merge_limit,device_register}.json`), PNP-001's
-//! register vector (`specs/vectors/PNP-001/relay_register.json`) and PNP-009's sender-key
-//! and group-operation vectors (`specs/vectors/PNP-009/{sender_key_signing,
+//! `spec-vectors`: regenerate the RCP-014 certificate, list and register vectors
+//! (`specs/vectors/RCP-014/{device_certificate,device_list,device_list_merge,
+//! device_list_mutual_removal,device_list_merge_limit,device_register}.json`), RCP-001's
+//! register vector (`specs/vectors/RCP-001/relay_register.json`) and RCP-009's sender-key
+//! and group-operation vectors (`specs/vectors/RCP-009/{sender_key_signing,
 //! group_operation_signing}.json`).
 //!
-//! Every signing input is built here byte by byte from the layouts of PNP-014 §3.2, §3.3,
-//! §8.1, §8.4, PNP-001 §10.7 and PNP-009 §5.5, §6.3 and signed with ed25519-dalek; the
+//! Every signing input is built here byte by byte from the layouts of RCP-014 §3.2, §3.3,
+//! §8.1, §8.4, RCP-001 §10.7 and RCP-009 §5.5, §6.3 and signed with ed25519-dalek; the
 //! implementation's objects (`DeviceCertificate`, `DeviceList`, `register_signable`,
 //! `SenderKeyState`, `GroupOperation`, ...) are then asserted to reproduce the same bytes,
 //! so a drift between the specification's layout and the code stops this command instead
 //! of being written into the vectors. The inputs (seeds, times, labels) are those of
-//! PNP-014 v0.1. The conformance tests (`crates/parolnet-conformance/tests/
-//! pnp_014_multi_device.rs`, `pnp_001_registration.rs`, `pnp_009_sender_key.rs`,
-//! `pnp_009_groups.rs`) reproduce every value from the inputs; this command is how the
+//! RCP-014 v0.1. The conformance tests (`crates/rtci-chat-conformance/tests/
+//! rcp_014_multi_device.rs`, `rcp_001_registration.rs`, `rcp_009_sender_key.rs`,
+//! `rcp_009_groups.rs`) reproduce every value from the inputs; this command is how the
 //! files are made.
 //!
 //! ```text
@@ -22,17 +22,17 @@
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::Signer as _;
-use parolnet_crypto::device::{DeviceCertificate, DeviceKeyPair, device_id};
-use parolnet_crypto::sender_key::SenderKeyState;
-use parolnet_crypto::{ED25519, IdentityKeyPair};
-use parolnet_protocol::address::PeerId;
-use parolnet_protocol::device::{
+use rtci_chat_crypto::device::{DeviceCertificate, DeviceKeyPair, device_id};
+use rtci_chat_crypto::sender_key::SenderKeyState;
+use rtci_chat_crypto::{ED25519, IdentityKeyPair};
+use rtci_chat_protocol::address::PeerId;
+use rtci_chat_protocol::device::{
     AccountLists, DeviceEntry, DeviceList, MergeOutcome, Outcome, Refusal,
     device_register_signable, device_revoke_signable, encode_device_certificate, fork_intersection,
     merge_entries, sign_device_register, sign_device_revoke,
 };
-use parolnet_protocol::group::{GroupId, GroupOpType, GroupOperation};
-use parolnet_protocol::relay_auth::{RelayName, register_signable};
+use rtci_chat_protocol::group::{GroupId, GroupOpType, GroupOperation};
+use rtci_chat_protocol::relay_auth::{RelayName, register_signable};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -47,7 +47,7 @@ const LABEL_1: &str = "Studio desktop";
 const LABEL_3: &str = "Laptop";
 const NONCE: [u8; 32] = [0x5a; 32];
 const RELAY_KEY: [u8; 32] = [0x11; 32];
-const RELAY_URL: &str = "wss://Parol.Social/ws";
+const RELAY_URL: &str = "wss://RTCI.Chat/ws";
 const REGISTER_SECRET: [u8; 32] = [0x07; 32];
 
 fn h(b: &[u8]) -> Value {
@@ -100,12 +100,12 @@ fn d3(added: u64) -> DeviceEntry {
     )
 }
 
-// ── The layouts, written out (PNP-014 §3.2, §3.3, §8.1, §8.4; PNP-001 §10.7) ─────────────
+// ── The layouts, written out (RCP-014 §3.2, §3.3, §8.1, §8.4; RCP-001 §10.7) ─────────────
 
 /// `device_certificate_input` of §3.2, by hand.
 fn cert_input_by_hand(peer_id: &[u8; 32], dk_pub: &[u8; 32], created: u64) -> Vec<u8> {
     let mut v = Vec::new();
-    v.extend_from_slice(b"PNP-014-device-cert-v2");
+    v.extend_from_slice(b"RCP-014-device-cert-v2");
     v.push(ED25519); // alg
     v.push(ED25519); // dk_alg
     v.extend_from_slice(peer_id);
@@ -118,7 +118,7 @@ fn cert_input_by_hand(peer_id: &[u8; 32], dk_pub: &[u8; 32], created: u64) -> Ve
 /// `device_list_signing_input` of §3.3, by hand, from the list's fields.
 fn list_input_by_hand(list: &DeviceList) -> Vec<u8> {
     let mut v = Vec::new();
-    v.extend_from_slice(b"PNP-014-device-list-v2");
+    v.extend_from_slice(b"RCP-014-device-list-v2");
     v.push(list.alg);
     v.extend_from_slice(&list.peer_id);
     v.extend_from_slice(&list.version.to_be_bytes());
@@ -152,10 +152,10 @@ fn push_name(v: &mut Vec<u8>, name: &str) {
     v.extend_from_slice(name.as_bytes());
 }
 
-/// `register_message` of PNP-001 §10.7, by hand.
+/// `register_message` of RCP-001 §10.7, by hand.
 fn register_by_hand(nonce: &[u8; 32], pinned: Option<&[u8; 32]>, name: &str) -> Vec<u8> {
     let mut v = Vec::new();
-    v.extend_from_slice(b"PNP-001-relay-register-v2");
+    v.extend_from_slice(b"RCP-001-relay-register-v2");
     v.push(ED25519);
     v.extend_from_slice(nonce);
     v.push(u8::from(pinned.is_some()));
@@ -173,7 +173,7 @@ fn device_register_by_hand(
     name: &str,
 ) -> Vec<u8> {
     let mut v = Vec::new();
-    v.extend_from_slice(b"PNP-014-device-register-v2");
+    v.extend_from_slice(b"RCP-014-device-register-v2");
     v.push(ED25519);
     v.extend_from_slice(peer_id);
     v.extend_from_slice(device_id);
@@ -255,7 +255,7 @@ const GROUP_ADMIN_SEED: [u8; 32] = [0x31; 32];
 const GROUP_ID: [u8; 32] = [0x32; 32];
 const GROUP_MEMBER: [u8; 32] = [0x33; 32];
 
-/// PNP-009 §5.5 / §5.6 (v0.4): two messages of one sender key chain, their signature
+/// RCP-009 §5.5 / §5.6 (v0.4): two messages of one sender key chain, their signature
 /// input `alg || chain_index_be || ciphertext` built by hand, and the distribution that
 /// opens the chain (§5.2).
 fn sender_key_signing(root: &Path) -> Result<()> {
@@ -299,8 +299,8 @@ fn sender_key_signing(root: &Path) -> Result<()> {
         ensure!(receiver.decrypt(&msg)? == plaintext);
     }
     let v = json!({
-        "clauses": ["PNP-009-MUST-010", "PNP-009-MUST-084"],
-        "description": "Sender key chain (PNP-009 §5, v0.4). The sender holds the chain key `chain_key` and the Ed25519 signing key with seed `signing_seed`, at chain index 0; `distribution` is what it sends each member (§5.2, with `alg` 1 before the key). Each message is encrypted with ChaCha20-Poly1305 under the message key of its index and the nonce of §5.4, and signed over `signable` = alg || chain_index (4 bytes, big-endian) || ciphertext (§5.5, MUST-010; alg 0x01 = Ed25519, PNP-002 §12, MUST-084). Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-009-MUST-010", "RCP-009-MUST-084"],
+        "description": "Sender key chain (RCP-009 §5, v0.4). The sender holds the chain key `chain_key` and the Ed25519 signing key with seed `signing_seed`, at chain index 0; `distribution` is what it sends each member (§5.2, with `alg` 1 before the key). Each message is encrypted with ChaCha20-Poly1305 under the message key of its index and the nonce of §5.4, and signed over `signable` = alg || chain_index (4 bytes, big-endian) || ciphertext (§5.5, MUST-010; alg 0x01 = Ed25519, RCP-002 §12, MUST-084). Generated by `cargo xtask spec-vectors`.",
         "input": {
             "chain_key": h(&SENDER_CHAIN_KEY),
             "signing_seed": h(&SENDER_SIGNING_SEED),
@@ -318,10 +318,10 @@ fn sender_key_signing(root: &Path) -> Result<()> {
             "messages": messages,
         },
     });
-    write(root, "specs/vectors/PNP-009/sender_key_signing.json", &v)
+    write(root, "specs/vectors/RCP-009/sender_key_signing.json", &v)
 }
 
-/// PNP-009 §6.2 / §6.3 (v0.4): a `remove_member` operation, its signed map built by hand
+/// RCP-009 §6.2 / §6.3 (v0.4): a `remove_member` operation, its signed map built by hand
 /// (`alg` before `admin_id`, `signature` empty) and the admin's signature.
 fn group_operation_signing(root: &Path) -> Result<()> {
     let admin_key = ed25519_dalek::SigningKey::from_bytes(&GROUP_ADMIN_SEED);
@@ -355,8 +355,8 @@ fn group_operation_signing(root: &Path) -> Result<()> {
     ensure!(op.signature == admin_key.sign(&by_hand).to_bytes().to_vec());
     op.verify_signature(&admin_pub)?;
     let v = json!({
-        "clauses": ["PNP-009-MUST-020", "PNP-009-MUST-084"],
-        "description": "Group operation (PNP-009 §6.2, §6.3, v0.4). The admin with Ed25519 seed `admin_seed` removes `member` from group `group_id` at version 7. `signable` is the CBOR of the §6.2 map (group_id, version, op_type, payload, alg, admin_id, signature) with `signature` a zero-length byte string (MUST-020); `alg` 0x01 = Ed25519 (PNP-002 §12, MUST-084) is under the signature. Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-009-MUST-020", "RCP-009-MUST-084"],
+        "description": "Group operation (RCP-009 §6.2, §6.3, v0.4). The admin with Ed25519 seed `admin_seed` removes `member` from group `group_id` at version 7. `signable` is the CBOR of the §6.2 map (group_id, version, op_type, payload, alg, admin_id, signature) with `signature` a zero-length byte string (MUST-020); `alg` 0x01 = Ed25519 (RCP-002 §12, MUST-084) is under the signature. Generated by `cargo xtask spec-vectors`.",
         "input": {
             "admin_seed": h(&GROUP_ADMIN_SEED),
             "group_id": h(&GROUP_ID),
@@ -374,7 +374,7 @@ fn group_operation_signing(root: &Path) -> Result<()> {
     });
     write(
         root,
-        "specs/vectors/PNP-009/group_operation_signing.json",
+        "specs/vectors/RCP-009/group_operation_signing.json",
         &v,
     )
 }
@@ -409,8 +409,8 @@ fn device_certificate(root: &Path) -> Result<()> {
         });
     }
     let v = json!({
-        "clause": "PNP-014-MUST-004",
-        "description": "Device certificates (PNP-014 §3.2, v0.7). The account key AK (Ed25519 seed 0x01*32) signs label || alg || dk_alg || peer_id || device_id || dk || created (u64 big-endian) for the first device (created 2026-12-04T00:00:00Z) and for a second device certified an hour later; alg and dk_alg are 0x01 (Ed25519, PNP-002 §12). `cbor` is the certificate's wire form (keys alg, ak, dk_alg, dk, created, sig). Generated by `cargo xtask spec-vectors`.",
+        "clause": "RCP-014-MUST-004",
+        "description": "Device certificates (RCP-014 §3.2, v0.7). The account key AK (Ed25519 seed 0x01*32) signs label || alg || dk_alg || peer_id || device_id || dk || created (u64 big-endian) for the first device (created 2026-12-04T00:00:00Z) and for a second device certified an hour later; alg and dk_alg are 0x01 (Ed25519, RCP-002 §12). `cbor` is the certificate's wire form (keys alg, ak, dk_alg, dk, created, sig). Generated by `cargo xtask spec-vectors`.",
         "input": {
             "ak_secret": h(&AK_SEED),
             "created_1": CREATED[0],
@@ -420,7 +420,7 @@ fn device_certificate(root: &Path) -> Result<()> {
         },
         "expected": expected,
     });
-    write(root, "specs/vectors/PNP-014/device_certificate.json", &v)
+    write(root, "specs/vectors/RCP-014/device_certificate.json", &v)
 }
 
 fn device_list(root: &Path) -> Result<()> {
@@ -430,8 +430,8 @@ fn device_list(root: &Path) -> Result<()> {
     let mut version_2 = without(list_object(&ak, &v2, true)?, ["hash", "devices"]);
     version_2["entry_order"] = ids(v2.devices.iter().map(|d| d.id));
     let v = json!({
-        "clauses": ["PNP-014-MUST-005", "PNP-014-MUST-006", "PNP-014-MUST-007"],
-        "description": "Device lists (PNP-014 §3.3, v0.7). Version 1 holds the first device alone (link-capable, label \"Studio desktop\"); version 2 adds the second device (not link-capable, no label) and carries prev_hash = SHA-256 of version 1's signing input. `input` is the signing input (label || alg || peer_id || version || created || prev_hash || count || entries in ascending device_id order, each id || alg || dk || added || flags || label_len || label; then the supersedes count), `sig` the AK signature over it, `cbor` the DeviceList map with keys in the order shown in §3.3 (v 2, alg 1, each entry's alg 1). Neither list is a merge, so the signing input ends with a supersedes count of 0 and the CBOR has no `supersedes` key. `entry_order` is the ascending device_id order of version 2's entries. Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-014-MUST-005", "RCP-014-MUST-006", "RCP-014-MUST-007"],
+        "description": "Device lists (RCP-014 §3.3, v0.7). Version 1 holds the first device alone (link-capable, label \"Studio desktop\"); version 2 adds the second device (not link-capable, no label) and carries prev_hash = SHA-256 of version 1's signing input. `input` is the signing input (label || alg || peer_id || version || created || prev_hash || count || entries in ascending device_id order, each id || alg || dk || added || flags || label_len || label; then the supersedes count), `sig` the AK signature over it, `cbor` the DeviceList map with keys in the order shown in §3.3 (v 2, alg 1, each entry's alg 1). Neither list is a merge, so the signing input ends with a supersedes count of 0 and the CBOR has no `supersedes` key. `entry_order` is the ascending device_id order of version 2's entries. Generated by `cargo xtask spec-vectors`.",
         "input": Value::Object(common_list_input()),
         "expected": {
             "peer_id": h(&ak.peer_id()),
@@ -440,7 +440,7 @@ fn device_list(root: &Path) -> Result<()> {
             "version_2": version_2,
         },
     });
-    write(root, "specs/vectors/PNP-014/device_list.json", &v)
+    write(root, "specs/vectors/RCP-014/device_list.json", &v)
 }
 
 /// The parent of the fork vectors: version 2 of `device_list.json`.
@@ -492,8 +492,8 @@ fn device_list_merge(root: &Path) -> Result<()> {
     input.insert("dk3_secret".into(), h(&DK3_SEED));
     input.insert("label_3".into(), json!(LABEL_3));
     let v = json!({
-        "clauses": ["PNP-014-MUST-089", "PNP-014-MUST-090", "PNP-014-MUST-091", "PNP-014-MUST-092"],
-        "description": "A fork and its merge (PNP-014 §5.6; lists in the v0.7 form with alg). The parent is version 2 of device_list.json ({D1, D2}; its signing-input hash is `parent_hash`). Branch A (version 3) removes D2; branch B (version 3, issued concurrently) adds D3 (seed 0x04*32, link-capable, label \"Laptop\") and still lists D2. `fork_intersection` is the set a receiver encrypts to while it holds both. The merge (version 4) is issued by the device that held branch A: devices = (parent ∩ A ∩ B) ∪ (A \\ parent) ∪ (B \\ parent) = {D1, D3} (D2 stays removed), prev_hash = hash of branch A, supersedes = the hashes of both branches in ascending order; its signing input ends with the supersedes count 2 and the two hashes. Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-014-MUST-089", "RCP-014-MUST-090", "RCP-014-MUST-091", "RCP-014-MUST-092"],
+        "description": "A fork and its merge (RCP-014 §5.6; lists in the v0.7 form with alg). The parent is version 2 of device_list.json ({D1, D2}; its signing-input hash is `parent_hash`). Branch A (version 3) removes D2; branch B (version 3, issued concurrently) adds D3 (seed 0x04*32, link-capable, label \"Laptop\") and still lists D2. `fork_intersection` is the set a receiver encrypts to while it holds both. The merge (version 4) is issued by the device that held branch A: devices = (parent ∩ A ∩ B) ∪ (A \\ parent) ∪ (B \\ parent) = {D1, D3} (D2 stays removed), prev_hash = hash of branch A, supersedes = the hashes of both branches in ascending order; its signing input ends with the supersedes count 2 and the two hashes. Generated by `cargo xtask spec-vectors`.",
         "input": Value::Object(input),
         "expected": {
             "peer_id": h(&ak.peer_id()),
@@ -507,7 +507,7 @@ fn device_list_merge(root: &Path) -> Result<()> {
             "merge": without(list_object(&ak, &merge, true)?, ["hash"]),
         },
     });
-    write(root, "specs/vectors/PNP-014/device_list_merge.json", &v)
+    write(root, "specs/vectors/RCP-014/device_list_merge.json", &v)
 }
 
 fn device_list_mutual_removal(root: &Path) -> Result<()> {
@@ -573,8 +573,8 @@ fn device_list_mutual_removal(root: &Path) -> Result<()> {
     input.insert("label_1".into(), json!(LABEL_1));
     input.insert("label_3".into(), json!(LABEL_3));
     let v = json!({
-        "clauses": ["PNP-014-MUST-089", "PNP-014-MUST-092", "PNP-014-MUST-093", "PNP-014-MUST-094"],
-        "description": "Mutual removal (PNP-014 §5.6; lists in the v0.7 form with alg). The parent (version 2, prev_hash = hash of version 1 of device_list.json) holds two link-capable devices, D1 (\"Studio desktop\") and D3 (\"Laptop\", seed 0x04*32). D1 issues version 3 removing D3 (branch A); D3 concurrently issues version 3 removing D1 (branch B). `fork_intersection` is empty: a receiver holding both branches sends nothing new to the account and tells its user. `automatic_merge` is the set the rule of MUST-090 yields, (c ∩ A ∩ B) ∪ (A \\ c) ∪ (B \\ c) = {}, which has no link-capable device: `automatic_merge_issued` is false (MUST-093). `confirmed_merge_on_d1` is the version 4 list D1 issues after its user confirms keeping D1: {D1}, prev_hash = hash of branch A, supersedes = both branches ascending; a receiver that holds the parent and both branches accepts it under allowance (a) of MUST-092 (the rule set plus exactly one device that is link-capable on the prev_hash branch). `refused_merge_adding_d3` is a version 4 list from the same device with the same prev_hash whose devices are {D3}: D3 is not on branch A (the branch prev_hash names), so a checking receiver refuses it although the signature is valid. `refused_merge_both` ({D1, D3}) adds two devices and is refused too. Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-014-MUST-089", "RCP-014-MUST-092", "RCP-014-MUST-093", "RCP-014-MUST-094"],
+        "description": "Mutual removal (RCP-014 §5.6; lists in the v0.7 form with alg). The parent (version 2, prev_hash = hash of version 1 of device_list.json) holds two link-capable devices, D1 (\"Studio desktop\") and D3 (\"Laptop\", seed 0x04*32). D1 issues version 3 removing D3 (branch A); D3 concurrently issues version 3 removing D1 (branch B). `fork_intersection` is empty: a receiver holding both branches sends nothing new to the account and tells its user. `automatic_merge` is the set the rule of MUST-090 yields, (c ∩ A ∩ B) ∪ (A \\ c) ∪ (B \\ c) = {}, which has no link-capable device: `automatic_merge_issued` is false (MUST-093). `confirmed_merge_on_d1` is the version 4 list D1 issues after its user confirms keeping D1: {D1}, prev_hash = hash of branch A, supersedes = both branches ascending; a receiver that holds the parent and both branches accepts it under allowance (a) of MUST-092 (the rule set plus exactly one device that is link-capable on the prev_hash branch). `refused_merge_adding_d3` is a version 4 list from the same device with the same prev_hash whose devices are {D3}: D3 is not on branch A (the branch prev_hash names), so a checking receiver refuses it although the signature is valid. `refused_merge_both` ({D1, D3}) adds two devices and is refused too. Generated by `cargo xtask spec-vectors`.",
         "input": Value::Object(input),
         "expected": {
             "peer_id": h(&ak.peer_id()),
@@ -591,7 +591,7 @@ fn device_list_mutual_removal(root: &Path) -> Result<()> {
     });
     write(
         root,
-        "specs/vectors/PNP-014/device_list_mutual_removal.json",
+        "specs/vectors/RCP-014/device_list_mutual_removal.json",
         &v,
     )
 }
@@ -692,8 +692,8 @@ fn device_list_merge_limit(root: &Path) -> Result<()> {
     input.insert("x_secrets".into(), ids(x_seeds.iter().copied()));
     input.insert("y_secrets".into(), ids(y_seeds.iter().copied()));
     let v = json!({
-        "clauses": ["PNP-014-MUST-092", "PNP-014-MUST-095"],
-        "description": "A merge over the device limit (PNP-014 §5.6 rule 7; lists in the v0.7 form with alg). The parent (version 2, prev_hash = hash of version 1 of device_list.json) is {D1 link, D2}. Branch A (version 3, by D1) adds X1..X4 (seeds 0x10..0x13); branch B (version 3) adds Y1..Y4 (seeds 0x20..0x23); the rule-2 set (`rule_set`) has 10 devices. `unattended_merge_by_a_holder` is what the holder of branch A issues with no user: the parent's devices and A's additions (6 devices), B's additions dropped; a receiver holding the parent and both branches accepts it under allowance (b) of MUST-092 (at most 8, a subset of the rule set, every device of c ∩ A ∩ B kept). `refused_drops_d2` omits D2, which is in c ∩ A ∩ B: refused. `refused_nine` has 9 devices (the rule set without its last id): refused (MUST-005 already). Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-014-MUST-092", "RCP-014-MUST-095"],
+        "description": "A merge over the device limit (RCP-014 §5.6 rule 7; lists in the v0.7 form with alg). The parent (version 2, prev_hash = hash of version 1 of device_list.json) is {D1 link, D2}. Branch A (version 3, by D1) adds X1..X4 (seeds 0x10..0x13); branch B (version 3) adds Y1..Y4 (seeds 0x20..0x23); the rule-2 set (`rule_set`) has 10 devices. `unattended_merge_by_a_holder` is what the holder of branch A issues with no user: the parent's devices and A's additions (6 devices), B's additions dropped; a receiver holding the parent and both branches accepts it under allowance (b) of MUST-092 (at most 8, a subset of the rule set, every device of c ∩ A ∩ B kept). `refused_drops_d2` omits D2, which is in c ∩ A ∩ B: refused. `refused_nine` has 9 devices (the rule set without its last id): refused (MUST-005 already). Generated by `cargo xtask spec-vectors`.",
         "input": Value::Object(input),
         "expected": {
             "peer_id": h(&ak.peer_id()),
@@ -709,7 +709,7 @@ fn device_list_merge_limit(root: &Path) -> Result<()> {
     });
     write(
         root,
-        "specs/vectors/PNP-014/device_list_merge_limit.json",
+        "specs/vectors/RCP-014/device_list_merge_limit.json",
         &v,
     )
 }
@@ -751,15 +751,15 @@ fn device_register(root: &Path) -> Result<()> {
             == cert_input_by_hand(&peer_id, &dk2.public_key_bytes(), CREATED[1])
     );
     let mut revoke = Vec::new();
-    revoke.extend_from_slice(b"PNP-014-device-revoke-v1");
+    revoke.extend_from_slice(b"RCP-014-device-revoke-v1");
     revoke.extend_from_slice(&peer_id);
     revoke.extend_from_slice(&device_id);
     ensure!(revoke == device_revoke_signable(&peer_id, &device_id));
     let revoke_sig = sign_device_revoke(&ak, &device_id);
     ensure!(revoke_sig == ak.signing_key.sign(&revoke).to_bytes());
     let v = json!({
-        "clauses": ["PNP-014-MUST-053", "PNP-014-MUST-054", "PNP-014-MUST-062"],
-        "description": "Per-device relay registration (PNP-014 §8.1, v0.7) and revocation (§8.4). The second device (DK2, seed 0x03*32) of the account AK (seed 0x01*32) answers the challenge `nonce` at `wss://Parol.Social/ws` (canonical name parol.social:443). `message` is the device register message (label || alg || peer_id || device_id || nonce || pin || relay_key || name_len || name; alg 0x01 = Ed25519, PNP-002 §12) and `signature` its DK2 signature; `pinned` is the same with the relay key 0x11*32 pinned. `cert` is what the client sends with it (§3.2: alg, ak, dk_alg, created, sig; dk is the frame's pubkey). `revoke` is the revocation of that device: label || peer_id || device_id, signed by AK (unchanged in v0.7). Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-014-MUST-053", "RCP-014-MUST-054", "RCP-014-MUST-062"],
+        "description": "Per-device relay registration (RCP-014 §8.1, v0.7) and revocation (§8.4). The second device (DK2, seed 0x03*32) of the account AK (seed 0x01*32) answers the challenge `nonce` at `wss://RTCI.Chat/ws` (canonical name rtci.chat:443). `message` is the device register message (label || alg || peer_id || device_id || nonce || pin || relay_key || name_len || name; alg 0x01 = Ed25519, RCP-002 §12) and `signature` its DK2 signature; `pinned` is the same with the relay key 0x11*32 pinned. `cert` is what the client sends with it (§3.2: alg, ak, dk_alg, created, sig; dk is the frame's pubkey). `revoke` is the revocation of that device: label || peer_id || device_id, signed by AK (unchanged in v0.7). Generated by `cargo xtask spec-vectors`.",
         "input": {
             "ak_secret": h(&AK_SEED),
             "cert_created": CREATED[1],
@@ -786,7 +786,7 @@ fn device_register(root: &Path) -> Result<()> {
             "revoke": { "message": h(&revoke), "signature": h(&revoke_sig) },
         },
     });
-    write(root, "specs/vectors/PNP-014/device_register.json", &v)
+    write(root, "specs/vectors/RCP-014/device_register.json", &v)
 }
 
 fn relay_register(root: &Path) -> Result<()> {
@@ -797,8 +797,8 @@ fn relay_register(root: &Path) -> Result<()> {
     let pinned = register_by_hand(&NONCE, Some(&RELAY_KEY), relay.as_str());
     ensure!(pinned == register_signable(ED25519, &NONCE, &relay, Some(&RELAY_KEY)));
     let v = json!({
-        "clauses": ["PNP-001-MUST-084", "PNP-001-MUST-085", "PNP-001-MUST-087"],
-        "description": "Register answer (PNP-001 §10.7, v0.25). The client holds the Ed25519 secret key `secret_key`, opened its socket to `relay_url` and was sent the challenge `nonce`. `message` is the register message it signs (label || alg || nonce || pin || relay_key || name_len || name; alg 0x01 = Ed25519, PNP-002 §12) and `signature` its Ed25519 signature over it. `pinned` is the same answer from a client that pins the relay identity key `relay_key`. Generated by `cargo xtask spec-vectors`.",
+        "clauses": ["RCP-001-MUST-084", "RCP-001-MUST-085", "RCP-001-MUST-087"],
+        "description": "Register answer (RCP-001 §10.7, v0.25). The client holds the Ed25519 secret key `secret_key`, opened its socket to `relay_url` and was sent the challenge `nonce`. `message` is the register message it signs (label || alg || nonce || pin || relay_key || name_len || name; alg 0x01 = Ed25519, RCP-002 §12) and `signature` its Ed25519 signature over it. `pinned` is the same answer from a client that pins the relay identity key `relay_key`. Generated by `cargo xtask spec-vectors`.",
         "input": {
             "secret_key": h(&REGISTER_SECRET),
             "nonce": h(&NONCE),
@@ -816,5 +816,5 @@ fn relay_register(root: &Path) -> Result<()> {
             },
         },
     });
-    write(root, "specs/vectors/PNP-001/relay_register.json", &v)
+    write(root, "specs/vectors/RCP-001/relay_register.json", &v)
 }

@@ -86,7 +86,7 @@ Deno.test("capture: a call that failed for its microphone says which way, in pla
   // The permission words stay as they were; any other failure is "could not connect".
   assertEquals(
     words.Permission,
-    "ParolNet cannot use the microphone or camera. Allow them for this site in your browser, then call again.",
+    "RTCI Chat cannot use the microphone or camera. Allow them for this site in your browser, then call again.",
   );
   assertEquals(
     endedText(ended(undefined), "Mira"),

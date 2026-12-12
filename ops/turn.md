@@ -1,7 +1,7 @@
 # TURN / coturn operations runbook
 
 > **Status (2026-11-20): the relay image no longer bundles coturn.** The
-> default relay profile is signaling-only (PNP-001 §10.5): it carries no user
+> default relay profile is signaling-only (RCP-001 §10.5): it carries no user
 > traffic and `/turn-credentials` returns STUN URIs only (`STUN_URIS`). This
 > runbook now applies only to an operator who deliberately runs the **relay
 > profile** (`SIGNALING_ONLY=0`) with a TURN server of their own, deployed
@@ -10,12 +10,12 @@
 > `ops/turn/coturn.conf.example` for the TURN server. Users of a
 > signaling-only relay who need TURN configure their own TURN server in the
 > app's settings: [TURN-SELF-HOST.md](../TURN-SELF-HOST.md) is that walkthrough.
-> The ParolNet apps never use a relay's TURN credentials, of either profile
-> (PNP-001-MUST-082): the relay profile's TURN serves other clients that sign
-> their request (PNP-001-MUST-092). References below to `server/turnserver.conf`,
+> The RTCI Chat apps never use a relay's TURN credentials, of either profile
+> (RCP-001-MUST-082): the relay profile's TURN serves other clients that sign
+> their request (RCP-001-MUST-092). References below to `server/turnserver.conf`,
 > the bundled sidecar and the compose port mappings describe the earlier image.
 
-The ParolNet relay spawns one-off TURN credentials per session but does not
+The RTCI Chat relay spawns one-off TURN credentials per session but does not
 run the TURN server itself — a sidecar `coturn` process running inside the
 main relay container handles RFC 5766 allocations, STUN binding, and ICE
 relay transport. This doc covers how to deploy, rotate secrets for, monitor,
@@ -30,10 +30,10 @@ and debug that sidecar.
   `ops/turn/coturn.conf.example` for review and copy-paste.
 - Relay minting endpoint: `GET /turn-credentials` on the relay server
   returns `{username, credential, ttl, uris[], profile}`. It mints credentials
-  only for a request signed (`PNP-Ed25519`, PNP-008 §10.8.1, kind `0x03`) by a
+  only for a request signed (`RCP-Ed25519`, RCP-008 §10.8.1, kind `0x03`) by a
   peer registered on the relay at that moment, rate-limited per address, valid
   for an hour; an unsigned request gets STUN URIs and empty credentials
-  (PNP-001-MUST-092, `crates/parolnet-relay-server/src/turn.rs`). The
+  (RCP-001-MUST-092, `crates/rtci-chat-relay-server/src/turn.rs`). The
   `static-auth-secret` in `turnserver.conf` MUST match `TURN_SECRET` in
   `.env` so the credentials verify at allocation time.
 
@@ -47,7 +47,7 @@ and debug that sidecar.
    `docker-compose.yml` (`/etc/letsencrypt/live/biscuits.brainwires.net`). If
    not, provision them with `certbot certonly --standalone -d <host>`
    BEFORE `docker compose up`.
-3. `docker compose up -d parolnet`. The container will:
+3. `docker compose up -d rtci-chat`. The container will:
    - expand `${TURN_SECRET}` / `${TURN_REALM}` / `${TURN_EXTERNAL_IP}` into
      `turnserver.conf` at entrypoint;
    - start `turnserver` on UDP/TCP 3478, TLS on 5349;
@@ -69,7 +69,7 @@ if compromise is suspected.
 
 1. Pick a new value: `openssl rand -base64 48`.
 2. Update `.env` on the host.
-3. `docker compose up -d --force-recreate parolnet`. `docker compose` will
+3. `docker compose up -d --force-recreate rtci-chat`. `docker compose` will
    recreate the container with the new secret.
 4. **Active sessions break.** Clients will re-request credentials via
    `/turn-credentials` and succeed. Expect a ≤ 2 s gap in any call that was
@@ -93,7 +93,7 @@ if compromise is suspected.
 ## Multi-relay TURN pooling — operator-only
 
 **Decision (2026-04-18): TURN pooling across federated relays is NOT in the
-PNP-008 protocol.** Each relay advertises its own coturn endpoint via
+RCP-008 protocol.** Each relay advertises its own coturn endpoint via
 `/turn-credentials`. A client that is home-connected to relay A uses
 `A.turn-credentials`; a client roaming to relay B uses `B.turn-credentials`.
 
@@ -108,7 +108,7 @@ Rationale:
   machines for minimal user benefit.
 
 Operators who want a shared TURN pool (typical for commercial SFU
-deployments) can stand up a fronted coturn endpoint outside ParolNet and
+deployments) can stand up a fronted coturn endpoint outside RTCI Chat and
 return that URL from a customized relay build — the `/turn-credentials`
 response shape does not care where the URL points.
 
@@ -128,7 +128,7 @@ response shape does not care where the URL points.
 - `server/turnserver.conf` — production config (env-interpolated).
 - `ops/turn/coturn.conf.example` — sanitized template.
 - `Dockerfile` + `entrypoint.sh` — how coturn launches inside the relay image.
-- `crates/parolnet-relay-server/src/main.rs::handle_turn_credentials` —
+- `crates/rtci-chat-relay-server/src/main.rs::handle_turn_credentials` —
   credential minting handler.
 - `docker-compose.yml` — port mappings (`3478/udp`, `3478/tcp`, `5349/tcp`,
   `49152-49252/udp`) and volume mounts.

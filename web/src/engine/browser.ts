@@ -143,18 +143,18 @@ const WASM_EXPORTS: readonly (keyof WasmApi)[] = [
   "pairing_state",
   "safety_number",
   "version",
-  "pnp010_new_offer",
-  "pnp010_encode_offer",
-  "pnp010_encode_control",
-  "pnp010_decode_control",
-  "pnp010_on_control",
-  "pnp010_admit_channel",
-  "pnp010_label_id",
-  "pnp010_label",
-  "pnp010_admit_offer",
-  "pnp010_sanitize_file_name",
-  "pnp010_numbered_file_name",
-  "pnp010_limits",
+  "rcp010_new_offer",
+  "rcp010_encode_offer",
+  "rcp010_encode_control",
+  "rcp010_decode_control",
+  "rcp010_on_control",
+  "rcp010_admit_channel",
+  "rcp010_label_id",
+  "rcp010_label",
+  "rcp010_admit_offer",
+  "rcp010_sanitize_file_name",
+  "rcp010_numbered_file_name",
+  "rcp010_limits",
   "TransferOfferLimiter",
   "TransferHasher",
   "TransferSender",
@@ -163,13 +163,13 @@ const WASM_EXPORTS: readonly (keyof WasmApi)[] = [
 ];
 
 /**
- * Check an initialised parolnet-wasm module (the wasm-bindgen glue, after its `default`
+ * Check an initialised rtci-chat-wasm module (the wasm-bindgen glue, after its `default`
  * init resolved) and type it. Throws when an export the engine needs is missing.
  */
 export function wasmApi(module: Record<string, unknown>): WasmApi {
   for (const name of WASM_EXPORTS) {
     if (typeof module[name] !== "function") {
-      throw new Error(`parolnet-wasm has no export ${name}`);
+      throw new Error(`rtci-chat-wasm has no export ${name}`);
     }
   }
   return module as unknown as WasmApi;
@@ -183,7 +183,7 @@ export function sameOriginRelayUrl(
 }
 
 export interface BrowserPlatformOptions {
-  /** An initialised parolnet-wasm module (see `wasmApi`). */
+  /** An initialised rtci-chat-wasm module (see `wasmApi`). */
   wasm: WasmApi;
   /** Database name; the default is the app's. */
   dbName?: string;

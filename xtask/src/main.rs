@@ -1,8 +1,8 @@
 //! xtask — workspace tooling.
 //!
 //! Current commands:
-//!   * `clauses` — compute spec-clause coverage across the PNP specs: for each level, how
-//!     many clauses have a `#[clause(...)]` test in `crates/parolnet-conformance`.
+//!   * `clauses` — compute spec-clause coverage across the RCP specs: for each level, how
+//!     many clauses have a `#[clause(...)]` test in `crates/rtci-chat-conformance`.
 //!   * `clauses --check` — fail unless every MUST and every SHOULD clause has a test and
 //!     every `#[clause]` id is one a spec publishes. MAY clauses are reported, not required.
 //!     Clauses marked `[DEPRECATED]` in a spec are not counted. Used in CI.
@@ -10,13 +10,13 @@
 //!     statuses, clause counts, coverage) and its date.
 //!   * `clauses --check-index` — fail if `--report` would change specs/SPEC-INDEX.md. Used
 //!     in CI.
-//!   * `vectors --validate` — parse every specs/vectors/PNP-XXX/*.json and
+//!   * `vectors --validate` — parse every specs/vectors/RCP-XXX/*.json and
 //!     ensure its declared `clause` field references a real clause ID.
 //!   * `pq-vectors` (only with `--features pq-vectors`) — regenerate the post-quantum vectors
-//!     of PNP-002 §11 and PNP-015 from parolnet-crypto's deterministic hooks and print the
-//!     PNP-001 §3.6 bucket of each message kind the post-quantum material touches.
-//!   * `spec-vectors` (only with `--features spec-vectors`) — regenerate the PNP-014
-//!     certificate, list and register vectors and PNP-001's register vector.
+//!     of RCP-002 §11 and RCP-015 from rtci-chat-crypto's deterministic hooks and print the
+//!     RCP-001 §3.6 bucket of each message kind the post-quantum material touches.
+//!   * `spec-vectors` (only with `--features spec-vectors`) — regenerate the RCP-014
+//!     certificate, list and register vectors and RCP-001's register vector.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -31,7 +31,7 @@ mod pq_vectors;
 mod spec_vectors;
 
 #[derive(Parser)]
-#[command(about = "ParolNet workspace tooling", version)]
+#[command(about = "RTCI Chat workspace tooling", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -51,16 +51,16 @@ enum Cmd {
         #[arg(long)]
         check_index: bool,
     },
-    /// Validate that every specs/vectors/PNP-XXX/*.json parses and
+    /// Validate that every specs/vectors/RCP-XXX/*.json parses and
     /// references a real clause ID.
     Vectors {
         #[arg(long)]
         validate: bool,
     },
-    /// Regenerate the PNP-002 §11 / PNP-015 vectors (needs `--features pq-vectors`).
+    /// Regenerate the RCP-002 §11 / RCP-015 vectors (needs `--features pq-vectors`).
     #[cfg(feature = "pq-vectors")]
     PqVectors,
-    /// Regenerate the PNP-014 certificate, list and register vectors and the PNP-001 register
+    /// Regenerate the RCP-014 certificate, list and register vectors and the RCP-001 register
     /// vector (needs `--features spec-vectors`).
     #[cfg(feature = "spec-vectors")]
     SpecVectors,
@@ -137,13 +137,13 @@ impl ClauseSet {
 }
 
 fn clause_regex() -> Regex {
-    Regex::new(r"\bPNP-(\d{3})-(MUST|SHOULD|MAY)-(\d{3})\b").unwrap()
+    Regex::new(r"\bRCP-(\d{3})-(MUST|SHOULD|MAY)-(\d{3})\b").unwrap()
 }
 
-/// `**PNP-001-MUST-042** [DEPRECATED]` (the bold markers are optional): the marker follows
+/// `**RCP-001-MUST-042** [DEPRECATED]` (the bold markers are optional): the marker follows
 /// the clause id directly, as SPEC-INDEX.md's "Clause ID Grammar" prescribes.
 fn deprecated_regex() -> Regex {
-    Regex::new(r"\b(PNP-\d{3}-(?:MUST|SHOULD|MAY)-\d{3})\b\**\s*\[DEPRECATED\]").unwrap()
+    Regex::new(r"\b(RCP-\d{3}-(?:MUST|SHOULD|MAY)-\d{3})\b\**\s*\[DEPRECATED\]").unwrap()
 }
 
 /// Version, status and date as a spec's header states them.
@@ -189,7 +189,7 @@ struct Spec {
 fn collect_specs(root: &Path) -> Result<BTreeMap<String, Spec>> {
     let re = clause_regex();
     let dep = deprecated_regex();
-    let name_re = Regex::new(r"^(PNP-\d{3})-").unwrap();
+    let name_re = Regex::new(r"^(RCP-\d{3})-").unwrap();
     let mut clauses: BTreeMap<String, ClauseSet> = BTreeMap::new();
     let mut metas: BTreeMap<String, SpecMeta> = BTreeMap::new();
     let mut retired: Vec<String> = Vec::new();
@@ -210,7 +210,7 @@ fn collect_specs(root: &Path) -> Result<BTreeMap<String, Spec>> {
         clauses.entry(own).or_default();
         // A clause id belongs to the spec its number names, wherever it is mentioned.
         for cap in re.captures_iter(&text) {
-            let spec = format!("PNP-{}", &cap[1]);
+            let spec = format!("RCP-{}", &cap[1]);
             clauses.entry(spec).or_default().insert(&cap[0]);
         }
         for cap in dep.captures_iter(&text) {
@@ -244,8 +244,8 @@ fn collect_conformance_clauses(root: &Path) -> Result<BTreeSet<String>> {
     let id_re = clause_regex();
     let mut out = BTreeSet::new();
     let dirs = [
-        root.join("crates/parolnet-conformance/tests"),
-        root.join("crates/parolnet-conformance/src"),
+        root.join("crates/rtci-chat-conformance/tests"),
+        root.join("crates/rtci-chat-conformance/src"),
     ];
     for dir in dirs {
         if !dir.is_dir() {
@@ -475,7 +475,7 @@ fn run_clauses(check: bool, report: bool, check_index: bool) -> Result<()> {
 // ---- SPEC-INDEX.md --------------------------------------------------------
 
 fn registry_spec(line: &str) -> Option<String> {
-    let re = Regex::new(r"^\|\s*(PNP-\d{3})\s*\|").unwrap();
+    let re = Regex::new(r"^\|\s*(RCP-\d{3})\s*\|").unwrap();
     re.captures(line).map(|c| c[1].to_string())
 }
 

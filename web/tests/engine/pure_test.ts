@@ -55,7 +55,7 @@ Deno.test("pairing code: base45 for the picture, no blanks as text, and garbage 
   presenter.initialize();
   scanner.initialize();
   const made = presenter.pairing_create_code(null);
-  // PNP-003-MUST-007: base45 of the CBOR payload.
+  // RCP-003-MUST-007: base45 of the CBOR payload.
   assert(/^[0-9A-Z $%*+\-./:]+$/.test(made.code), made.code);
   assertEquals(made.text, made.code.replaceAll(" ", "_"));
   const now = Math.floor(Date.now() / 1000);
@@ -95,7 +95,7 @@ Deno.test("envelope: the bootstrap envelope carries the scanner's identity key a
   assertEquals(started.identity_key, presenter.get_public_key());
   assertEquals(scanner.pairing_state(peer), "secret_shared");
   const now = BigInt(Math.floor(Date.now() / 1000));
-  // PNP-001-MUST-063: the scanner's first envelope is its BOOTSTRAP_INIT, as HANDSHAKE.
+  // RCP-001-MUST-063: the scanner's first envelope is its BOOTSTRAP_INIT, as HANDSHAKE.
   const bootstrap = scanner.envelope_encode(
     peer,
     0x05,
@@ -131,11 +131,11 @@ Deno.test("envelope: the bootstrap envelope carries the scanner's identity key a
   assertEquals(presenter.pairing_state(scanner.get_peer_id()), "handshaking");
 });
 
-Deno.test("safety number: the PNP-002 §10 vector", async () => {
+Deno.test("safety number: the RCP-002 §10 vector", async () => {
   const wasm = await newWasm();
   const vectors = JSON.parse(
     await Deno.readTextFile(
-      new URL("../../../specs/vectors/PNP-002/safety_number.json", import.meta.url),
+      new URL("../../../specs/vectors/RCP-002/safety_number.json", import.meta.url),
     ),
   );
   const a: string = vectors.input.peer_id_a;
@@ -146,11 +146,11 @@ Deno.test("safety number: the PNP-002 §10 vector", async () => {
   assertEquals(wasm.safety_number(b, a), expected);
 });
 
-Deno.test("register answer: the PNP-001 §10.7 vector", async () => {
+Deno.test("register answer: the RCP-001 §10.7 vector", async () => {
   const wasm = await newWasm();
   const v = JSON.parse(
     await Deno.readTextFile(
-      new URL("../../../specs/vectors/PNP-001/relay_register.json", import.meta.url),
+      new URL("../../../specs/vectors/RCP-001/relay_register.json", import.meta.url),
     ),
   );
   wasm.initialize_from_key(v.input.secret_key);
@@ -164,14 +164,14 @@ Deno.test("register answer: the PNP-001 §10.7 vector", async () => {
   // Another relay, another signature; a name that is not canonical, or a nonce that is
   // not 32 bytes, is not signed at all.
   assert(wasm.sign_relay_register(v.input.nonce, "relay.example:443") !== v.expected.signature);
-  assertThrows(() => wasm.sign_relay_register(v.input.nonce, "Parol.Social:443"));
-  assertThrows(() => wasm.sign_relay_register(v.input.nonce, "parol.social"));
+  assertThrows(() => wasm.sign_relay_register(v.input.nonce, "RTCI.Chat:443"));
+  assertThrows(() => wasm.sign_relay_register(v.input.nonce, "rtci.chat"));
   assertThrows(() => wasm.sign_relay_register("00ff", name));
 });
 
 Deno.test("wire: the endpoint of a relay URL", () => {
-  assertEquals(relayEndpoint("wss://Parol.Social/ws"), { host: "parol.social", port: 443 });
-  assertEquals(relayEndpoint("wss://parol.social:443/ws"), { host: "parol.social", port: 443 });
+  assertEquals(relayEndpoint("wss://RTCI.Chat/ws"), { host: "rtci.chat", port: 443 });
+  assertEquals(relayEndpoint("wss://rtci.chat:443/ws"), { host: "rtci.chat", port: 443 });
   assertEquals(relayEndpoint("ws://relay.test/ws"), { host: "relay.test", port: 80 });
   assertEquals(relayEndpoint("ws://127.0.0.1:9000/ws"), { host: "127.0.0.1", port: 9000 });
   assertEquals(relayEndpoint("wss://[::1]:8443/ws"), { host: "[::1]", port: 8443 });
@@ -273,7 +273,7 @@ Deno.test("wire: call signals have the shapes the desktop and the old PWA exchan
 });
 
 Deno.test("ice: the relay's HTTP base and its STUN list, hostile spellings included", () => {
-  assertEquals(httpBase("wss://parol.example/ws"), "https://parol.example");
+  assertEquals(httpBase("wss://rtcichat.example/ws"), "https://rtcichat.example");
   assertEquals(httpBase("ws://127.0.0.1:9/ws/"), "http://127.0.0.1:9");
   assertEquals(httpBase("ws://h:1"), "http://h:1");
   assertEquals(httpBase("https://h/ws"), null);

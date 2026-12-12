@@ -1,4 +1,4 @@
-# ParolNet TURN/STUN server — example configuration.
+# RTCI Chat TURN/STUN server — example configuration.
 #
 # This is a sanitized template. Values in ${...} are substituted by
 # entrypoint.sh at container start from environment variables in .env.
@@ -11,14 +11,14 @@
 listening-port=3478
 tls-listening-port=5349
 
-# Realm SHOULD match the bridge's cover-page hostname (PNP-008 §9.1.1)
+# Realm SHOULD match the bridge's cover-page hostname (RCP-008 §9.1.1)
 # so a probe that hits the TURN port sees a plausible response rather
-# than a ParolNet-branded one.
+# than a RTCI Chat-branded one.
 realm=${TURN_REALM}
 
 # Time-limited credentials — the relay server mints per-session
 # username/passwords via /turn-credentials using this secret. See
-# crates/parolnet-relay-server/src/main.rs::handle_turn_credentials.
+# crates/rtci-chat-relay-server/src/main.rs::handle_turn_credentials.
 use-auth-secret
 static-auth-secret=${TURN_SECRET}
 

@@ -3,7 +3,7 @@
 // "system" (or nothing saved) leaves the attribute off and the CSS follows the OS.
 (function () {
   try {
-    const theme = localStorage.getItem("parolnet.theme");
+    const theme = localStorage.getItem("rtci-chat.theme");
     if (theme === "light" || theme === "dark") {
       document.documentElement.setAttribute("data-theme", theme);
     }

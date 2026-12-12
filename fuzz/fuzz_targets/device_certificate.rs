@@ -1,10 +1,10 @@
-//! PNP-014 §3.2 device certificates and §3.3 device lists, which contacts and the relay
+//! RCP-014 §3.2 device certificates and §3.3 device lists, which contacts and the relay
 //! receive from any device of an account. No panic on any input; a value that decodes
 //! re-encodes to bytes that decode to the same encoding.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use parolnet_protocol::device::{DeviceList, decode_device_certificate, encode_device_certificate};
+use rtci_chat_protocol::device::{DeviceList, decode_device_certificate, encode_device_certificate};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(cert) = decode_device_certificate(data)

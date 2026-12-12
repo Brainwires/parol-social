@@ -1,16 +1,16 @@
 // The relay WebSocket client, in the page: connects, registers by Ed25519 challenge (the
-// answer is signed for the relay that was dialed and is of no use at another, PNP-001 §10.7),
+// answer is signed for the relay that was dialed and is of no use at another, RCP-001 §10.7),
 // keeps
-// the socket alive (PNP-001 §10.3: ping every 20 s, dead after 40 s of silence) and reconnects
+// the socket alive (RCP-001 §10.3: ping every 20 s, dead after 40 s of silence) and reconnects
 // with backoff and jitter. Signaling frames are never queued here: a frame given while the
 // socket is not registered is refused, and the engine retries at its own level.
 import type { Clock, Logger, Random, Socket, SocketFactory } from "./platform.ts";
 import type { RelayState } from "./types.ts";
 import { type ClientFrame, parseServerFrame, relayEndpoint, type ServerFrame } from "./wire.ts";
 
-/** PNP-001-MUST-065. */
+/** RCP-001-MUST-065. */
 export const PING_EVERY_MS = 20_000;
-/** PNP-001-MUST-066. */
+/** RCP-001-MUST-066. */
 export const DEAD_AFTER_MS = 40_000;
 const CHECK_EVERY_MS = 5_000;
 /** After the page slept through a ping, the relay gets this long to answer the catch-up. */
@@ -19,19 +19,19 @@ export const BACKOFF_MIN_MS = 1_000;
 export const BACKOFF_MAX_MS = 30_000;
 /**
  * After a connection to the relay ended, the next one is not opened before this long has
- * passed (PNP-006-MUST-024): no rapid connect / disconnect pattern on the wire.
+ * passed (RCP-006-MUST-024): no rapid connect / disconnect pattern on the wire.
  */
 export const RECONNECT_WAIT_MS = 30_000;
 const BACKOFF_JITTER = 0.25;
 /** From `new WebSocket` to `registered` (the relay itself closes at 10 s unregistered). */
 const REGISTER_TIMEOUT_MS = 15_000;
-/** The relay accepts at most 4 `register` frames per socket (PNP-001-MUST-075). */
+/** The relay accepts at most 4 `register` frames per socket (RCP-001-MUST-075). */
 const MAX_SIGNED_REGISTERS = 2;
 
 const CLOSE_SILENT = 4000;
 
 /**
- * The relay's caps on signaling frames (PNP-001 §10.5): 60 a minute and 240 an hour per
+ * The relay's caps on signaling frames (RCP-001 §10.5): 60 a minute and 240 an hour per
  * sender, 64 per 10 minutes per (sender, recipient). The client stays a little under each so
  * that a `rate_limited` answer is the exception.
  */
@@ -83,7 +83,7 @@ export interface RelayOptions {
   publicKey: string;
   /**
    * The canonical name (`host:port`) of the relay at a host and port, or a throw when
-   * there is none (PNP-001 §10.7).
+   * there is none (RCP-001 §10.7).
    */
   relayName(host: string, port: number): string;
   /**
@@ -110,7 +110,7 @@ export class RelayClient {
   private backoffMs = BACKOFF_MIN_MS;
   /** The current socket reached `open`: a connection existed. */
   private opened = false;
-  /** No new connection before this time (PNP-006-MUST-024); 0 when nothing is owed. */
+  /** No new connection before this time (RCP-006-MUST-024); 0 when nothing is owed. */
   private earliestConnect = 0;
   private reconnectTimer: unknown = null;
   private registerTimer: unknown = null;
@@ -278,8 +278,8 @@ export class RelayClient {
           this.down(s, "could not sign the challenge");
           return;
         }
-        // `alg` 1 is Ed25519 (PNP-002 §12), the key's algorithm; it is under the signature
-        // (PNP-001 §10.7 v0.25).
+        // `alg` 1 is Ed25519 (RCP-002 §12), the key's algorithm; it is under the signature
+        // (RCP-001 §10.7 v0.25).
         this.raw(s, {
           type: "register",
           peer_id: opts.peerId,
@@ -333,7 +333,7 @@ export class RelayClient {
     this.raw(s, { type: "ping", ts: this.lastPing });
   }
 
-  /** PNP-001-MUST-066, with the catch-up ping of MUST-065 after the page slept. */
+  /** RCP-001-MUST-066, with the catch-up ping of MUST-065 after the page slept. */
   private check(): void {
     const s = this.socket;
     if (!s || !this.registeredFlag) return;

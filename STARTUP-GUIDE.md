@@ -1,14 +1,14 @@
-# ParolNet Startup Guide
+# RTCI Chat Startup Guide
 
-How to build and run your own ParolNet network from source.
+How to build and run your own RTCI Chat network from source.
 
 **Current code status:** this guide describes the relay/PWA network that exists today plus some operational concepts from the protocol design. Before using this for real-world risk, read [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 
 ---
 
-## 1. What is ParolNet?
+## 1. What is RTCI Chat?
 
-ParolNet is encrypted messaging infrastructure under active development. The current PWA sends encrypted payloads through a WebSocket relay and optional WebRTC data channels. The protocol design includes 3-hop onion relay circuits so no single relay can know both sides of a conversation, but that full routing path is not yet wired into normal PWA chat.
+RTCI Chat is encrypted messaging infrastructure under active development. The current PWA sends encrypted payloads through a WebSocket relay and optional WebRTC data channels. The protocol design includes 3-hop onion relay circuits so no single relay can know both sides of a conversation, but that full routing path is not yet wired into normal PWA chat.
 
 No tracking. No phone numbers. No registration. No names. Your identity is a cryptographic key that exists only on your device.
 
@@ -48,13 +48,13 @@ own and enters it in the app's settings: see [TURN-SELF-HOST.md](TURN-SELF-HOST.
 First, build the authority CLI tool:
 
 ```bash
-cargo build --release -p parolnet-authority-cli
+cargo build --release -p rtci-chat-authority-cli
 ```
 
 Then generate 3 keypairs:
 
 ```bash
-./target/release/parolnet-authority init-network --count 3 --output-dir ./keys
+./target/release/rtci-chat-authority init-network --count 3 --output-dir ./keys
 ```
 
 This creates 6 files in `./keys/`:
@@ -115,13 +115,13 @@ Replace `KEY1,KEY2,KEY3` with the actual hex public keys from the previous step 
 Build the relay server:
 
 ```bash
-cargo build --release -p parolnet-relay-server
+cargo build --release -p rtci-chat-relay-server
 ```
 
 Run it:
 
 ```bash
-RELAY_PORT=9000 RELAY_PUBLIC_NAMES=relay.example.com ./target/release/parolnet-relay
+RELAY_PORT=9000 RELAY_PUBLIC_NAMES=relay.example.com ./target/release/rtci-chat-relay
 ```
 
 `RELAY_PUBLIC_NAMES` is the host (and port, when it is not 443) that clients will dial this relay
@@ -130,28 +130,28 @@ a relay without it accepts only clients on the same machine (`localhost`, `127.0
 
 ### Option B: Run with Docker
 
-A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA. The container runs as an unprivileged user (uid 101, the unprivileged nginx image's): inside it nginx listens on port 8080 and proxies to the relay on its default port 9000 (`server/entrypoint.sh`, `server/nginx.conf`), so publish port 8080 and do not set `RELAY_PORT` in the container; the `/data` volume keeps the relay's identity key across restarts and must be writable by uid 101 (`chown 101:101` a bind-mounted directory; a named volume takes the image's ownership). The repository's `docker-compose.yml` is the production deployment of parol.social and shows the rest (a read-only root filesystem with tmpfs mounts, no capabilities, loopback binding behind a tunnel, `TRUSTED_PROXY_IPS`, `STUN_URIS`).
+A Dockerfile is included at the repository root. It builds the relay server and bundles it with Nginx to serve the PWA. The container runs as an unprivileged user (uid 101, the unprivileged nginx image's): inside it nginx listens on port 8080 and proxies to the relay on its default port 9000 (`server/entrypoint.sh`, `server/nginx.conf`), so publish port 8080 and do not set `RELAY_PORT` in the container; the `/data` volume keeps the relay's identity key across restarts and must be writable by uid 101 (`chown 101:101` a bind-mounted directory; a named volume takes the image's ownership). The repository's `docker-compose.yml` is the production deployment of rtci.chat and shows the rest (a read-only root filesystem with tmpfs mounts, no capabilities, loopback binding behind a tunnel, `TRUSTED_PROXY_IPS`, `STUN_URIS`).
 
 ```bash
-docker build -t parolnet-relay .
+docker build -t rtci-chat-relay .
 mkdir -p relay-data abuse-log && sudo chown 101:101 relay-data abuse-log
 docker run -d -p 9000:8080 --cap-drop ALL --read-only \
   --tmpfs /tmp:mode=1777,size=64m \
   --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
-  -v "$PWD/abuse-log:/var/log/nginx/parolnet" \
+  -v "$PWD/abuse-log:/var/log/nginx/rtci-chat" \
   -v "$PWD/relay-data:/data" \
   -e RELAY_PUBLIC_NAMES=relay.example.com \
-  parolnet-relay
+  rtci-chat-relay
 ```
 
-Those are the only places the container writes: `/tmp` (nginx's pid and temp files), `/etc/nginx/conf.d` (the active nginx config), `/var/log/nginx/parolnet` (the abuse log that [ops/fail2ban.md](ops/fail2ban.md) reads; without a writable directory there the log goes to the container's stdout and the entrypoint says so) and `/data`.
+Those are the only places the container writes: `/tmp` (nginx's pid and temp files), `/etc/nginx/conf.d` (the active nginx config), `/var/log/nginx/rtci-chat` (the abuse log that [ops/fail2ban.md](ops/fail2ban.md) reads; without a writable directory there the log goes to the container's stdout and the entrypoint says so) and `/data`.
 
 ### Environment Variables
 
 | Variable | Profile | Default | Description |
 |----------|---------|---------|-------------|
-| `RELAY_PORT` | both | `9000` | Port the relay listens on (the binary run directly; leave it unset in the Docker image, whose nginx proxies to 9000). `0` lets the OS pick a free port. Once it serves, the relay prints `PAROLNET_RELAY_LISTENING=<addr>` (the address and port it bound) on stdout, at any log level. |
-| `RELAY_PUBLIC_NAMES` | both, **required on a public relay** | Loopback names only | Comma-separated `host` or `host:port` that clients dial this relay under; no port means 443. Example: `relay.example.com` for `wss://relay.example.com/ws`, `203.0.113.5:9000` for `ws://203.0.113.5:9000/ws`. A registration is signed for the dialed name and refused under any other (PNP-001 §10.7). Unset, only clients that dialed `localhost` / `127.0.0.1` / `[::1]` can register. A malformed entry stops the relay at startup. |
+| `RELAY_PORT` | both | `9000` | Port the relay listens on (the binary run directly; leave it unset in the Docker image, whose nginx proxies to 9000). `0` lets the OS pick a free port. Once it serves, the relay prints `RTCI_CHAT_RELAY_LISTENING=<addr>` (the address and port it bound) on stdout, at any log level. |
+| `RELAY_PUBLIC_NAMES` | both, **required on a public relay** | Loopback names only | Comma-separated `host` or `host:port` that clients dial this relay under; no port means 443. Example: `relay.example.com` for `wss://relay.example.com/ws`, `203.0.113.5:9000` for `ws://203.0.113.5:9000/ws`. A registration is signed for the dialed name and refused under any other (RCP-001 §10.7). Unset, only clients that dialed `localhost` / `127.0.0.1` / `[::1]` can register. A malformed entry stops the relay at startup. |
 | `SIGNALING_ONLY` | — | `1` | `0` (or `false`, `off`, `no`) selects the relay profile (store-and-forward, tokens, federation, TURN credentials). The default serves signaling only. |
 | `STUN_URIS` | both | Empty | Comma-separated `stun:` / `stuns:` URIs that `GET /turn-credentials` announces. A `turn:` entry stops the relay at startup: a relay never serves a TURN server from here (users run their own: [TURN-SELF-HOST.md](TURN-SELF-HOST.md)). |
 | `TRUSTED_PROXY_IPS` | both | Empty | Comma-separated addresses of reverse proxies whose `X-Real-IP` (else the rightmost untrusted `X-Forwarded-For` entry) is taken as the client address for per-address limits. Empty: the socket's address. A malformed entry stops the relay. |
@@ -159,15 +159,15 @@ Those are the only places the container writes: `/tmp` (nginx's pid and temp fil
 | `RELAY_KEY_FILE` | both | `/data/relay.key` | The relay's identity key file. Loaded if it exists, else a new key is generated and written there (mode 0600), so the relay keeps its PeerId across restarts. |
 | `ADMIN_TOKEN` | both | Empty | Secret token for the operator endpoints (`/peers`) |
 | `CORS_ORIGINS` | both | Allow all | Comma-separated allowed CORS origins. Example: `https://app.example.com,https://backup.example.com` |
-| `RELAY_MAX_CONNS`, `RELAY_MAX_CONNS_PER_IP`, `RELAY_CONN_PER_MINUTE`, `RELAY_MAX_PEERS_PER_IP`, `RELAY_REGISTER_TIMEOUT_SECS`, `RELAY_FRAMES_PER_MINUTE`, `RELAY_SIGNAL_PER_MINUTE`, `RELAY_SIGNAL_PER_HOUR`, `RELAY_SIGNAL_PER_PAIR_10MIN`, `RELAY_MAX_WS_MESSAGE_BYTES`, `RELAY_MAX_REVOCATIONS` | both | 5000, 128, 120, 64, 10 s, 120 (600 in the relay profile), 60, 240, 64, 32 KiB (128 KiB), 65536 | Resource limits (PNP-001 §10.5, §10.6; `crates/parolnet-relay-server/src/policy.rs`). Each must be an unsigned integer or the relay refuses to start; the effective values are logged as one line at startup. |
-| `PAROLNET_ANALYTICS` | both | `0` | Set to `1` to enable the `/stats` endpoint (only works if built with `--features analytics`) |
-| `PAROLNET_BUILD_COMMIT` | both | Empty | The commit shown in the startup banner and `/health` (the image sets it from the `BUILD_COMMIT` build argument). |
+| `RELAY_MAX_CONNS`, `RELAY_MAX_CONNS_PER_IP`, `RELAY_CONN_PER_MINUTE`, `RELAY_MAX_PEERS_PER_IP`, `RELAY_REGISTER_TIMEOUT_SECS`, `RELAY_FRAMES_PER_MINUTE`, `RELAY_SIGNAL_PER_MINUTE`, `RELAY_SIGNAL_PER_HOUR`, `RELAY_SIGNAL_PER_PAIR_10MIN`, `RELAY_MAX_WS_MESSAGE_BYTES`, `RELAY_MAX_REVOCATIONS` | both | 5000, 128, 120, 64, 10 s, 120 (600 in the relay profile), 60, 240, 64, 32 KiB (128 KiB), 65536 | Resource limits (RCP-001 §10.5, §10.6; `crates/rtci-chat-relay-server/src/policy.rs`). Each must be an unsigned integer or the relay refuses to start; the effective values are logged as one line at startup. |
+| `RTCI_CHAT_ANALYTICS` | both | `0` | Set to `1` to enable the `/stats` endpoint (only works if built with `--features analytics`) |
+| `RTCI_CHAT_BUILD_COMMIT` | both | Empty | The commit shown in the startup banner and `/health` (the image sets it from the `BUILD_COMMIT` build argument). |
 | `FEDERATION_PEER_KEYS` | relay | Empty | Comma-separated Ed25519 public keys (64 hex characters, the "Relay Ed25519 public key" a relay logs at startup) of the relays allowed to read this relay's `/peers/presence`. Empty means nobody is. |
 | `PEER_RELAY_URLS` | relay | Empty | Comma-separated URLs of other relays for directory sync. Example: `https://relay2.example.com,https://relay3.example.com` |
-| `RELAY_PUBLIC_URL` | relay | `http://0.0.0.0:<port>` | The URL this relay advertises as its home-relay URL in presence (PNP-008). |
+| `RELAY_PUBLIC_URL` | relay | `http://0.0.0.0:<port>` | The URL this relay advertises as its home-relay URL in presence (RCP-008). |
 | `RELAY_AUTHORITY_KEY_FILE` | relay | `/data/relay-authority.cbor` | The Privacy Pass token authority's keys (current and prior epoch), persisted so a restart keeps issued tokens valid. |
-| `BRIDGE_MODE`, `BRIDGE_FRONT_DOMAIN` | both | Off, empty | `BRIDGE_MODE=true` runs an unlisted bridge (PNP-008): it does not join the public directory, serves `/bridge-info` and the cover page on every other path; `BRIDGE_FRONT_DOMAIN` is the fronting domain it hands out. |
-| `TURN_SECRET`, `TURN_URIS`, `TURN_DOMAIN`, `TURN_EXTERNAL_IP` | relay | Empty | TURN credentials for signed requests from registered peers (PNP-001-MUST-092): the TURN server's REST secret, and the URIs to announce (`TURN_URIS`, else built from `TURN_DOMAIN` or `TURN_EXTERNAL_IP`). Ignored by a signaling-only relay. The ParolNet apps never use them (PNP-001-MUST-082). See [ops/turn.md](ops/turn.md). |
+| `BRIDGE_MODE`, `BRIDGE_FRONT_DOMAIN` | both | Off, empty | `BRIDGE_MODE=true` runs an unlisted bridge (RCP-008): it does not join the public directory, serves `/bridge-info` and the cover page on every other path; `BRIDGE_FRONT_DOMAIN` is the fronting domain it hands out. |
+| `TURN_SECRET`, `TURN_URIS`, `TURN_DOMAIN`, `TURN_EXTERNAL_IP` | relay | Empty | TURN credentials for signed requests from registered peers (RCP-001-MUST-092): the TURN server's REST secret, and the URIs to announce (`TURN_URIS`, else built from `TURN_DOMAIN` or `TURN_EXTERNAL_IP`). Ignored by a signaling-only relay. The RTCI Chat apps never use them (RCP-001-MUST-082). See [ops/turn.md](ops/turn.md). |
 
 ### Get the relay's PeerId
 
@@ -207,21 +207,21 @@ Relays sync their directory of endorsed relays every 60 seconds.
 |------|--------|---------|---------|
 | `/ws` | GET | both | WebSocket for clients: registration, signaling, presence (and, in the relay profile, messages and cells) |
 | `/health` | GET | both | Health check: JSON `{"status":"ok","version":...}` |
-| `/turn-credentials` | GET | both | ICE servers: STUN URIs (`STUN_URIS`); in the relay profile, TURN credentials to signed requests from registered peers (PNP-001-MUST-092) |
+| `/turn-credentials` | GET | both | ICE servers: STUN URIs (`STUN_URIS`); in the relay profile, TURN credentials to signed requests from registered peers (RCP-001-MUST-092) |
 | `/directory` | GET | both | The relay directory |
 | `/peers` | GET | both | List connected peers (operator only: needs `ADMIN_TOKEN`) |
 | `/bootstrap` | GET | both | Always `[]` (kept for older clients) |
-| `/` | GET | both | A generic cover page (PNP-006) |
+| `/` | GET | both | A generic cover page (RCP-006) |
 | `/endorse` | POST | relay | Submit an endorsed descriptor (CBOR body) |
 | `/directory/push` | POST | relay | Directory gossip from peer relays |
-| `/tokens/issue` | POST | relay | Privacy Pass token issuance (PNP-001) |
+| `/tokens/issue` | POST | relay | Privacy Pass token issuance (RCP-001) |
 | `/telemetry` | POST | relay | Client telemetry |
-| `/peers/presence`, `/peers/lookup` | GET | relay | Who is online, to signed requests only (PNP-008 §10.8) |
-| `/federation/v1` | GET (WebSocket) | relay | The federation link between relays (PNP-008) |
+| `/peers/presence`, `/peers/lookup` | GET | relay | Who is online, to signed requests only (RCP-008 §10.8) |
+| `/federation/v1` | GET (WebSocket) | relay | The federation link between relays (RCP-008) |
 | `/bridge-info` | GET | `BRIDGE_MODE=true` | Bridge address disclosure (rate-limited) |
-| `/stats` | GET | both, `--features analytics` and `PAROLNET_ANALYTICS=1` | Usage counters |
+| `/stats` | GET | both, `--features analytics` and `RTCI_CHAT_ANALYTICS=1` | Usage counters |
 
-A signaling-only relay answers every relay-profile path with 404 (PNP-001-MUST-071).
+A signaling-only relay answers every relay-profile path with 404 (RCP-001-MUST-071).
 
 ---
 
@@ -229,7 +229,7 @@ A signaling-only relay answers every relay-profile path with 404 (PNP-001-MUST-0
 
 A relay is not trusted until enough authorities endorse it. With a threshold of 2, at least 2 of your 3 authority holders must each create an endorsement for each relay.
 
-An endorsement signs one **relay descriptor**: the relay's keys, address and timestamp, with the relay's own signature (PNP-008-MUST-002). It is valid for that descriptor only, and for as long as the descriptor is: seven days from its timestamp. A relay that publishes a new descriptor (a new address, new keys, or simply a newer timestamp) needs new endorsements, so plan for authorities to sign at least once a week per relay.
+An endorsement signs one **relay descriptor**: the relay's keys, address and timestamp, with the relay's own signature (RCP-008-MUST-002). It is valid for that descriptor only, and for as long as the descriptor is: seven days from its timestamp. A relay that publishes a new descriptor (a new address, new keys, or simply a newer timestamp) needs new endorsements, so plan for authorities to sign at least once a week per relay.
 
 ### Create an endorsement
 
@@ -242,7 +242,7 @@ curl -s http://relay-address:9000/directory -o directory.cbor
 Each authority holder runs this on their own machine (where their `.key` file is stored):
 
 ```bash
-./target/release/parolnet-authority endorse-relay \
+./target/release/rtci-chat-authority endorse-relay \
   --descriptor directory.cbor \
   --relay-peer-id RELAY_PEER_ID_HEX \
   --authority-key ./authority-1.key \
@@ -282,7 +282,7 @@ curl -X POST http://relay-address:9000/endorse \
 You can check an endorsement against its descriptor at any time:
 
 ```bash
-./target/release/parolnet-authority verify-endorsement \
+./target/release/rtci-chat-authority verify-endorsement \
   --endorsement endorsement-auth1.cbor \
   --descriptor directory.cbor \
   --relay-peer-id RELAY_PEER_ID_HEX
@@ -349,7 +349,7 @@ With a 2-of-3 threshold, the network still works. Any 2 of the 3 remaining autho
 Rebuild the PWA with the same public keys (`--pubkeys` must be the same). Re-host it. Users who visit the URL will get the update automatically. The network identity stays the same because the same authority keys are used.
 
 **Relay address changes:**
-Relay addresses are not baked into the app unless you used `--bootstrap-relays`. The current implementation also falls back to same-origin `/ws`. Relay directory sync is simple polling of configured `PEER_RELAY_URLS`, not the full PNP-008 federation design.
+Relay addresses are not baked into the app unless you used `--bootstrap-relays`. The current implementation also falls back to same-origin `/ws`. Relay directory sync is simple polling of configured `PEER_RELAY_URLS`, not the full RCP-008 federation design.
 
 ---
 

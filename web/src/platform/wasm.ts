@@ -1,11 +1,11 @@
-// Loads the wasm-bindgen module built from crates/parolnet-wasm (scripts/build-wasm.ts puts
+// Loads the wasm-bindgen module built from crates/rtci-chat-wasm (scripts/build-wasm.ts puts
 // it in public/wasm/). The glue and the module are static files named by content hash;
 // wasm/manifest.json names them, so nothing here goes through the bundler.
 import { type ReadonlySignal, signal } from "denext/signals";
 import { assetUrl } from "./base.ts";
 
 /** The exports the app uses so far. The protocol port extends this (see the crate's lib.rs). */
-export interface ParolnetWasm {
+export interface RtciChatWasm {
   version(): string;
   /** A fresh identity's PeerId (hex). Does not touch the module's own identity. */
   generate_identity(): string;
@@ -13,7 +13,7 @@ export interface ParolnetWasm {
   safety_number(peerA: string, peerB: string): string;
 }
 
-interface WasmGlue extends ParolnetWasm {
+interface WasmGlue extends RtciChatWasm {
   default(input: { module_or_path: Response | Promise<Response> }): Promise<unknown>;
 }
 
@@ -27,7 +27,7 @@ interface WasmManifest {
 export type WasmStatus =
   | { state: "idle" }
   | { state: "loading"; loaded: number; total: number }
-  | { state: "ready"; api: ParolnetWasm; version: string }
+  | { state: "ready"; api: RtciChatWasm; version: string }
   | { state: "failed"; reason: string };
 
 const status = signal<WasmStatus>({ state: "idle" });
@@ -53,9 +53,9 @@ function withProgress(response: Response, total: number): Response {
   });
 }
 
-let pending: Promise<ParolnetWasm> | null = null;
+let pending: Promise<RtciChatWasm> | null = null;
 
-async function load(): Promise<ParolnetWasm> {
+async function load(): Promise<RtciChatWasm> {
   const manifestResponse = await fetch(assetUrl("wasm/manifest.json"));
   if (!manifestResponse.ok) throw new Error(`wasm manifest: HTTP ${manifestResponse.status}`);
   const manifest = await manifestResponse.json() as WasmManifest;
@@ -73,7 +73,7 @@ async function load(): Promise<ParolnetWasm> {
 }
 
 /** Loads the module once; later calls return the same promise. A failure can be retried. */
-export function loadWasm(): Promise<ParolnetWasm> {
+export function loadWasm(): Promise<RtciChatWasm> {
   pending ??= load().then(
     (api) => {
       status.value = { state: "ready", api, version: api.version() };

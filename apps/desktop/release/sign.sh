@@ -5,10 +5,10 @@
 #
 # Usage: apps/desktop/release/sign.sh <dir>
 #   The secret key comes from $MINISIGN_SECRET_KEY (its content; CI) or the key file
-#   ($PAROLNET_MINISIGN_KEY, default ~/.parolnet/minisign.key). With neither, the checksums are
+#   ($RTCI_CHAT_MINISIGN_KEY, default ~/.rtci-chat/minisign.key). With neither, the checksums are
 #   written, nothing is signed, and the script says so and exits 3: the caller decides whether
 #   an unsigned set may go anywhere (the workflow keeps it as a draft).
-#   When apps/desktop/release/parolnet-minisign.pub is committed, every signature is verified
+#   When apps/desktop/release/rtci-chat-minisign.pub is committed, every signature is verified
 #   against it, so a key that does not match the published one fails here.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 

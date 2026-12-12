@@ -1,4 +1,4 @@
-# ParolNet web app
+# RTCI Chat web app
 
 The web client, rewritten as a [Denext](https://denext.dev) app (`mode: "spa"`, TypeScript and TSX)
 with the design in [`docs/ux/web-app.md`](../docs/ux/web-app.md). It replaced the vanilla-JS PWA
@@ -22,14 +22,14 @@ and `wasm-pack`. Run from `web/`.
 
 | Task                                            | What it does                                                                                                       |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `denext task build-wasm`                        | Builds `crates/parolnet-wasm` into `public/wasm/` (run once, and after Rust changes)                               |
+| `denext task build-wasm`                        | Builds `crates/rtci-chat-wasm` into `public/wasm/` (run once, and after Rust changes)                              |
 | `denext task dev`                               | Dev server with Fast Refresh at http://localhost:3000, on the test build (`#/lab` is the state lab)                |
 | `denext task build` (or `export`)               | The production export: tokens, `denext export`, then `scripts/postexport.ts`. The static site in `out/`            |
-| `denext task build:test`                        | The test build in `out-test/`: the same app plus the state lab and the `window.__parolnetTest` hooks. Run it first |
+| `denext task build:test`                        | The test build in `out-test/`: the same app plus the state lab and the `window.__rtciChatTest` hooks. Run it first |
 | `denext task serve`                             | Serves `out/` at http://127.0.0.1:8787/pwa/ with the production CSP header (`RELAY_PORT=…` puts a relay behind it) |
 | `denext task test`                              | Unit tests: the app's (`tests/unit`) and the engine's (`tests/engine`, also `denext task test:engine`)             |
 | `denext task e2e`                               | Browser tests of the platform and the design: Chromium, Firefox and WebKit through Playwright (needs Node)         |
-| `denext task e2e:flows`                         | Real flows between pages through a real relay (needs the relay binary: `PAROLNET_RELAY_BIN` or `target/debug`)     |
+| `denext task e2e:flows`                         | Real flows between pages through a real relay (needs the relay binary: `RTCI_CHAT_RELAY_BIN` or `target/debug`)    |
 | `denext task engine:e2e:build`, `engine:e2e`    | The engine alone in a browser against the relay and the desktop bot (`tests/engine/e2e`)                           |
 | `denext task lint`, `fmt`, `fmt:check`, `check` | Lint, format, type-check (the app and the engine)                                                                  |
 | `denext task tokens`                            | Regenerates `src/design/tokens.css` from `tokens.json`                                                             |
@@ -53,7 +53,7 @@ and `wasm-pack`. Run from `web/`.
   list into it from the files really exported. Hashed and versioned files are served cache-first;
   the shell and the few unhashed files network-first with the cache as fallback. A new build waits
   until the person chooses "Reload". It takes over from the previous PWA's worker at the same URL
-  and deletes its `parolnet-v*` caches.
+  and deletes its `rtci-chat-v*` caches.
 - **CSP.** The app runs under the policy in `nginx.example.conf`, sent as an HTTP header: no inline
   script, no inline style, `'wasm-unsafe-eval'` for the Rust core. The theme is applied before first
   paint by an external script (`public/theme-boot.js`).
@@ -74,7 +74,7 @@ and `wasm-pack`. Run from `web/`.
   implements it over the engine; `fake.ts` is the state lab's made-up version.
 - **Two entries.** `src/main.tsx` is the production entry. `src/main.dev.tsx` adds the state lab
   (everything under `#/lab` runs on the fake store, with no engine) and the test hooks;
-  `PAROLNET_BUILD=test` in `denext.config.ts` selects it, and `scripts/postexport.ts` fails a
+  `RTCI_CHAT_BUILD=test` in `denext.config.ts` selects it, and `scripts/postexport.ts` fails a
   production build that contains either.
 - **The relay.** The app finds its relay at the origin it was served from (`wss://<host>/ws`, and
   `GET /turn-credentials` for STUN addresses), so the host puts the relay behind the same origin. A

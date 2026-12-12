@@ -1,9 +1,0 @@
-{
-  "clauses": ["PNP-001-MUST-059", "PNP-001-MUST-060"],
-  "description": "Fragmentation reassembly bounds: 30 s timeout, 8 in-flight messages per sender, 256 fragments per message, 16-byte fragment_id.",
-  "reassembly_timeout_secs": 30,
-  "max_inflight_messages_per_sender": 8,
-  "max_fragments_per_message": 256,
-  "fragment_id_bytes": 16,
-  "fragment_seq_bytes": 4
-}

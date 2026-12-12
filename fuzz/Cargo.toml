@@ -9,7 +9,7 @@
 # the spec's wire examples. CI copies them into the (cached) corpus before each run
 # (`.github/workflows/fuzz.yml`). See README.md.
 [package]
-name = "parolnet-fuzz"
+name = "rtci-chat-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -22,13 +22,13 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-parolnet-crypto = { path = "../crates/parolnet-crypto" }
-parolnet-protocol = { path = "../crates/parolnet-protocol" }
-parolnet-transfer = { path = "../crates/parolnet-transfer" }
+rtci-chat-crypto = { path = "../crates/rtci-chat-crypto" }
+rtci-chat-protocol = { path = "../crates/rtci-chat-protocol" }
+rtci-chat-transfer = { path = "../crates/rtci-chat-transfer" }
 # No default features: the bootstrap decoders only (no mesh, no transport stack).
-parolnet-core = { path = "../crates/parolnet-core", default-features = false }
-parolnet-relay = { path = "../crates/parolnet-relay" }
-parolnet-app = { path = "../crates/parolnet-app" }
+rtci-chat-core = { path = "../crates/rtci-chat-core", default-features = false }
+rtci-chat-relay = { path = "../crates/rtci-chat-relay" }
+rtci-chat-app = { path = "../crates/rtci-chat-app" }
 
 [[bin]]
 name = "envelope_header"

@@ -1,22 +1,22 @@
 // Wire formats shared with the relay, the desktop client and the old PWA
-// (crates/parolnet-app/src/wire.rs and call.rs are the reference).
+// (crates/rtci-chat-app/src/wire.rs and call.rs are the reference).
 //
-// - Relay frames: JSON over the relay's `/ws` (PNP-001 §10.5).
+// - Relay frames: JSON over the relay's `/ws` (RCP-001 §10.5).
 // - SDP payloads: the JSON of an `RTCSessionDescription`, as a string inside the relay frame.
-// - Data-channel frames on the `parolnet` channel: JSON text.
+// - Data-channel frames on the `rtci-chat` channel: JSON text.
 // - Call signals: the JSON body of a CALL_SIGNAL (0x0B) envelope.
 import type { IceCandidateInit } from "./platform.ts";
 
-export const DATA_CHANNEL_LABEL = "parolnet";
+export const DATA_CHANNEL_LABEL = "rtci-chat";
 
-/** PNP-001 §3.4 message types the engine handles. */
+/** RCP-001 §3.4 message types the engine handles. */
 export const MsgType = {
   /** TEXT: the plaintext is the raw UTF-8 chat text. */
   TEXT: 0x01,
-  /** CONTROL: an empty body is the first message of a new PNP-002 session. */
+  /** CONTROL: an empty body is the first message of a new RCP-002 session. */
   CONTROL: 0x03,
   /**
-   * HANDSHAKE: PNP-003 BootstrapHandshake / SASVerify and the PNP-002 handshake messages
+   * HANDSHAKE: RCP-003 BootstrapHandshake / SASVerify and the RCP-002 handshake messages
    * (CBOR, built and read in wasm). The scanner's bootstrap envelope is one.
    */
   HANDSHAKE: 0x05,
@@ -24,11 +24,11 @@ export const MsgType = {
   DECOY: 0x04,
   CALL_SIGNAL: 0x0b,
   CHANNEL_BINDING: 0x14,
-  /** FILE_TRANSFER: PNP-010 offer and control messages (CBOR, built and parsed in wasm). */
+  /** FILE_TRANSFER: RCP-010 offer and control messages (CBOR, built and parsed in wasm). */
   FILE_TRANSFER: 0x15,
 } as const;
 
-/** Relay caps the client checks before sending (PNP-001-MUST-072). */
+/** Relay caps the client checks before sending (RCP-001-MUST-072). */
 export const SDP_PAYLOAD_MAX = 16384;
 export const ICE_PAYLOAD_MAX = 2048;
 export const WATCH_MAX = 256;
@@ -52,12 +52,12 @@ export type ClientFrame =
   | {
     type: "register";
     peer_id: string;
-    /** The key's algorithm identifier (PNP-002 §12): 1 = Ed25519; signed (PNP-001 §10.7). */
+    /** The key's algorithm identifier (RCP-002 §12): 1 = Ed25519; signed (RCP-001 §10.7). */
     alg?: number;
     pubkey?: string;
     signature?: string;
     nonce?: string;
-    /** The canonical name of the relay this client dialed (PNP-001 §10.7); signed. */
+    /** The canonical name of the relay this client dialed (RCP-001 §10.7); signed. */
     relay?: string;
   }
   | { type: "watch"; peer_ids: string[] }
@@ -82,7 +82,7 @@ function str(v: unknown): string | null {
  * parser the WebSocket constructor uses, so this is the endpoint the socket goes to. A URL
  * that names no port has its scheme's default (443 for `wss:`, 80 for `ws:`). Throws for
  * anything that is not a plain `ws:` / `wss:` URL (user information included): the answer
- * to a relay's challenge is signed for this endpoint (PNP-001 §10.7), so there must be no
+ * to a relay's challenge is signed for this endpoint (RCP-001 §10.7), so there must be no
  * doubt about which one it is.
  */
 export function relayEndpoint(url: string): { host: string; port: number } {
@@ -118,7 +118,7 @@ export function parseServerFrame(text: string): ServerFrame | null {
       return nonce === null ? null : { type, nonce };
     }
     case "registered":
-      // A relay that announces no profile is a pre-v0.11 `relay` (PNP-001-MUST-070).
+      // A relay that announces no profile is a pre-v0.11 `relay` (RCP-001-MUST-070).
       return { type, profile: str(raw.profile) ?? "relay" };
     case "presence": {
       const peerId = str(raw.peer_id);
@@ -189,7 +189,7 @@ export function parseIcePayload(payload: string): IceCandidateInit | null {
 export type DcFrame =
   /** Sent once by each side when the channel opens. Informational; never trusted. */
   | { type: "identity"; peerId: string }
-  /** A hex-encoded PNP-001 envelope. */
+  /** A hex-encoded RCP-001 envelope. */
   | { type: "envelope"; hex: string }
   /** Anything else (the old PWA's `gossip`, future types): ignored. */
   | { type: "other" };

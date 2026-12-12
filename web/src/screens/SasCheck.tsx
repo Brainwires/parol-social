@@ -1,5 +1,5 @@
 // The verification code of a contact that is being added (the Short Authentication String of
-// PNP-003 §5.5). Both devices show the same code unless someone sits between them, so the two
+// RCP-003 §5.5). Both devices show the same code unless someone sits between them, so the two
 // people compare it, by voice or in person, and each says whether it matches. The contact is
 // added once both said yes; "They don't match" drops it.
 import { useState } from "denext";

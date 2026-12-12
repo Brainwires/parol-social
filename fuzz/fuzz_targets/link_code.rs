@@ -1,12 +1,12 @@
-//! PNP-014 §6.1 link codes (`pnlink:` + base45 of the link payload) and the base45 text codec
-//! of PNP-003 / PNP-014, as typed or pasted by a user. No panic on any input; base45 that
+//! RCP-014 §6.1 link codes (`rclink:` + base45 of the link payload) and the base45 text codec
+//! of RCP-003 / RCP-014, as typed or pasted by a user. No panic on any input; base45 that
 //! decodes re-encodes to the same text, and a link code that decodes encodes to one that
 //! decodes to the same payload encoding.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use parolnet_protocol::base45;
-use parolnet_protocol::device::{decode_link_code, encode_link_code, is_link_code};
+use rtci_chat_protocol::base45;
+use rtci_chat_protocol::device::{decode_link_code, encode_link_code, is_link_code};
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);

@@ -2,12 +2,12 @@
 // encrypted under a passphrase. docs/web-port/backup.md is the format's specification; this
 // is its only implementation so far.
 //
-// Format 2 holds no session, classical or post-quantum (PNP-015-MUST-023, PNP-014-MUST-084):
+// Format 2 holds no session, classical or post-quantum (RCP-015-MUST-023, RCP-014-MUST-084):
 // a session in a file would outlive the forward secrecy of the ratchet and of the
 // post-quantum epochs, and a restored copy would fork it. A format 1 file is still read; its
 // sessions are dropped. Every contact of a restored device is to be paired again.
 //
-//   "PNBACKUP" | version (1 byte) | header length (4 bytes, big-endian) | header | ciphertext
+//   "RCBACKUP" | version (1 byte) | header length (4 bytes, big-endian) | header | ciphertext
 //
 // The header is JSON and names everything needed to derive the key. Everything before the
 // ciphertext is its associated data, so no byte of the file can change unnoticed.
@@ -32,13 +32,13 @@ import {
   VaultError,
 } from "./vault.ts";
 
-export const BACKUP_MAGIC = "PNBACKUP";
+export const BACKUP_MAGIC = "RCBACKUP";
 /** The format this code writes. */
 export const BACKUP_VERSION = 2;
 /** The oldest format this code reads (its sessions are dropped). */
 export const BACKUP_OLDEST_READ = 1;
 /** The file name's ending, and what the file chooser offers. */
-export const BACKUP_EXTENSION = ".pnbackup";
+export const BACKUP_EXTENSION = ".rcbackup";
 /** The plaintext is padded to a multiple of this many bytes. */
 const BACKUP_PAD = 4096;
 /** Larger files are refused before anything is derived (history is text: this is ample). */
@@ -82,7 +82,7 @@ export interface BackupContents {
 }
 
 export type BackupErrorCode =
-  /** Not a ParolNet backup file. */
+  /** Not a RTCI Chat backup file. */
   | "NotABackup"
   /** Written by a newer version of the format than this code reads. */
   | "Newer"
@@ -112,7 +112,7 @@ export function collectBackup(
 ): BackupContents {
   const identity = (rows.identity as IdentityRow[]).find((row) => row.id === "self");
   if (!identity) throw new BackupError("Empty", "there is no identity on this device");
-  // The `sessions` store is not read: no session goes into a backup (PNP-015-MUST-023).
+  // The `sessions` store is not read: no session goes into a backup (RCP-015-MUST-023).
   return {
     version: BACKUP_VERSION,
     createdMs: options.now,
@@ -132,7 +132,7 @@ export function collectBackup(
 
 /**
  * The rows a device has after restoring `contents`: its identity, no session at all, its
- * contacts (each marked `restoredMs`: to be paired again, PNP-014-MUST-085), its settings,
+ * contacts (each marked `restoredMs`: to be paired again, RCP-014-MUST-085), its settings,
  * and the history if the backup has one (a queue in it waits for the new pairing). No
  * pairing code.
  */
@@ -227,7 +227,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * Throws `Invalid` unless `value` is a backup of format `version` this code can restore, and
- * returns it as format 2: a format 1 file's sessions are dropped (PNP-014-MUST-084), and a
+ * returns it as format 2: a format 1 file's sessions are dropped (RCP-014-MUST-084), and a
  * format 2 file that carries any is refused (it is not one this format describes).
  */
 function checkContents(value: unknown, version: number): BackupContents {
@@ -306,12 +306,12 @@ export function backupHeader(
 ): { header: BackupHeader; head: Uint8Array; version: number } {
   const magic = utf8(BACKUP_MAGIC);
   const fixed = magic.length + 5;
-  const notOne = () => new BackupError("NotABackup", "that file is not a ParolNet backup");
+  const notOne = () => new BackupError("NotABackup", "that file is not a RTCI Chat backup");
   if (file.length < fixed || file.length > BACKUP_MAX_BYTES) throw notOne();
   for (let i = 0; i < magic.length; i++) if (file[i] !== magic[i]) throw notOne();
   const version = file[magic.length];
   if (version > BACKUP_VERSION) {
-    throw new BackupError("Newer", "that backup was made by a newer ParolNet");
+    throw new BackupError("Newer", "that backup was made by a newer RTCI Chat");
   }
   if (version < BACKUP_OLDEST_READ) throw notOne();
   const length = new DataView(file.buffer, file.byteOffset).getUint32(magic.length + 1);
@@ -329,7 +329,7 @@ export function backupHeader(
   } catch (error) {
     // Settings beyond what this app derives with are a newer format's, not damage.
     if (error instanceof VaultError && error.code === "Unsupported") {
-      throw new BackupError("Newer", "that backup needs a newer ParolNet");
+      throw new BackupError("Newer", "that backup needs a newer RTCI Chat");
     }
     throw notOne();
   }

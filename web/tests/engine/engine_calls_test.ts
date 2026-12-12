@@ -311,7 +311,7 @@ Deno.test(
     await w.settle();
     await b.engine.acceptCall(started.callId);
     await w.settle();
-    // PNP-011-MUST-036: handed to `addIceCandidate` as it came, not dropped.
+    // RCP-011-MUST-036: handed to `addIceCandidate` as it came, not dropped.
     assertEquals(callPcs(b)[0].remoteCandidates, [end]);
     assertEquals(call(b).state.kind, "Active");
   }),
@@ -328,7 +328,7 @@ Deno.test(
     await b.engine.acceptCall(started.callId);
     await w.settle();
     assertEquals(call(a).state.kind, "Active");
-    // PNP-011-MUST-035 / MUST-036: each side's end reached the other and was applied.
+    // RCP-011-MUST-035 / MUST-036: each side's end reached the other and was applied.
     const end = { candidate: "", sdpMid: null, sdpMLineIndex: 0, usernameFragment: null };
     assertEquals(callPcs(a)[0].remoteCandidates, [end]);
     assertEquals(callPcs(b)[0].remoteCandidates, [end]);

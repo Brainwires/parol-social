@@ -1,14 +1,14 @@
-//! PNP-010 file transfer as the receiver sees it: the FILE_TRANSFER control bodies, the
+//! RCP-010 file transfer as the receiver sees it: the FILE_TRANSFER control bodies, the
 //! binary frames on the transfer channel, and a receiver fed the input as a sequence of
 //! frames. No panic on any input; a frame that parses encodes to the bytes it came from, and
 //! a control body that decodes re-encodes to a fixed point.
 //!
 //! Input layout for the receiver: repeated `len (1 byte) || frame`; the offer is fixed
-//! (`specs/vectors/PNP-010/record_stream.json`'s key and id, a 3-record file).
+//! (`specs/vectors/RCP-010/record_stream.json`'s key and id, a 3-record file).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use parolnet_transfer::{Control, FileKey, Frame, Offer, Receiver, TransferId};
+use rtci_chat_transfer::{Control, FileKey, Frame, Offer, Receiver, TransferId};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(control) = Control::decode(data)

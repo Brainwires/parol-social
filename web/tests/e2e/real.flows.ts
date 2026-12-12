@@ -235,7 +235,7 @@ function connectionReport(page: Page): Promise<string> {
  * whether it still answers, and its connection report to the failure. No failure is
  * excused: a page the browser froze (WebKit on Linux could, at "Turn camera off", until the
  * self view was made to let go first; tests/e2e/repro) fails the test like anything else.
- * `PAROLNET_CONNECTION_REPORT=1` prints the reports after a success too.
+ * `RTCI_CHAT_CONNECTION_REPORT=1` prints the reports after a success too.
  */
 async function withConnectionReport(
   people: Record<string, Page>,
@@ -287,7 +287,7 @@ async function withConnectionReport(
   } finally {
     clearTimeout(timer);
   }
-  if (process.env.PAROLNET_CONNECTION_REPORT === "1") await report();
+  if (process.env.RTCI_CHAT_CONNECTION_REPORT === "1") await report();
 }
 
 /** The QR code a page is showing, as a picture (a data URL) another page's camera can see. */
@@ -422,11 +422,11 @@ async function nameContact(page: Page, name: string): Promise<void> {
   await expect(page.getByTestId("conversation-name")).toHaveText(name);
 }
 
-/** A pairing code as text: base45 (PNP-003), with an underscore for every blank. */
+/** A pairing code as text: base45 (RCP-003), with an underscore for every blank. */
 const CODE_AS_TEXT = /^[0-9A-Z_$%*+\-./:]{100,}$/;
 
 /**
- * The two devices reached each other and both show the verification code (PNP-003 §5.5):
+ * The two devices reached each other and both show the verification code (RCP-003 §5.5):
  * the same digits and the same five pictures. Each person says it matches; only then is
  * the contact added.
  */
@@ -1196,16 +1196,16 @@ test("one tab at a time: a second tab says so and can take over", async ({ brows
   const second = await ana.context.newPage();
   await second.goto(live.url);
   const notice = second.getByTestId("other-tab");
-  await expect(notice).toContainText("ParolNet is open in another tab");
+  await expect(notice).toContainText("RTCI Chat is open in another tab");
   await expect(notice).toHaveAttribute("data-moved", "false");
 
   await second.getByTestId("other-tab-use-here").click();
   await expect(second.getByTestId("conversation-list")).toBeVisible({
     timeout: 20_000,
   });
-  // The first tab stopped, and says where ParolNet went.
+  // The first tab stopped, and says where RTCI Chat went.
   await expect(ana.page.getByTestId("other-tab")).toContainText(
-    "ParolNet moved to another tab",
+    "RTCI Chat moved to another tab",
   );
   await expect(ana.page.getByTestId("other-tab")).toHaveAttribute(
     "data-moved",
@@ -1232,7 +1232,7 @@ test("settings: a relay server of one's own is kept, its password never shown; d
   const identity = () =>
     ana.page.evaluate(() =>
       new Promise<number>((resolve) => {
-        const open = indexedDB.open("parolnet-web");
+        const open = indexedDB.open("rtci-chat-web");
         open.onsuccess = () => {
           const rows = open.result.transaction("identity").objectStore(
             "identity",
@@ -1321,7 +1321,7 @@ async function go(page: Page, hash: string): Promise<void> {
 function databaseAsKept(page: Page): Promise<{ text: string; rows: number; keys: string }> {
   return page.evaluate(() =>
     new Promise<{ text: string; rows: number; keys: string }>((resolve, reject) => {
-      const open = indexedDB.open("parolnet-web");
+      const open = indexedDB.open("rtci-chat-web");
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result;
@@ -1376,7 +1376,7 @@ async function unlock(page: Page, passphrase: string): Promise<number> {
   return Date.now() - started;
 }
 
-test("at rest: nothing readable in the database; a passphrase locks ParolNet, with wrong tries, change and remove", async ({ browser, live }) => {
+test("at rest: nothing readable in the database; a passphrase locks RTCI Chat, with wrong tries, change and remove", async ({ browser, live }) => {
   test.setTimeout(360_000);
   const ana = await person(browser, live);
   const ben = await person(browser, live);
@@ -1563,12 +1563,12 @@ test(
     const downloading = ana.page.waitForEvent("download");
     await ana.page.getByTestId("backup-save").click();
     const download = await downloading;
-    expect(download.suggestedFilename()).toMatch(/^parolnet-backup-\d{4}-\d{2}-\d{2}\.pnbackup$/);
-    const file = testInfo.outputPath("ana.pnbackup");
+    expect(download.suggestedFilename()).toMatch(/^rtci-chat-backup-\d{4}-\d{2}-\d{2}\.rcbackup$/);
+    const file = testInfo.outputPath("ana.rcbackup");
     await download.saveAs(file);
     const bytes = readFileSync(file);
-    expect(bytes.subarray(0, 8).toString("latin1")).toBe("PNBACKUP");
-    // Format 2: no session in the file (PNP-015-MUST-023, PNP-014-MUST-084).
+    expect(bytes.subarray(0, 8).toString("latin1")).toBe("RCBACKUP");
+    // Format 2: no session in the file (RCP-015-MUST-023, RCP-014-MUST-084).
     expect(bytes[8]).toBe(2);
     const text = bytes.toString("latin1");
     for (const word of ["Benedikt", "written by Ana first", ben_id, "secretHex"]) {
@@ -1600,14 +1600,14 @@ test(
       "Choose the backup file first.",
     );
     await ana.page.getByTestId("restore-file").setInputFiles({
-      name: "holiday.pnbackup",
+      name: "holiday.rcbackup",
       mimeType: "application/octet-stream",
       buffer: Buffer.from("this is not a backup at all"),
     });
     await ana.page.getByTestId("restore-passphrase").fill("quiet river paper moon");
     await ana.page.getByTestId("restore-submit").click();
     await expect(ana.page.getByTestId("restore-problem")).toHaveText(
-      "That file is not a ParolNet backup.",
+      "That file is not a RTCI Chat backup.",
     );
     await ana.page.getByTestId("restore-file").setInputFiles(file);
     await ana.page.getByTestId("restore-passphrase").fill("quiet river paper sun");
@@ -1679,10 +1679,10 @@ test("a database of the earlier version, kept in plaintext, is sealed at the fir
   // clear. (Deleting the open database makes the page let go of it.)
   await ana.page.evaluate((friend) =>
     new Promise<void>((resolve, reject) => {
-      const gone = indexedDB.deleteDatabase("parolnet-web");
+      const gone = indexedDB.deleteDatabase("rtci-chat-web");
       gone.onerror = () => reject(gone.error);
       gone.onsuccess = () => {
-        const open = indexedDB.open("parolnet-web", 1);
+        const open = indexedDB.open("rtci-chat-web", 1);
         open.onupgradeneeded = () => {
           const db = open.result;
           const paths: Record<string, string> = {

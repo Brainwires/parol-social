@@ -1,5 +1,5 @@
 // The engine's public vocabulary. The names and meanings mirror the native core
-// (crates/parolnet-app/src/lib.rs and call.rs) so one UI vocabulary serves web and desktop.
+// (crates/rtci-chat-app/src/lib.rs and call.rs) so one UI vocabulary serves web and desktop.
 
 /** The direct path to a contact (`PathState` in the native core). */
 export type PathState =
@@ -9,7 +9,7 @@ export type PathState =
   | "Offline"
   /** Setting up the WebRTC connection. */
   | "Connecting"
-  /** The data channel is open and its channel binding verified (PNP-001 §10.5.1). */
+  /** The data channel is open and its channel binding verified (RCP-001 §10.5.1). */
   | "Direct"
   /** The contact is online but no path could be built (either side can add a TURN server). */
   | "NoDirectPath"
@@ -55,7 +55,7 @@ export interface Contact {
   readonly verified: Verification;
   readonly verifiedMs: number | null;
   /**
-   * Both people confirmed the verification code (the SAS of PNP-003 §5.5) when they paired.
+   * Both people confirmed the verification code (the SAS of RCP-003 §5.5) when they paired.
    * Kept across later pairings with the same identity.
    */
   readonly sasVerified?: boolean;
@@ -66,8 +66,8 @@ export interface Contact {
    */
   readonly pairing?: PairingMark;
   /**
-   * Web-only: restored from a backup, which holds no session (format 2; PNP-015-MUST-023,
-   * PNP-014-MUST-084), and not paired again since. Nothing can be sent to the contact until
+   * Web-only: restored from a backup, which holds no session (format 2; RCP-015-MUST-023,
+   * RCP-014-MUST-084), and not paired again since. Nothing can be sent to the contact until
    * the two add each other again (`EngineError("NeedsPairing")`); the mark goes when that
    * pairing completes.
    */
@@ -114,7 +114,7 @@ export interface ContactView {
 
 /** The pairing code this device is showing, while it can still be used. */
 export interface PairingCode {
-  /** What the QR code encodes: base45 of the PNP-003 payload (it has blanks in it). */
+  /** What the QR code encodes: base45 of the RCP-003 payload (it has blanks in it). */
   readonly code: string;
   /** The same code for copying as text: no blanks. `pairWithCode` takes both forms. */
   readonly text: string;
@@ -123,7 +123,7 @@ export interface PairingCode {
 }
 
 /**
- * The verification code of a pairing under way (the Short Authentication String of PNP-003
+ * The verification code of a pairing under way (the Short Authentication String of RCP-003
  * §5.5). Both devices show the same one unless someone sits between them; the two people
  * compare it by voice or in person and each says whether it matches.
  */
@@ -152,7 +152,7 @@ export type PairingFailure =
   | "SasMismatch"
   | "Timeout"
   | "ConnectionLost"
-  /** The contact's app offers no post-quantum key and this app requires one (PNP-002 §11.7). */
+  /** The contact's app offers no post-quantum key and this app requires one (RCP-002 §11.7). */
   | "NoPostQuantumKey"
   | "Failed";
 
@@ -215,7 +215,7 @@ export interface CallInfo {
   readonly cameraUnavailable: CaptureFailure | null;
 }
 
-/** Why a transfer was cancelled (PNP-010 §4.4; `CancelReason` in the native core). */
+/** Why a transfer was cancelled (RCP-010 §4.4; `CancelReason` in the native core). */
 export type CancelReason =
   /** The user cancelled. */
   | "User"
@@ -286,7 +286,7 @@ export interface Snapshot {
   /** The current call, if any. */
   readonly call: CallInfo | null;
   /**
-   * The `pq_policy` of PNP-002 §11.7 in force: `required` (the default) pairs with no
+   * The `pq_policy` of RCP-002 §11.7 in force: `required` (the default) pairs with no
    * contact whose app offers no post-quantum key; `allowed` makes a classical session with
    * it. Stored on this device (`Engine.setPqPolicy`).
    */

@@ -1,4 +1,4 @@
-// Identity, pairing (PNP-003) and the channel binding (PNP-001 §10.5.1), with real crypto.
+// Identity, pairing (RCP-003) and the channel binding (RCP-001 §10.5.1), with real crypto.
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { BINDING_TIMEOUT_MS } from "../../src/engine/engine.ts";
 import { MemoryStorage } from "../../src/engine/storage.ts";
@@ -61,7 +61,7 @@ Deno.test(
     const a = await w.device("a");
     const b = await w.device("b");
     const { code, text, expiresAtMs } = await a.engine.createPairingCode();
-    // PNP-003-MUST-007: the code is base45; as text it has no blanks.
+    // RCP-003-MUST-007: the code is base45; as text it has no blanks.
     assert(BASE45.test(code), code);
     assertEquals(text, code.replaceAll(" ", "_"));
     // The window is the code's own lifetime: 1800 s from its (300 s floored) timestamp.
@@ -77,10 +77,10 @@ Deno.test(
     assertEquals(contact.verified, "no");
     await w.settle();
 
-    // The code is used up: the window closed with it (PNP-003-MUST-009, -MUST-040).
+    // The code is used up: the window closed with it (RCP-003-MUST-009, -MUST-040).
     assert(!a.engine.snapshot().pairingOpen);
     assertEquals(a.eventsOf("Pairing").at(-1)?.pairing, null);
-    // Both show the same verification code, as digits and as emoji (PNP-003-MUST-026, -027).
+    // Both show the same verification code, as digits and as emoji (RCP-003-MUST-026, -027).
     const [shownA, shownB] = [a.engine.snapshot().sas!, b.engine.snapshot().sas!];
     assertEquals(shownA.peerId, b.id);
     assertEquals(shownB.peerId, a.id);
@@ -96,7 +96,7 @@ Deno.test(
     assertEquals([a.contact(b)?.pairing, b.contact(a)?.pairing], ["new", "new"]);
     assertEquals((await b.storage.get<{ pairing?: string }>("contacts", a.id))?.pairing, "new");
 
-    // One confirmation is not enough (PNP-003-MUST-029).
+    // One confirmation is not enough (RCP-003-MUST-029).
     await a.engine.confirmSas(b.id);
     await w.settle();
     assertEquals(a.engine.snapshot().sas?.confirmed, true);
@@ -252,7 +252,7 @@ Deno.test(
 
     await b.engine.rejectSas(a.id);
     await w.settle();
-    // The one who said no, and the one whose connection went with it (PNP-003 §4).
+    // The one who said no, and the one whose connection went with it (RCP-003 §4).
     assertEquals(b.eventsOf("PairingFailed"), [
       { kind: "PairingFailed", peerId: a.id, reason: "SasRejected" },
     ]);
@@ -297,7 +297,7 @@ Deno.test(
     assert(a.engine.snapshot().sas && b.engine.snapshot().sas);
     await w.advance(9 * 60_000);
     assert(a.engine.snapshot().sas && b.engine.snapshot().sas);
-    // PNP-003 §4: SAS_PENDING lasts 10 minutes.
+    // RCP-003 §4: SAS_PENDING lasts 10 minutes.
     await w.advance(90_000);
     for (const d of [a, b]) {
       assertEquals(d.engine.snapshot().contacts, []);
@@ -323,7 +323,7 @@ Deno.test(
     await b.engine.pairWithCode(code, { via: "paste" });
     await w.settle();
     assertEquals(b.contact(a)?.pairing, "new");
-    // PNP-003 §4: SECRET_SHARED lasts 5 minutes.
+    // RCP-003 §4: SECRET_SHARED lasts 5 minutes.
     await w.advance(5 * 60_000 + 30_000);
     assertEquals(b.eventsOf("PairingFailed"), [
       { kind: "PairingFailed", peerId: a.id, reason: "Timeout" },
@@ -389,7 +389,7 @@ Deno.test(
     assertEquals((await b2.storage.get<{ json: string }>("sessions", "blob"))?.json, "");
     assert(b2.logs.some((l) => l.includes("an unfinished pairing")));
 
-    // The presenter lost the connection its pairing was on: over there too (PNP-003 §4).
+    // The presenter lost the connection its pairing was on: over there too (RCP-003 §4).
     await w.settle();
     assertEquals(a.eventsOf("PairingFailed"), [
       { kind: "PairingFailed", peerId: b.id, reason: "ConnectionLost" },
@@ -473,7 +473,7 @@ Deno.test(
     assertEquals(await err(a.id), "InvalidCode"); // a bare PeerId is not a code
     assertEquals(await err("ab".repeat(80)), "InvalidCode");
     assertEquals(await err(text.slice(0, text.length - 20)), "InvalidCode");
-    // PNP-003-MUST-011: 30 minutes after its timestamp a code is refused. Quotes and
+    // RCP-003-MUST-011: 30 minutes after its timestamp a code is refused. Quotes and
     // whitespace around a pasted code are tolerated.
     await w.advance(1801_000);
     assertEquals(await err(` "${text}"\n`), "CodeExpired");
@@ -562,7 +562,7 @@ Deno.test(
     await w.settle();
     // ...and what a gets instead as b's first envelope is content under the bootstrap
     // session, not its BootstrapHandshake (what a client of the older pairing sent):
-    // PNP-003-MUST-022.
+    // RCP-003-MUST-022.
     const content = b.wasm.envelope_encode(
       a.id,
       0x01,
@@ -579,7 +579,7 @@ Deno.test(
     assertEquals(a.eventsOf("ContactAdded"), []);
     assertEquals(a.eventsOf("Message"), []);
     assertEquals(a.wasm.has_session(b.id), false);
-    // The code is spent all the same: one try per code (PNP-003-MUST-040).
+    // The code is spent all the same: one try per code (RCP-003-MUST-040).
     assert(!a.engine.snapshot().pairingOpen);
     assertEquals(await a.storage.getAll("contacts"), []);
   }),
@@ -801,7 +801,7 @@ Deno.test(
     const pc = b.pcs.at(-1)!;
     assert(pc !== first, "reconnected");
     assertEquals(pc.connectionState, "connected");
-    // Open, but not presented as direct before the binding verifies (PNP-001-MUST-081).
+    // Open, but not presented as direct before the binding verifies (RCP-001-MUST-081).
     assertEquals(b.path(a), "Connecting");
     assertEquals((await b.engine.sendText(a.id, "waiting")).state, "Queued");
     // b sent its identity frame and its binding, and no content.

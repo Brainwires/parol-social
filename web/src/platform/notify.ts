@@ -1,6 +1,6 @@
 // What the app says on its own while the person is elsewhere: a line for screen readers
 // (always), and a system notification while the tab is in the background (only when the
-// person turned "Notify me while ParolNet is open" on). There is no push: nothing arrives
+// person turned "Notify me while RTCI Chat is open" on). There is no push: nothing arrives
 // while the app is closed. A notification never carries what a message says.
 import { type ReadonlySignal, signal } from "denext/signals";
 import { assetUrl } from "./base.ts";

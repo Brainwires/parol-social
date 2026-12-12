@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Perl for the vendored OpenSSL
-        # parolnet-store's SQLCipher builds an OpenSSL libcrypto from source; its Configure
+        # rtci-chat-store's SQLCipher builds an OpenSSL libcrypto from source; its Configure
         # needs a native Windows perl, not Git Bash's (first on PATH in bash steps).
         run: |
           perl="C:/Strawberry/perl/bin/perl.exe"
@@ -100,8 +100,8 @@ jobs:
       - uses: taiki-e/install-action@nextest
       # nextest runs the test binaries in parallel (cargo test ran them one after another:
       # about 11 minutes of serial binaries on a warm cache); the wall-clock-bound ones
-      # (parolnet-app, the relay-binary and *_app conformance binaries, parolnet-rtc,
-      # parolnet-simnet) share a serial group of two in .config/nextest.toml. Doctests are
+      # (rtci-chat-app, the relay-binary and *_app conformance binaries, rtci-chat-rtc,
+      # rtci-chat-simnet) share a serial group of two in .config/nextest.toml. Doctests are
       # not nextest's: cargo test --doc runs them.
       - name: Tests (nextest)
         run: cargo nextest run --workspace --no-fail-fast
@@ -143,12 +143,12 @@ jobs:
           shared-key: wasm-core
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-      - run: wasm-pack build crates/parolnet-wasm --target web
+      - run: wasm-pack build crates/rtci-chat-wasm --target web
 
   conformance:
     name: Spec Conformance (clauses + vectors)
     # The conformance test suite itself runs once, in Tests (`cargo nextest run --workspace`
-    # includes parolnet-conformance); this job is the clause and vector tooling, which builds
+    # includes rtci-chat-conformance); this job is the clause and vector tooling, which builds
     # xtask only.
     runs-on: ubuntu-latest
     steps:
@@ -170,7 +170,7 @@ jobs:
 
   pwa-interop:
     name: Desktop <-> web app interop (Chromium, Firefox, WebKit)
-    # The headless desktop core (parolnet-app's bot) against the web app (web/, its test build)
+    # The headless desktop core (rtci-chat-app's bot) against the web app (web/, its test build)
     # in headless Chromium, Firefox and WebKit (Playwright) through the relay binary in its
     # signaling-only profile: pairing both ways, chat both ways, the sender queue, the channel
     # binding, calls both ways, files. Then the web app's own real flows between pages through
@@ -212,7 +212,7 @@ jobs:
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Build the relay and the desktop bot
-        run: cargo build -p parolnet-relay-server --bin parolnet-relay -p parolnet-app --example bot
+        run: cargo build -p rtci-chat-relay-server --bin rtci-chat-relay -p rtci-chat-app --example bot
       # The web app (web/): its test build for the interop (it has the test hooks), its
       # production export for its own real flows.
       - name: Install Denext
@@ -248,7 +248,7 @@ jobs:
         if: ${{ !cancelled() && steps.first.conclusion != 'skipped' }}
         working-directory: web/tests/e2e
         env:
-          PAROLNET_RELAY_BIN: ${{ github.workspace }}/target/debug/parolnet-relay
+          RTCI_CHAT_RELAY_BIN: ${{ github.workspace }}/target/debug/rtci-chat-relay
         run: npx playwright test --project=flows-chromium --project=flows-firefox --project=flows-webkit
       - name: Upload the web app's report
         if: always()
@@ -260,8 +260,8 @@ jobs:
 
   turn-coturn:
     name: User-supplied TURN (coturn)
-    # parolnet-rtc's relay-only path against a real TURN server. coturn stands in for the server
-    # a user would run: ParolNet operates none and the relay never offers one. The in-process
+    # rtci-chat-rtc's relay-only path against a real TURN server. coturn stands in for the server
+    # a user would run: RTCI Chat operates none and the relay never offers one. The in-process
     # test server covers the same exchange in the Test job; this job catches a disagreement
     # with a real implementation (authentication, permissions, channel data, release).
     runs-on: ubuntu-latest
@@ -285,7 +285,7 @@ jobs:
           echo "TURN_IP=$ip" >> "$GITHUB_ENV"
           turnserver --listening-ip "$ip" --relay-ip "$ip" --listening-port 3478 \
             --min-port 49160 --max-port 49260 \
-            --lt-cred-mech --user parolnet-ci:parolnet-ci-password --realm parolnet.test \
+            --lt-cred-mech --user rtci-chat-ci:rtci-chat-ci-password --realm rtci-chat.test \
             --fingerprint --no-tls --no-dtls --no-cli --no-multicast-peers \
             --log-file stdout --simple-log > coturn.log 2>&1 &
           for _ in $(seq 1 50); do
@@ -296,13 +296,13 @@ jobs:
           exit 1
       - name: Relay-only through coturn
         env:
-          PAROLNET_TEST_TURN_REQUIRED: "1"
-          PAROLNET_TEST_TURN_USER: parolnet-ci
-          PAROLNET_TEST_TURN_PASS: parolnet-ci-password
+          RTCI_CHAT_TEST_TURN_REQUIRED: "1"
+          RTCI_CHAT_TEST_TURN_USER: rtci-chat-ci
+          RTCI_CHAT_TEST_TURN_PASS: rtci-chat-ci-password
         run: |
-          export PAROLNET_TEST_TURN_URI="turn:$TURN_IP:3478?transport=udp"
-          export PAROLNET_TEST_BIND_IP="$TURN_IP"
-          cargo test -p parolnet-rtc --test turn relay_only_through_an_external_turn_server -- --nocapture
+          export RTCI_CHAT_TEST_TURN_URI="turn:$TURN_IP:3478?transport=udp"
+          export RTCI_CHAT_TEST_BIND_IP="$TURN_IP"
+          cargo test -p rtci-chat-rtc --test turn relay_only_through_an_external_turn_server -- --nocapture
       - name: coturn log
         if: always()
         run: cat coturn.log || true
@@ -436,7 +436,7 @@ jobs:
         with:
           context: .
           load: true
-          tags: parolnet-relay:ci
+          tags: rtci-chat-relay:ci
           cache-from: type=gha,scope=relay-image
           cache-to: type=gha,scope=relay-image,mode=max
           build-args: |
@@ -449,19 +449,19 @@ jobs:
         # directory in production, a tmpfs here) and a named volume for /data (it takes the
         # image's uid 101 ownership). Nothing else is written at runtime.
         run: |
-          docker run -d --name parolnet-ci -p 127.0.0.1:8080:8080 \
+          docker run -d --name rtci-chat-ci -p 127.0.0.1:8080:8080 \
             --cap-drop ALL --read-only \
             --tmpfs /tmp:mode=1777,size=64m \
             --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
-            --tmpfs /var/log/nginx/parolnet:uid=101,gid=101,mode=0755,size=16m \
-            -e SIGNALING_ONLY=1 -e STUN_URIS= -e PAROLNET_ANALYTICS=0 \
-            -v parolnet-ci-data:/data parolnet-relay:ci
-          docker exec parolnet-ci id -u | grep -qx 101
+            --tmpfs /var/log/nginx/rtci-chat:uid=101,gid=101,mode=0755,size=16m \
+            -e SIGNALING_ONLY=1 -e STUN_URIS= -e RTCI_CHAT_ANALYTICS=0 \
+            -v rtci-chat-ci-data:/data rtci-chat-relay:ci
+          docker exec rtci-chat-ci id -u | grep -qx 101
           for _ in $(seq 1 60); do
             curl -fsS -o /dev/null http://127.0.0.1:8080/health && exit 0
             sleep 1
           done
-          docker logs parolnet-ci
+          docker logs rtci-chat-ci
           exit 1
       - name: Smoke checks
         env:
@@ -469,4 +469,4 @@ jobs:
         run: scripts/image-smoke.sh http://127.0.0.1:8080
       - name: Container log
         if: always()
-        run: docker logs parolnet-ci || true
+        run: docker logs rtci-chat-ci || true

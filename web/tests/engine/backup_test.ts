@@ -316,7 +316,7 @@ Deno.test("backup file: another version, and files that are not backups", async 
   older[8] = 0;
   assertEquals(await code(older), "NotABackup");
   assertEquals(await code(new Uint8Array(0)), "NotABackup");
-  assertEquals(await code(new TextEncoder().encode("PNBACKUP")), "NotABackup");
+  assertEquals(await code(new TextEncoder().encode("RCBACKUP")), "NotABackup");
   assertEquals(
     await code(new TextEncoder().encode('{"version":1,"stores":{}} an old export')),
     "NotABackup",
@@ -344,7 +344,7 @@ Deno.test("backup file: contents that are not a backup are refused after decrypt
     (x) => (x.version = 3),
     (x) => (x.identity = { secretHex: "zz" }),
     (x) => delete x.identity,
-    // Format 2 has no sessions: a file that carries any is not one (PNP-015-MUST-023).
+    // Format 2 has no sessions: a file that carries any is not one (RCP-015-MUST-023).
     (x) => (x.sessions = ""),
     (x) => (x.sessions = JSON.stringify({ ["b".repeat(64)]: "00ff" })),
     (x) => (x.contacts = [{ peerId: "short" }]),
@@ -375,7 +375,7 @@ Deno.test("backup file: contents that are not a backup are refused after decrypt
     (await assertRejects(() => decodeBackup(c, PASS, mismatched), BackupError)).code,
     "Invalid",
   );
-  // A format 1 file of the right shape opens, without its sessions (PNP-014-MUST-084).
+  // A format 1 file of the right shape opens, without its sessions (RCP-014-MUST-084).
   const one = await sealRaw(c, PASS, 1, {
     ...sample(true),
     version: 1,
@@ -397,13 +397,13 @@ Deno.test("backup file: the writer writes the fields of format 2 alone, whatever
   assertEquals(file[8], BACKUP_VERSION);
   const read = await decodeBackup(c, PASS, file);
   assertEquals(read, sample(false));
-  assertEquals("sessions" in read, false, "no session goes into a file (PNP-015-MUST-023)");
+  assertEquals("sessions" in read, false, "no session goes into a file (RCP-015-MUST-023)");
 });
 
 Deno.test("restore: the rows a restored device starts with", () => {
   const rows = restoredRows(sample(true), 99);
   assertEquals(rows.identity, [{ id: "self", secretHex: "11".repeat(32) }]);
-  assertEquals(rows.sessions, [], "no session is restored (PNP-014-MUST-085)");
+  assertEquals(rows.sessions, [], "no session is restored (RCP-014-MUST-085)");
   assertEquals((rows.contacts as { restoredMs: number }[])[0].restoredMs, 99);
   assertEquals((rows.contacts as { verified: string }[])[0].verified, "compared");
   assertEquals(rows.messages.length, 1);
@@ -420,7 +420,7 @@ Deno.test("restore: the rows a restored device starts with", () => {
 });
 
 Deno.test(
-  "backup: PNP-015-MUST-023, PNP-014-MUST-084: no session, classical or post-quantum, is in a backup file",
+  "backup: RCP-015-MUST-023, RCP-014-MUST-084: no session, classical or post-quantum, is in a backup file",
   withWorld(async (w) => {
     const { device: a, storage, c } = await sealedDevice(w, "a");
     const b = await w.device("b");
@@ -428,7 +428,7 @@ Deno.test(
     await w.pair(a, b, "scan");
     await w.pair(a, d);
     // Messages each way, so the sessions hold ratchet state beyond the handshake's (and,
-    // in a post-quantum session, PNP-015 epoch state).
+    // in a post-quantum session, RCP-015 epoch state).
     for (let i = 0; i < 6; i++) {
       await a.engine.sendText(b.id, `epoch ${i}`);
       await b.engine.sendText(a.id, `back ${i}`);
@@ -440,7 +440,7 @@ Deno.test(
       assertEquals(
         [b, d].map((p) => a.wasm.session_kind?.(p.id)),
         ["post-quantum", "post-quantum"],
-        "the sessions left out carry PNP-015 epoch keys",
+        "the sessions left out carry RCP-015 epoch keys",
       );
     }
     for (const history of [false, true]) {
@@ -463,7 +463,7 @@ Deno.test(
 );
 
 Deno.test(
-  "restore: PNP-015-MUST-023: a restored device holds no session; each contact is to be paired again, and nothing is sent until it is",
+  "restore: RCP-015-MUST-023: a restored device holds no session; each contact is to be paired again, and nothing is sent until it is",
   withWorld(async (w) => {
     const { device: a, storage, c } = await sealedDevice(w, "a");
     const b = await w.device("b");
@@ -517,7 +517,7 @@ Deno.test(
 );
 
 Deno.test(
-  "restore: PNP-014-MUST-084: a format 1 file is read, and its sessions are dropped",
+  "restore: RCP-014-MUST-084: a format 1 file is read, and its sessions are dropped",
   withWorld(async (w) => {
     const { device: a, storage, c } = await sealedDevice(w, "a");
     const b = await w.device("b");
@@ -554,7 +554,7 @@ Deno.test(
 );
 
 Deno.test(
-  "pq_policy: stored on the device and given to the core at every start (PNP-002 §11.7)",
+  "pq_policy: stored on the device and given to the core at every start (RCP-002 §11.7)",
   withWorld(async (w) => {
     const raw = new MemoryStorage();
     const a = await w.device("a", { storage: raw });

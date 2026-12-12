@@ -81,7 +81,7 @@ export interface PostexportOptions {
 }
 
 /** What only a test build may contain. */
-export const TEST_ONLY_MARKERS = ["__parolnetTest", "parolnet:test"];
+export const TEST_ONLY_MARKERS = ["__rtciChatTest", "rtci-chat:test"];
 
 export async function postexport(outDir: string, options: PostexportOptions = {}): Promise<void> {
   const indexPath = join(outDir, "index.html");

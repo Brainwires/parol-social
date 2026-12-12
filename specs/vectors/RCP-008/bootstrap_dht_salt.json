@@ -1,0 +1,7 @@
+{
+  "clause": "RCP-008-MUST-073",
+  "description": "BEP-44 mutable-item salt for RTCI Chat bootstrap is the constant ASCII string 'RCP-008-bootstrap' (17 bytes).",
+  "salt_ascii": "RCP-008-bootstrap",
+  "salt_hex": "5243502d3030382d626f6f747374726170",
+  "salt_len": 17
+}

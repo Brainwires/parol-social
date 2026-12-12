@@ -1,0 +1,26 @@
+{
+  "clauses": [
+    "RCP-008-MUST-100"
+  ],
+  "description": "Authenticated /peers/* request (RCP-008 \u00a710.8.1). The requester holds the Ed25519 secret key `secret_key` and asks the relay it dials at `relay_url`, at Unix time `timestamp`. `message` is the signed bytes (label || kind || timestamp || target || name_len || name), `signature` the Ed25519 signature over them and `authorization` the header value.",
+  "input": {
+    "secret_key": "0707070707070707070707070707070707070707070707070707070707070707",
+    "relay_url": "https://relay.example/",
+    "timestamp": 1800000000,
+    "lookup_target": "4242424242424242424242424242424242424242424242424242424242424242"
+  },
+  "expected": {
+    "public_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "relay_name": "relay.example:443",
+    "presence": {
+      "message": "5243502d3030382d70656572732d726571756573742d763101000000006b49d2000000000000000000000000000000000000000000000000000000000000000000001172656c61792e6578616d706c653a343433",
+      "signature": "68066756c985e5c0bf7a07b2495bbfa4f8c343703d34c0c5cb37b1066e8f9aad714fb15468d539789c1d17d8f5c094a226005b5ef92e5a5526a4fd2bcecc8f07",
+      "authorization": "RCP-Ed25519 key=ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c,ts=1800000000,relay=relay.example:443,sig=68066756c985e5c0bf7a07b2495bbfa4f8c343703d34c0c5cb37b1066e8f9aad714fb15468d539789c1d17d8f5c094a226005b5ef92e5a5526a4fd2bcecc8f07"
+    },
+    "lookup": {
+      "message": "5243502d3030382d70656572732d726571756573742d763102000000006b49d2004242424242424242424242424242424242424242424242424242424242424242001172656c61792e6578616d706c653a343433",
+      "signature": "2605fb20699d5d5f81d3527d29a9161e4b9271431920be738e85ab0bbc36df5634f2e7dc7a66814d9301d5a906c351e8e39674394897cd36785eebddbbb5db0e",
+      "authorization": "RCP-Ed25519 key=ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c,ts=1800000000,relay=relay.example:443,sig=2605fb20699d5d5f81d3527d29a9161e4b9271431920be738e85ab0bbc36df5634f2e7dc7a66814d9301d5a906c351e8e39674394897cd36785eebddbbb5db0e"
+    }
+  }
+}

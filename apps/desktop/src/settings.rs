@@ -1,8 +1,8 @@
 //! Settings: "Relay through my own TURN server".
 //!
-//! ParolNet has no TURN server of its own and never uses one a relay announces. A user who
+//! RTCI Chat has no TURN server of its own and never uses one a relay announces. A user who
 //! wants to hide their IP address from contacts enters a TURN server they run or rent; the
-//! core (`parolnet-app`) stores it and applies it to new connections at once. This view is
+//! core (`rtci-chat-app`) stores it and applies it to new connections at once. This view is
 //! the form for it. The saved password never comes back into the form: an empty password
 //! field on save keeps the stored one.
 
@@ -10,7 +10,7 @@ use gpui::{Context, Entity, FontWeight, IntoElement, Render, Window, div, prelud
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputState};
-use parolnet_app::{AppHandle, TurnSettings};
+use rtci_chat_app::{AppHandle, TurnSettings};
 
 /// The one-line notice next to anything that sets up direct connections.
 pub const IP_NOTICE: &str = "Direct connections show your contacts your IP address.";
@@ -40,7 +40,7 @@ pub fn turn_from_form(
     }
     .validated()
     .map_err(|e| match e {
-        parolnet_app::AppError::Config(why) => why,
+        rtci_chat_app::AppError::Config(why) => why,
         other => other.to_string(),
     })
 }
@@ -260,7 +260,7 @@ impl Render for SettingsView {
             .child(muted(
                 "Only contacts you connect to see it, never strangers. To hide it from them \
                  too, enter a TURN server you run or rent: your connections then go through \
-                 it. ParolNet has no TURN server of its own and never uses one a relay \
+                 it. RTCI Chat has no TURN server of its own and never uses one a relay \
                  offers. UDP only for now (turn:host:port).",
             ))
             .child(form)

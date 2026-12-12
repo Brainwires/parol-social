@@ -85,7 +85,7 @@ Deno.test(
 );
 
 Deno.test(
-  "chat: a 15000-byte text with a post-quantum key or ciphertext due follows an empty CONTROL carrier (PNP-015 §5.7)",
+  "chat: a 15000-byte text with a post-quantum key or ciphertext due follows an empty CONTROL carrier (RCP-015 §5.7)",
   withWorld(async (w) => {
     const a = await w.device("a");
     const b = await w.device("b");
@@ -96,7 +96,7 @@ Deno.test(
         .filter((f) => f.type === "chat")
         .map((f) => f.payload.length / 2);
     const before = [sizes(a).length, sizes(b).length];
-    // Only near-limit texts, 30 each way: past PQ_EPOCH_MESSAGES (50, PNP-015-MUST-008) the
+    // Only near-limit texts, 30 each way: past PQ_EPOCH_MESSAGES (50, RCP-015-MUST-008) the
     // holder of epoch 1 starts it with its next message, which is one of these, so the key
     // cannot ride in it (16384 bytes with the text alone) and goes in a carrier first.
     const big: string[] = [];
@@ -115,7 +115,7 @@ Deno.test(
         .map((m) => m.text);
     assertEquals(await received(b, a), big.filter((_, i) => i % 2 === 0));
     assertEquals(await received(a, b), big.filter((_, i) => i % 2 === 1));
-    // Every envelope is a bucket (PNP-001-MUST-010), and the holder's key went in a 4096-byte
+    // Every envelope is a bucket (RCP-001-MUST-010), and the holder's key went in a 4096-byte
     // envelope right before a 16384-byte one: the carrier, then the text.
     const after = [sizes(a).slice(before[0]), sizes(b).slice(before[1])];
     for (const s of after) {

@@ -1,7 +1,7 @@
-// Builds crates/parolnet-wasm for the browser and puts it where the app loads it from:
+// Builds crates/rtci-chat-wasm for the browser and puts it where the app loads it from:
 //
-//   public/wasm/parolnet_wasm-<hash>.js        the wasm-bindgen glue, minified
-//   public/wasm/parolnet_wasm_bg-<hash>.wasm   the module
+//   public/wasm/rtci_chat_wasm-<hash>.js        the wasm-bindgen glue, minified
+//   public/wasm/rtci_chat_wasm_bg-<hash>.wasm   the module
 //   public/wasm/manifest.json                  { glue, wasm, wasmBytes }: the two names above
 //                                              and the module's size (for load progress)
 //
@@ -36,7 +36,7 @@ async function hash8(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 
 await run("wasm-pack", [
   "build",
-  "crates/parolnet-wasm",
+  "crates/rtci-chat-wasm",
   "--target",
   "web",
   "--release",
@@ -45,7 +45,7 @@ await run("wasm-pack", [
 ], repoDir);
 
 // Minify the glue with the runtime's bundler (one module in, one out: nothing to resolve).
-const minified = join(pkgDir, "parolnet_wasm.min.js");
+const minified = join(pkgDir, "rtci_chat_wasm.min.js");
 await run(Deno.execPath(), [
   "bundle",
   "--minify",
@@ -55,14 +55,14 @@ await run(Deno.execPath(), [
   "esm",
   "-o",
   minified,
-  join(pkgDir, "parolnet_wasm.js"),
+  join(pkgDir, "rtci_chat_wasm.js"),
 ], webDir);
 
 const glue = await Deno.readFile(minified);
-const wasm = await Deno.readFile(join(pkgDir, "parolnet_wasm_bg.wasm"));
+const wasm = await Deno.readFile(join(pkgDir, "rtci_chat_wasm_bg.wasm"));
 const manifest = {
-  glue: `parolnet_wasm-${await hash8(glue)}.js`,
-  wasm: `parolnet_wasm_bg-${await hash8(wasm)}.wasm`,
+  glue: `rtci_chat_wasm-${await hash8(glue)}.js`,
+  wasm: `rtci_chat_wasm_bg-${await hash8(wasm)}.wasm`,
   wasmBytes: wasm.length,
 };
 

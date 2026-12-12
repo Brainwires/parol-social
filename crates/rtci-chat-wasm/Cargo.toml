@@ -1,0 +1,54 @@
+[package]
+name = "rtci-chat-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WASM bindings for RTCI Chat: the web app's core (crypto, sessions, bootstrap, file transfer)"
+repository = "https://github.com/Brainwires/rtci-chat"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[dependencies]
+rtci-chat-crypto.workspace = true
+rtci-chat-protocol.workspace = true
+rtci-chat-transfer.workspace = true
+rtci-chat-core = { workspace = true, features = ["wasm"] }
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = [
+    "WebSocket",
+    "MessageEvent",
+    "BinaryType",
+    "CloseEvent",
+    "ErrorEvent",
+    "Blob",
+    "Window",
+    "Performance",
+] }
+js-sys.workspace = true
+wasm-bindgen-futures.workspace = true
+thiserror.workspace = true
+serde-wasm-bindgen.workspace = true
+serde.workspace = true
+hex.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+ciborium.workspace = true
+serde_bytes.workspace = true
+subtle.workspace = true
+x25519-dalek.workspace = true
+hmac.workspace = true
+rand.workspace = true
+getrandom_02.workspace = true
+getrandom_03.workspace = true
+zeroize.workspace = true
+serde_json.workspace = true
+voprf.workspace = true
+console_error_panic_hook = "0.1"
+
+[dev-dependencies]
+serial_test = "3"

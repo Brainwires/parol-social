@@ -1,8 +1,8 @@
 //! Desktop UI v0 (M1, first slice): contact list, pairing, 1:1 chat and the direct-path
-//! status of each contact, over `parolnet-app`.
+//! status of each contact, over `rtci-chat-app`.
 //!
 //! One process: GPUI's foreground executor owns the views; a tokio runtime on worker
-//! threads owns `parolnet-app` (relay socket, WebRTC connections, crypto, storage). The
+//! threads owns `rtci-chat-app` (relay socket, WebRTC connections, crypto, storage). The
 //! bridge is the app's command handle (down) and its event channel (up); both are plain
 //! channels, so the GPUI side awaits them without a tokio context. No protocol logic lives
 //! here.
@@ -20,8 +20,8 @@ use gpui_component::Root;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
-use parolnet_app::KeyStorage;
-use parolnet_app::{
+use rtci_chat_app::KeyStorage;
+use rtci_chat_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
     DeliveryState, Direction, PathRoute, PathState, RelayState, TransferInfo, pairing_code_text,
 };
@@ -33,7 +33,7 @@ use crate::ui::VideoView;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// The public relay. Signaling only: no message, file or call traffic passes through it.
-pub const DEFAULT_RELAY: &str = "wss://parol.social/ws";
+pub const DEFAULT_RELAY: &str = "wss://rtci.chat/ws";
 
 pub struct Options {
     pub relay_url: String,
@@ -43,7 +43,7 @@ pub struct Options {
     pub key_storage: KeyStorage,
 }
 
-/// `parolnet-desktop [--relay wss://host/ws] [--data-dir DIR] [--key-storage keychain|file]`
+/// `rtci-chat-desktop [--relay wss://host/ws] [--data-dir DIR] [--key-storage keychain|file]`
 pub fn parse_args(raw: &[String]) -> anyhow::Result<Options> {
     let mut opts = Options {
         relay_url: DEFAULT_RELAY.to_owned(),
@@ -65,9 +65,9 @@ pub fn parse_args(raw: &[String]) -> anyhow::Result<Options> {
             }
             "-h" | "--help" => {
                 println!(
-                    "parolnet-desktop [--relay wss://host/ws] [--data-dir DIR] \
+                    "rtci-chat-desktop [--relay wss://host/ws] [--data-dir DIR] \
                      [--key-storage keychain|file]\n\
-                     parolnet-desktop --spike [spike flags]   (the M0 video spike)"
+                     rtci-chat-desktop --spike [spike flags]   (the M0 video spike)"
                 );
                 std::process::exit(0);
             }
@@ -86,18 +86,18 @@ pub fn default_data_dir() -> PathBuf {
     };
     if cfg!(target_os = "macos") {
         if let Some(home) = env("HOME") {
-            return home.join("Library/Application Support/ParolNet");
+            return home.join("Library/Application Support/RTCI Chat");
         }
     } else if cfg!(target_os = "windows") {
         if let Some(appdata) = env("APPDATA") {
-            return appdata.join("ParolNet");
+            return appdata.join("RTCI Chat");
         }
     } else if let Some(xdg) = env("XDG_DATA_HOME") {
-        return xdg.join("parolnet");
+        return xdg.join("rtci-chat");
     } else if let Some(home) = env("HOME") {
-        return home.join(".local/share/parolnet");
+        return home.join(".local/share/rtci-chat");
     }
-    PathBuf::from("parolnet-data")
+    PathBuf::from("rtci-chat-data")
 }
 
 /// The line under a contact's name in the chat header. `route` is how a `Direct` path runs,
@@ -207,7 +207,7 @@ pub fn call_end_text(why: &CallEnd, name: &str) -> String {
         CallEnd::Rejected => format!("{name} declined the call (or is busy)."),
         CallEnd::NoAnswer => format!("No answer from {name}."),
         CallEnd::Failed(e) => format!("The call failed: {e}"),
-        // PNP-014 §10; the device's name is shown by phase 4d.
+        // RCP-014 §10; the device's name is shown by phase 4d.
         CallEnd::AnsweredElsewhere { .. } => "Answered on another device.".to_owned(),
     }
 }
@@ -240,8 +240,8 @@ pub struct QrRows {
 }
 
 pub fn qr_rows(data: &str) -> Option<QrRows> {
-    // Error correction level M (PNP-003-MUST-008), from the core.
-    let code = parolnet_app::qr::pairing_qr(data)?;
+    // Error correction level M (RCP-003-MUST-008), from the core.
+    let code = rtci_chat_app::qr::pairing_qr(data)?;
     let w = code.width;
     const QUIET: usize = 4;
     let full = w + 2 * QUIET;
@@ -304,17 +304,17 @@ struct ContactRow {
     /// How a `Direct` path runs (through a TURN server or not), once reported.
     route: Option<PathRoute>,
     /// A session with one of the contact's devices is classical, not post-quantum
-    /// (PNP-002-MUST-060, SHOULD-015): the conversation says so.
+    /// (RCP-002-MUST-060, SHOULD-015): the conversation says so.
     classical: bool,
 }
 
-/// The marker on a conversation whose session is classical (PNP-002-SHOULD-015).
+/// The marker on a conversation whose session is classical (RCP-002-SHOULD-015).
 const CLASSICAL_SESSION_TEXT: &str = "This conversation is not post-quantum protected.";
 
 /// How long a pairing code is shown (the core's default pairing window).
 const PAIRING_CODE_MINUTES: u64 = 10;
 
-/// The Short Authentication String of a pairing, for the user to compare (PNP-003 §5.5).
+/// The Short Authentication String of a pairing, for the user to compare (RCP-003 §5.5).
 struct SasPrompt {
     peer_id: String,
     digits: String,
@@ -344,7 +344,7 @@ pub struct ChatView {
     pane: Pane,
     pairing_code: Option<String>,
     qr: Option<QrRows>,
-    /// When the code on display expires (PNP-003-SHOULD-001).
+    /// When the code on display expires (RCP-003-SHOULD-001).
     pairing_expires: Option<std::time::Instant>,
     /// A pairing waiting for the user to compare its Short Authentication String.
     sas: Option<SasPrompt>,
@@ -352,7 +352,7 @@ pub struct ChatView {
     code_input: Entity<InputState>,
     composer: Entity<InputState>,
     name_input: Entity<InputState>,
-    /// The chat header shows the safety number (PNP-002 §10).
+    /// The chat header shows the safety number (RCP-002 §10).
     show_safety: bool,
     /// Where call media tasks run.
     runtime: tokio::runtime::Handle,
@@ -530,7 +530,7 @@ impl ChatView {
                         row.route = None;
                     }
                 }
-                // A new connection may come with a new session (PNP-002-SHOULD-014 replaces a
+                // A new connection may come with a new session (RCP-002-SHOULD-014 replaces a
                 // classical one when the device's bundle turned post-quantum).
                 self.refresh_session_kinds(cx);
             }
@@ -559,7 +559,7 @@ impl ChatView {
                 }
             }
             AppEvent::Notice(n) => self.notice = Some(n),
-            // PNP-003-MUST-009 / -MUST-048: the code and its QR code leave the display as
+            // RCP-003-MUST-009 / -MUST-048: the code and its QR code leave the display as
             // soon as a contact used it, it expired or it was cancelled.
             AppEvent::PairingCodeClosed => self.clear_pairing_code(),
             AppEvent::ContactRemoved { peer_id } => {
@@ -569,7 +569,7 @@ impl ChatView {
                     self.pane = Pane::Welcome;
                 }
             }
-            // PNP-003-MUST-026: show the SAS.
+            // RCP-003-MUST-026: show the SAS.
             AppEvent::SasVerification {
                 peer_id,
                 digits,
@@ -601,7 +601,7 @@ impl ChatView {
                 // The kinds of the sessions that remain (SHOULD-014 may have replaced one).
                 self.refresh_session_kinds(cx);
             }
-            // PNP-002-MUST-060 / SHOULD-015: a classical session was established with one of
+            // RCP-002-MUST-060 / SHOULD-015: a classical session was established with one of
             // the contact's devices (`pq_policy` allowed); the conversation shows it.
             AppEvent::ClassicalSession { peer_id, device_id } => {
                 if let Some(row) = self
@@ -611,9 +611,9 @@ impl ChatView {
                 {
                     row.classical = true;
                 }
-                tracing::info!(peer = %parolnet_app::short_id(&peer_id), device = ?device_id, "classical session");
+                tracing::info!(peer = %rtci_chat_app::short_id(&peer_id), device = ?device_id, "classical session");
             }
-            // PNP-002-MUST-060 (`pq_policy` required) or MUST-061: no session was made with a
+            // RCP-002-MUST-060 (`pq_policy` required) or MUST-061: no session was made with a
             // device that offers no post-quantum key. A pairing that ran into it fails: its
             // SAS goes, as for PairingFailed, and the user is told why.
             AppEvent::NoPostQuantumKey { peer_id, device_id } => {
@@ -625,7 +625,7 @@ impl ChatView {
                     .iter()
                     .find(|r| r.contact.peer_id == peer_id)
                     .map(|r| r.contact.name.clone())
-                    .unwrap_or_else(|| parolnet_app::short_id(&peer_id));
+                    .unwrap_or_else(|| rtci_chat_app::short_id(&peer_id));
                 self.notice = Some(match device_id {
                     Some(_) => format!(
                         "No secure session with a device of {name}: it offers no post-quantum key, and this app requires one."
@@ -636,7 +636,7 @@ impl ChatView {
                 });
             }
             AppEvent::Transfer(t) => self.on_transfer(t),
-            // The device layer's events (PNP-014): shown in the UI in phase 4d.
+            // The device layer's events (RCP-014): shown in the UI in phase 4d.
             AppEvent::PairingNeedsLinkCapableDevice { .. }
             | AppEvent::ContactDeviceAdded { .. }
             | AppEvent::ContactDeviceRemoved { .. }
@@ -656,7 +656,7 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Read from the core which contacts hold a classical session (PNP-002-SHOULD-015): the
+    /// Read from the core which contacts hold a classical session (RCP-002-SHOULD-015): the
     /// mark comes off when a post-quantum session replaced it (SHOULD-014).
     fn refresh_session_kinds(&mut self, cx: &mut Context<Self>) {
         let app = self.app.clone();
@@ -844,7 +844,7 @@ impl ChatView {
             .iter()
             .find(|r| r.contact.peer_id == peer)
             .map(|r| r.contact.name.clone())
-            .unwrap_or_else(|| parolnet_app::short_id(peer))
+            .unwrap_or_else(|| rtci_chat_app::short_id(peer))
     }
 
     fn on_call(&mut self, info: CallInfo) {
@@ -927,7 +927,7 @@ impl ChatView {
                 match result {
                     Ok(change) => {
                         session
-                            .set_renegotiated(change == parolnet_app::VideoChange::Renegotiating);
+                            .set_renegotiated(change == rtci_chat_app::VideoChange::Renegotiating);
                         if turn_on {
                             session.start_video();
                         }
@@ -1263,7 +1263,7 @@ impl ChatView {
         if call.show_devices && call.session.is_some() {
             if self.call_media.synthetic {
                 panel = panel.child(div().text_xs().text_color(rgb(0x8b949e)).child(
-                    "Synthetic media is selected (PAROLNET_SYNTHETIC_MEDIA): no devices are used.",
+                    "Synthetic media is selected (RTCI_CHAT_SYNTHETIC_MEDIA): no devices are used.",
                 ));
             } else {
                 if call.info.video {
@@ -1368,7 +1368,7 @@ impl ChatView {
         .detach();
     }
 
-    /// The verification step of a pairing (PNP-003 §5.5): the SAS as digits and as emoji,
+    /// The verification step of a pairing (RCP-003 §5.5): the SAS as digits and as emoji,
     /// what to do with it, and the two answers.
     fn render_sas(&self, sas: &SasPrompt, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
@@ -1451,7 +1451,7 @@ impl ChatView {
     // ── Rendering ─────────────────────────────────────────────────
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let me = parolnet_app::short_id(self.app.peer_id());
+        let me = rtci_chat_app::short_id(self.app.peer_id());
         let mut list = div().flex().flex_col().gap_1();
         for row in &self.contacts {
             let peer = row.contact.peer_id.clone();
@@ -1511,7 +1511,7 @@ impl ChatView {
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xe6edf3))
-                            .child("ParolNet"),
+                            .child("RTCI Chat"),
                     )
                     .child(
                         div()
@@ -1561,7 +1561,7 @@ impl ChatView {
             .gap_2()
             .child(heading("Show my code"))
             .child(muted(
-                "Your contact scans this QR code (or pastes the text) in their ParolNet app. \
+                "Your contact scans this QR code (or pastes the text) in their RTCI Chat app. \
                  It is shown for 10 minutes and works for one contact. After pairing, both \
                  devices show a verification code to compare.",
             ))
@@ -1577,7 +1577,7 @@ impl ChatView {
         if let Some(qr) = &self.qr {
             show = show.child(render_qr(qr));
         }
-        // PNP-003-SHOULD-001: the expiry indicator.
+        // RCP-003-SHOULD-001: the expiry indicator.
         if let Some(expires) = self.pairing_expires {
             let left = expires.saturating_duration_since(std::time::Instant::now());
             show = show.child(
@@ -1637,7 +1637,7 @@ impl ChatView {
         let row = self.contacts.iter().find(|r| r.contact.peer_id == peer);
         let name = row
             .map(|r| r.contact.name.clone())
-            .unwrap_or_else(|| parolnet_app::short_id(peer));
+            .unwrap_or_else(|| rtci_chat_app::short_id(peer));
         let path = row.map(|r| r.path).unwrap_or(PathState::Unknown);
         let route = row.and_then(|r| r.route);
         let classical = row.is_some_and(|r| r.classical);
@@ -1848,7 +1848,7 @@ impl ChatView {
     }
 }
 
-/// What the user is asked to do with the verification code (PNP-003-SHOULD-002).
+/// What the user is asked to do with the verification code (RCP-003-SHOULD-002).
 pub const SAS_INSTRUCTIONS: &str = "Compare this code with the one on your contact's device, \
      by voice or in person, not by message. If the codes differ, someone may be \
      intercepting the pairing: choose \"They do not match\".";
@@ -2003,7 +2003,7 @@ impl Render for ChatView {
                 .child("Pick a contact, or add one.")
                 .into_any_element(),
         };
-        // PNP-003-MUST-042: while a pairing waits for it, the verification step is on top
+        // RCP-003-MUST-042: while a pairing waits for it, the verification step is on top
         // of whatever pane is open.
         let sas = self.sas.as_ref().map(|sas| {
             div()
@@ -2049,14 +2049,14 @@ pub fn main(raw: &[String]) -> anyhow::Result<()> {
         .build()?;
     let mut config = AppConfig::new(opts.data_dir.clone(), opts.relay_url.clone());
     config.key_storage = opts.key_storage.clone();
-    // PNP-003-SHOULD-006: every pairing made here asks for the verification code (the
+    // RCP-003-SHOULD-006: every pairing made here asks for the verification code (the
     // core's default, stated here because the interface below depends on it).
     config.request_sas = true;
     config.pairing_window = std::time::Duration::from_secs(60 * PAIRING_CODE_MINUTES);
-    // Received files go to Downloads/ParolNet (the core's default is inside the data dir).
+    // Received files go to Downloads/RTCI Chat (the core's default is inside the data dir).
     config.downloads_dir = transfer::default_downloads_dir();
     let (app, events) = runtime
-        .block_on(parolnet_app::start(config))
+        .block_on(rtci_chat_app::start(config))
         .with_context(|| {
             format!(
                 "starting with data in {} (the store's key is kept in the OS keychain; on a \
@@ -2065,7 +2065,7 @@ pub fn main(raw: &[String]) -> anyhow::Result<()> {
             )
         })?;
     eprintln!(
-        "parolnet-desktop: peer {} relay {} data {}",
+        "rtci-chat-desktop: peer {} relay {} data {}",
         app.peer_id(),
         opts.relay_url,
         opts.data_dir.display()
@@ -2096,7 +2096,7 @@ fn run_window(
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )
-        .expect("open the ParolNet window");
+        .expect("open the RTCI Chat window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
@@ -2200,8 +2200,8 @@ mod tests {
     fn safety_number_reads_in_two_lines() {
         let me = "11".repeat(32);
         let them = "22".repeat(32);
-        let number = parolnet_app::safety_number(&me, &them).unwrap();
-        // PNP-002 §10 vector (specs/vectors/PNP-002/safety_number.json), as the PWA shows it.
+        let number = rtci_chat_app::safety_number(&me, &them).unwrap();
+        // RCP-002 §10 vector (specs/vectors/RCP-002/safety_number.json), as the PWA shows it.
         assert_eq!(
             number,
             "0203903273 2487506436 7022175877 9751782849 2461095953 2148788959"
@@ -2221,7 +2221,7 @@ mod tests {
         );
     }
 
-    // PNP-003-MUST-008: error correction level M or higher. 114 alphanumeric characters
+    // RCP-003-MUST-008: error correction level M or higher. 114 alphanumeric characters
     // fill version 4 at level L (33 modules); at level M version 4 holds 90, so the code
     // shown must be version 5 (37 modules).
     #[test]

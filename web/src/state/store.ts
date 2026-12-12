@@ -30,7 +30,7 @@ export type Phase =
   | { kind: "locked"; retryAtMs: number }
   /** Nothing on this device yet: the first-run screen. */
   | { kind: "first-run" }
-  /** Another tab runs ParolNet (`moved`: this tab ran it until the other took over). */
+  /** Another tab runs RTCI Chat (`moved`: this tab ran it until the other took over). */
   | { kind: "other-tab"; moved: boolean }
   /** It could not start: the core did not load, or storage is unavailable. */
   | { kind: "failed"; reason: "core" | "storage" }
@@ -118,7 +118,7 @@ export interface AppStore {
   unlock(passphrase: string): Promise<void>;
   /** Locked, and the passphrase is forgotten: delete everything on this device. */
   forget(): Promise<void>;
-  /** Close ParolNet until the passphrase is typed again. */
+  /** Close RTCI Chat until the passphrase is typed again. */
   lock(): void;
   /** Rejects with a `VaultError` (`Weak`; for a wrong current passphrase as `unlock` does). */
   setPassphrase(next: string): Promise<void>;
@@ -131,7 +131,7 @@ export interface AppStore {
    * Rejects with a `BackupError`, and then nothing on this device has changed.
    */
   restore(file: Uint8Array, passphrase: string): Promise<void>;
-  /** Another tab has ParolNet: run it in this one instead. */
+  /** Another tab has RTCI Chat: run it in this one instead. */
   takeOver(): void;
 
   /** Send a text; it goes at once on an open line, otherwise it waits on this device. */

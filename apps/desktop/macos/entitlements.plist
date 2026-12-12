@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Hardened-runtime entitlements of the signed app (apps/desktop/release/package.sh with
-     PAROLNET_SIGN_ID): the camera and the microphone for calls, nothing else. The app is not
+     RTCI_CHAT_SIGN_ID): the camera and the microphone for calls, nothing else. The app is not
      sandboxed. -->
 <plist version="1.0">
 <dict>

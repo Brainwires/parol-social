@@ -1,4 +1,4 @@
-// ParolNet service worker: offline shell and assets for the static export.
+// RTCI Chat service worker: offline shell and assets for the static export.
 //
 // `scripts/postexport.ts` replaces the PRECACHE literal below with the real list of exported
 // files: { version, files: [{ url, revision, immutable }] }. `url` is relative to the worker's
@@ -10,7 +10,7 @@
 //             files: network first, the cached copy when the network fails.
 //   update    a new worker waits until the page says "SKIP_WAITING" (the "A new version is
 //             ready" notice), so a tab never mixes two builds.
-//   takeover  the previous PWA registered /pwa/sw.js too, with caches named "parolnet-v<n>".
+//   takeover  the previous PWA registered /pwa/sw.js too, with caches named "rtci-chat-v<n>".
 //             When one of those exists this worker activates at once, deletes them and
 //             reloads the open windows into this app. Nobody has to do anything.
 //
@@ -18,9 +18,9 @@
 
 const PRECACHE = /*__PRECACHE__*/ { version: "dev", files: [] } /*__END_PRECACHE__*/;
 
-const CACHE_PREFIX = "parolnet-web-";
+const CACHE_PREFIX = "rtci-chat-web-";
 const CACHE_NAME = CACHE_PREFIX + PRECACHE.version;
-const LEGACY_CACHE = /^parolnet-v\d+$/;
+const LEGACY_CACHE = /^rtci-chat-v\d+$/;
 const SHELL = "index.html";
 const NETWORK_TIMEOUT_MS = 4000;
 

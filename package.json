@@ -1,15 +1,15 @@
 {
-  "name": "parolnet",
+  "name": "rtci-chat",
   "version": "1.0.0",
-  "description": "> **Parol** — *parole* (speech/word) in French, *пароль* (password) in Russian, *parola* (password) in Turkish, *parola* (word) in Italian. It embodies the dual mission: **free speech protected by strong security**.",
+  "description": "RTCI Chat — decentralized, end-to-end encrypted calls, messages, files, and data channels built on rtci.",
   "main": "index.js",
   "scripts": {
     "docker:rebuild": "docker compose build --no-cache --build-arg BUILD_DATE=\"$(date -u '+%Y-%m-%d %H:%M UTC')\" --build-arg BUILD_COMMIT=\"$(git rev-parse --short HEAD)\" --build-arg BUILD_VERSION=\"$(grep -m1 '^version' Cargo.toml | grep -oP '\"\\K[^\"]+')\" && docker compose down && docker compose up -d",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
     "docker:restart": "docker compose restart",
-    "docker:logs": "docker compose logs -f parolnet",
-    "docker:shell": "docker compose exec parolnet sh"
+    "docker:logs": "docker compose logs -f rtci-chat",
+    "docker:shell": "docker compose exec rtci-chat sh"
   },
   "keywords": [],
   "author": "",

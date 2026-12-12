@@ -1,4 +1,4 @@
-//! `parolnet-desktop --call-check`: the desktop's call media without a window, for scripts and
+//! `rtci-chat-desktop --call-check`: the desktop's call media without a window, for scripts and
 //! CI. It pairs with a contact's code, waits for the verified direct path, places a call and
 //! runs the same [`CallSession`] the window uses with synthetic media (the test pattern as a
 //! 720p YUYV camera through conversion, scaling and libvpx; a tone through the audio path
@@ -6,7 +6,7 @@
 //! decoded.
 //!
 //! ```text
-//! parolnet-desktop --call-check --relay ws://HOST/ws --data-dir DIR --code CODE
+//! rtci-chat-desktop --call-check --relay ws://HOST/ws --data-dir DIR --code CODE
 //!                  [--video] [--seconds N] [--bind IP]
 //! ```
 //!
@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use parolnet_app::{AppConfig, AppEvent, CallState, KeyStorage, PathState};
+use rtci_chat_app::{AppConfig, AppEvent, CallState, KeyStorage, PathState};
 
 use crate::call::{CallSession, MediaOptions};
 
@@ -34,7 +34,7 @@ struct Args {
 fn parse(raw: &[String]) -> anyhow::Result<Args> {
     let mut a = Args {
         relay: String::new(),
-        data_dir: PathBuf::from("parolnet-call-check"),
+        data_dir: PathBuf::from("rtci-chat-call-check"),
         code: String::new(),
         video: false,
         seconds: 8,
@@ -82,7 +82,7 @@ async fn run(args: Args, runtime: tokio::runtime::Handle) -> anyhow::Result<()> 
     cfg.request_sas = false;
     cfg.stun_servers = Some(Vec::new());
     cfg.bind_ip = args.bind;
-    let (app, mut events) = parolnet_app::start(cfg).await?;
+    let (app, mut events) = rtci_chat_app::start(cfg).await?;
     let contact = app.pair_with_code(&args.code).await?;
     let peer = contact.peer_id;
     let wait = |secs| tokio::time::Instant::now() + Duration::from_secs(secs);

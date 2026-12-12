@@ -1,6 +1,6 @@
 # H12 Phase 1 — Deploy a Secondary Relay
 
-This runbook brings up a second, independently-hostable ParolNet relay so
+This runbook brings up a second, independently-hostable RTCI Chat relay so
 that a takedown of the primary operator does not silently kill the network.
 Users can still only message peers on the **same** relay — cross-relay
 message forwarding is Phase 2/3. What you gain here is deployment
@@ -15,43 +15,43 @@ Minimum:
 - 1 vCPU, 512 MB RAM, 5 GB disk
 - Public IPv4 (IPv6 optional but recommended)
 - Open ports `80/tcp` and `443/tcp`. The image runs no TURN server (the
-  default relay profile is signaling-only, PNP-001 §10.5); open STUN / TURN
+  default relay profile is signaling-only, RCP-001 §10.5); open STUN / TURN
   ports only if you run your own TURN server for a relay-profile deployment.
 
-SSH in, install Docker and `docker compose`. Nothing ParolNet-specific
+SSH in, install Docker and `docker compose`. Nothing RTCI Chat-specific
 yet.
 
 ## 2. DNS
 
-Pick a subdomain for the secondary. Example assumes `biscuits-two.parol.social`.
+Pick a subdomain for the secondary. Example assumes `biscuits-two.rtci.chat`.
 
-- `A`  `biscuits-two.parol.social`  → secondary VPS IPv4
+- `A`  `biscuits-two.rtci.chat`  → secondary VPS IPv4
 - `AAAA` (optional) → secondary VPS IPv6
 
-Wait for propagation (`dig +short biscuits-two.parol.social`).
+Wait for propagation (`dig +short biscuits-two.rtci.chat`).
 
 ## 3. TLS cert
 
 ```
 sudo apt install certbot
-sudo certbot certonly --standalone -d biscuits-two.parol.social
+sudo certbot certonly --standalone -d biscuits-two.rtci.chat
 ```
 
-The cert lands in `/etc/letsencrypt/live/biscuits-two.parol.social/`.
+The cert lands in `/etc/letsencrypt/live/biscuits-two.rtci.chat/`.
 Symlink into the path the compose file expects, or adjust the compose
 volume mounts:
 
 ```yaml
 volumes:
-  - /etc/letsencrypt/live/biscuits-two.parol.social:/etc/turn-certs:ro
-  - /etc/letsencrypt/archive/biscuits-two.parol.social:/etc/letsencrypt/archive/biscuits-two.parol.social:ro
+  - /etc/letsencrypt/live/biscuits-two.rtci.chat:/etc/turn-certs:ro
+  - /etc/letsencrypt/archive/biscuits-two.rtci.chat:/etc/letsencrypt/archive/biscuits-two.rtci.chat:ro
 ```
 
 ## 4. Clone + boot
 
 ```
-git clone https://github.com/nightness/parolnet.git
-cd parolnet
+git clone https://github.com/nightness/rtci-chat.git
+cd rtci-chat
 cp .env.example .env   # or copy from primary, minus any primary-only creds
 ```
 
@@ -68,14 +68,14 @@ Do **not** copy `relay.key` from the primary — each relay must have its
 own Ed25519 identity. The relay generates `relay-data-secondary/relay.key`
 (mode 0600) automatically on first boot.
 
-Set the name clients will dial this relay under (required; PNP-001 §10.7).
+Set the name clients will dial this relay under (required; RCP-001 §10.7).
 A client signs its registration for the host it dialed and the relay
 refuses any other name, so a relay without this registers nobody but
 clients on the same machine:
 
 ```
 # Secondary's .env
-RELAY_PUBLIC_NAMES=biscuits-two.parol.social
+RELAY_PUBLIC_NAMES=biscuits-two.rtci.chat
 ```
 
 Comma-separated `host` or `host:port`; no port means 443. List every name
@@ -90,7 +90,7 @@ new descriptors.
 
 Primary's `.env`:
 ```
-PEER_RELAY_URLS=https://biscuits-two.parol.social
+PEER_RELAY_URLS=https://biscuits-two.rtci.chat
 ```
 
 Secondary's `.env`:
@@ -121,10 +121,10 @@ natural configuration.
 Verify identity persistence:
 
 ```
-docker compose exec parolnet ls -la /data/relay.key
+docker compose exec rtci-chat ls -la /data/relay.key
 # -rw------- 1 root root 32 ... /data/relay.key
-docker compose restart parolnet
-docker compose logs parolnet | grep 'Relay Ed25519 public key'
+docker compose restart rtci-chat
+docker compose logs rtci-chat | grep 'Relay Ed25519 public key'
 # Pubkey must be stable across restarts.
 ```
 
@@ -133,13 +133,13 @@ docker compose logs parolnet | grep 'Relay Ed25519 public key'
 For clients to accept the secondary's descriptors, the authority set
 (baked into the wasm core when the image is built: the `AUTHORITY_PUBKEYS` and
 `AUTHORITY_THRESHOLD` build arguments, see section 8) must have endorsed
-it. Use `parolnet-authority-cli` (see `crates/parolnet-authority-cli/`)
+it. Use `rtci-chat-authority-cli` (see `crates/rtci-chat-authority-cli/`)
 on the offline authority machine to produce an `AuthorityEndorsement`
 CBOR blob for the secondary's descriptor (`endorse-relay --descriptor
 <file>`), then upload the descriptor with its endorsements to the
 secondary.
 
-An endorsement signs the descriptor itself (PNP-008-MUST-002): it is valid
+An endorsement signs the descriptor itself (RCP-008-MUST-002): it is valid
 for that descriptor only and for the descriptor's seven days. Each new
 descriptor of the relay needs new endorsements, so the ceremony recurs at
 least weekly per relay.
@@ -173,7 +173,7 @@ legacy PWA's multi-relay behaviour and do not apply to the web app as it stands.
 ## 9. Verify
 
 1. Open the PWA in a fresh browser profile. DevTools → Application →
-   LocalStorage → confirm `parolnet_relay_directory` contains both URLs.
+   LocalStorage → confirm `rtci_chat_relay_directory` contains both URLs.
 2. Settings → Relay → confirm the connected-relay URL and its Ed25519
    fingerprint are shown, and the known-directory list has the second
    relay with an authority-verified badge.
@@ -207,12 +207,12 @@ explicitly on every relay in production.
 RELAY_PUBLIC_URL=https://biscuits.brainwires.net
 
 # Secondary's .env
-RELAY_PUBLIC_URL=https://biscuits-two.parol.social
+RELAY_PUBLIC_URL=https://biscuits-two.rtci.chat
 ```
 
 **1a. List each federation peer's relay key in `FEDERATION_PEER_KEYS`, and
 this relay's own names in `RELAY_PUBLIC_NAMES`.** `/peers/presence` and
-`/peers/lookup` are no longer public (PNP-008 §10.8). They exist only in the
+`/peers/lookup` are no longer public (RCP-008 §10.8). They exist only in the
 relay profile (`SIGNALING_ONLY=0`) and answer only requests signed for this
 relay: presence to the relays whose Ed25519 identity keys are listed, lookup
 to those and to peers registered here. A relay signs its presence polls with
@@ -257,7 +257,7 @@ The authoritative operator-side contract:
   port) and configure the relay to derive its public URL from the same
   hostname.
 
-This is pinned as a PNP-008 deployment note; the 1-second-window
+This is pinned as a RCP-008 deployment note; the 1-second-window
 `/peers/lookup` rate limiter (10 events/window) is intentional and
 acceptable for Phase 2.
 

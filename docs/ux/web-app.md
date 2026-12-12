@@ -1,4 +1,4 @@
-# ParolNet web app: design
+# RTCI Chat web app: design
 
 This is the design of the web app (`web/`), and of the desktop app after it. It is decided;
 implement it as written. The values live in one file, `web/src/design/tokens.json`: the web
@@ -10,7 +10,7 @@ Every state described here can be seen and flipped in the app's state lab, `#/la
 
 ## The idea
 
-ParolNet has no server that holds messages. A message is in one of two places: on your
+RTCI Chat has no server that holds messages. A message is in one of two places: on your
 device, or on theirs. The interface always shows which.
 
 ## Rules
@@ -53,7 +53,7 @@ Colours, light / dark:
 | `flare-on-video` | `#FF8A80` | `#FF8A80` | The end-call control over video |
 
 - **Theme**: follows the system; a person can override it (light, dark, system). The choice
-  is kept on the device (`localStorage`, key `parolnet.theme`).
+  is kept on the device (`localStorage`, key `rtci-chat.theme`).
 - **Type**: Atkinson Hyperlegible Next for everything; Atkinson Hyperlegible Mono for codes
   and safety numbers. Vazirmatn for Arabic and Farsi, loaded only for those locales; CJK uses
   the system's fonts. All fonts are self-hosted. Base size 17px, on a modular scale (ratio
@@ -132,7 +132,7 @@ Being offline yourself wins over every other state: nothing else can be known th
 | waiting | Held messages outlined; "Waiting on this device" | Write (it waits), take back or edit a held message |
 | connecting | As waiting | Write (it waits) |
 | no path | Amber panel: "Your two networks will not connect directly." / "This happens on some mobile and office networks. Your messages are safe on this device and will send as soon as a path exists." | "Try again", "Use my own relay server" |
-| blocked | Red panel: "This connection did not pass its security check." / "Something between you and {name} changed the connection while it was being set up. ParolNet closed it. Nothing was sent." | "Try again", "What this means" |
+| blocked | Red panel: "This connection did not pass its security check." / "Something between you and {name} changed the connection while it was being set up. RTCI Chat closed it. Nothing was sent." | "Try again", "What this means" |
 | you are offline | As waiting, with the line "You are offline" | Write (it waits) |
 
 Call buttons are enabled only on an open line. Otherwise they explain why on focus or tap:
@@ -159,7 +159,7 @@ device does not lose your contacts." with [Back up] and [Not now].
 
 ### First run
 
-"ParolNet" / "Private calls and messages, straight from your device to theirs." / "No account,
+"RTCI Chat" / "Private calls and messages, straight from your device to theirs." / "No account,
 no phone number, no email. Nothing is stored on a server." / [Start]. Start makes this device's
 identity and goes straight to "Add a contact". No name, no passphrase, no tour. No identity
 is made and nothing is contacted before Start. Under Start, a quiet [Restore from a backup]:
@@ -168,7 +168,7 @@ holds.
 
 ### Locked
 
-With a passphrase set, every start shows "ParolNet is locked": one passphrase field,
+With a passphrase set, every start shows "RTCI Chat is locked": one passphrase field,
 [Unlock], and "Forgot your passphrase?". A wrong passphrase is said in words under the
 field; from the third wrong try on, the next try has to wait, and the wait is counted down
 ("Too many wrong tries. Try again in 5 seconds."). "Forgot your passphrase?" says that it
@@ -240,7 +240,7 @@ interacted with the page.
 Five plain groups.
 
 - **You**: "Your code" (opens "Add a contact").
-  "Lock ParolNet with a passphrase": two honest sentences on what encryption on the device
+  "Lock RTCI Chat with a passphrase": two honest sentences on what encryption on the device
   does without one, then [Set a passphrase] (typed twice, at least 8 characters, and "If you
   forget this passphrase, nobody can recover it…"). Once set: [Lock now], [Change passphrase]
   and [Remove passphrase], the last two asking for the current one.
@@ -257,15 +257,15 @@ Five plain groups.
   password is never shown back: the field is empty and says one is saved. Under "Advanced":
   the app's own server address (default: the server the app came from).
 - **Calls and devices**: camera, microphone, speaker (remembered on this device); "Notify me
-  while ParolNet is open".
+  while RTCI Chat is open".
 - **Appearance and language**: theme (match device, light, dark) and language.
 - **About**: version, licences, and one paragraph on what the app does and does not do
-  ("ParolNet rings and receives only while it is open.").
+  ("RTCI Chat rings and receives only while it is open.").
 
 ### Open in another tab
 
-ParolNet runs in one tab at a time. A second tab says "ParolNet is open in another tab" with
-[Use it here]; the tab that had it stops and says "ParolNet moved to another tab".
+RTCI Chat runs in one tab at a time. A second tab says "RTCI Chat is open in another tab" with
+[Use it here]; the tab that had it stops and says "RTCI Chat moved to another tab".
 
 ### Layout
 

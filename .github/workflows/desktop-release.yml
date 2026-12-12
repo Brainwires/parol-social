@@ -137,10 +137,10 @@ jobs:
           SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           {
-            echo "ParolNet desktop $TAG. Built by the Desktop release workflow from $GITHUB_SHA."
+            echo "RTCI Chat desktop $TAG. Built by the Desktop release workflow from $GITHUB_SHA."
             echo
             if [ "$SIGNED" = true ]; then
-              echo "Every file has a minisign signature (.minisig); verify with the public key in apps/desktop/release/parolnet-minisign.pub. SHA256SUMS lists every file."
+              echo "Every file has a minisign signature (.minisig); verify with the public key in apps/desktop/release/rtci-chat-minisign.pub. SHA256SUMS lists every file."
             else
               echo "**UNSIGNED**: no release signing key was configured. Check SHA256SUMS against a trusted copy, or build from source."
             fi
@@ -148,7 +148,7 @@ jobs:
             echo "macOS: until notarize-macos.sh has run, the DMGs are ad hoc signed and not notarized. Windows: unsigned (no Authenticode certificate). Builds are not reproducible yet, and there is no updater. See THREAT_MODEL.md §3.5."
           } > notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "ParolNet desktop $TAG" --notes-file notes.md dist/*
+            --title "RTCI Chat desktop $TAG" --notes-file notes.md dist/*
           echo "Draft release $TAG created. Next: apps/desktop/release/notarize-macos.sh $TAG on a Mac, then publish." >> "$GITHUB_STEP_SUMMARY"
       - name: Artifacts (dispatch)
         if: github.ref_type != 'tag'

@@ -1,0 +1,15 @@
+{
+  "clauses": ["RCP-008-MUST-085", "RCP-008-MUST-086", "RCP-008-MUST-087", "RCP-008-MUST-088"],
+  "description": "Bridge cover-page probe-resistance constants.",
+  "http_status": 200,
+  "content_type": "text/html; charset=utf-8",
+  "min_body_bytes": 256,
+  "cover_latency_budget_ms": 250,
+  "forbidden_tokens": [
+    "RTCI Chat",
+    "rtci-chat",
+    "federation",
+    "bridge"
+  ],
+  "probe_source_state_retained": false
+}

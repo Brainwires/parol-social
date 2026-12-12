@@ -8,11 +8,11 @@ Part of the [porting inventory](inventory.md). The conventions are explained the
 
 | DB | Version | Owner | Disposition |
 |---|---:|---|---|
-| `parolnet` | 7 | `db.js:4-5` | main store; replace (§8.6) |
-| `parolnet-sw` | 1 | `sw.source.js:589-592`, `boot.js:452-455` | SW inbox; **DROP** |
-| `parolnet_settings` | 1 | `relay-client.js:855-900` | bridge relays (`bridge_relays` key); **DROP** |
+| `rtci-chat` | 7 | `db.js:4-5` | main store; replace (§8.6) |
+| `rtci-chat-sw` | 1 | `sw.source.js:589-592`, `boot.js:452-455` | SW inbox; **DROP** |
+| `rtci_chat_settings` | 1 | `relay-client.js:855-900` | bridge relays (`bridge_relays` key); **DROP** |
 
-### 8.2 `parolnet` object stores
+### 8.2 `rtci-chat` object stores
 
 The schema is created in `db.js:19-66`.
 
@@ -32,7 +32,7 @@ Identity and sessions live in `settings` as `identity_secret` (hex Ed25519 secre
 `sessions_blob` (the wasm `export_sessions` JSON, `messaging.js:41`). Both are plaintext unless the
 passphrase store is on. Neither is zeroizable in JS.
 
-The interop driver reads `contacts` and `messages` directly with `indexedDB.open("parolnet")` and checks
+The interop driver reads `contacts` and `messages` directly with `indexedDB.open("rtci-chat")` and checks
 `c.peerId`, `m.peerId`, `m.direction === "received"` and `m.content` (`pwa-interop.mjs:533-559` [s3]).
 §11.3 proposes replacing that with a test hook, so the new schema is free.
 
@@ -44,7 +44,7 @@ The interop driver reads `contacts` and `messages` directly with `indexedDB.open
 - **Cipher:** AES-256-GCM with a random 12-byte IV per record. A record is stored as
   `{<keyField>: key, _enc: [iv ‖ ct …] as number[]}` (`crypto-store.js:19-29`, `db.js:165-174`). The
   plaintext is `JSON.stringify(record)`.
-- **Verifier:** the encryption of `{verify:'parolnet'}` in `crypto_meta.verifier` (`crypto-store.js:68-69`).
+- **Verifier:** the encryption of `{verify:'rtci-chat'}` in `crypto_meta.verifier` (`crypto-store.js:68-69`).
 - **Encrypted stores:** `contacts`, `messages`, `settings`, `groups`, `group_messages`, `contact_state`,
   `pending_sends` (`db.js:114-116`). Existing rows are re-written encrypted at setup
   (`settings.js:291-304`).
@@ -58,10 +58,10 @@ The interop driver reads `contacts` and `messages` directly with `indexedDB.open
 
 | Key | Where | Disposition |
 |---|---|---|
-| `parolnet_relay_directory` (6 h TTL) | `relay-client.js:7-8,722-745` | DROP |
+| `rtci_chat_relay_directory` (6 h TTL) | `relay-client.js:7-8,722-745` | DROP |
 | — | `localStorage.clear()` on "Clear cache" and in `kill-sw.html` (`index.html:38`, `kill-sw.html:36`) | — |
 
-Also: `navigator.storage.persist()` at boot (`boot.js:669`; PORT); the SW cache `parolnet-v10`
+Also: `navigator.storage.persist()` at boot (`boot.js:669`; PORT); the SW cache `rtci-chat-v10`
 (`sw.source.js:5`).
 
 ### 8.5 Export / import (`data-export.js`, `settings.js:307-428`)
@@ -103,7 +103,7 @@ the Settings button (`index.html:349`).
 
 ### 8.7 Recommended minimal schema for the new app
 
-There is no migration, so start at version 1. Use one database, e.g. `parolnet-web`.
+There is no migration, so start at version 1. Use one database, e.g. `rtci-chat-web`.
 
 | Store | Key | Indexes | Record |
 |---|---|---|---|
@@ -129,8 +129,8 @@ What `sw.source.js` does, and what depends on it:
 | Cache-first with background revalidate, for same-origin GETs, with an SRI hash check for listed assets (hashes substituted at build) | `sw.source.js:5-227`, `build.mjs` | offline launch | Keep (plain caching worker) |
 | Offline HTML page with Retry / Reset (probe `/pwa/manifest.json` every 8 s) | `sw.source.js:213-324` | — | Optional |
 | No `skipWaiting` on install; the page posts `'skipWaiting'` when a waiting worker exists; `reg.update()` hourly | `sw.source.js:94-98,625-628`, `boot.js:612-626` | updates | Framework default |
-| **Relay WebSocket**: register, ping 20 s, dead after 40 s, backoff; forwards relay frames to every window client (`relay_msg`), broadcasts `relay_status` | `sw.source.js:381-578,642-711` | all signalling, presence, registration, and the interop `Registered with relay` line (logged by the page on `registered`, `messaging.js:330`) | **Move to the page** (wire.md §3). The intent was background delivery, but on a signaling-only relay nothing can arrive while the page is closed: there are no `message` frames (PNP-001-MUST-071), and offers need a live page to answer |
-| **Inbox**: when no window client exists, relay frames go to IDB `parolnet-sw/sw-inbox` (cap 200, pruned to 150); the page drains it ack-after-decrypt at boot, on focus, and when live frames fail (`boot.js:204-213,415-562`) | `sw.source.js:569-621` | relay-profile store-and-forward | **DROP**. Buffered `rtc_offer` frames are stale by the time they are drained |
+| **Relay WebSocket**: register, ping 20 s, dead after 40 s, backoff; forwards relay frames to every window client (`relay_msg`), broadcasts `relay_status` | `sw.source.js:381-578,642-711` | all signalling, presence, registration, and the interop `Registered with relay` line (logged by the page on `registered`, `messaging.js:330`) | **Move to the page** (wire.md §3). The intent was background delivery, but on a signaling-only relay nothing can arrive while the page is closed: there are no `message` frames (RCP-001-MUST-071), and offers need a live page to answer |
+| **Inbox**: when no window client exists, relay frames go to IDB `rtci-chat-sw/sw-inbox` (cap 200, pruned to 150); the page drains it ack-after-decrypt at boot, on focus, and when live frames fail (`boot.js:204-213,415-562`) | `sw.source.js:569-621` | relay-profile store-and-forward | **DROP**. Buffered `rtc_offer` frames are stale by the time they are drained |
 | `push` → `showNotification` | `sw.source.js:329-353` | nothing: no push subscription exists in the PWA (no `pushManager` use) | **DROP** |
 | `notificationclick` → focus a window and post `{type:'openChat', peerId}`, or open `./index.html?chat=<peer>` | `sw.source.js:357-379` | page notifications (`utils.js:464-476` uses `reg.showNotification`, which needs a SW registration) | Keep, and actually handle `openChat` / `?chat=` in the page (no listener today) |
 | `'panicWipe'` message: delete caches and unregister | `sw.source.js:630-636` | nothing posts it | **DROP** |

@@ -2,17 +2,17 @@
 # Its own workspace: see the root Cargo.toml's `exclude`.
 
 [package]
-name = "parolnet-desktop"
+name = "rtci-chat-desktop"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "ParolNet desktop client (GPUI): M1 chat UI v0, plus the M0 video spike"
+description = "RTCI Chat desktop client (GPUI): M1 chat UI v0, plus the M0 video spike"
 
 [dependencies]
-parolnet-rtc = { path = "../../crates/parolnet-rtc" }
-# `keychain`: the encrypted store's key lives in the OS keychain (parolnet-store).
-parolnet-app = { path = "../../crates/parolnet-app", features = ["keychain"] }
+rtci-chat-rtc = { path = "../../crates/rtci-chat-rtc" }
+# `keychain`: the encrypted store's key lives in the OS keychain (rtci-chat-store).
+rtci-chat-app = { path = "../../crates/rtci-chat-app", features = ["keychain"] }
 # Call media: VP8 (libvpx dlopen via rtci-video), Opus + AEC3 + audio I/O (rtci-audio),
 # camera + pixel conversion + synthetic patterns (rtci-capture).
 rtci-audio = { version = "0.8.3", default-features = false, features = ["opus", "aec3", "audio-io"] }

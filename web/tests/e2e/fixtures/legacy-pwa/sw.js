@@ -1,5 +1,5 @@
-// Stands in for the previous PWA's worker (pwa/sw.source.js): cache-first from "parolnet-v10".
-const CACHE_NAME = "parolnet-v10";
+// Stands in for the previous PWA's worker (pwa/sw.source.js): cache-first from "rtci-chat-v10".
+const CACHE_NAME = "rtci-chat-v10";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

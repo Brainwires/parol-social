@@ -211,7 +211,7 @@ export class FakeRelay {
           return;
         }
         // The answer names the relay the socket was opened to and its key's algorithm
-        // (PNP-001 §10.7, MUST-086: `alg` 1 = Ed25519, refused when missing or unknown);
+        // (RCP-001 §10.7, MUST-086: `alg` 1 = Ed25519, refused when missing or unknown);
         // the signature itself is checked against the real relay in the interop runs.
         const { host, port } = relayEndpoint(s.url);
         if (

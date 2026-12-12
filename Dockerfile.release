@@ -1,6 +1,6 @@
-# Reproducible build environment for ParolNet
-# Usage: docker build -f Dockerfile.release -t parolnet-build .
-#        docker run --rm -v $(pwd)/dist:/out parolnet-build
+# Reproducible build environment for RTCI Chat
+# Usage: docker build -f Dockerfile.release -t rtci-chat-build .
+#        docker run --rm -v $(pwd)/dist:/out rtci-chat-build
 
 FROM rust:1.92-bookworm AS builder
 
@@ -27,14 +27,14 @@ COPY . .
 # Ensure lockfile is used (no network dependency resolution)
 # Each binary is built with `-p` so cargo resolves features for that package alone, as the
 # Dockerfile does. Without it, `--bin` alone unifies features across the whole workspace:
-# parolnet-cli's `native-tls` reached the relay's reqwest and linked OpenSSL (vendored, through
-# parolnet-store's SQLCipher), whose libcrypto embeds its build time ("built on: ..."), so no two
+# rtci-chat-cli's `native-tls` reached the relay's reqwest and linked OpenSSL (vendored, through
+# rtci-chat-store's SQLCipher), whose libcrypto embeds its build time ("built on: ..."), so no two
 # builds of the relay were identical.
 # Build relay server
-RUN cargo build --release --locked -p parolnet-relay-server --bin parolnet-relay
+RUN cargo build --release --locked -p rtci-chat-relay-server --bin rtci-chat-relay
 
 # Build authority CLI
-RUN cargo build --release --locked -p parolnet-authority-cli --bin parolnet-authority
+RUN cargo build --release --locked -p rtci-chat-authority-cli --bin rtci-chat-authority
 
 # Build the web app: the wasm core (wasm-pack, into web/.wasm-pkg and, content-hashed,
 # web/public/wasm), then the production export in web/out. This is what the relay image serves
@@ -46,13 +46,13 @@ RUN cd web \
 
 # Generate checksums
 RUN mkdir -p /artifacts && \
-    cp target/release/parolnet-relay /artifacts/ && \
-    cp target/release/parolnet-authority /artifacts/ && \
+    cp target/release/rtci-chat-relay /artifacts/ && \
+    cp target/release/rtci-chat-authority /artifacts/ && \
     cp -r web/.wasm-pkg /artifacts/wasm-pkg && \
     cp -r web/out /artifacts/web && \
     cd /artifacts && \
-    sha256sum parolnet-relay > SHA256SUMS && \
-    sha256sum parolnet-authority >> SHA256SUMS && \
+    sha256sum rtci-chat-relay > SHA256SUMS && \
+    sha256sum rtci-chat-authority >> SHA256SUMS && \
     find wasm-pkg -type f -name '*.wasm' -o -name '*.js' | sort | xargs sha256sum >> SHA256SUMS && \
     find web -type f | sort | xargs sha256sum >> SHA256SUMS
 

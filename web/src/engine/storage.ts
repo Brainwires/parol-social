@@ -7,7 +7,7 @@
 import type { Storage, StoreName } from "./platform.ts";
 import type { DeliveryState, Direction, PairingMark, Verification } from "./types.ts";
 
-export const DB_NAME = "parolnet-web";
+export const DB_NAME = "rtci-chat-web";
 export const DB_VERSION = 2;
 
 /** The store that holds the storage keys (./vault.ts). Never sealed, never the engine's. */
@@ -81,7 +81,7 @@ export interface ContactRow {
   addedMs: number;
   verified: Verification;
   verifiedMs: number | null;
-  /** Both people confirmed the pairing's verification code (PNP-003 §5.5). */
+  /** Both people confirmed the pairing's verification code (RCP-003 §5.5). */
   sasVerified?: boolean;
   /**
    * A pairing with this contact is under way. A pairing lives in memory only, so a row found

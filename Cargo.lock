@@ -2976,465 +2976,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parolnet-app"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ciborium",
- "ed25519-dalek 2.2.0",
- "futures-util",
- "hex",
- "opus-rs",
- "parolnet-app",
- "parolnet-core",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-rtc",
- "parolnet-store",
- "parolnet-transfer",
- "qrcode",
- "rand 0.8.8",
- "rcgen",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "tracing-subscriber",
- "webpki-roots 1.0.12",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-authority-cli"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "clap",
- "ed25519-dalek 2.2.0",
- "hex",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-relay",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-clause"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "parolnet-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ciborium",
- "clap",
- "ed25519-dalek 2.2.0",
- "futures-util",
- "hex",
- "parolnet-core",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-relay",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_bytes",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "tracing-subscriber",
- "voprf",
-]
-
-[[package]]
-name = "parolnet-conformance"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "ciborium",
- "curve25519-dalek 4.1.3",
- "ed25519-dalek 2.2.0",
- "futures-util",
- "h2",
- "hex",
- "hkdf",
- "hmac",
- "http",
- "parolnet-app",
- "parolnet-clause",
- "parolnet-core",
- "parolnet-crypto",
- "parolnet-mesh",
- "parolnet-mls",
- "parolnet-protocol",
- "parolnet-relay",
- "parolnet-relay-server",
- "parolnet-rtc",
- "parolnet-store",
- "parolnet-transfer",
- "parolnet-transport",
- "proptest",
- "qrcode",
- "rand 0.8.8",
- "rand_core 0.6.4",
- "rcgen",
- "rustls",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "socket2",
- "subtle",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.26.2",
- "voprf",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "ciborium",
- "codec2",
- "ed25519-dalek 2.2.0",
- "hex",
- "hmac",
- "js-sys",
- "opus-rs",
- "parolnet-crypto",
- "parolnet-mesh",
- "parolnet-protocol",
- "parolnet-relay",
- "parolnet-transport",
- "rand 0.8.8",
- "rand_core 0.6.4",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-test",
- "tracing",
- "tracing-subscriber",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-crypto"
-version = "0.1.0"
-dependencies = [
- "aes-gcm 0.10.3",
- "argon2",
- "chacha20poly1305 0.10.1",
- "curve25519-dalek 4.1.3",
- "ed25519-dalek 2.2.0",
- "hex",
- "hkdf",
- "hmac",
- "ml-kem",
- "proptest",
- "rand 0.8.8",
- "rand_core 0.10.1",
- "rand_core 0.6.4",
- "serde",
- "serde_bytes",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-mesh"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "ciborium",
- "ed25519-dalek 2.2.0",
- "hkdf",
- "hmac",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-transport",
- "rand 0.8.8",
- "serde",
- "serde_bytes",
- "sha2 0.11.3",
- "socket2",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-test",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-mls"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "hex",
- "mls-rs",
- "mls-rs-codec",
- "mls-rs-core",
- "mls-rs-crypto-rustcrypto",
- "parolnet-crypto",
- "parolnet-protocol",
- "rand 0.8.8",
- "rand_core 0.6.4",
- "serde",
- "serde_bytes",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-protocol"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "ed25519-dalek 2.2.0",
- "hex",
- "parolnet-crypto",
- "proptest",
- "rand 0.8.8",
- "serde",
- "serde_bytes",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-relay"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "ciborium",
- "curve25519-dalek 4.1.3",
- "ed25519-dalek 2.2.0",
- "hex",
- "hickory-resolver",
- "hmac",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-transport",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_bytes",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-test",
- "tracing",
- "voprf",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-relay-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "ciborium",
- "ed25519-dalek 2.2.0",
- "futures-util",
- "hex",
- "hmac",
- "parolnet-crypto",
- "parolnet-mesh",
- "parolnet-protocol",
- "parolnet-relay",
- "parolnet-transport",
- "rand 0.8.8",
- "reqwest",
- "rustls",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "subtle",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "voprf",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-rtc"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "parolnet-rtc",
- "rtci",
- "rtci-audio",
- "rtci-stream-driver",
- "rtci-turn",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-simnet"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "parolnet-app",
- "parolnet-rtc",
- "parolnet-transfer",
- "rtci-audio",
- "rtci-capture",
- "rtci-simnet",
- "rtci-stream-driver",
- "rtci-video",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "parolnet-store"
-version = "0.1.0"
-dependencies = [
- "hex",
- "keyring",
- "rand 0.8.8",
- "rusqlite",
- "serde",
- "serde_json",
- "subtle",
- "thiserror 2.0.21",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-transfer"
-version = "0.1.0"
-dependencies = [
- "chacha20poly1305 0.10.1",
- "ciborium",
- "hex",
- "hkdf",
- "proptest",
- "rand_core 0.6.4",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "parolnet-transport"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "ciborium",
- "futures-util",
- "h2",
- "http",
- "parolnet-crypto",
- "parolnet-protocol",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "serde",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-test",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "parolnet-wasm"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "console_error_panic_hook",
- "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "hex",
- "hmac",
- "js-sys",
- "parolnet-core",
- "parolnet-crypto",
- "parolnet-protocol",
- "parolnet-transfer",
- "rand 0.8.8",
- "serde",
- "serde-wasm-bindgen",
- "serde_bytes",
- "serde_json",
- "serial_test",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "voprf",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "x25519-dalek 2.0.1",
- "zeroize",
-]
-
-[[package]]
 name = "password-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4124,6 +3665,465 @@ dependencies = [
  "anyhow",
  "bytes",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtci-chat-app"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "hex",
+ "opus-rs",
+ "qrcode",
+ "rand 0.8.8",
+ "rcgen",
+ "reqwest",
+ "rtci-chat-app",
+ "rtci-chat-core",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-rtc",
+ "rtci-chat-store",
+ "rtci-chat-transfer",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots 1.0.12",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-authority-cli"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-relay",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-clause"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "rtci-chat-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ciborium",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "hex",
+ "rand 0.8.8",
+ "reqwest",
+ "rtci-chat-core",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-relay",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+ "voprf",
+]
+
+[[package]]
+name = "rtci-chat-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "ciborium",
+ "curve25519-dalek 4.1.3",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "h2",
+ "hex",
+ "hkdf",
+ "hmac",
+ "http",
+ "proptest",
+ "qrcode",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "rcgen",
+ "rtci-chat-app",
+ "rtci-chat-clause",
+ "rtci-chat-core",
+ "rtci-chat-crypto",
+ "rtci-chat-mesh",
+ "rtci-chat-mls",
+ "rtci-chat-protocol",
+ "rtci-chat-relay",
+ "rtci-chat-relay-server",
+ "rtci-chat-rtc",
+ "rtci-chat-store",
+ "rtci-chat-transfer",
+ "rtci-chat-transport",
+ "rustls",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "socket2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.26.2",
+ "voprf",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "ciborium",
+ "codec2",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "hmac",
+ "js-sys",
+ "opus-rs",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "rtci-chat-crypto",
+ "rtci-chat-mesh",
+ "rtci-chat-protocol",
+ "rtci-chat-relay",
+ "rtci-chat-transport",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "tracing-subscriber",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2",
+ "chacha20poly1305 0.10.1",
+ "curve25519-dalek 4.1.3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "hkdf",
+ "hmac",
+ "ml-kem",
+ "proptest",
+ "rand 0.8.8",
+ "rand_core 0.10.1",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-mesh"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "hkdf",
+ "hmac",
+ "rand 0.8.8",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-transport",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "socket2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-mls"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "hex",
+ "mls-rs",
+ "mls-rs-codec",
+ "mls-rs-core",
+ "mls-rs-crypto-rustcrypto",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-protocol"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "proptest",
+ "rand 0.8.8",
+ "rtci-chat-crypto",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-relay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "ciborium",
+ "curve25519-dalek 4.1.3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "hickory-resolver",
+ "hmac",
+ "rand 0.8.8",
+ "reqwest",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-transport",
+ "serde",
+ "serde_bytes",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "voprf",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-relay-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "hex",
+ "hmac",
+ "rand 0.8.8",
+ "reqwest",
+ "rtci-chat-crypto",
+ "rtci-chat-mesh",
+ "rtci-chat-protocol",
+ "rtci-chat-relay",
+ "rtci-chat-transport",
+ "rustls",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "voprf",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-rtc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rtci",
+ "rtci-audio",
+ "rtci-chat-rtc",
+ "rtci-stream-driver",
+ "rtci-turn",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-simnet"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rtci-audio",
+ "rtci-capture",
+ "rtci-chat-app",
+ "rtci-chat-rtc",
+ "rtci-chat-transfer",
+ "rtci-simnet",
+ "rtci-stream-driver",
+ "rtci-video",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "rtci-chat-store"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "keyring",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-transfer"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305 0.10.1",
+ "ciborium",
+ "hex",
+ "hkdf",
+ "proptest",
+ "rand_core 0.6.4",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-transport"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ciborium",
+ "futures-util",
+ "h2",
+ "http",
+ "rand 0.8.8",
+ "rcgen",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rustls",
+ "serde",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-test",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "rtci-chat-wasm"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "console_error_panic_hook",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "js-sys",
+ "rand 0.8.8",
+ "rtci-chat-core",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-transfer",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_bytes",
+ "serde_json",
+ "serial_test",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "voprf",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -6077,10 +6077,10 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519-dalek 2.2.0",
  "hex",
- "parolnet-core",
- "parolnet-crypto",
- "parolnet-protocol",
  "regex",
+ "rtci-chat-core",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
  "serde",
  "serde_json",
  "sha2 0.11.3",

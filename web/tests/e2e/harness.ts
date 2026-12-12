@@ -16,12 +16,12 @@ export const TEST_OUT_DIR = fileURLToPath(new URL("../../out-test", import.meta.
 export const ARTIFACTS_DIR = fileURLToPath(new URL("./artifacts", import.meta.url));
 
 const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
-/** The relay binary: PAROLNET_RELAY_BIN, or cargo's debug build of this repository. */
-export const RELAY_BIN = process.env.PAROLNET_RELAY_BIN ??
+/** The relay binary: RTCI_CHAT_RELAY_BIN, or cargo's debug build of this repository. */
+export const RELAY_BIN = process.env.RTCI_CHAT_RELAY_BIN ??
   join(
     process.env.CARGO_TARGET_DIR ?? join(REPO_DIR, "target"),
     "debug",
-    process.platform === "win32" ? "parolnet-relay.exe" : "parolnet-relay",
+    process.platform === "win32" ? "rtci-chat-relay.exe" : "rtci-chat-relay",
   );
 
 export interface Server {
@@ -124,10 +124,10 @@ export async function workerVersion(page: Page): Promise<string> {
 async function startRelay(): Promise<{ port: number; stop(): void }> {
   if (!existsSync(RELAY_BIN)) {
     throw new Error(
-      `relay binary not found: ${RELAY_BIN} (cargo build -p parolnet-relay-server --bin parolnet-relay, or set PAROLNET_RELAY_BIN)`,
+      `relay binary not found: ${RELAY_BIN} (cargo build -p rtci-chat-relay-server --bin rtci-chat-relay, or set RTCI_CHAT_RELAY_BIN)`,
     );
   }
-  const dir = mkdtempSync(join(tmpdir(), "parolnet-web-relay-"));
+  const dir = mkdtempSync(join(tmpdir(), "rtci-chat-web-relay-"));
   // Port 0: the relay picks its own and reports it (relay-process.mjs).
   let started;
   try {

@@ -476,7 +476,7 @@ function About() {
         </a>
       </p>
       <p>
-        {/* parol.social's notice, served next to the app (server/privacy.html; PRIVACY.md). */}
+        {/* rtci.chat's notice, served next to the app (server/privacy.html; PRIVACY.md). */}
         <a
           className="link"
           href="/privacy.html"
