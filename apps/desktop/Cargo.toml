@@ -17,7 +17,7 @@ parolnet-app = { path = "../../crates/parolnet-app", features = ["keychain"] }
 # camera + pixel conversion + synthetic patterns (rtci-capture).
 rtci-audio = { version = "0.8.0", default-features = false, features = ["opus", "aec3", "audio-io"] }
 rtci-capture = { version = "0.8.0", default-features = false, features = ["synthetic", "convert", "camera"] }
-rtci-video = { version = "0.8.0", default-features = false, features = ["libvpx"] }
+rtci-video = { version = "0.8.2", default-features = false, features = ["libvpx"] }
 
 # GPUI: exact pins, Cargo.lock committed; upgrades are their own train. gpui-pre is the
 # snapshot of zed@main that gpui-component publishes against (docs/m0-spike.md, "GPUI pin").

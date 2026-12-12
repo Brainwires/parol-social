@@ -3900,9 +3900,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-video"
-version = "0.8.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd23591fa72f68b55f08afb8b39f90d1e1ddc6f840049df7dc3e376779b00aaa"
+checksum = "c189c2d74b8661c7ac20bf63d7eb2ea22bc673d736e8753dcb9dafffeba9d2cf"
 dependencies = [
  "bytes",
  "libloading",
