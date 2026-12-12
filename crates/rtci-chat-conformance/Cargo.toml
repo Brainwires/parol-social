@@ -15,6 +15,8 @@ rtci-chat-clause = { path = "../rtci-chat-clause" }
 rtci-chat-crypto = { workspace = true }
 rtci-chat-protocol = { workspace = true }
 rtci-chat-mls = { workspace = true }
+rtci-chat-sframe = { workspace = true }
+rtci-chat-sfu = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
@@ -31,6 +33,8 @@ rtci-chat-clause = { path = "../rtci-chat-clause" }
 rtci-chat-crypto = { workspace = true, features = ["test-hooks"] }
 rtci-chat-protocol = { workspace = true }
 rtci-chat-mls = { workspace = true }
+rtci-chat-sframe = { workspace = true }
+rtci-chat-sfu = { workspace = true }
 rtci-chat-transport = { workspace = true }
 rtci-chat-mesh = { workspace = true }
 rtci-chat-relay = { workspace = true }
@@ -39,6 +43,8 @@ rtci-chat-core = { workspace = true, features = ["native", "mesh"] }
 # The native client's ICE policy and re-probing (RCP-001 §10.5, MUST-082 / SHOULD-019).
 rtci-chat-app = { workspace = true }
 rtci-chat-rtc = { workspace = true }
+rtci = { workspace = true }
+rtci-audio = { workspace = true, features = ["opus"] }
 # RCP-010 file transfer.
 rtci-chat-transfer = { workspace = true }
 # RCP-014: the migration of a single-device store (tests/rcp_014_sessions.rs).

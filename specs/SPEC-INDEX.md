@@ -20,10 +20,10 @@ This index is the authoritative registry of RTCI Chat Protocol (RCP) specificati
 | RCP-010 | File Transfer | 0.2 | CANDIDATE | 36 | 7 | 2 | 45 | M 36/36 · S 3/7 · MAY 2/2 |
 | RCP-011 | 1:1 Calls | 0.7 | CANDIDATE | 38 | 9 | 1 | 48 | M 38/38 · S 9/9 · MAY 1/1 |
 | RCP-012 | MLS Groups | 0.1 | DRAFT | 26 | 4 | 2 | 32 | M 26/26 · S 4/4 · MAY 2/2 |
-| RCP-013 | SFrame and SFU Group Calls | 0.1 | DRAFT | 22 | 4 | 2 | 28 | M 0/22 · S 0/4 · MAY 0/2 |
+| RCP-013 | SFrame and SFU Group Calls | 0.1 | DRAFT | 22 | 4 | 2 | 28 | M 22/22 · S 4/4 · MAY 2/2 |
 | RCP-014 | Multi-Device Accounts | 0.8 | DRAFT | 114 | 13 | 4 | 131 | M 95/114 · S 6/13 · MAY 2/4 |
 | RCP-015 | Post-Quantum Ratchet | 0.6 | DRAFT | 24 | 1 | 2 | 27 | M 24/24 · S 1/1 · MAY 2/2 |
-| **Totals** | — | — | — | **832** | **139** | **43** | **1014** | **M 772/832 · S 117/139 · MAY 15/43** |
+| **Totals** | — | — | — | **832** | **139** | **43** | **1014** | **M 794/832 · S 121/139 · MAY 17/43** |
 
 The gate (`cargo xtask clauses --check`) requires a test for every MUST and every SHOULD clause, and that every `#[clause]` id is one a spec publishes. CI runs the report without `--check` for now: many of the tests the column counts do not exercise the implementation (`docs/conformance-audit/`), and the gate goes back on when the coverage is real. MAY clauses are reported and not required: an implementation need not take an option, and an option it does not take has nothing to test.
 

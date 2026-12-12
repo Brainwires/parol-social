@@ -1,0 +1,29 @@
+[package]
+name = "rtci-chat-sfu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-plaintext Selective Forwarding Unit (SFU) policy and routing wrapper over rtci-sfu for RTCI Chat group calls (RCP-013)"
+
+[dependencies]
+rtci = { workspace = true }
+rtci-sfu = { workspace = true }
+rtci-chat-crypto = { workspace = true }
+rtci-chat-protocol = { workspace = true }
+rtci-chat-mls = { workspace = true }
+
+bytes = "1.12"
+ciborium = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+rand_core = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rtci-chat-sframe = { workspace = true }
