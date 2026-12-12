@@ -33,6 +33,10 @@ thiserror.workspace = true
 
 curve25519-dalek.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02.workspace = true
+getrandom_03.workspace = true
+
 [dev-dependencies]
 # `hazmat` gives the unit tests ML-KEM.Encaps_internal (FIPS 203 Algorithm 17) for the NIST
 # ACVP known answers (src/mlkem_acvp_kat.rs); dev-only, never in a production build.
