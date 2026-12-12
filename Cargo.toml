@@ -55,7 +55,7 @@ rtci-audio = { version = "0.8.0", default-features = false }
 rtci-capture = { version = "0.8.0", default-features = false }
 rtci-simnet = { version = "0.8.0", default-features = false }
 rtci-turn = { version = "0.8.0", default-features = false }
-rtci-video = { version = "0.8.0", default-features = false }
+rtci-video = { version = "0.8.2", default-features = false }
 
 # Crypto
 x25519-dalek = { version = "2", features = ["static_secrets"] }
