@@ -1,0 +1,42 @@
+{
+  "clauses": [
+    "RCP-013-MUST-005"
+  ],
+  "description": "Canonical RCP-013 MlsKeyIdLayout(E=4 epoch bits, S=8 sender leaf bits, 52 context bits): KID = (context << 12) | ((sender & 0xFF) << 4) | (epoch & 0x0F).",
+  "layout": {
+    "epoch_bits": 4,
+    "sender_bits": 8,
+    "max_sender_index_exclusive": 256
+  },
+  "valid_cases": [
+    {
+      "epoch": 0,
+      "sender_index": 0,
+      "context_id": 0,
+      "expected_kid": 0,
+      "expected_epoch_slot": 0
+    },
+    {
+      "epoch": 1,
+      "sender_index": 2,
+      "context_id": 0,
+      "expected_kid": 33,
+      "expected_epoch_slot": 1
+    },
+    {
+      "epoch": 17,
+      "sender_index": 5,
+      "context_id": 1,
+      "expected_kid": 4177,
+      "expected_epoch_slot": 1
+    },
+    {
+      "epoch": 31,
+      "sender_index": 255,
+      "context_id": 2,
+      "expected_kid": 12287,
+      "expected_epoch_slot": 15
+    }
+  ],
+  "invalid_sender_indices": [256, 257, 1024]
+}
