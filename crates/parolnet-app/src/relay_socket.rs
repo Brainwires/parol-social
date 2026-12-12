@@ -40,13 +40,13 @@ fn tls_config(anchors: &[Vec<u8>]) -> Result<rustls::ClientConfig, String> {
             .add(rustls::pki_types::CertificateDer::from(der.clone()))
             .map_err(|e| format!("relay trust anchor: {e}"))?;
     }
-    Ok(
-        rustls::ClientConfig::builder_with_provider(crate::tls_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("relay TLS: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("relay TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.kx_selector = &parolnet_rtc::rtci::dtls::rustls_provider::HybridKeyShareSelector;
+    Ok(config)
 }
 
 /// Connect to the relay at `url` (`ws://` or `wss://`): TCP with keepalive, TLS for `wss`
@@ -173,8 +173,8 @@ mod tests {
             groups,
             [
                 NamedGroup::X25519MLKEM768,
-                // SecP384r1MLKEM1024 (RFC 10024): rustls 0.23 has no name for it.
-                NamedGroup::Unknown(0x11ed),
+                // SecP384r1MLKEM1024 (RFC 10024): named in rustls 0.23.49+, Unknown(0x11ed) before.
+                NamedGroup::from(0x11ed),
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1
@@ -224,8 +224,14 @@ mod tests {
     // classical server this test needs.
     #[allow(deprecated)]
     fn a_classical_server_takes_the_x25519_share_without_a_hello_retry() {
-        // rustls's own ring provider: X25519, secp256r1, secp384r1, no ML-KEM.
-        let (server, anchor) = server(rustls::crypto::ring::default_provider());
+        // Classical-only server offering X25519 and P-256 (P-384 is omitted because
+        // rustls 0.23.49 servers rank secp384r1 ahead of X25519 regardless of client
+        // key-share preference).
+        let mut classical = rustls::crypto::ring::default_provider();
+        classical
+            .kx_groups
+            .retain(|g| g.name() != NamedGroup::secp384r1);
+        let (server, anchor) = server(classical);
         let (client, _server) = handshake(server, anchor);
         assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
         assert_eq!(
