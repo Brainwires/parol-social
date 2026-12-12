@@ -343,10 +343,10 @@ impl rustls::client::KeyShareSelector for ProfileKeyShareSelector {
         let mut selection = rustls::client::KeyShareSelection::new().with(0);
         // Only pair a classical fallback when the leading group itself is a PQ hybrid
         // (X25519MLKEM768 = 0x11EC, SecP384r1MLKEM1024 = 0x11ED, SecP256r1MLKEM768 = 0x11EB).
-        if matches!(u16::from(first.name()), 0x11EC | 0x11ED | 0x11EB)
+        if matches!(u16::from(first.name()), 0x11EB..=0x11ED)
             && let Some(idx) = supported
                 .iter()
-                .position(|g| !matches!(u16::from(g.name()), 0x11EC | 0x11ED | 0x11EB))
+                .position(|g| !matches!(u16::from(g.name()), 0x11EB..=0x11ED))
         {
             selection.insert(idx);
         }
