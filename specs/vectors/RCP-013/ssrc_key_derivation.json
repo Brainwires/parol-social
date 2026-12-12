@@ -1,0 +1,19 @@
+{
+  "clauses": [
+    "RCP-013-MUST-007"
+  ],
+  "description": "Deterministic draft-ietf-avtcore-rtp-sframe §7 per-SSRC key derivation: HKDF-Expand(HKDF-Extract(ssrc_be32, base_key), \"SFrame 1.0 RTP Stream\", Nh) for AES_128_GCM_SHA256_128 (Nh=32) and AES_256_GCM_SHA512_128 (Nh=64).",
+  "input": {
+    "label_ascii": "SFrame 1.0 RTP Stream",
+    "base_key_16": "42424242424242424242424242424242",
+    "base_key_32": "4242424242424242424242424242424242424242424242424242424242424242",
+    "ssrc_a": 287454020,
+    "ssrc_b": 1432778632
+  },
+  "expected": {
+    "aes128_ssrc_a_key": "d2644695036fa4b90104e0d7d871a2ca035f905d2e4ba770f8b462bfa4bca534",
+    "aes128_ssrc_b_key": "fc498d154f78d2043435de0f9fa29b2e4732dc39a2bcde047ff0e9bde16db0f1",
+    "aes256_ssrc_a_key": "fbc47b32273ed1169f4594e9a3c3f8331eb66e4ddda82e9cae32a233f94d23a78d8b29e4a171b52253d8f90397d19418ff8c9a168858d7e27a67e5ebe400bb9e",
+    "aes256_ssrc_b_key": "e5bc88b1ca548877447d0afdf40209de368f74df17a2b8cd44a8bcea3895b1392b1089ec8603305a3bf322fac58303e9888474f8fcfbed8856031ce48ba9034e"
+  }
+}

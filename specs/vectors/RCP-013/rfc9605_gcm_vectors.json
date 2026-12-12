@@ -1,0 +1,37 @@
+{
+  "clauses": [
+    "RCP-013-MUST-001",
+    "RCP-013-MUST-008",
+    "RCP-013-MUST-009"
+  ],
+  "description": "Official RFC 9605 Appendix C.3 SFrame Known Answer Tests for AES_128_GCM_SHA256_128 (0x0004) and AES_256_GCM_SHA512_128 (0x0005), verified against pure-Rust RtciChatSFrameCryptoProvider.",
+  "common": {
+    "kid": 291,
+    "kid_hex": "0123",
+    "ctr": 17767,
+    "ctr_hex": "4567",
+    "base_key": "000102030405060708090a0b0c0d0e0f",
+    "metadata_ascii": "IETF SFrame WG",
+    "metadata_hex": "4945544620534672616d65205747",
+    "plaintext_ascii": "draft-ietf-sframe-enc",
+    "plaintext_hex": "64726166742d696574662d736672616d652d656e63",
+    "header_hex": "9901234567"
+  },
+  "cases": [
+    {
+      "suite_id": 4,
+      "suite_name": "AES_128_GCM_SHA256_128",
+      "key_len": 16,
+      "tag_len": 16,
+      "ciphertext": "9901234567b7412c2513a1b66dbb48841bbaf17f598751176ad847681a69c6d0b091c07018ce4adb34eb"
+    },
+    {
+      "suite_id": 5,
+      "suite_name": "AES_256_GCM_SHA512_128",
+      "key_len": 32,
+      "tag_len": 16,
+      "ciphertext": "990123456794f509d36e9beacb0e261d99c7d1e972f1fed787d4049f17ca21353c1cc24d56ceabced279"
+    }
+  ],
+  "unsupported_suite_ids": [0, 1, 2, 3, 6, 7, 8, 65535]
+}

@@ -8,7 +8,7 @@ description = "Async driver for the sans-I/O rtci peer connection (native only)"
 
 [dependencies]
 rtci.workspace = true
-rtci-audio.workspace = true
+rtci-audio = { workspace = true, features = ["opus"] }
 rtci-stream-driver.workspace = true
 rtci-turn = { workspace = true, features = ["server"], optional = true }
 bytes = "1.12"

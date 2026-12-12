@@ -98,12 +98,15 @@ use tokio::sync::{mpsc, oneshot};
 pub use rtci;
 pub use rtci_stream_driver;
 
+pub mod audio_neteq;
 pub use rtci_audio::jitter;
+pub use rtci_audio::neteq;
 pub mod monitor;
 #[cfg(feature = "test-turn")]
 pub mod test_turn;
 mod turn_server;
 
+pub use audio_neteq::{NetEqAudioPlayout, NetEqJitterBuffer};
 pub use monitor::NetworkMonitor;
 pub use turn_server::{TurnServer, parse_turn_uri};
 
@@ -343,9 +346,9 @@ pub struct RtcConfig {
     /// Run congestion control on what this connection sends (see [`CongestionConfig`]).
     pub congestion: Option<CongestionConfig>,
     /// De-jitter received audio: its RTP packets are delivered in sequence order at an even
-    /// pace, held just long enough to cover how late packets have recently been (see
-    /// [`jitter::AudioJitterBuffer`]). For connections whose audio is played. Video is never
-    /// held: its receiver reassembles frames and has to see late retransmissions.
+    /// pace, driven by NetEQ's adaptive arrival-delay histogram ([`NetEqJitterBuffer`],
+    /// `rtci_audio::neteq`). For connections whose audio is played. Video is never held: its
+    /// receiver reassembles frames and has to see late retransmissions.
     pub jitter_buffer: bool,
     /// When making an offer, open a data channel with this label first.
     pub data_channel: Option<String>,
@@ -1429,8 +1432,8 @@ struct Driver {
     data_channel: Option<String>,
     /// track id → (receiver, whether its first packet was reported)
     tracks: BTreeMap<MediaStreamTrackId, (RTCRtpReceiverId, bool)>,
-    /// Audio tracks whose packets are de-jittered before they are delivered.
-    audio_jitter: Option<BTreeMap<MediaStreamTrackId, jitter::AudioJitterBuffer>>,
+    /// Audio tracks whose packets are de-jittered via NetEQ before they are delivered.
+    audio_jitter: Option<BTreeMap<MediaStreamTrackId, NetEqJitterBuffer>>,
     dropped_rtp: u64,
     /// Messages sent with [`RtcHandle::send_text_acked`] that the peer has not acknowledged
     /// yet, oldest first.
@@ -1660,9 +1663,7 @@ impl Driver {
                     // RTP now comes from another address, over a path of another delay: the
                     // jitter buffers measure "on time" afresh (RFC 8445 section 12.2).
                     if let Some(buffers) = self.audio_jitter.as_mut() {
-                        buffers
-                            .values_mut()
-                            .for_each(jitter::AudioJitterBuffer::rebase);
+                        buffers.values_mut().for_each(NetEqJitterBuffer::rebase);
                     }
                     self.emit(RtcEvent::SelectedCandidatePairChanged).await;
                 }
@@ -1766,7 +1767,7 @@ impl Driver {
                         let clock_rate = self.codecs.opus.clock_rate;
                         buffers
                             .entry(track_id)
-                            .or_insert_with(|| jitter::AudioJitterBuffer::new(clock_rate))
+                            .or_insert_with(|| NetEqJitterBuffer::new(clock_rate))
                             .push(self.runtime.now(), packet);
                         continue;
                     }
@@ -1824,7 +1825,7 @@ impl Driver {
         self.audio_jitter
             .as_ref()?
             .values()
-            .filter_map(jitter::AudioJitterBuffer::next_release)
+            .filter_map(NetEqJitterBuffer::next_release)
             .min()
     }
 
