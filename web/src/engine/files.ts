@@ -1,4 +1,4 @@
-// Where received files are kept while they arrive (PNP-010): two implementations of
+// Where received files are kept while they arrive (RCP-010): two implementations of
 // `FileStore`. A file is stored as a sequence of segments, each written once from front to
 // back, so nothing ever rewrites or copies what is already there and the finished file is a
 // `Blob` over the segments, not a buffer in memory.
@@ -94,7 +94,7 @@ interface OpfsDir {
 }
 
 /** The directory inside the origin private file system that holds every transfer's parts. */
-const ROOT = "parolnet-transfers";
+const ROOT = "rtci-chat-transfers";
 
 type OpfsRoot = { getDirectory?(): Promise<unknown> } | undefined;
 
@@ -114,7 +114,7 @@ export async function clearStoredFiles(storage: OpfsRoot = pageStorage()): Promi
   } catch { /* nothing stored, or no OPFS here */ }
 }
 
-/** Segments in OPFS: `parolnet-transfers/<transfer id>/<index>`. */
+/** Segments in OPFS: `rtci-chat-transfers/<transfer id>/<index>`. */
 export class OpfsFileStore implements FileStore {
   readonly persistent = true;
 

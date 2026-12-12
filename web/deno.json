@@ -1,14 +1,14 @@
 {
   "tasks": {
-    "dev": "PAROLNET_BUILD=test denext dev .",
+    "dev": "RTCI_CHAT_BUILD=test denext dev .",
     "tokens": "denext deno run --allow-read=. --allow-write=src/design scripts/gen-tokens.ts",
     "build-wasm": "denext deno run -A scripts/build-wasm.ts",
     "build": "denext task tokens && denext export . && denext deno run --allow-read=. --allow-write=out scripts/postexport.ts",
-    "build:test": "denext task tokens && PAROLNET_BUILD=test denext export . && denext deno run --allow-read=. --allow-write=out,out-test scripts/postexport.ts --test",
+    "build:test": "denext task tokens && RTCI_CHAT_BUILD=test denext export . && denext deno run --allow-read=. --allow-write=out,out-test scripts/postexport.ts --test",
     "export": "denext task build",
     "serve": "node tests/e2e/static-server.mjs",
     "test": "denext test tests/unit && denext task test:engine",
-    "test:engine": "denext deno test --allow-read=.,../specs --allow-env=PAROLNET_WASM_PKG tests/engine",
+    "test:engine": "denext deno test --allow-read=.,../specs --allow-env=RTCI_CHAT_WASM_PKG tests/engine",
     "e2e": "cd tests/e2e && npm ci && npx playwright test --project=chromium --project=firefox --project=webkit",
     "e2e:flows": "cd tests/e2e && npm ci && npx playwright test --project=flows-chromium --project=flows-firefox --project=flows-webkit",
     "engine:e2e:build": "denext deno run --allow-read --allow-write --allow-run --allow-env tests/engine/e2e/build.ts",

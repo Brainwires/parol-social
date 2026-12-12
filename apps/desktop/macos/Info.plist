@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>ParolNet</string>
+	<string>RTCI Chat</string>
 	<key>NSCameraUsageDescription</key>
-	<string>ParolNet uses the camera for video calls. Video goes only to the contact you are calling, end-to-end encrypted.</string>
+	<string>RTCI Chat uses the camera for video calls. Video goes only to the contact you are calling, end-to-end encrypted.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>ParolNet uses the microphone for voice and video calls. Audio goes only to the contact you are calling, end-to-end encrypted.</string>
+	<string>RTCI Chat uses the microphone for voice and video calls. Audio goes only to the contact you are calling, end-to-end encrypted.</string>
 </dict>
 </plist>

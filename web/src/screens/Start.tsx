@@ -19,7 +19,7 @@ export function Loading() {
     : 0;
   return (
     <main className="start" data-testid="loading">
-      <h1 className="start__name">ParolNet</h1>
+      <h1 className="start__name">RTCI Chat</h1>
       <p className="start__status" role="status" data-testid="loading-status">
         {t("boot.loading", { percent })}
       </p>
@@ -47,7 +47,7 @@ export function FirstRun() {
 
   return (
     <main className="start" data-testid="first-run">
-      <h1 className="start__name" tabIndex={-1} ref={heading}>ParolNet</h1>
+      <h1 className="start__name" tabIndex={-1} ref={heading}>RTCI Chat</h1>
       <p className="start__lead">{t("firstRun.lead")}</p>
       <p className="start__body">{t("firstRun.body")}</p>
       <Button variant="primary" testId="first-run-start" disabled={starting} onClick={start}>

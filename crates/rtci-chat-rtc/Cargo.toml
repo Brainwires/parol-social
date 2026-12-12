@@ -1,0 +1,30 @@
+[package]
+name = "rtci-chat-rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Async driver for the sans-I/O rtci peer connection (native only)"
+
+[dependencies]
+rtci.workspace = true
+rtci-audio.workspace = true
+rtci-stream-driver.workspace = true
+rtci-turn = { workspace = true, features = ["server"], optional = true }
+bytes = "1.12"
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[features]
+# A minimal in-process TURN server (UDP, long-term credentials) for tests: this crate's and
+# rtci-chat-app's. Never enabled in a shipped build.
+test-turn = ["dep:rtci-turn"]
+
+[dev-dependencies]
+rtci-chat-rtc = { path = ".", features = ["test-turn"] }
+rtci-stream-driver = { workspace = true, features = ["runtime-mock"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

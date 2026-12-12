@@ -1,7 +1,7 @@
 # Web port: on the wire
 
 Part of the [porting inventory](inventory.md). The conventions (paths, **[s3]**, **DEVIATION**) are
-explained there. Desktop-core references are to `crates/parolnet-app/src/` on master.
+explained there. Desktop-core references are to `crates/rtci-chat-app/src/` on master.
 
 ## 3. Relay WebSocket protocol as the client speaks it
 
@@ -27,7 +27,7 @@ explained there. Desktop-core references are to `crates/parolnet-app/src/` on ma
 |---|---|---|
 | open | client → `{"type":"register","peer_id":"<64hex>"}` | `sw.source.js:483-485` |
 | relay | ← `{"type":"challenge","nonce":"<hex>"}` | handled `messaging.js:302-325` |
-| client | → `{"type":"register","peer_id":"<64hex>","pubkey":"<Ed25519 pk hex>","signature":"<hex, Ed25519 over the register message: label, nonce, pin, relay name; PNP-001 §10.7>","nonce":"<same hex>","relay":"<host:port the socket was opened to>"}` (since PNP-001 v0.17; before, the signature was over the bare nonce and there was no `relay`) | page signs (`messaging.js:306-315`), SW sends (`sw.source.js:671-680`) |
+| client | → `{"type":"register","peer_id":"<64hex>","pubkey":"<Ed25519 pk hex>","signature":"<hex, Ed25519 over the register message: label, nonce, pin, relay name; RCP-001 §10.7>","nonce":"<same hex>","relay":"<host:port the socket was opened to>"}` (since RCP-001 v0.17; before, the signature was over the bare nonce and there was no `relay`) | page signs (`messaging.js:306-315`), SW sends (`sw.source.js:671-680`) |
 | relay | ← `{"type":"registered", "profile":"signaling-only"\|"relay", "online_peers":…}`; a missing `profile` is treated as `"relay"` | `messaging.js:327-333`, `relay-profile.js:28-30` |
 | on `registered` | client → `watch` (§3.3), the discovery tick, refetch of `/turn-credentials` | `connection.js:576-581`, `webrtc.js:238-241` |
 | keepalive | → `{"type":"ping","ts":<ms>}` every 20 s; `pong` ignored; any inbound frame resets liveness; closed with code 4000 after 40 s of silence (checked every 5 s) | `sw.source.js:404-458,495-513` |
@@ -35,7 +35,7 @@ explained there. Desktop-core references are to `crates/parolnet-app/src/` on ma
 | identity change | a socket may register one PeerId: a new id closes with code 4001 and re-registers on a fresh socket | `sw.source.js:656-670` |
 
 The desktop matches this flow (`signaling.rs:120-173`). **DEVIATION (desktop):** it pings every 25 s and
-has no silence timeout (`signaling.rs:28`). PNP-001-MUST-065 and MUST-066 require 20 s / 40 s; keep
+has no silence timeout (`signaling.rs:28`). RCP-001-MUST-065 and MUST-066 require 20 s / 40 s; keep
 20 s / 40 s in the web client.
 
 Other behaviour of the current client:
@@ -44,7 +44,7 @@ Other behaviour of the current client:
   for more than 8 s; it also nudges on `visibilitychange` and `focus` (`boot.js:254-281`). Not needed
   once the socket lives in the page; a page-side reconnect on `online` and `visibilitychange` is enough.
 - `connMgr.registerPeer` posts an extra unauthenticated `register` on boot (`boot.js:130`,
-  `sw.source.js:666-669`). The relay allows at most 4 `register` frames per socket (PNP-001-MUST-075);
+  `sw.source.js:666-669`). The relay allows at most 4 `register` frames per socket (RCP-001-MUST-075);
   the new client should send exactly two (plain, then signed).
 - Frames posted while the SW socket is not OPEN are silently dropped (`sw.source.js:672,684,694,702`).
   `sendSignaling` reports success from the possibly stale `_swRelayConnected` flag (`connection.js:84-88`).
@@ -82,7 +82,7 @@ Incoming: the same with `from` in place of `to` (`messaging.js:354-362`).
   The desktop expects exactly that (`wire.rs:174-180`).
 - Size caps the client checks: SDP payload ≤ 16384 (warning only, `webrtc.js:452-454`), ICE payload ≤ 2048
   (dropped, `webrtc.js:481`), at most 4 late `rtc_ice` per attempt (`relay-profile.js:214-216`,
-  `webrtc.js:479`). These match PNP-001-MUST-072.
+  `webrtc.js:479`). These match RCP-001-MUST-072.
 
 ### 3.5 Errors handled
 
@@ -96,7 +96,7 @@ The frame is `{"type":"error","code":…,"message":…,"peer_id"?}` (`messaging.
 | `payload_too_large`, `not_registered` | ignored |
 | (no code) `message:"peer not connected"` | toast (`messaging.js:384-386`); relay profile only |
 
-Rate limits the client must respect (PNP-001 §10.5, `webrtc.js:15-19`):
+Rate limits the client must respect (RCP-001 §10.5, `webrtc.js:15-19`):
 
 - per sender: 60 signaling frames/min and 240/h; per (sender, recipient): 64 per 10 min;
 - client-side stagger: at most 3 new offers per 10 s window (`relay-profile.js:121-135`, `webrtc.js:383-399`).
@@ -110,9 +110,9 @@ DROP (relay profile only):
 
 | Endpoint | Caller | Signaling-only | Disposition |
 |---|---|---|---|
-| `GET {relay http base}/turn-credentials` → `{uris:[…], username, credential, profile}` | `webrtc.js:243-272`. The base is the relay URL with `ws`→`http` and `/ws` stripped (`webrtc.js:227-231`). Only `stun:`/`stuns:` URIs are kept on a signaling-only answer (`relay-profile.js:221-235`). Also sets the profile (`webrtc.js:259`). Logs `[WebRTC] ICE servers from <url> …`, which interop checks must **not** appear (§11) | Returns STUN URIs only (PNP-001-MUST-071) | **PORT**, STUN only, like the desktop (`ice.rs:43-94`) |
-| `GET https://parol.social/turn-credentials` | fallback when our relay announces nothing (`webrtc.js:224-225,248`) | — | **DROP**. A third-party request that leaks the client IP. The interop harness has to block it (`pwa-interop.mjs:24-27,356-358,375,468-469` [s3]) |
-| `GET /bootstrap?exclude=<peerId>` | `connection.js:583-608`, relay profile only | Answers `[]` (PNP-001-SHOULD-017) | **DROP** |
+| `GET {relay http base}/turn-credentials` → `{uris:[…], username, credential, profile}` | `webrtc.js:243-272`. The base is the relay URL with `ws`→`http` and `/ws` stripped (`webrtc.js:227-231`). Only `stun:`/`stuns:` URIs are kept on a signaling-only answer (`relay-profile.js:221-235`). Also sets the profile (`webrtc.js:259`). Logs `[WebRTC] ICE servers from <url> …`, which interop checks must **not** appear (§11) | Returns STUN URIs only (RCP-001-MUST-071) | **PORT**, STUN only, like the desktop (`ice.rs:43-94`) |
+| `GET https://rtci.chat/turn-credentials` | fallback when our relay announces nothing (`webrtc.js:224-225,248`) | — | **DROP**. A third-party request that leaks the client IP. The interop harness has to block it (`pwa-interop.mjs:24-27,356-358,375,468-469` [s3]) |
+| `GET /bootstrap?exclude=<peerId>` | `connection.js:583-608`, relay profile only | Answers `[]` (RCP-001-SHOULD-017) | **DROP** |
 | `GET /peers/lookup?id=` | `peer-relay-cache.js:322-324` | — | **DROP** |
 | `GET {relay}/directory` | `relay-client.js:351-353`, at boot for every known relay (`boot.js:215`) | readable | **DROP** (the result is never used for routing) |
 | `POST /tokens/issue`, `POST /telemetry` | `token-pool.js:442`, `telemetry.js:35` | not served | **DROP** |
@@ -168,7 +168,7 @@ DROP (relay profile only):
   - Retries stop while the peer is known offline.
 - **No-path detection.** On failure, `emitPath('failed', {intent})` fires. The chat banner shows "No
   direct path to …" if the user acted in the last 10 min or messages are queued, with at most one toast
-  per peer per 10 min (`ui-chat.js:202-252`). Path events (`parolnet:peer-path`):
+  per peer per 10 min (`ui-chat.js:202-252`). Path events (`rtci-chat:peer-path`):
 
   | State | Emitted at |
   |---|---|
@@ -178,13 +178,13 @@ DROP (relay profile only):
   | `binding-failed` | `webrtc.js:747` |
   | `open`, only after the binding verifies | `webrtc.js:757` |
 
-### 4.3 The `parolnet` data channel
+### 4.3 The `rtci-chat` data channel
 
-- The offerer creates it: `pc.createDataChannel('parolnet', {ordered: true})` (`webrtc.js:505`). It is
+- The offerer creates it: `pc.createDataChannel('rtci-chat', {ordered: true})` (`webrtc.js:505`). It is
   reliable, not negotiated, and its id is assigned by SCTP. The desktop uses the same label with default
   options (`wire.rs:17`, `rtc/lib.rs:748-749`).
 - The answerer takes it from `ondatachannel` (`webrtc.js:529-531`). The PWA does not check the label.
-  The desktop accepts only `parolnet` (`engine.rs:1360-1364`).
+  The desktop accepts only `rtci-chat` (`engine.rs:1360-1364`).
 - **All frames are text JSON** (`webrtc.js:545,702,765`):
 
   | Frame | Exact shape | Direction | Disposition |
@@ -209,21 +209,21 @@ On `dc.onopen` (`webrtc.js:541-565`):
    after any decrypted non-binding envelope (`messaging.js:1667-1669`), or after it verifies the peer's
    binding (`webrtc.js:754`).
 5. Start the 20 s binding timer. If no verified binding arrives, `connectionFailed` closes the
-   connection and retries (`webrtc.js:558-564`). This is PNP-001-MUST-081.
+   connection and retries (`webrtc.js:558-564`). This is RCP-001-MUST-081.
 
 On receiving 0x14 (`handleChannelBinding`, `webrtc.js:735-759`):
 
 - It looks up the connection by the decrypted sender, then calls
   `channel_binding_verify(body, localSdp, remoteSdp)`.
 - **Mismatch:** an error toast `toast.channelBindingFailed`, `cleanupRTC`, `binding-failed`, retry. This
-  is PNP-001-MUST-080.
+  is RCP-001-MUST-080.
 - **Match:** set `verified`; log `[WebRTC] direct channel verified with <id8>` (the interop driver
   parses it, §11); send our binding if we have not; reset the attempt counter; emit `open`;
   `flushMessageQueue({peerId})`.
 
 The binding body is a CBOR map `{"v":1,"local":[fp…],"remote":[fp…]}`. Each `fp` is
 `"<alg lowercase> <HEX:UPPER>"`, sorted and deduplicated, 1–8 entries
-(`crates/parolnet-protocol/src/channel_binding.rs:40-80`; PNP-001 §10.5.1). The SDPs used are exactly
+(`crates/rtci-chat-protocol/src/channel_binding.rs:40-80`; RCP-001 §10.5.1). The SDPs used are exactly
 `pc.localDescription.sdp` and `pc.remoteDescription.sdp`. The interop tamper case overrides the
 `localDescription` getter once the PC is connected (`pwa-interop.mjs:408-423` [s3]), so the TS port must
 read `pc.localDescription` at binding time, not a cached string.
@@ -235,7 +235,7 @@ read `pc.localDescription` at binding time, not a cached string.
 - the "direct" indicator.
 
 Only the bootstrap envelope and our own binding go out earlier (`sendOnChannel`, `webrtc.js:699-708`).
-This matches the desktop (desktop report §4) and PNP-001-MUST-081/SHOULD-018, except for gossip
+This matches the desktop (desktop report §4) and RCP-001-MUST-081/SHOULD-018, except for gossip
 (inventory §12.1 #2).
 
 ### 4.5 Sender-side queue
@@ -276,9 +276,9 @@ states (desktop report §6). Recommended: store a `state` field on messages in t
 
 ## 5. Message types and envelopes
 
-**Envelope.** `wasm.envelope_encode` produces the PNP-001 §3 CBOR 4-array
+**Envelope.** `wasm.envelope_encode` produces the RCP-001 §3 CBOR 4-array
 `[cleartext_header, ratchet_header, ciphertext, padding]`, padded to exactly 256 / 1024 / 4096 / 16384
-bytes (`lib.rs:403-450`; `crates/parolnet-core/src/envelope.rs:113-163`):
+bytes (`lib.rs:403-450`; `crates/rtci-chat-core/src/envelope.rs:113-163`):
 
 - the timestamp argument is `BigInt(floor(Date.now()/1000))`;
 - `source_hint` is omitted except on the bootstrap envelope.
@@ -306,12 +306,12 @@ Incoming:
 | 0x12 | GROUP_ADMIN | `messaging.js:668-673` | `messaging.js:718-737,1474-1482` | JSON `{action:'invite', groupId, groupName, members}` | DEFER |
 | 0x13 | IDENTITY_ROTATE | `settings.js:709-718` (wasm-built envelopes) | `messaging.js:1489-1558` | wasm JSON payload | see inventory §12.2 |
 | 0x14 | CHANNEL_BINDING | `webrtc.js:721-724` | `webrtc.js:735-759` | CBOR map (§4.4) | PORT |
-| other | — | — | warned and discarded (`messaging.js:1303-1306`), per PNP-001-MUST-008 | — | PORT |
+| other | — | — | warned and discarded (`messaging.js:1303-1306`), per RCP-001-MUST-008 | — | PORT |
 
 The desktop handles only 0x01, 0x03, 0x0B and 0x14 (desktop report §6).
 
 Group and file JSON uses JS number arrays for bytes, which roughly triples the size. Any DEFERred
-redesign should follow PNP-010 / MLS instead.
+redesign should follow RCP-010 / MLS instead.
 
 **Text chat end to end** (`ui-chat.js:278-386`):
 
@@ -385,7 +385,7 @@ signalling and no renegotiation. Camera-off keeps the track. The desktop sends b
   elements), stops local tracks and the timer, and goes back to chat (`ui-chat.js:615-638`,
   `call.js:345-367`).
 - On a remote `hangup`, the same, without signalling (`messaging.js:1420-1431`).
-- PC `failed`, or the 15 s media watchdog, dispatches `parolnet:call-failed` → `hangupCall`
+- PC `failed`, or the 15 s media watchdog, dispatches `rtci-chat:call-failed` → `hangupCall`
   (`call.js:206-225`, `ui-chat.js:433-440`).
 - On a remote `reject`: a toast only (inventory §12.1 #5).
 
@@ -394,17 +394,17 @@ signalling and no renegotiation. Camera-off keeps the track. The desktop sends b
 
 ---
 
-## 7. Pairing (PNP-003)
+## 7. Pairing (RCP-003)
 
 **Code format.** Lower-case hex of the CBOR map
 `{v:1, ik:bstr32 (Ed25519 pk), seed:bstr32, rk:bstr32 (X25519 ratchet pk), relay:null, ts: floor(now/300)*300, net:2}`.
 
 - The map is built by `generate_qr_payload(get_public_key(), null)` (`ui-chat.js:984-988`,
-  `crates/parolnet-core/src/bootstrap.rs:45-81`).
+  `crates/rtci-chat-core/src/bootstrap.rs:45-81`).
 - The QR image encodes the same hex text: version auto, ECC `M` (`ui-chat.js:1015-1036`).
 - The interop driver checks `/^[0-9a-f]{100,}$/i` (`pwa-interop.mjs:639` [s3]). The desktop's code has
   the identical format (`engine.rs:594-603`).
-- Fallbacks `parolnet:<pk or peerId>` (`ui-chat.js:989-1007`) are legacy and cannot pair securely. DROP.
+- Fallbacks `rtci-chat:<pk or peerId>` (`ui-chat.js:989-1007`) are legacy and cannot pair securely. DROP.
 
 **Expiry.** The scanner rejects `ts` older than 1800 s (`bootstrap.rs:95,128-135`). The presenter's
 pending bootstrap lasts until replaced or the page reloads (inventory §2.1).
@@ -415,7 +415,7 @@ pending bootstrap lasts until replaced or the page reloads (inventory §2.1).
    Code opens a 24 h window (`ui-chat.js:1058`).
 2. The scanner's offer is accepted under the window (`webrtc.js:625-632`); the data channel opens.
 3. The scanner's 0x03 envelope arrives. `trial_decrypt` falls back to the pending bootstrap
-   (PNP-001 §5.3.1) and returns `bootstrapped:true` with `source_peer_id` = SHA-256(source_hint)
+   (RCP-001 §5.3.1) and returns `bootstrapped:true` with `source_peer_id` = SHA-256(source_hint)
    (`lib.rs:556-578`).
 4. The page stores the contact `{peerId, name:'<8hex>...', identityPubKey: source_hint}` and
    `contact_state` (`messaging.js:1645-1664`), then sends its binding (`messaging.js:1669`).
@@ -433,21 +433,21 @@ whitespace and quotes; hex longer than 64 characters is treated as a full code (
    no channel yet, this queues it with `bootstrap:true` (`ui-chat.js:935-964`).
 5. `connectToPeer(force)`, then `openChat`.
 
-**Legacy add.** A bare 64-hex or `parolnet:` code adds a contact with no session
+**Legacy add.** A bare 64-hex or `rtci-chat:` code adds a contact with no session
 (`ui-chat.js:1114-1160`). Sending to it then fails with "no secure session" (`ui-chat.js:302-305`).
 DROP.
 
 **After pairing, stored:** the `contacts` row, the `contact_state` row and `settings.sessions_blob`.
 Nothing else. A pairing that is half done is not persisted on the presenter.
 
-**Safety number** (PNP-002 §10, `safety-number.js:60-82`):
+**Safety number** (RCP-002 §10, `safety-number.js:60-82`):
 
 1. `SHA-256(min(pidA,pidB) ‖ max(pidA,pidB))` over the raw 32-byte PeerIds in byte order.
 2. Take the first 30 bytes as six 5-byte big-endian integers, each mod 10^10, zero-padded to 10 digits.
 3. Join with spaces (60 digits).
 
-Vector: `specs/vectors/PNP-002/safety_number.json`. PeerIds `11…11` and `22…22` →
+Vector: `specs/vectors/RCP-002/safety_number.json`. PeerIds `11…11` and `22…22` →
 `0203903273 2487506436 7022175877 9751782849 2461095953 2148788959` (recomputed independently for this
 document). The same algorithm is in wasm `safety_number` (`lib.rs:632-636`) and the desktop
-(`crates/parolnet-protocol/src/channel_binding.rs:163-180`). The modal is opened from the chat header
+(`crates/rtci-chat-protocol/src/channel_binding.rs:163-180`). The modal is opened from the chat header
 (`index.html:151`).

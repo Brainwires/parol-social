@@ -9,8 +9,8 @@ references are to that version.
 ### 11.1 Environment
 
 **Build artefacts.** It refuses to start unless `pwa/app.js`, `pwa/sw.js` and
-`pwa/pkg/parolnet_wasm_bg.wasm` exist (`:210-214`). It serves `pwa/` statically (`no-store`), proxies
-every other path, including the `/ws` upgrade byte for byte, to a local `parolnet-relay`
+`pwa/pkg/rtci_chat_wasm_bg.wasm` exist (`:210-214`). It serves `pwa/` statically (`no-store`), proxies
+every other path, including the `/ws` upgrade byte for byte, to a local `rtci-chat-relay`
 (signaling-only by default, `:209-260`), and opens `http://127.0.0.1:<port>/index.html` (`:471`). The
 new app therefore needs:
 
@@ -69,7 +69,7 @@ the case 7 role check.
 
 **IndexedDB read directly** (`:533-559`):
 
-- `indexedDB.open("parolnet")`, stores `contacts` (`c.peerId`) and `messages`
+- `indexedDB.open("rtci-chat")`, stores `contacts` (`c.peerId`) and `messages`
   (`m.peerId`, `m.direction === "received"`, `m.content`).
 - "Contact exists" is how the driver learns pairing finished (`:643,667`).
 - "A received message with this text exists" is how it learns delivery worked (`:555-559`, `:619,686`).
@@ -125,7 +125,7 @@ have seen mDNS answers (`:867-871`).
 > web app, its only target since the old PWA was removed; `class Web` in `apps/desktop/interop/pwa-interop.mjs` lists, case by case, what it
 > checks in place of each old-PWA internal. It acts through the interface (first run, the
 > add-a-contact screen, the composer, the call buttons) and reads the app's database
-> (`parolnet-web`) and the hooks; the `data-testid`s below that the app uses are
+> (`rtci-chat-web`) and the hooks; the `data-testid`s below that the app uses are
 > `pairing-code`, `pairing-code-input`, `pairing-code-submit`, `composer-input`,
 > `composer-send`, `incoming-call`, `call-accept`, `call-decline`, `call-hangup`,
 > `contact-item` (with `data-peer-id`) and `message-item` (with `data-direction`).
@@ -136,18 +136,18 @@ The aims:
 - stop depending on internal IDB layout and incidental log wording.
 
 The hooks can be compiled in always: they expose nothing beyond what the UI already shows. Or they can
-be gated on a build flag; the driver can tell which through `window.__parolnetTest.version`.
+be gated on a build flag; the driver can tell which through `window.__rtciChatTest.version`.
 
-**1. `window.__parolnetTest`.** All methods are async; ids are lower-case 64-character hex.
+**1. `window.__rtciChatTest`.** All methods are async; ids are lower-case 64-character hex.
 
 | Member | Replaces | Contract |
 |---|---|---|
 | `version: 1` | — | contract version |
 | `ready(): Promise<{peerId}>` | polling `window._peerId` | resolves once the identity is loaded |
-| `relayRegistered(): boolean` and the event `parolnet:test` `{kind:'relay', state:'registered'}` | console `Registered with relay` | true after `registered`, false on disconnect |
+| `relayRegistered(): boolean` and the event `rtci-chat:test` `{kind:'relay', state:'registered'}` | console `Registered with relay` | true after `registered`, false on disconnect |
 | `showPairingCode(): Promise<string>` | `showView` + `showAddTab` + `#qr-share-code` | opens the pairing window, returns the code in its text form (base45 with `_` for blanks) |
 | `pairWithCode(code): Promise<void>` | `showView` / `showAddTab` / input / `connectViaPassphrase` | the same path as the paste UI; the contact is added once the verification code was confirmed on both devices |
-| `sas(): {peerId, digits, emoji, confirmed} \| null`, `confirmSas()`, `rejectSas()` and the events `{kind:'sas'}`, `{kind:'paired', sasVerified}`, `{kind:'pairing-failed', reason}` | — (PNP-003 §5.5; the old PWA had no such step) | the verification code a pairing shows, and the person's answer |
+| `sas(): {peerId, digits, emoji, confirmed} \| null`, `confirmSas()`, `rejectSas()` and the events `{kind:'sas'}`, `{kind:'paired', sasVerified}`, `{kind:'pairing-failed', reason}` | — (RCP-003 §5.5; the old PWA had no such step) | the verification code a pairing shows, and the person's answer |
 | `contacts(): Promise<string[]>` | IDB `contacts` | peer ids |
 | `messages(peerId): Promise<{direction:'sent'\|'received', text, state}[]>` | IDB `messages` | the history as the UI shows it |
 | `sendText(peerId, text): Promise<{state}>` | `openChat` + `#message-input` + `sendMessage` | sends through the same code path as the composer |
@@ -188,5 +188,5 @@ failure reports also print the console:
 - STUN comes only from same-origin `/turn-credentials`, with no third-party fallback;
 - the identity, sessions and contacts persist in the browser profile across a relaunch (case 3).
 
-**5. The driver change.** Replace the `Pwa` methods (`:516-604`) with calls into `__parolnetTest`, and
+**5. The driver change.** Replace the `Pwa` methods (`:516-604`) with calls into `__rtciChatTest`, and
 point `pwaDir` and the artefact check (`:87,210-214`) at the new app's build output.

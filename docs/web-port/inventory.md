@@ -1,16 +1,16 @@
 # Web client porting inventory
 
 What the current vanilla-JS PWA (`pwa/`) does, so that the TypeScript rewrite works with the
-native client (`crates/parolnet-app`, the reference for current behaviour) and passes
+native client (`crates/rtci-chat-app`, the reference for current behaviour) and passes
 `apps/desktop/interop/pwa-interop.mjs`. This is documentation only. Every claim cites
 `file:line`. (`pwa/` has since been removed from the repository: `git show bd493e2:pwa/<path>`
 reads a file as cited here.) Unless marked otherwise:
 
 - paths are relative to the repository root;
-- PWA paths are as on `origin/master` `bd493e2`. `pwa/` and `crates/parolnet-wasm` are identical on
+- PWA paths are as on `origin/master` `bd493e2`. `pwa/` and `crates/rtci-chat-wasm` are identical on
   `m1/slice3` (only `pwa/tests/e2e/README.md` differs);
 - **[s3]** means a file as it is on `m1/slice3` (the interop driver and `docs/m1-desktop.md`);
-- desktop-core references are to `crates/parolnet-app/src/` on master. `wire.rs`, `signaling.rs` and
+- desktop-core references are to `crates/rtci-chat-app/src/` on master. `wire.rs`, `signaling.rs` and
   `call.rs` are byte-identical on `m1/slice3`; `engine.rs` and `ice.rs` differ only in TURN policy and
   offline re-probing.
 
@@ -37,7 +37,7 @@ Dispositions:
 ## 1. Module map
 
 Line counts come from `wc -l`. The interop driver needs the bundle output `pwa/app.js`, `pwa/sw.js` and
-`pwa/pkg/parolnet_wasm_bg.wasm` (`pwa-interop.mjs:210-214` [s3]). The PWA is built with
+`pwa/pkg/rtci_chat_wasm_bg.wasm` (`pwa-interop.mjs:210-214` [s3]). The PWA is built with
 `npm run build:wasm && npm run build` (root `package.json`). Note that `pwa/package.json` has no build
 scripts; the bundling is done by esbuild, `src/boot.js` → `app.js` (`pwa/build.mjs:78-80`).
 
@@ -47,23 +47,23 @@ scripts; the bundling is done by esbuild, `src/boot.js` → `app.js` (`pwa/build
 |---|---:|---|---|---|
 | `boot.js` | 795 | WASM load and init order; identity restore/create; session restore; service-worker registration and SW message bus; SW inbox drain; relay watchdog; auto-lock; `window.*` exports for inline handlers | `attemptUnlock`, `drainSwInbox` | **PORT** the init order, identity and session restore (`boot.js:44-130`). **DROP** the SW relay bus, inbox drain, token fetch, onion, cover traffic, decoy and duress (`boot.js:151-307,318-379,415-642`) |
 | `connection.js` | 638 | `connMgr` (postMessage proxy to the SW's relay socket); outbound cross-relay sockets; the sender queue (`pending_sends`); presence `watch`; discovery tick | `connMgr`, `queueMessage`, `flushMessageQueue`, `flushBootstrapQueue`, `hydratePendingSends`, `queuedCountFor`, `sendPresenceWatch`, `onRelayRegistered`, `requestDirectPath`, `sendToRelay`, `discoverPeers` | **PORT** the queue (`:312-525`), watch (`:539-581`) and signaling-only tick (`:610-631`); the relay socket moves into the page. **DROP** outbound relays (`:115-296`), `sendToRelay`/`sendRelay` and `/bootstrap` discovery (`:583-608`) |
-| `webrtc.js` | 884 | Data-channel peer connections; initiator, glare and retry logic; pairing window; CHANNEL_BINDING; ICE-server config; user TURN settings | `rtcConnections`, `connectToPeer`, `hasDirectConnection`, `sendViaWebRTC`, `handleRTCOffer/Answer/Ice`, `setPeerOnline`, `noteSignalingRateLimited`, `refreshIceServersFromRelay`, `maybeSendChannelBinding`, `handleChannelBinding`, `openPairingWindow`, `waitForTurnReady`, `getRtcConfig`, `isRelayOnlyActive`, `waitForSendBuffer`, `seenGossipMessages`, `markGossipSeen` | **PORT** all of it except gossip (`:837-884`, and the gossip branch at `:590-601`, **DROP**) and the parol.social fallback (`:225,248`, **DROP**) |
+| `webrtc.js` | 884 | Data-channel peer connections; initiator, glare and retry logic; pairing window; CHANNEL_BINDING; ICE-server config; user TURN settings | `rtcConnections`, `connectToPeer`, `hasDirectConnection`, `sendViaWebRTC`, `handleRTCOffer/Answer/Ice`, `setPeerOnline`, `noteSignalingRateLimited`, `refreshIceServersFromRelay`, `maybeSendChannelBinding`, `handleChannelBinding`, `openPairingWindow`, `waitForTurnReady`, `getRtcConfig`, `isRelayOnlyActive`, `waitForSendBuffer`, `seenGossipMessages`, `markGossipSeen` | **PORT** all of it except gossip (`:837-884`, and the gossip branch at `:590-601`, **DROP**) and the rtci.chat fallback (`:225,248`, **DROP**) |
 | `messaging.js` | 1672 | Relay-frame dispatch; send routing; envelope encode; incoming trial-decrypt and msg-type dispatch; call-signal handling; groups; files; identity rotation | `handleRelayMessage`, `sendRawEnvelope`, `sendCallSignal`, `onIncomingMessage`, `persistSessions`, `dispatchByMsgType`, group/file UI functions | **PORT** `sendRawEnvelope`'s direct/queue routes (`:130-166`), `sendCallSignal` (`:271-289`), `handleRelayMessage` minus `message`/`queued` (`:299-392`), `onIncomingMessage` (`:1591-1672`), the chat/system/call/binding handlers (`:1318-1438`). **DROP** the token, onion and cross-relay routes (`:167-264`). **DEFER** groups (`:394-750,996-1119,1440-1482`) and files (`:752-936,1121-1261`). Identity rotation (`:1489-1558`): see §12 |
 | `ui-chat.js` | 1180 | Contact list, chat view, send, call UI (getUserMedia, initiate/answer/hangup), QR render/scan, paste code, path banner | `loadContacts`, `openChat`, `sendMessage`, `appendMessage`, `initiateCall`, `answerIncomingCall`, `hangupCall`, `stopLocalMedia`, `stopCallTimer`, `clearNoAnswerTimer`, `renderBootstrapQR`, `connectViaPassphrase`, `showAddTab`, … | **PORT** the logic (send `:278-348`; calls `:442-702`; pairing `:872-974,976-1069,1094-1161`); the UI is rewritten. **DROP** the gossip broadcast in `sendMessage` (`:350-367`) and the relay-token branch (`:323-334`) |
 | `call.js` | 371 | Per-call `RTCPeerConnection`: offer, answer, ICE, teardown, media watchdog | `startCallConnection`, `acceptCallConnection`, `completeCallConnection`, `addRemoteIce`, `teardownCallConnection`, `setCallStatus`, `startMediaWatchdog`, `hasCallConnection` | **PORT** |
 | `relay-profile.js` | 245 | Pure policy: server profile, send-route choice, initiator rule, backoff, offer stagger, queue limits, watch list, TURN parsing | everything | **PORT** (pure, unit-tested); remove the `relay` branches |
-| `safety-number.js` | 141 | PNP-002 §10 safety number and modal | `computeSafetyNumber`, `showSafetyNumberModal` | **PORT** the derivation, or call wasm `safety_number` (§2) |
-| `db.js` | 237 | IndexedDB `parolnet` v7; encrypted-store wrappers | `dbGet/Put/GetAll/Delete/Clear/GetByIndex`, `*Raw`, `updateContactState`, `loadAllContactStates`, `ENCRYPTED_STORES` | **PORT** with a fresh schema (storage.md §8.7) |
+| `safety-number.js` | 141 | RCP-002 §10 safety number and modal | `computeSafetyNumber`, `showSafetyNumberModal` | **PORT** the derivation, or call wasm `safety_number` (§2) |
+| `db.js` | 237 | IndexedDB `rtci-chat` v7; encrypted-store wrappers | `dbGet/Put/GetAll/Delete/Clear/GetByIndex`, `*Raw`, `updateContactState`, `loadAllContactStates`, `ENCRYPTED_STORES` | **PORT** with a fresh schema (storage.md §8.7) |
 | `state.js` | 45 | Shared mutable globals (`wasm`, current view/peer/call, streams) | setters | **PORT** as typed stores |
-| `protocol-constants.js` | 78 | PNP-001 §3.4 msg-type codes | constants | **PORT** |
+| `protocol-constants.js` | 78 | RCP-001 §3.4 msg-type codes | constants | **PORT** |
 | `i18n.js` | 143 | Locale loading, `t()`, `data-i18n*` DOM application, locale detection | `t`, `initI18n`, `changeLanguage`, `applyToDOM`, `getCurrentLang`, `detectLocale` | **PORT** the catalogs and `detectLocale`; the mechanism depends on the framework |
 | `settings.js` | 756 | Settings view, encryption setup, export/import, identity rotation, network section, cover traffic, onion, decoy, duress, panic | many | **PORT** encryption at rest, export/import and the language and TURN settings. **DROP** cover traffic (`:15-75`), onion (`:133-232`), relay directory (`:460-550`), duress (`:610-639`), decoy (`:641-655`), panic (`:751-756`) |
 | `views.js` | 163 | `showView`; pairing window on add-contact; calculator | `showView`, `calcPress`, `loadPanicCode` | **PORT** `showView`'s side effects (`:11-36`). **DROP** the calculator and panic code (`:38-163`) |
 | `utils.js` | 476 | Toasts, escaping, `formatTime/Size`, notifications, `safeEval`, `detectPlatform` | `showToast`, `showErrorToast`, `showLocalNotification`, `requestNotificationPermission`, `generateMsgId`, … | **PORT** notifications (`:458-476`). **DROP** `safeEval` (calculator) and `generateMsgId` (gossip) |
 | `live-relay-handler.js` | 31 | Re-buffers undeliverable live SW frames | `handleLiveRelayMsg` | **DROP** (SW relay socket) |
-| `cover-traffic.js` | 165 | PNP-006 decoys | `markRealSend`, start/stop | **DROP** |
+| `cover-traffic.js` | 165 | RCP-006 decoys | `markRealSend`, start/stop | **DROP** |
 | `token-pool.js` | 599 | VOPRF Privacy Pass tokens (`/tokens/issue`) | `acquireToken`, `spendOneToken`, `maybeRefill`, `requestBatch`, `dropTokenPoolFor` | **DROP** |
-| `onion.js` | 287 | PNP-004 3-hop circuits over a page WebSocket | `enableOnion`, `disableOnion`, `isOnionActive`, `sendViaOnion` | **DROP** |
+| `onion.js` | 287 | RCP-004 3-hop circuits over a page WebSocket | `enableOnion`, `disableOnion`, `isOnionActive`, `sendViaOnion` | **DROP** |
 | `peer-relay-cache.js` | 492 | `/peers/lookup` home-relay cache (`peer_relay_cache` store) | `lookupHomeRelay` | **DROP** (federation) |
 | `telemetry.js` | 66 | `POST /telemetry` (relay profile only) | `telemetry.track` | **DROP** |
 
@@ -71,7 +71,7 @@ scripts; the bundling is done by esbuild, `src/boot.js` → `app.js` (`pwa/build
 
 | File | Lines | Owns | Disposition |
 |---|---:|---|---|
-| `pwa/relay-client.js` | 929 | Federation directory (`GET /directory`, CBOR, authority endorsements via wasm); `localStorage` directory cache; bridge relays in IDB `parolnet_settings` | **DROP**. The directory result is never used for the relay URL: `_currentRelayIndex` is never advanced (`connection.js:38,74`) |
+| `pwa/relay-client.js` | 929 | Federation directory (`GET /directory`, CBOR, authority endorsements via wasm); `localStorage` directory cache; bridge relays in IDB `rtci_chat_settings` | **DROP**. The directory result is never used for the relay URL: `_currentRelayIndex` is never advanced (`connection.js:38,74`) |
 | `pwa/crypto-store.js` | 217 | Optional passphrase encryption at rest (PBKDF2 + AES-GCM), duress slot | **PORT** the normal slot if at-rest encryption stays (§8.3). **DROP** duress (`:52-126,145-189`) |
 | `pwa/data-export.js` | 93 | Encrypted export/import blob | **PORT** if backup stays (§8.5) |
 | `pwa/sw.source.js` | 712 | Cache-first SW with SRI check; offline page; **the relay WebSocket**; inbox; push/notification click | **PORT** caching only (§9) |
@@ -100,10 +100,10 @@ scripts; the bundling is done by esbuild, `src/boot.js` → `app.js` (`pwa/build
 
 ### 2.1 Init order and state
 
-1. Load the module: `import('./pkg/parolnet_wasm.js')` then
-   `wasm.default({module_or_path: './pkg/parolnet_wasm_bg.wasm?v=' + Date.now()})`
+1. Load the module: `import('./pkg/rtci_chat_wasm.js')` then
+   `wasm.default({module_or_path: './pkg/rtci_chat_wasm_bg.wasm?v=' + Date.now()})`
    (`boot.js:48-52`). `#[wasm_bindgen(start)] init()` installs the panic hook
-   (`crates/parolnet-wasm/src/lib.rs:80-83`).
+   (`crates/rtci-chat-wasm/src/lib.rs:80-83`).
 2. If at-rest encryption is set up but locked, stop at the unlock view (`boot.js:66-74`). After
    unlock, `onWasmReady()` runs again (`boot.js:366-371`).
 3. Identity: read `settings/identity_secret` (3 s timeout) and call `initialize_from_key(hex)`
@@ -143,15 +143,15 @@ Sessions are re-exported after every encrypt and decrypt:
 | `get_peer_id` | `() → hex \| ""` | `boot.js:125` | own PeerId | PORT |
 | `get_public_key` | `() → Ed25519 pk hex` | `messaging.js:307`, `connection.js:173`, `ui-chat.js:935,984`, `token-pool.js:430` | relay auth; QR; bootstrap `source_hint` | PORT |
 | `sign_bytes` | `(dataHex) → sigHex64` (signs the hex-decoded bytes) | `messaging.js:306`, `connection.js:172`, `token-pool.js:429` | relay challenge | PORT |
-| `relay_name`, `sign_relay_register` | `(host, port) → "host:port"`; `(nonceHex, relayName) → sigHex64` over the register message of PNP-001 §10.7 | `messaging.js`, `connection.js`; `web/src/engine/engine.ts` | relay challenge since PNP-001 v0.17 (replaces `sign_bytes` there; `token-pool.js` still uses `sign_bytes`) | PORT |
+| `relay_name`, `sign_relay_register` | `(host, port) → "host:port"`; `(nonceHex, relayName) → sigHex64` over the register message of RCP-001 §10.7 | `messaging.js`, `connection.js`; `web/src/engine/engine.ts` | relay challenge since RCP-001 v0.17 (replaces `sign_bytes` there; `token-pool.js` still uses `sign_bytes`) | PORT |
 | `envelope_encode` | `(destPeerHex, msgType u8, plaintext Uint8Array, nowSecs BigInt, sourceHintHex?) → envelopeHex` (bucket-padded, `lib.rs:403-450`) | `messaging.js:86,279,911`, `ui-chat.js:310,938`, `webrtc.js:723`, `cover-traffic.js:81` | every outgoing envelope | PORT |
 | `trial_decrypt` | `(envelopeHex) → {source_peer_id, source_hint, msg_type, plaintext_hex, timestamp, bootstrapped}`; throws if nothing decrypts (`lib.rs:506-608`) | `messaging.js:1614` | every incoming envelope; presenter-side bootstrap (§7) | PORT |
 | `has_session` | `(peerHex) → bool` | `messaging.js:54,70,80,272,894`, `ui-chat.js:302,493`, `webrtc.js:716` | gate sends and binding | PORT |
 | `session_count` | `() → u32` | `messaging.js:1624` | classify decrypt failure as transient | PORT (or drop with the inbox) |
 | `export_sessions` | `() → JSON string {peerHex: sessionHex} \| ""` | `messaging.js:40`, `ui-chat.js:31`, `settings.js:339` | persist | PORT |
 | `import_sessions` | `(json) → count` | `boot.js:116`, `settings.js:413` | restore | PORT |
-| `channel_binding_body` | `(localSdp, remoteSdp) → Uint8Array` (CBOR); throws on no fingerprint | `webrtc.js:721` | PNP-001 §10.5.1 | PORT |
-| `channel_binding_verify` | `(body Uint8Array, localSdp, remoteSdp) → bool` | `webrtc.js:741` | PNP-001 §10.5.1 | PORT |
+| `channel_binding_body` | `(localSdp, remoteSdp) → Uint8Array` (CBOR); throws on no fingerprint | `webrtc.js:721` | RCP-001 §10.5.1 | PORT |
+| `channel_binding_verify` | `(body Uint8Array, localSdp, remoteSdp) → bool` | `webrtc.js:741` | RCP-001 §10.5.1 | PORT |
 | `generate_qr_payload` | `(ikHex, relayHint\|null) → payloadHex`; sets `pending_bootstrap` | `ui-chat.js:987` | presenter code | PORT |
 | `process_scanned_qr` | `(payloadHex) → {peer_id, their_identity_key, bootstrap_secret}`; creates the initiator session (`lib.rs:1684-1737`) | `ui-chat.js:882` | scanner | PORT |
 | `start_call` | `(peerHex) → callIdHex` (16 bytes → 32 hex) | `ui-chat.js:481` | call id | PORT, or generate 16 random bytes in TS as the desktop does (`call.rs:234-239`) |
@@ -199,17 +199,17 @@ safety number) would be a separate Rust change; it is out of scope here.
 
 1. **Contact rows are clobbered on every incoming chat.** `dbPut('contacts', {peerId, name: '<8hex>...'})`
    overwrites the row (`messaging.js:1334-1337`). This erases a user rename and the stored
-   `identityPubKey`, the PNP-002 §8 trust anchor that identity-rotation verification needs
+   `identityPubKey`, the RCP-002 §8 trust anchor that identity-rotation verification needs
    (`messaging.js:1502`). The new client must upsert without destroying fields.
 2. **Gossip leaks content to other peers.** `sendMessage` sends the envelope for contact A, as
    `{type:'gossip', from: <our id>, to: A, ttl: 3}`, on every open data channel, including channels to
    other contacts and channels whose binding has not verified (`ui-chat.js:350-367`). This breaks
-   PNP-001-SHOULD-018 (hold content until the binding verifies) and leaks who-talks-to-whom to third
+   RCP-001-SHOULD-018 (hold content until the binding verifies) and leaks who-talks-to-whom to third
    parties. The desktop ignores `gossip` (`wire.rs:230-237`). DROP.
 3. **Incoming envelopes are accepted on any channel and before verification.** The data-channel
    `onmessage` calls `onIncomingMessage` for every `chat` frame, whatever the channel's peer and binding
    state (`webrtc.js:588-589`). The decrypted sender is not compared with the channel's peer. The spec
-   only constrains sending (PNP-001-MUST-081, SHOULD-018), so this is not a violation. **Recommended:**
+   only constrains sending (RCP-001-MUST-081, SHOULD-018), so this is not a violation. **Recommended:**
    before verification, accept only 0x03 (bootstrap) and 0x14 from the channel's own peer, and drop
    frames whose `source_peer_id` ≠ the channel's peer.
 4. **Calls trickle ICE and send SDP before gathering finishes.**
@@ -239,7 +239,7 @@ safety number) would be a separate Rust change; it is out of scope here.
      (`showView('add-contact')` renders, and so does `showAddTab('qr-show')`: `views.js:24-25`,
      `ui-chat.js:1088-1090`).
    - "Copy Code" opens a 24 h pairing window (`ui-chat.js:1058`), but the code expires after
-     1800 s (`crates/parolnet-core/src/bootstrap.rs:95,128-135`) and the window is lost on reload
+     1800 s (`crates/rtci-chat-core/src/bootstrap.rs:95,128-135`) and the window is lost on reload
      (`webrtc.js:615-623`, in memory).
    - The open pairing window accepts an offer from *any* PeerId (`webrtc.js:625-632`), and the
      desktop does the same (`engine.rs:1025-1029`).
@@ -248,7 +248,7 @@ safety number) would be a separate Rust change; it is out of scope here.
 9. **The data-channel identity frame is never checked.** `{type:'identity', peerId}` remaps a
    `pending_` record (`webrtc.js:578-587`). Neither side rejects a mismatch with the signalling `from`
    (desktop: `engine.rs:1601-1609`). It is informational; never trust it.
-10. **Keepalive.** The PWA's SW follows PNP-001 §10.3 (ping 20 s, dead after 40 s; `sw.source.js:404-458`).
+10. **Keepalive.** The PWA's SW follows RCP-001 §10.3 (ping 20 s, dead after 40 s; `sw.source.js:404-458`).
     **DEVIATION (desktop):** the desktop pings every 25 s and has no silence timeout
     (`signaling.rs:28,190-193`). The spec is right; the new web client should keep 20 s / 40 s.
 11. **Dead UI handlers.**
@@ -259,7 +259,7 @@ safety number) would be a separate Rust change; it is out of scope here.
     - Notification click posts `{type:'openChat'}`, which no page listener handles, and `?chat=` is
       never read (`sw.source.js:368-375`).
 12. **Groups and files are non-functional today** (see §2.2 and wire.md §5): sender keys are missing,
-    the 1:1 file offer is never sent, and chunks are sent empty. DEFER means re-design against PNP-010
+    the 1:1 file offer is never sent, and chunks are sent empty. DEFER means re-design against RCP-010
     and MLS, not port.
 13. **`?bootstrap=` handling** is dead code (§2.2).
 

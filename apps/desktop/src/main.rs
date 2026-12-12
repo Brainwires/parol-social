@@ -1,7 +1,7 @@
-//! ParolNet desktop.
+//! RTCI Chat desktop.
 //!
 //! Without spike flags it is the M1 client (`chat.rs`): contact list, pairing, 1:1 chat over
-//! direct data channels, `parolnet-desktop [--relay wss://host/ws] [--data-dir DIR]`.
+//! direct data channels, `rtci-chat-desktop [--relay wss://host/ws] [--data-dir DIR]`.
 //!
 //! `--call-check` places a call from a headless core with the window's call media and reports
 //! what was decoded (`call_check.rs`). `--media-check` runs the media checks that need no
@@ -13,7 +13,7 @@
 //! decoded with libvpx. The call view of M1 grows out of it.
 //!
 //! ```text
-//! parolnet-desktop --spike [--headless] [--signal 127.0.0.1:8189] [--bind 127.0.0.1:0]
+//! rtci-chat-desktop --spike [--headless] [--signal 127.0.0.1:8189] [--bind 127.0.0.1:0]
 //!                  [--frames N] [--timeout SECS] [--out frame.png]   (headless)
 //!                  [--expect-tone HZ]                                (headless, Opus)
 //!                  [--exit-after SECS] [--bgra]                      (window)

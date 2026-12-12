@@ -3,11 +3,11 @@
 // no request may leave it: that is asserted.
 //
 //   denext task build-wasm && denext task engine:e2e:build   (in web/)        (the harness page into e2e/dist)
-//   cargo build -p parolnet-relay-server --bin parolnet-relay -p parolnet-app --example bot
+//   cargo build -p rtci-chat-relay-server --bin rtci-chat-relay -p rtci-chat-app --example bot
 //   npm ci && npx playwright install chromium firefox     (at the repository root)
 //   E2E_BROWSER=chromium|firefox|webkit node web/tests/engine/e2e/run.mjs
 //
-// Environment: PAROLNET_RELAY_BIN, PAROLNET_BOT_BIN (default: target/debug), E2E_ICE
+// Environment: RTCI_CHAT_RELAY_BIN, RTCI_CHAT_BOT_BIN (default: target/debug), E2E_ICE
 // (`loopback` on macOS/Windows, `host` for WebKit and on Linux), E2E_SKIP_BOT=1 to run only
 // the browser-to-browser scenario, E2E_VERBOSE=1.
 //
@@ -35,8 +35,9 @@ const root = resolve(here, "../../../..");
 const dist = join(here, "dist");
 const exe = process.platform === "win32" ? ".exe" : "";
 const targetDir = process.env.CARGO_TARGET_DIR || join(root, "target");
-const relayBin = process.env.PAROLNET_RELAY_BIN || join(targetDir, "debug", `parolnet-relay${exe}`);
-const botBin = process.env.PAROLNET_BOT_BIN || join(targetDir, "debug", "examples", `bot${exe}`);
+const relayBin = process.env.RTCI_CHAT_RELAY_BIN ||
+  join(targetDir, "debug", `rtci-chat-relay${exe}`);
+const botBin = process.env.RTCI_CHAT_BOT_BIN || join(targetDir, "debug", "examples", `bot${exe}`);
 const browserName = process.env.E2E_BROWSER || "chromium";
 const engines = { chromium, firefox, webkit };
 if (!engines[browserName]) {
@@ -49,7 +50,7 @@ const skipBot = process.env.E2E_SKIP_BOT === "1";
 const verbose = process.env.E2E_VERBOSE === "1";
 
 const cleanups = [];
-const work = mkdtempSync(join(tmpdir(), "parolnet-web-e2e-"));
+const work = mkdtempSync(join(tmpdir(), "rtci-chat-web-e2e-"));
 cleanups.push(() => rmSync(work, { recursive: true, force: true }));
 /** Every URL a page asked for, and every host the dead proxy was asked for. */
 const requested = [];
@@ -86,10 +87,10 @@ function assert(cond, message) {
   if (!cond) throw new Error(`assertion failed: ${message}`);
 }
 
-/// A pairing code as text: base45 (PNP-003) with an underscore for every blank.
+/// A pairing code as text: base45 (RCP-003) with an underscore for every blank.
 const CODE_AS_TEXT = /^[0-9A-Z_$%*+\-./:]{100,}$/;
 
-/// The verification code a web client shows for a pairing (PNP-003 §5.5), once it does.
+/// The verification code a web client shows for a pairing (RCP-003 §5.5), once it does.
 function shownSas(web) {
   return until(`${web.name}: its verification code`, 45_000, () => web.hook("sas"));
 }
@@ -302,7 +303,7 @@ async function holdMedia(page) {
   });
 }
 
-/** The engine harness in a page, driven through `globalThis.__parolnetTest`. */
+/** The engine harness in a page, driven through `globalThis.__rtciChatTest`. */
 class Web {
   static async open(name, port, { profile, tamperBinding = false } = {}) {
     const dir = profile ?? mkdtempSync(join(work, `${browserName}-${name}-`));
@@ -357,12 +358,12 @@ class Web {
       if (h?.state === "failed") throw new Error(`engine failed to start: ${h.error}`);
       return h?.state === "ready";
     });
-    web.peerId = (await page.evaluate(() => globalThis.__parolnetTest.ready())).peerId;
+    web.peerId = (await page.evaluate(() => globalThis.__rtciChatTest.ready())).peerId;
     await holdMedia(page);
     await until(
       `${name}: relay registration`,
       20_000,
-      () => page.evaluate(() => globalThis.__parolnetTest.relayRegistered()),
+      () => page.evaluate(() => globalThis.__rtciChatTest.relayRegistered()),
     );
     return web;
   }
@@ -379,7 +380,7 @@ class Web {
   }
 
   hook(method, ...args) {
-    return this.page.evaluate(([m, a]) => globalThis.__parolnetTest[m](...a), [method, args]);
+    return this.page.evaluate(([m, a]) => globalThis.__rtciChatTest[m](...a), [method, args]);
   }
 
   engine(method, ...args) {
@@ -453,7 +454,7 @@ class Bot {
         bindIp,
       ],
       {
-        env: { ...process.env, RUST_LOG: "warn,parolnet_app=info" },
+        env: { ...process.env, RUST_LOG: "warn,rtci_chat_app=info" },
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -628,7 +629,7 @@ async function webToWeb(port) {
   const dbs = await b.page.evaluate(
     async () => (indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : []),
   );
-  assert(!dbs.includes("parolnet-web"), `the database is gone, found ${dbs}`);
+  assert(!dbs.includes("rtci-chat-web"), `the database is gone, found ${dbs}`);
   await b.page.reload();
   await until("a new identity after the wipe", 30_000, async () => {
     const id = await b.page.evaluate(() =>
@@ -753,7 +754,7 @@ async function tamperedBinding(port, relayPort, bindIp) {
     45_000,
   );
   // The pairing was under way on the refused connection: it is over on both sides
-  // (PNP-003 §4), and neither keeps the contact it had added.
+  // (RCP-003 §4), and neither keeps the contact it had added.
   await bot.wait(
     "the pairing to fail",
     (e) => e.event === "pairing_failed" && e.peer_id === web.peerId,

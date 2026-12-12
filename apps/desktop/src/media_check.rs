@@ -1,10 +1,10 @@
-//! `parolnet-desktop --media-check`: the call media's device-independent checks, without a
+//! `rtci-chat-desktop --media-check`: the call media's device-independent checks, without a
 //! window, a network or a device. For CI on every desktop target.
 //!
 //! 1. **Echo cancellation.** The echo return loss enhancement of the call's audio processor
-//!    (`parolnet_media::selftest`): directly on 10 ms frames, and through the whole audio path
+//!    (`rtci_audio::selftest`): directly on 10 ms frames, and through the whole audio path
 //!    with simulated devices at 44.1 and 48 kHz. Fails below the thresholds in
-//!    [`parolnet_media::selftest::EchoReport::passes`].
+//!    [`rtci_audio::selftest::EchoReport::passes`].
 //! 2. **A synthetic camera.** The test pattern delivered the way cameras deliver pictures
 //!    (720p YUYV, NV12, I420), converted to I420, scaled to the send size, encoded with
 //!    libvpx and decoded again; the decoded pictures must be the pattern, not a flat fill.

@@ -246,7 +246,7 @@ Deno.test("SasPanel: the code as digits and pictures, and the two answers", asyn
   assertEquals(digits.textContent, "042 917");
   assertEquals(digits.getAttribute("dir"), "ltr");
   assertEquals(digits.getAttribute("aria-label"), "Verification code");
-  // PNP-003-MUST-027: the same value as five pictures, one each.
+  // RCP-003-MUST-027: the same value as five pictures, one each.
   assertEquals(
     [...screen.getByTestId("sas-emoji").children].map((c) => c.textContent),
     [...sas.emoji],

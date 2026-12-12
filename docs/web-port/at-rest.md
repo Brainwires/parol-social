@@ -22,7 +22,7 @@ of the earlier version…").
 |---|---|---|
 | reads the database through the page's own exports, another origin, or a backup tool that copies IndexedDB rows as data | sees ciphertext; the key is an object that cannot be exported | sees ciphertext |
 | copies the browser profile from the disk (a seized or stolen device, malware with file access, a disk image) | **partly protected, depending on the browser.** The key is in the same profile. Browsers store a non-extractable key's bytes in their own files, some of them wrapped with an operating-system secret, some not. Assume a determined attacker with the whole profile, and the login session where one is needed, can recover it | protected by the passphrase: the profile holds no key, only one wrapped under Argon2id of the passphrase. Its strength is the passphrase's strength |
-| can open the browser on the unlocked device | opens ParolNet | is asked for the passphrase |
+| can open the browser on the unlocked device | opens RTCI Chat | is asked for the passphrase |
 | runs script in the app's origin (a compromised server serving a changed app, an XSS, a malicious extension with page access) | **not protected.** Such script can use the key to decrypt everything, with or without a passphrase once the app is unlocked. The strict Content-Security-Policy and the service worker are the defences there, not this | not protected once unlocked; while locked, the script can still wait for the passphrase to be typed |
 | has an old copy of the profile and later learns nothing new | cannot read rows written after a change of lock state: setting, changing or removing the passphrase makes new keys and seals every row again | the same |
 
@@ -89,7 +89,7 @@ This is RFC 9106's second recommended setting (64 MiB, 3 passes) with one lane i
 four. The parameters are stored with the wrapped keys and are part of their associated data,
 so they can be raised later without breaking existing locks, and changing them on disk makes
 the unlock fail rather than weaker. The implementation is RustCrypto's `argon2` in
-`parolnet-crypto` (`kdf::argon2id`), exported from the wasm core; it is checked against
+`rtci-chat-crypto` (`kdf::argon2id`), exported from the wasm core; it is checked against
 OpenSSL's Argon2id. PBKDF2 is not used anywhere. Measured in the flows (from pressing Unlock
 to the app on screen, so including the start of the engine, on an Apple M-series machine):
 about 0.22 s in Chromium, 0.26 s in Firefox, 0.26 to 0.5 s in WebKit (Linux, in a container);
@@ -122,7 +122,7 @@ screen is the passphrase prompt. There is no automatic lock on a timer yet.
 
 ## Database layout
 
-Database `parolnet-web`, **version 2**. Version 2 adds one object store, `vault`; the other
+Database `rtci-chat-web`, **version 2**. Version 2 adds one object store, `vault`; the other
 stores, their key paths and the `peerId` index are those of version 1
 ([engine.md](engine.md), "Storage schema").
 
@@ -136,7 +136,7 @@ stores, their key paths and the `peerId` index are those of version 1
 
 `wrapped` is AES-256-GCM over the 64 key bytes with the passphrase's key, the row's `nonce`,
 and as associated data the UTF-8 of
-`["parolnet-web-lock", 1, "argon2id", 19, memoryKiB, passes, lanes, "<salt hex>"]` (JSON, no
+`["rtci-chat-web-lock", 1, "argon2id", 19, memoryKiB, passes, lanes, "<salt hex>"]` (JSON, no
 spaces).
 
 A `format` this code does not know is refused: a database written by a newer app is never
@@ -161,7 +161,7 @@ rewritten by an older one.
   of 128 bytes. A `Uint8Array` inside a row is written as `{"$bytes": "<base64>"}`; anything
   else JSON cannot hold (a Map, a Blob, an ArrayBuffer) is refused at write time rather than
   stored mangled. Nothing is compressed.
-- **Associated data**: the UTF-8 of `["parolnet-web-row", 1, "<store>", storedKey]`. A row
+- **Associated data**: the UTF-8 of `["rtci-chat-web-row", 1, "<store>", storedKey]`. A row
   moved to another key or another store, or put back from another database, does not decrypt.
 - A row that does not decrypt is an error (`VaultError("Corrupt")`), never a missing row: the
   app refuses to start on a database that was tampered with rather than quietly lose part of it.
@@ -202,14 +202,14 @@ segment key: AES-256-GCM, not extractable  one per written segment
 - **A key per written segment.** A file is stored as segments of 256 records (16 MiB). Each
   time a segment is written, 16 random bytes of salt are made and the segment's key is
   `HKDF-SHA-256(storeKey, salt, info)` with
-  `info = "parolnet-web-file" ‖ 0x00 ‖ 0x01 ‖ <transfer id, 32 hex digits> ‖ <segment index, 4 bytes big-endian>`.
+  `info = "rtci-chat-web-file" ‖ 0x00 ‖ 0x01 ‖ <transfer id, 32 hex digits> ‖ <segment index, 4 bytes big-endian>`.
   A segment that is written a second time (an attempt that ended before the segment was
   closed, a file that starts over) therefore never repeats a key and nonce, even if a sender
   were to send other bytes for the same record the second time.
 
 ### A stored segment
 
-`parolnet-transfers/<transfer id>/<segment index>` in OPFS:
+`rtci-chat-transfers/<transfer id>/<segment index>` in OPFS:
 
 ```
 offset  size            field
@@ -220,7 +220,7 @@ offset  size            field
                         record of an empty file is a tag and nothing else)
 ```
 
-- **A chunk is one PNP-010 record's plaintext** (65 519 bytes, the last record of a file less).
+- **A chunk is one RCP-010 record's plaintext** (65 519 bytes, the last record of a file less).
   Chunk `j` of a segment is sealed with nonce `00 00 00 00 ‖ j` (8 bytes, big-endian) and one
   byte of associated data: `1` for the last chunk of the segment, `0` for every other.
 - **Random access.** Every chunk but a segment's last has the same size, so chunk `j` starts

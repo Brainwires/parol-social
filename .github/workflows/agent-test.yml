@@ -4,7 +4,7 @@ name: agent-test
 # and one command. It exists so that checking a change does not have to wait for a container slot
 # on our own machines: it never runs on the self-hosted pools, and it starts no other workflow.
 # Dispatch it through the ci tools with an owner, for example:
-#   ref: fix/some-branch   command: cargo test -p parolnet-core --no-fail-fast
+#   ref: fix/some-branch   command: cargo test -p rtci-chat-core --no-fail-fast
 # A mutation run (the code deliberately broken, to show that a test notices) passes `expect: fail`:
 # the run is then green when a test fails and red when the mutation survives, so a red run in the
 # list always means something is wrong.

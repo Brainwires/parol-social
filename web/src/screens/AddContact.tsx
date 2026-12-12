@@ -1,6 +1,6 @@
 // Add a contact: one screen for both directions. This device's code as a picture to scan and
 // as text; and two ways to take theirs, the camera or a paste. Then the two devices reach
-// each other and both show a verification code, which the two people compare (PNP-003 §5.5);
+// each other and both show a verification code, which the two people compare (RCP-003 §5.5);
 // only then is the contact added, and given a name. A scanned code means the two devices
 // were together, so that contact is verified in person; so is one whose verification code
 // both confirmed.

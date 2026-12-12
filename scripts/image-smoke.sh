@@ -51,7 +51,7 @@ expect_status /privacy.html 200 && {
 expect_status /pwa/ 200 && {
   expect_security_headers
   expect_header Cache-Control no-cache
-  grep -q '<title>ParolNet</title>' "$TMP/b" || fail "/pwa/ is not the web app's shell"
+  grep -q '<title>RTCI Chat</title>' "$TMP/b" || fail "/pwa/ is not the web app's shell"
 }
 cp "$TMP/b" "$TMP/index.html"
 expect_status /pwa 308
@@ -82,7 +82,7 @@ expect_status /pwa/manifest.webmanifest 200 && {
 
 # The wasm core: its manifest names the module, served as application/wasm, immutable.
 expect_status /pwa/wasm/manifest.json 200 && expect_header Cache-Control no-cache
-wasm="$(grep -oE 'parolnet_wasm_bg-[0-9a-f]{8}\.wasm' "$TMP/b" | head -n1)"
+wasm="$(grep -oE 'rtci_chat_wasm_bg-[0-9a-f]{8}\.wasm' "$TMP/b" | head -n1)"
 if [ -z "$wasm" ]; then
   fail "no module named in /pwa/wasm/manifest.json"
 else
@@ -113,7 +113,7 @@ expect_status /health 200 && {
 }
 # A plain GET (no upgrade) reaches the relay, which refuses it.
 expect_status /ws 400 426
-# A signaling-only relay tells no HTTP caller who is online (PNP-001-MUST-071).
+# A signaling-only relay tells no HTTP caller who is online (RCP-001-MUST-071).
 expect_status /peers/presence 404
 expect_status "/peers/lookup?id=$(printf '%064d' 0)" 404
 expect_status /bootstrap 200 && {

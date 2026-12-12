@@ -57,7 +57,7 @@ export interface VaultCrypto {
   subtle: SubtleCrypto;
   /** Cryptographically strong bytes. */
   random(n: number): Uint8Array;
-  /** Argon2id from the wasm core (`argon2id` of parolnet-wasm). Throws on bad parameters. */
+  /** Argon2id from the wasm core (`argon2id` of rtci-chat-wasm). Throws on bad parameters. */
   argon2id(
     passphrase: Uint8Array,
     salt: Uint8Array,
@@ -260,7 +260,7 @@ export async function passphraseKey(
 /** What the wrapped keys are bound to: the format and every parameter that made their key. */
 function lockAad(kdf: KdfParams, salt: Uint8Array): Uint8Array {
   return utf8(JSON.stringify([
-    "parolnet-web-lock",
+    "rtci-chat-web-lock",
     VAULT_FORMAT,
     kdf.alg,
     kdf.version,
@@ -351,7 +351,7 @@ export async function tagOf(
 
 /** What a sealed row is bound to: the format, its store and the key it is kept under. */
 function rowAad(store: string, storedKey: Key): Uint8Array {
-  return utf8(JSON.stringify(["parolnet-web-row", VAULT_FORMAT, store, storedKey]));
+  return utf8(JSON.stringify(["rtci-chat-web-row", VAULT_FORMAT, store, storedKey]));
 }
 
 /** Seals rows with one set of keys, and remembers the tags it has computed. */
@@ -528,7 +528,7 @@ export class Vault {
       }
     }
     if (row.format !== VAULT_FORMAT || (row.mode !== "device" && row.mode !== "passphrase")) {
-      throw new VaultError("Unsupported", "this database was written by a newer ParolNet");
+      throw new VaultError("Unsupported", "this database was written by a newer RTCI Chat");
     }
     const vault = new Vault(raw, crypto, row, migrated);
     if (row.mode === "device") {
@@ -548,7 +548,7 @@ export class Vault {
 
   /** The current keys. Throws `Locked`. */
   get sealer(): Sealer {
-    if (!this.sealerNow) throw new VaultError("Locked", "ParolNet is locked");
+    if (!this.sealerNow) throw new VaultError("Locked", "RTCI Chat is locked");
     return this.sealerNow;
   }
 

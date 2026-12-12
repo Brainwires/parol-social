@@ -1,0 +1,59 @@
+[package]
+name = "rtci-chat-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "RTCI Chat client library: bootstrap, sessions (PQXDH, the RCP-015 ratchet), groups, files, the RCP-014 device layer"
+
+[features]
+default = ["native", "mesh"]
+native = ["rtci-chat-transport", "rtci-chat-relay", "tokio", "tracing-subscriber", "opus-rs"]
+# Store-forward and LAN discovery (rtci-chat-mesh). Optional: the desktop client builds without
+# it until M4 (plan section 1).
+mesh = ["native", "dep:rtci-chat-mesh"]
+# Codec2 is LGPL-2.1 and fails the licence gate (deny.toml). Opt-in only, and being removed
+# (RCP-011 superseded the call sections of RCP-007 that used it).
+codec2 = ["dep:codec2"]
+wasm = ["js-sys"]
+
+[dependencies]
+rtci-chat-crypto.workspace = true
+rtci-chat-protocol.workspace = true
+rtci-chat-transport = { workspace = true, optional = true }
+rtci-chat-mesh = { workspace = true, optional = true }
+rtci-chat-relay = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+async-trait.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+serde_json.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+serde_bytes.workspace = true
+# RCP-003: the mDNS TXT record of a discovery announcement is base64; pre-key signatures.
+base64.workspace = true
+ed25519-dalek.workspace = true
+# web-time removed — it pulls in performance.now() which breaks WASM instantiation
+opus-rs = { workspace = true, optional = true }
+codec2 = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio-test.workspace = true
+x25519-dalek.workspace = true
+hex.workspace = true
+ciborium.workspace = true
+rtci-chat-crypto.workspace = true
+rtci-chat-protocol.workspace = true
+rtci-chat-transport.workspace = true
+rtci-chat-relay.workspace = true

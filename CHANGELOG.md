@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Clean-break rename to RTCI Chat (`rtci-chat`)
+
+- Renamed the project, repository (`Brainwires/rtci-chat`), crates (`rtci-chat-*`), binaries
+  (`rtci-chat-relay`, `rtci-chat-desktop`, `rtci-chat-cli`, `rtci-chat-authority`), protocol
+  specifications (`specs/RCP-*.md`, clause IDs `RCP-NNN-*`), domain-separation labels
+  (`RtciChat*`, `RCP-*`), link codes (`rclink:`), backup format (`RCBACKUP` / `.rcbackup`),
+  web app storage/cache identifiers, and all deterministic test vectors and fuzz seeds from
+  ParolNet (`parol-social` / `PNP-*`) to RTCI Chat (`rtci-chat` / `RCP-*`) with no
+  backwards-compatibility shims.
+
 ### Changed — rtci 0.7.0 (`Cargo.toml`, both `Cargo.lock`s, `THREAT_MODEL.md`, `README.md`, `IMPLEMENTATION_STATUS.md`, `docs/rtci-application-duties.md`, `specs/PNP-011-calls.md`)
 
 - The engine and `rtci-stream-driver` move from 0.6.13 to 0.7.0: in-place DTLS 1.3 / SRTP /

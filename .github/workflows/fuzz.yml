@@ -9,13 +9,13 @@ name: Fuzz
 on:
   pull_request:
     paths:
-      - "crates/parolnet-crypto/**"
-      - "crates/parolnet-protocol/**"
-      - "crates/parolnet-transfer/**"
-      - "crates/parolnet-relay/**"
-      - "crates/parolnet-core/src/bootstrap/**"
-      - "crates/parolnet-app/src/wire.rs"
-      - "crates/parolnet-app/src/call.rs"
+      - "crates/rtci-chat-crypto/**"
+      - "crates/rtci-chat-protocol/**"
+      - "crates/rtci-chat-transfer/**"
+      - "crates/rtci-chat-relay/**"
+      - "crates/rtci-chat-core/src/bootstrap/**"
+      - "crates/rtci-chat-app/src/wire.rs"
+      - "crates/rtci-chat-app/src/call.rs"
       - "specs/vectors/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
@@ -23,13 +23,13 @@ on:
     branches: [master]
     # The same list as pull_request (no YAML anchors: keep the two in step).
     paths:
-      - "crates/parolnet-crypto/**"
-      - "crates/parolnet-protocol/**"
-      - "crates/parolnet-transfer/**"
-      - "crates/parolnet-relay/**"
-      - "crates/parolnet-core/src/bootstrap/**"
-      - "crates/parolnet-app/src/wire.rs"
-      - "crates/parolnet-app/src/call.rs"
+      - "crates/rtci-chat-crypto/**"
+      - "crates/rtci-chat-protocol/**"
+      - "crates/rtci-chat-transfer/**"
+      - "crates/rtci-chat-relay/**"
+      - "crates/rtci-chat-core/src/bootstrap/**"
+      - "crates/rtci-chat-app/src/wire.rs"
+      - "crates/rtci-chat-app/src/call.rs"
       - "specs/vectors/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
@@ -91,7 +91,7 @@ jobs:
       # --sanitizer none: with AddressSanitizer, its global instrumentation (asan.module_dtor)
       # refers to the coverage counters (__sancov_gen_*) and neither rust-lld nor ld.bfd resolves
       # them on this nightly (run 47911688700). The fuzzed decoders have no unsafe code outside
-      # tests (parolnet-crypto forbids it), so libFuzzer's coverage, panics and debug assertions
+      # tests (rtci-chat-crypto forbids it), so libFuzzer's coverage, panics and debug assertions
       # are what finds their bugs; ASan would only watch the dependencies' unsafe code.
       - name: Build every target
         working-directory: fuzz

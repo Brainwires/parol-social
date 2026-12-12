@@ -1,11 +1,11 @@
-//! File transfers (PNP-010) in the chat view: what a transfer bubble says, which buttons it
+//! File transfers (RCP-010) in the chat view: what a transfer bubble says, which buttons it
 //! has, where it sits in the timeline, and where received files go. Plain functions over
-//! `parolnet-app`'s [`TransferInfo`], so all of it is tested without a window; `chat.rs` draws
+//! `rtci-chat-app`'s [`TransferInfo`], so all of it is tested without a window; `chat.rs` draws
 //! them.
 
 use std::path::{Path, PathBuf};
 
-use parolnet_app::{CancelReason, ChatMessage, Direction, TransferInfo, TransferState};
+use rtci_chat_app::{CancelReason, ChatMessage, Direction, TransferInfo, TransferState};
 
 /// One entry of a conversation's timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ fn progress_rank(t: &TransferInfo) -> (u8, u64, bool) {
     (state, t.bytes_done, !t.pending)
 }
 
-/// Apply an [`AppEvent::Transfer`](parolnet_app::AppEvent::Transfer): replace the transfer
+/// Apply an [`AppEvent::Transfer`](rtci_chat_app::AppEvent::Transfer): replace the transfer
 /// with the same id or add it, keeping the list oldest first.
 pub fn upsert(list: &mut Vec<TransferInfo>, info: TransferInfo) {
     match list.iter_mut().find(|t| t.id == info.id) {
@@ -108,7 +108,7 @@ pub fn progress_text(t: &TransferInfo) -> String {
 }
 
 /// Where a received file was saved, for its bubble: the last two folders of its path
-/// ("Downloads/ParolNet").
+/// ("Downloads/RTCI Chat").
 pub fn saved_text(path: Option<&Path>) -> String {
     let folder = path.and_then(Path::parent).map(|dir| {
         let names: Vec<String> = dir
@@ -271,7 +271,7 @@ pub fn folders_refused_text(folders: &[PathBuf]) -> Option<String> {
     }
 }
 
-/// Where received files go: a `ParolNet` folder in the user's Downloads folder, from the
+/// Where received files go: a `RtciChat` folder in the user's Downloads folder, from the
 /// environment (`USERPROFILE` on Windows, `HOME` elsewhere). `None` leaves the core's
 /// default (`downloads` in the data directory).
 pub fn downloads_dir_from(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
@@ -280,7 +280,7 @@ pub fn downloads_dir_from(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) 
     } else {
         env("HOME")
     }?;
-    Some(home.join("Downloads").join("ParolNet"))
+    Some(home.join("Downloads").join("RTCI Chat"))
 }
 
 /// [`downloads_dir_from`] for this platform and process.
@@ -295,7 +295,7 @@ pub fn default_downloads_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parolnet_app::DeliveryState;
+    use rtci_chat_app::DeliveryState;
 
     /// (direction, state, pending, bytes done, path, expected status)
     type StatusCase = (
@@ -424,7 +424,7 @@ mod tests {
         use CancelReason::*;
         use Direction::{Received as R, Sent as S};
         use TransferState::*;
-        let saved = Some(PathBuf::from("/Users/a/Downloads/ParolNet/report.pdf"));
+        let saved = Some(PathBuf::from("/Users/a/Downloads/RTCI Chat/report.pdf"));
         let cases: Vec<StatusCase> = vec![
             (
                 S,
@@ -476,7 +476,7 @@ mod tests {
                 false,
                 48_000_000,
                 saved,
-                "Saved to Downloads/ParolNet",
+                "Saved to Downloads/RTCI Chat",
             ),
             (R, Complete, false, 48_000_000, None, "Saved on this device"),
             (S, Declined, false, 0, None, "They declined"),
@@ -727,14 +727,14 @@ mod tests {
         };
         assert_eq!(
             downloads_dir_from(false, env(&[("HOME", "/Users/a")])),
-            Some(PathBuf::from("/Users/a/Downloads/ParolNet"))
+            Some(PathBuf::from("/Users/a/Downloads/RTCI Chat"))
         );
         assert_eq!(
             downloads_dir_from(true, env(&[("USERPROFILE", r"C:\Users\a"), ("HOME", "/h")])),
             Some(
                 PathBuf::from(r"C:\Users\a")
                     .join("Downloads")
-                    .join("ParolNet")
+                    .join("RTCI Chat")
             )
         );
         assert_eq!(downloads_dir_from(true, env(&[("HOME", "/h")])), None);

@@ -1,4 +1,4 @@
-// The relay client: registration, keepalive (PNP-001 §10.3), reconnect with backoff and
+// The relay client: registration, keepalive (RCP-001 §10.3), reconnect with backoff and
 // jitter, and what it refuses to send.
 import { assert, assertEquals } from "@std/assert";
 import type { Logger } from "../../src/engine/platform.ts";
@@ -61,10 +61,10 @@ Deno.test("relay: connect, challenge, signed register, registered", async () => 
   assertEquals(t.states[1], { kind: "Registered", profile: "signaling-only" });
   const s = t.relay.sockets[0];
   assertEquals(s.url, "ws://relay.test/ws");
-  // The credentialed frame of PNP-001 §10.7 (v0.25): the PeerId, the key's algorithm
-  // identifier (`alg` 1 = Ed25519, PNP-002 §12), the key, the signature, the relay's nonce
+  // The credentialed frame of RCP-001 §10.7 (v0.25): the PeerId, the key's algorithm
+  // identifier (`alg` 1 = Ed25519, RCP-002 §12), the key, the signature, the relay's nonce
   // and the canonical name of the relay dialed. The register message the signature covers
-  // is checked against `specs/vectors/PNP-001/relay_register.json` in pure_test.ts.
+  // is checked against `specs/vectors/RCP-001/relay_register.json` in pure_test.ts.
   assertEquals(s.sent, [
     { type: "register", peer_id: ME },
     {
@@ -77,7 +77,7 @@ Deno.test("relay: connect, challenge, signed register, registered", async () => 
       relay: "relay.test:80",
     },
   ]);
-  // Signed for the relay that was dialed (PNP-001 §10.7), never the bare nonce.
+  // Signed for the relay that was dialed (RCP-001 §10.7), never the bare nonce.
   assertEquals(t.signed, [[s.nonce, "relay.test:80"]]);
   assert(t.client.registered);
   assert(t.logs.includes("Registered with relay. Profile: signaling-only"));
@@ -186,7 +186,7 @@ Deno.test("relay: 40 s of silence is a dead socket: closed with 4000 and reconne
   assert(!t.client.registered);
   // Any inbound frame counts, not only pongs: a relay that talks is alive.
   t.relay.silent = false;
-  // The connection existed, so the next one waits 30 s (PNP-006-MUST-024).
+  // The connection existed, so the next one waits 30 s (RCP-006-MUST-024).
   await t.advance(RECONNECT_WAIT_MS - 1_000);
   assertEquals(t.kinds().at(-1), "Disconnected");
   await t.advance(1_100);
@@ -228,7 +228,7 @@ Deno.test("relay: reconnect backs off 1 s doubling to 30 s, with jitter, reset o
   assert(BACKOFF_MAX_MS * 1.25 === 37500);
   assertEquals(t.states.filter((s) => s.kind === "Registered").length, 0);
   // Back up: it registers. That connection existed, so when it drops the next attempt
-  // waits 30 s (PNP-006-MUST-024). The backoff started over at the registration, so the
+  // waits 30 s (RCP-006-MUST-024). The backoff started over at the registration, so the
   // attempt after that one (which never opens) follows its second step, 2 s with jitter.
   t.relay.down = false;
   await t.advance(40_000);
@@ -246,7 +246,7 @@ Deno.test("relay: reconnect backs off 1 s doubling to 30 s, with jitter, reset o
   t.client.stop();
 });
 
-Deno.test("relay: PNP-006-MUST-024: a dropped connection is replaced no sooner than 30 s later, nudged or not", async () => {
+Deno.test("relay: RCP-006-MUST-024: a dropped connection is replaced no sooner than 30 s later, nudged or not", async () => {
   assertEquals(RECONNECT_WAIT_MS, 30_000);
   const t = setup();
   t.client.start();

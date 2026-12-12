@@ -1,4 +1,4 @@
-// The optional `__parolnetTest` contract (docs/web-port/interop.md §11.4).
+// The optional `__rtciChatTest` contract (docs/web-port/interop.md §11.4).
 import { assert, assertEquals } from "@std/assert";
 import * as mod from "../../src/engine/mod.ts";
 import { installTestHooks } from "../../src/engine/test-hooks.ts";
@@ -6,7 +6,7 @@ import { withWorld } from "./harness/world.ts";
 
 Deno.test("test hooks: not part of the engine's public module, not installed by default", () => {
   assert(!("installTestHooks" in mod));
-  assert(!("__parolnetTest" in globalThis));
+  assert(!("__rtciChatTest" in globalThis));
 });
 
 Deno.test(
@@ -17,11 +17,11 @@ Deno.test(
     const windowA = new EventTarget() as EventTarget & { CustomEvent: typeof CustomEvent };
     windowA.CustomEvent = CustomEvent;
     const seen: unknown[] = [];
-    windowA.addEventListener("parolnet:test", (e) => seen.push((e as CustomEvent).detail));
+    windowA.addEventListener("rtci-chat:test", (e) => seen.push((e as CustomEvent).detail));
     const ha = installTestHooks(a.engine, windowA);
     const targetB: Record<string, unknown> = {};
     const hb = installTestHooks(b.engine, targetB);
-    assertEquals(targetB.__parolnetTest, hb);
+    assertEquals(targetB.__rtciChatTest, hb);
 
     assertEquals(ha.version, 1);
     assertEquals(await ha.ready(), { peerId: a.id });
@@ -88,6 +88,6 @@ Deno.test(
     assert(!JSON.stringify(Object.keys(ha)).match(/secret|session|key|turn/i));
     ha.uninstall();
     hb.uninstall();
-    assert(!("__parolnetTest" in targetB));
+    assert(!("__rtciChatTest" in targetB));
   }),
 );

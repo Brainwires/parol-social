@@ -1,7 +1,7 @@
 // What the app remembers outside the engine's database: preferences only, never anything
-// secret. Everything lives in localStorage under "parolnet.", so "Delete all data on this
+// secret. Everything lives in localStorage under "rtci-chat.", so "Delete all data on this
 // device" can remove it in one sweep.
-const PREFIX = "parolnet.";
+const PREFIX = "rtci-chat.";
 
 export type PrefKey =
   | "theme"

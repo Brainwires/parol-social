@@ -1,10 +1,10 @@
-//! PNP-005 gossip (envelopes, relay descriptors, peer announcements) and the PNP-006 traffic
+//! RCP-005 gossip (envelopes, relay descriptors, peer announcements) and the RCP-006 traffic
 //! profile a peer proposes. No panic on any input.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use parolnet_protocol::gossip::{GossipEnvelope, PeerAnnouncement, RelayDescriptorGossip};
-use parolnet_protocol::shaping::TrafficProfile;
+use rtci_chat_protocol::gossip::{GossipEnvelope, PeerAnnouncement, RelayDescriptorGossip};
+use rtci_chat_protocol::shaping::TrafficProfile;
 
 fuzz_target!(|data: &[u8]| {
     let _ = GossipEnvelope::from_cbor(data);

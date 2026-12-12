@@ -1,6 +1,6 @@
 {
-  "name": "ParolNet",
-  "short_name": "ParolNet",
+  "name": "RTCI Chat",
+  "short_name": "RTCI Chat",
   "description": "Private calls, messages and files, straight between devices.",
   "id": "./",
   "start_url": "./",

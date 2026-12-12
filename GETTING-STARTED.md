@@ -1,9 +1,9 @@
-# Getting Started with ParolNet
+# Getting Started with RTCI Chat
 
-ParolNet: calls, messages, files and data between people and apps, end-to-end encrypted, on servers anyone can run, with no account. The current code has a desktop client and a web app (served at `/pwa/`); it is pre-release and unaudited. See [README.md](README.md) for its status and [THREAT_MODEL.md](THREAT_MODEL.md) for what it protects.
+RTCI Chat: calls, messages, files and data between people and apps, end-to-end encrypted, on servers anyone can run, with no account. The current code has a desktop client and a web app (served at `/pwa/`); it is pre-release and unaudited. See [README.md](README.md) for its status and [THREAT_MODEL.md](THREAT_MODEL.md) for what it protects.
 
 This guide covers two things:
-- **For Users** -- how to install and use ParolNet, even if you are not a technical person
+- **For Users** -- how to install and use RTCI Chat, even if you are not a technical person
 - **For Developers** -- how to build, test, and contribute to the project
 
 Calls or chats that will not connect ("No direct path"), or contacts seeing your IP address: the
@@ -21,7 +21,7 @@ in Settings. [TURN-SELF-HOST.md](TURN-SELF-HOST.md) walks through it.
 
 ### What You Need to Know First
 
-- ParolNet can be installed with a **calculator** name and icon. Decoy mode must be enabled and configured in the app to require a calculator unlock code.
+- RTCI Chat can be installed with a **calculator** name and icon. Decoy mode must be enabled and configured in the app to require a calculator unlock code.
 - You unlock the hidden messenger by typing your configured secret code on the calculator keypad and pressing the **=** button.
 - Development/no-WASM fallback builds may accept **00000** (five zeros). Do not rely on this default; configure your own code before using decoy mode.
 - **Be careful**: make sure no one is watching when you enter your unlock code. If someone sees you type a code and a messenger appears, the disguise is broken.
@@ -29,15 +29,15 @@ in Settings. [TURN-SELF-HOST.md](TURN-SELF-HOST.md) walks through it.
 
 ---
 
-### Installing ParolNet as a Web App
+### Installing RTCI Chat as a Web App
 
-ParolNet is a web app that you install from your browser. It does not come from the Google Play Store or Apple App Store -- this is by design, so it cannot be censored or removed by those companies.
+RTCI Chat is a web app that you install from your browser. It does not come from the Google Play Store or Apple App Store -- this is by design, so it cannot be censored or removed by those companies.
 
 Someone will give you a web address (URL) to open. It may look like a normal website link.
 
 #### Android (Chrome)
 
-1. Open the ParolNet URL in **Chrome**.
+1. Open the RTCI Chat URL in **Chrome**.
 2. The page loads and looks like a calculator.
 3. Tap the **three-dot menu** (top right corner) and select **"Add to Home Screen"** or **"Install App"**.
 4. Confirm the installation. The app appears on your home screen as **"Calculator"**.
@@ -47,7 +47,7 @@ Someone will give you a web address (URL) to open. It may look like a normal web
 
 #### iPhone or iPad (Safari)
 
-1. Open the ParolNet URL in **Safari**. (This does not work in Chrome on iPhone -- you must use Safari.)
+1. Open the RTCI Chat URL in **Safari**. (This does not work in Chrome on iPhone -- you must use Safari.)
 2. The page loads and looks like a calculator.
 3. Tap the **Share button** (the square with an arrow pointing up, at the bottom of the screen).
 4. Scroll down and tap **"Add to Home Screen"**.
@@ -58,9 +58,9 @@ Someone will give you a web address (URL) to open. It may look like a normal web
 
 #### Windows, Mac, or Linux (Chrome or Edge)
 
-1. Open the ParolNet URL in **Chrome** or **Edge**.
+1. Open the RTCI Chat URL in **Chrome** or **Edge**.
 2. The page loads and looks like a calculator.
-3. Look for the **install icon** in the address bar (it looks like a monitor with a down arrow), or go to the browser menu and select **"Install ParolNet"** or **"Install app"**.
+3. Look for the **install icon** in the address bar (it looks like a monitor with a down arrow), or go to the browser menu and select **"Install RTCI Chat"** or **"Install app"**.
 4. The app installs as a standalone window.
 5. Open it from your Start menu, Applications folder, or desktop.
 6. If decoy mode is enabled, type your unlock code and press **=**.
@@ -72,7 +72,7 @@ Someone will give you a web address (URL) to open. It may look like a normal web
 
 By default, the app already appears as "Calculator" with a calculator icon. For maximum disguise, you can install using the calculator-specific mode:
 
-- If your ParolNet URL is `https://example.com/`, open `https://example.com/?mode=calc` instead. This uses a dedicated calculator manifest so the app name, icon, and appearance match a real calculator even more closely.
+- If your RTCI Chat URL is `https://example.com/`, open `https://example.com/?mode=calc` instead. This uses a dedicated calculator manifest so the app name, icon, and appearance match a real calculator even more closely.
 - After installation, there is no visible difference between this and a normal calculator app on your device.
 
 #### Changing Your Unlock Code
@@ -89,7 +89,7 @@ By default, the app already appears as "Calculator" with a calculator icon. For 
 
 ### First Contact
 
-To start messaging someone, you need to exchange keys with them. ParolNet never uses phone numbers or email addresses -- your identity is a cryptographic key that exists only on your device.
+To start messaging someone, you need to exchange keys with them. RTCI Chat never uses phone numbers or email addresses -- your identity is a cryptographic key that exists only on your device.
 
 There are three ways to add a contact:
 
@@ -97,7 +97,7 @@ There are three ways to add a contact:
 
 1. Open the messenger and tap the **+** button.
 2. You will see a **"Show QR"** tab. This displays your personal QR code.
-3. The other person opens their ParolNet, taps **+**, and selects **"Scan QR"**.
+3. The other person opens their RTCI Chat, taps **+**, and selects **"Scan QR"**.
 4. They point their camera at your QR code.
 5. Then you switch -- they show their QR code, and you scan it.
 6. Both devices confirm the connection.
@@ -109,7 +109,7 @@ This is the safest method because no information travels over the internet. You 
 If you cannot meet in person, you can connect by sharing a secret passphrase:
 
 1. Agree on a passphrase with the other person (over a phone call, for example). Use a phrase that is hard to guess -- several random words work well.
-2. Both of you open ParolNet, tap **+**, and select the **"Passphrase"** tab.
+2. Both of you open RTCI Chat, tap **+**, and select the **"Passphrase"** tab.
 3. Both of you type the same passphrase and tap **"Connect"**.
 4. The app searches the network for a matching passphrase and establishes the connection.
 
@@ -130,7 +130,7 @@ Once you have a contact:
 3. You can also tap the **paperclip icon** to attach a file.
 4. For voice or video calls, tap the **phone** or **camera** icons at the top of the chat.
 
-All messages are end-to-end encrypted. No one -- not even the people who built ParolNet -- can read them.
+All messages are end-to-end encrypted. No one -- not even the people who built RTCI Chat -- can read them.
 
 ---
 
@@ -144,7 +144,7 @@ All messages are end-to-end encrypted. No one -- not even the people who built P
 
 ### Emergency: Panic Wipe
 
-If you are in danger and need to destroy all evidence of using ParolNet:
+If you are in danger and need to destroy all evidence of using RTCI Chat:
 
 #### From the Calculator Screen
 
@@ -220,8 +220,8 @@ rustup component add clippy
 ### Clone and Build
 
 ```bash
-git clone https://github.com/parolnet/parolnet.git
-cd parolnet
+git clone https://github.com/rtci-chat/rtci-chat.git
+cd rtci-chat
 
 # Check that everything compiles
 cargo check --workspace
@@ -280,37 +280,37 @@ The Service Worker will not register on non-localhost HTTP connections. To test 
 ### Project Structure
 
 ```
-parolnet/
+rtci-chat/
 ├── crates/                        # Rust workspace (18 crates, plus xtask/)
-│   ├── parolnet-crypto/           # Ed25519, X3DH / PQXDH (ML-KEM-1024), Double Ratchet,
-│   │                              #   the PNP-015 ratchet, AEAD, KDF. WASM-compatible.
-│   ├── parolnet-protocol/         # Wire format, CBOR, envelopes and padding, the PNP-006
+│   ├── rtci-chat-crypto/           # Ed25519, X3DH / PQXDH (ML-KEM-1024), Double Ratchet,
+│   │                              #   the RCP-015 ratchet, AEAD, KDF. WASM-compatible.
+│   ├── rtci-chat-protocol/         # Wire format, CBOR, envelopes and padding, the RCP-006
 │   │                              #   send scheduler. WASM-compatible.
-│   ├── parolnet-transport/        # TLS (HTTP/2-framed) and WebSocket transports, traffic
+│   ├── rtci-chat-transport/        # TLS (HTTP/2-framed) and WebSocket transports, traffic
 │   │                              #   shaping. Native only (uses tokio).
-│   ├── parolnet-mesh/             # Gossip, store-and-forward, mDNS and UDP discovery.
-│   ├── parolnet-relay/            # Onion circuits, relay node, directory, federation.
-│   ├── parolnet-core/             # Client library: bootstrap, sessions, groups, files,
-│   │                              #   the PNP-014 device layer.
-│   ├── parolnet-wasm/             # Browser bindings via wasm-bindgen (the web app's core).
-│   ├── parolnet-relay-server/     # Axum relay (signaling-only by default).
-│   ├── parolnet-authority-cli/    # Authority key and relay endorsement CLI.
-│   ├── parolnet-cli/              # Headless test client.
-│   ├── parolnet-rtc/              # Async façade over the rtci WebRTC engine (native).
-│   ├── parolnet-store/            # Encrypted native persistence (SQLCipher).
-│   ├── parolnet-app/              # Headless native client core (pairing, chat, calls,
+│   ├── rtci-chat-mesh/             # Gossip, store-and-forward, mDNS and UDP discovery.
+│   ├── rtci-chat-relay/            # Onion circuits, relay node, directory, federation.
+│   ├── rtci-chat-core/             # Client library: bootstrap, sessions, groups, files,
+│   │                              #   the RCP-014 device layer.
+│   ├── rtci-chat-wasm/             # Browser bindings via wasm-bindgen (the web app's core).
+│   ├── rtci-chat-relay-server/     # Axum relay (signaling-only by default).
+│   ├── rtci-chat-authority-cli/    # Authority key and relay endorsement CLI.
+│   ├── rtci-chat-cli/              # Headless test client.
+│   ├── rtci-chat-rtc/              # Async façade over the rtci WebRTC engine (native).
+│   ├── rtci-chat-store/            # Encrypted native persistence (SQLCipher).
+│   ├── rtci-chat-app/              # Headless native client core (pairing, chat, calls,
 │   │                              #   files, devices).
-│   ├── parolnet-media/            # Call media: Opus, AEC3, VP8 / audio / camera opt-in.
-│   ├── parolnet-transfer/         # PNP-010 file transfer, sans-I/O. WASM-compatible.
-│   ├── parolnet-simnet/           # Test-only in-memory network for parolnet-rtc.
-│   ├── parolnet-clause/           # The #[clause] attribute for spec-clause tests.
-│   └── parolnet-conformance/      # The spec-clause conformance suite.
+│   ├── rtci-chat-mls/              # Pure-Rust RFC 9420 MLS groups (RCP-012, WASM-compatible).
+│   ├── rtci-chat-transfer/         # RCP-010 file transfer, sans-I/O. WASM-compatible.
+│   ├── rtci-chat-simnet/           # Test-only in-memory network for rtci-chat-rtc.
+│   ├── rtci-chat-clause/           # The #[clause] attribute for spec-clause tests.
+│   └── rtci-chat-conformance/      # The spec-clause conformance suite.
 ├── xtask/                         # cargo xtask clauses / vectors
 ├── apps/desktop/                  # GPUI desktop client (its own Cargo workspace)
 ├── web/                           # The web app (Denext, TypeScript), served at /pwa/;
 │                                  #   see web/README.md
-├── specs/                         # Protocol specifications PNP-001 to PNP-011, PNP-014,
-│                                  #   PNP-015, and SPEC-INDEX.md
+├── specs/                         # Protocol specifications RCP-001 to RCP-011, RCP-014,
+│                                  #   RCP-015, and SPEC-INDEX.md
 ├── Cargo.toml                     # Workspace configuration
 ├── rust-toolchain.toml            # Rust toolchain (pinned: 1.92.0)
 ├── CLAUDE.md                      # AI assistant instructions
@@ -327,26 +327,26 @@ parolnet/
 ### Crate Dependency Order
 
 ```
-parolnet-crypto  (no workspace deps, WASM-compatible)
+rtci-chat-crypto  (no workspace deps, WASM-compatible)
   |
   v
-parolnet-protocol  (depends on crypto, WASM-compatible)
+rtci-chat-protocol  (depends on crypto, WASM-compatible)
   |
   v
-parolnet-transport  (depends on crypto + protocol, native only)
+rtci-chat-transport  (depends on crypto + protocol, native only)
   |
-  +---> parolnet-mesh  (+ transport)
-  +---> parolnet-relay (+ transport)
+  +---> rtci-chat-mesh  (+ transport)
+  +---> rtci-chat-relay (+ transport)
   |
   v
-parolnet-core  (depends on all above)
+rtci-chat-core  (depends on all above)
 
-parolnet-wasm  (depends on crypto + protocol + core, WASM target only)
-parolnet-relay-server  (relay server binary)
-parolnet-authority-cli (authority operations)
+rtci-chat-wasm  (depends on crypto + protocol + core, WASM target only)
+rtci-chat-relay-server  (relay server binary)
+rtci-chat-authority-cli (authority operations)
 ```
 
-`parolnet-crypto` and `parolnet-protocol` must remain WASM-compatible. They cannot depend on `tokio` or any system-level libraries.
+`rtci-chat-crypto` and `rtci-chat-protocol` must remain WASM-compatible. They cannot depend on `tokio` or any system-level libraries.
 
 ---
 
@@ -357,22 +357,22 @@ parolnet-authority-cli (authority operations)
 cargo test --workspace
 
 # Run tests for a specific crate
-cargo test -p parolnet-crypto
-cargo test -p parolnet-protocol
-cargo test -p parolnet-transport
-cargo test -p parolnet-mesh
-cargo test -p parolnet-relay
-cargo test -p parolnet-core
+cargo test -p rtci-chat-crypto
+cargo test -p rtci-chat-protocol
+cargo test -p rtci-chat-transport
+cargo test -p rtci-chat-mesh
+cargo test -p rtci-chat-relay
+cargo test -p rtci-chat-core
 
 # Run a specific test by name
-cargo test -p parolnet-crypto -- test_name_here
+cargo test -p rtci-chat-crypto -- test_name_here
 
 # Run tests with output (see println! in tests)
 cargo test --workspace -- --nocapture
 
 # Generate a coverage report (requires cargo-tarpaulin)
 cargo install cargo-tarpaulin
-cargo tarpaulin --workspace --exclude parolnet-wasm --out Html --output-dir coverage/
+cargo tarpaulin --workspace --exclude rtci-chat-wasm --out Html --output-dir coverage/
 open coverage/tarpaulin-report.html
 ```
 
@@ -380,7 +380,7 @@ open coverage/tarpaulin-report.html
 
 ### Building for Distribution
 
-ParolNet is designed to be distributed through many channels, including ones that are resistant to censorship.
+RTCI Chat is designed to be distributed through many channels, including ones that are resistant to censorship.
 
 #### 1. Static Web Hosting
 
@@ -399,8 +399,8 @@ For offline distribution -- copy the app onto USB drives, SD cards, or share it 
 
 ```bash
 cd web && denext runtime install && denext task build-wasm && denext task build && cd ..
-(cd web/out && zip -r ../../parolnet-web.zip .)
-# Share parolnet-web.zip however you can
+(cd web/out && zip -r ../../rtci-chat-web.zip .)
+# Share rtci-chat-web.zip however you can
 ```
 
 Recipients host the extracted files (as in 1). The app does not run from `file://`: it needs its
@@ -436,11 +436,11 @@ Host the web app as a Tor `.onion` site for anonymous access.
 | `cargo clippy --workspace` | Lint (must produce zero warnings) |
 | `cargo doc --workspace --no-deps` | Generate API documentation |
 | `cargo doc --workspace --no-deps --open` | Generate and open docs in browser |
-| `wasm-pack build crates/parolnet-wasm` | Build WASM bindings |
-| `wasm-pack build crates/parolnet-wasm --target web --release` | Build WASM for production |
+| `wasm-pack build crates/rtci-chat-wasm` | Build WASM bindings |
+| `wasm-pack build crates/rtci-chat-wasm --target web --release` | Build WASM for production |
 | `cd web && denext task build-wasm && denext task build` | Build the wasm core and the web app's static export (`web/out`) |
-| `cargo test -p parolnet-crypto` | Test a specific crate |
-| `cargo tarpaulin --workspace --exclude parolnet-wasm --out Html` | Coverage report |
+| `cargo test -p rtci-chat-crypto` | Test a specific crate |
+| `cargo tarpaulin --workspace --exclude rtci-chat-wasm --out Html` | Coverage report |
 
 ---
 
@@ -465,7 +465,7 @@ Host the web app as a Tor `.onion` site for anonymous access.
 
 #### Push notifications not working
 
-- Check that the browser has granted notification permissions. Go to your browser's site settings for the ParolNet URL.
+- Check that the browser has granted notification permissions. Go to your browser's site settings for the RTCI Chat URL.
 - Push notifications require an active Service Worker. Make sure it registered successfully (check the browser console).
 - Some browsers block notifications by default. The user must explicitly allow them.
 
@@ -509,4 +509,4 @@ If you are contributing code, these rules are non-negotiable. Every pull request
 - [docs/m0-spike.md](docs/m0-spike.md) -- M0 spike findings and go / no-go notes
 - [docs/archive/](docs/archive/) -- The earlier strategy, roadmap and threat model (0.2)
 - [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) -- What the current code actually implements
-- [specs/](specs/) -- Protocol specifications (PNP-001 through PNP-011, PNP-014, PNP-015; [SPEC-INDEX.md](specs/SPEC-INDEX.md)), the source of truth for wire formats and behavior
+- [specs/](specs/) -- Protocol specifications (RCP-001 through RCP-011, RCP-014, RCP-015; [SPEC-INDEX.md](specs/SPEC-INDEX.md)), the source of truth for wire formats and behavior

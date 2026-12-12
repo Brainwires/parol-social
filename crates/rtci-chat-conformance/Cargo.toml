@@ -1,0 +1,80 @@
+[package]
+name = "rtci-chat-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Spec-clause-pinned conformance test suite for the RCP specifications (specs/SPEC-INDEX.md)."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rtci-chat-clause = { path = "../rtci-chat-clause" }
+rtci-chat-crypto = { workspace = true }
+rtci-chat-protocol = { workspace = true }
+rtci-chat-mls = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+serde_json = { workspace = true }
+ciborium = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2"
+hmac = "0.13"
+hkdf = "0.13"
+
+[dev-dependencies]
+rtci-chat-clause = { path = "../rtci-chat-clause" }
+# `test-hooks`: state near a counter limit without 2^16 sends (RCP-009-MUST-078 to MUST-081).
+rtci-chat-crypto = { workspace = true, features = ["test-hooks"] }
+rtci-chat-protocol = { workspace = true }
+rtci-chat-mls = { workspace = true }
+rtci-chat-transport = { workspace = true }
+rtci-chat-mesh = { workspace = true }
+rtci-chat-relay = { workspace = true }
+rtci-chat-relay-server = { path = "../rtci-chat-relay-server" }
+rtci-chat-core = { workspace = true, features = ["native", "mesh"] }
+# The native client's ICE policy and re-probing (RCP-001 §10.5, MUST-082 / SHOULD-019).
+rtci-chat-app = { workspace = true }
+rtci-chat-rtc = { workspace = true }
+# RCP-010 file transfer.
+rtci-chat-transfer = { workspace = true }
+# RCP-014: the migration of a single-device store (tests/rcp_014_sessions.rs).
+rtci-chat-store = { workspace = true }
+zeroize = { workspace = true }
+proptest = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+serde_json = { workspace = true }
+ciborium = { workspace = true }
+hex = { workspace = true }
+# test-util: the RCP-004 / RCP-005 tests run on a paused clock (padding rates, the 90 s
+# dead-circuit rule, forwarding jitter, the 30 s sync phase).
+tokio = { workspace = true, features = ["test-util"] }
+# The mock connections of the RCP-004 tests implement `Connection`.
+async-trait = { workspace = true }
+# RCP-006: a TLS server the transports and the client connect to, HTTP/2 from the other side,
+# and reading socket options back.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+h2 = "0.4"
+http = "1"
+bytes = "1"
+socket2 = { version = "0.6", features = ["all"] }
+# The black-box harness (tests/common): a scripted peer on the relay and on a data channel.
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rand = { workspace = true }
+rand_core = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha1 = { workspace = true }
+voprf = { workspace = true }
+curve25519-dalek = { workspace = true }
+# RCP-003: the mDNS TXT record of a discovery announcement is base64; reference QR codes at
+# each error correction level.
+base64 = { workspace = true }
+qrcode = { version = "0.14", default-features = false }

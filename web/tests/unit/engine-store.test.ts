@@ -705,7 +705,7 @@ Deno.test("store: the verification code of a pairing, and how a pairing ended", 
   assertEquals(h.store.notice.value?.code, "TurnUnusable");
 });
 
-Deno.test("store: another tab has ParolNet; 'Use it here' takes it over", async () => {
+Deno.test("store: another tab has RTCI Chat; 'Use it here' takes it over", async () => {
   const h = harness();
   h.starts.push(busy, busy);
   await h.store.start();

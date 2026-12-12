@@ -99,7 +99,7 @@ function WasmProof() {
     <div className="lab__wasm" data-testid="wasm-proof" data-state={status.state}>
       <p data-testid="wasm-status">
         {status.state === "ready"
-          ? `parolnet-wasm ${status.version}: safety number of two new identities`
+          ? `rtci-chat-wasm ${status.version}: safety number of two new identities`
           : status.state === "failed"
           ? `wasm failed: ${status.reason}`
           : status.state === "loading"

@@ -1,8 +1,8 @@
 // Builds the end-to-end harness into e2e/dist: the bundled page script, its HTML and the
-// parolnet-wasm package (web/.wasm-pkg, see `denext task build-wasm`, or PAROLNET_WASM_PKG).
+// rtci-chat-wasm package (web/.wasm-pkg, see `denext task build-wasm`, or RTCI_CHAT_WASM_PKG).
 const here = new URL(".", import.meta.url).pathname;
 const dist = `${here}dist`;
-const pkg = Deno.env.get("PAROLNET_WASM_PKG") ?? `${here}../../../.wasm-pkg`;
+const pkg = Deno.env.get("RTCI_CHAT_WASM_PKG") ?? `${here}../../../.wasm-pkg`;
 
 await Deno.remove(dist, { recursive: true }).catch(() => {});
 await Deno.mkdir(`${dist}/pkg`, { recursive: true });
@@ -25,11 +25,11 @@ const bundle = await new Deno.Command(Deno.execPath(), {
 if (!bundle.success) Deno.exit(bundle.code || 1);
 
 await Deno.copyFile(`${here}harness/index.html`, `${dist}/index.html`);
-for (const name of ["parolnet_wasm.js", "parolnet_wasm_bg.wasm"]) {
+for (const name of ["rtci_chat_wasm.js", "rtci_chat_wasm_bg.wasm"]) {
   try {
     await Deno.copyFile(`${pkg}/${name}`, `${dist}/pkg/${name}`);
   } catch {
-    console.error(`parolnet-wasm is not built: run \`denext task build-wasm\` (looked in ${pkg})`);
+    console.error(`rtci-chat-wasm is not built: run \`denext task build-wasm\` (looked in ${pkg})`);
     Deno.exit(1);
   }
 }

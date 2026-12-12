@@ -1,0 +1,47 @@
+{
+  "clause": "RCP-010-MUST-018",
+  "description": "A two-record file sealed in two attempts: from record 0, and resumed at record 1 with a new nonce and salt. Plaintext byte i is (i * 7 + 3) mod 251. Record key: HKDF-SHA-256(salt = sender_salt || receiver_nonce, ikm = file key, info = 'RCP-010 record key v1' || id || next as u32 big-endian). Nonce: 7 zero bytes, record index u32 big-endian, 0x01 for the last record else 0x00. Long frames are given by length and SHA-256.",
+  "input": {
+    "file_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "size": 65524,
+    "plaintext_rule": "byte[i] = (i * 7 + 3) mod 251"
+  },
+  "expected": {
+    "chunk_size": 65519,
+    "record_count": 2,
+    "file_sha256": "ed17146ecb6e51f9e9f88c5f5b802e515883a2179e4f1c26f9acd040b49fcc3b",
+    "attempts": [
+      {
+        "next": 0,
+        "receiver_nonce": "11111111111111111111111111111111",
+        "sender_salt": "22222222222222222222222222222222",
+        "resume_frame": "010000000011111111111111111111111111111111",
+        "start_frame": "020000000022222222222222222222222222222222",
+        "record_key": "63102f10b58ef467e3018c9ddc80860b3bf4972bf8479144281967914affb289",
+        "record_frames": [
+          {
+            "length": 65536,
+            "sha256": "1e0ef44426ecd79c8808e7e5275af49be9c185c02eb93ef0d07d9c10806d14f6"
+          },
+          {
+            "hex": "030351c755c487849de2e770a0b8d9e4c2dd61288dad"
+          }
+        ]
+      },
+      {
+        "next": 1,
+        "receiver_nonce": "33333333333333333333333333333333",
+        "sender_salt": "44444444444444444444444444444444",
+        "resume_frame": "010000000133333333333333333333333333333333",
+        "start_frame": "020000000144444444444444444444444444444444",
+        "record_key": "46439dec0062659944f8e497fc8857eef209fe73468d805305bc54c779a04009",
+        "record_frames": [
+          {
+            "hex": "03cbc614f7bc1625ae2f820e8ceb6c40c8a3deb70914"
+          }
+        ]
+      }
+    ]
+  }
+}

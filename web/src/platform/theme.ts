@@ -4,7 +4,7 @@ import { type ReadonlySignal, signal } from "denext/signals";
 
 export type ThemeChoice = "system" | "light" | "dark";
 
-export const THEME_STORAGE_KEY = "parolnet.theme";
+export const THEME_STORAGE_KEY = "rtci-chat.theme";
 
 function read(): ThemeChoice {
   try {

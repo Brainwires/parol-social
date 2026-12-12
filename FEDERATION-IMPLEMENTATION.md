@@ -1,20 +1,20 @@
 # Federation Implementation Roadmap
 
-This document is the **phased implementation plan** for the relay federation, bootstrap resilience, and anti-censorship features specified in **PNP-008** (`specs/PNP-008-relay-federation.md`). It tracks *where code changes land*; the spec tracks *what must be true on the wire*.
+This document is the **phased implementation plan** for the relay federation, bootstrap resilience, and anti-censorship features specified in **RCP-008** (`specs/RCP-008-relay-federation.md`). It tracks *where code changes land*; the spec tracks *what must be true on the wire*.
 
 > **Archived (2026-12-07).** This was the plan of April 2026 and is kept for its history; it is
 > not maintained. The pieces it called missing have since been built: the federation manager and
-> link (`parolnet-relay/src/federation.rs`, `federation_link.rs`), bridges (`bridge.rs`), health
-> scoring (`health.rs`) and pluggable transports (`parolnet-transport/src/pluggable.rs`), all in
-> the opt-in relay profile; PNP-008 (v0.13 at this writing) and the CHANGELOG are the
-> current description, and the default relay is signaling-only (PNP-001 §10.5) and federates
+> link (`rtci-chat-relay/src/federation.rs`, `federation_link.rs`), bridges (`bridge.rs`), health
+> scoring (`health.rs`) and pluggable transports (`rtci-chat-transport/src/pluggable.rs`), all in
+> the opt-in relay profile; RCP-008 (v0.13 at this writing) and the CHANGELOG are the
+> current description, and the default relay is signaling-only (RCP-001 §10.5) and federates
 > with nobody.
 >
 > *Status as written (2026-04-17):* Current code includes authority keys, endorsed descriptors, `/endorse`, `/directory`, and simple polling-based relay directory sync through configured `PEER_RELAY_URLS`. It does not yet implement the full federation manager, bridge relay design, health/reputation system, or pluggable transports described below.
 
 ## Motivation
 
-ParolNet relay discovery is gossip-based (no centralized authority) — good foundation. Current design gaps for censorship resistance:
+RTCI Chat relay discovery is gossip-based (no centralized authority) — good foundation. Current design gaps for censorship resistance:
 
 1. **No relay-to-relay federation** — separate clusters can't share state
 2. **No internet bootstrap** — only LAN UDP broadcast + manual QR/passphrase
@@ -28,19 +28,19 @@ Goal: anyone hosts a relay, if one goes down others exist, no single host blocks
 ## Phase 1 — Foundation (no breaking changes)
 
 ### 1A. New gossip payload types
-**File**: `crates/parolnet-protocol/src/gossip.rs`
+**File**: `crates/rtci-chat-protocol/src/gossip.rs`
 - Add `FederationSync = 0x06`, `FederationHeartbeat = 0x07`, `BridgeAnnouncement = 0x08`
 - Backward compatible — unknown types already ignored by existing peers
-- Wire format normative in PNP-008 §4
+- Wire format normative in RCP-008 §4
 
 ### 1B. Scalable IBLT
-**File**: `crates/parolnet-mesh/src/sync.rs`
+**File**: `crates/rtci-chat-mesh/src/sync.rs`
 - Add `Iblt::with_capacity(cells)` — tiered sizes (80/400/2000) for different sync scales
 - Current `Iblt::new()` stays as alias for 80-cell default
-- Sizing rules normative in PNP-008 §6.2
+- Sizing rules normative in RCP-008 §6.2
 
 ### 1C. Relay health & reputation
-**File**: `crates/parolnet-relay/src/health.rs` (NEW)
+**File**: `crates/rtci-chat-relay/src/health.rs` (NEW)
 
 ```rust
 pub struct RelayReputation {
@@ -60,10 +60,10 @@ pub struct RelayReputation {
 - PoW challenge for new relays (22-bit, ~4s on commodity hardware)
 - Malicious relay detection: data corruption, selective dropping, timing anomalies
 - Integrate with `RelayDirectory` — add `select_by_reputation()` method
-- Reputation update rules normative in PNP-008 §7
+- Reputation update rules normative in RCP-008 §7
 
 ### 1D. Config extension
-**File**: `crates/parolnet-core/src/config.rs`
+**File**: `crates/rtci-chat-core/src/config.rs`
 - Add optional `federation`, `bootstrap_channels`, `bridge_mode` fields
 - All `Option` — existing configs unchanged
 
@@ -72,21 +72,21 @@ pub struct RelayReputation {
 ## Phase 2 — Bootstrap Resilience
 
 ### Multi-channel bootstrap with fallback chain
-**File**: `crates/parolnet-core/src/network_bootstrap.rs` (NEW)
+**File**: `crates/rtci-chat-core/src/network_bootstrap.rs` (NEW)
 
 Channels tried in order (10s timeout each):
 
 | Priority | Channel | How it works | Censor must... |
 |----------|---------|-------------|----------------|
 | 1 | Seed relays | 5-10 hardcoded addrs, updated each release | Block all IPs |
-| 2 | DNS TXT | Query `_parolnet-relay._tcp.<domain>` for signed descriptors | Poison multiple domains |
+| 2 | DNS TXT | Query `_rtci-chat-relay._tcp.<domain>` for signed descriptors | Poison multiple domains |
 | 3 | HTTPS relay list | CDN-hosted CBOR list, domain-fronting supported | Block entire CDN |
 | 4 | DHT | Mainline BitTorrent DHT, BEP-44 mutable items | Block BitTorrent globally |
-| 5 | Manual | Existing QR/passphrase (PNP-003) | Physical presence |
+| 5 | Manual | Existing QR/passphrase (RCP-003) | Physical presence |
 
-Fallback chain and channel wire formats normative in PNP-008 §8.
+Fallback chain and channel wire formats normative in RCP-008 §8.
 
-**File**: `crates/parolnet-core/src/seed_relays.rs` (NEW)
+**File**: `crates/rtci-chat-core/src/seed_relays.rs` (NEW)
 - Hardcoded seed relay addresses, compile-time configurable
 - Seeds only used for initial descriptor fetch — not trusted for routing
 
@@ -99,7 +99,7 @@ Fallback chain and channel wire formats normative in PNP-008 §8.
 ## Phase 3 — Relay Federation
 
 ### Relay-to-relay gossip layer
-**File**: `crates/parolnet-mesh/src/federation.rs` (NEW)
+**File**: `crates/rtci-chat-mesh/src/federation.rs` (NEW)
 
 ```rust
 pub struct FederationManager {
@@ -116,16 +116,16 @@ pub struct FederationManager {
 4. Periodic re-sync every 5 minutes catches drift
 5. Heartbeats every 60s confirm liveness
 
-State machine and timers normative in PNP-008 §5.
+State machine and timers normative in RCP-008 §5.
 
-**Conflict resolution**: Newer timestamp wins. Same-timestamp tie-break: lexicographic PeerId. (PNP-008 §6.4)
+**Conflict resolution**: Newer timestamp wins. Same-timestamp tie-break: lexicographic PeerId. (RCP-008 §6.4)
 
 **Rate limiting**: Per-peer token bucket — 100 descriptors/min, 10 sync requests/hr. Exceeding penalizes via existing `PeerScore`.
 
-**Eclipse attack mitigation**: Min 3 federation peers from distinct /16 subnets (extends existing subnet diversity logic). (PNP-008 §10.2)
+**Eclipse attack mitigation**: Min 3 federation peers from distinct /16 subnets (extends existing subnet diversity logic). (RCP-008 §10.2)
 
 ### Partition healing
-**File**: `crates/parolnet-mesh/src/partition.rs` (NEW)
+**File**: `crates/rtci-chat-mesh/src/partition.rs` (NEW)
 
 When two clusters reconnect:
 - IBLT-based set reconciliation (tiered sizing from Phase 1B)
@@ -134,17 +134,17 @@ When two clusters reconnect:
 - Each fetched descriptor individually verified via Ed25519 — corrupted data rejected
 
 ### Relay server changes
-**File**: `crates/parolnet-relay-server/src/main.rs`
+**File**: `crates/rtci-chat-relay-server/src/main.rs`
 - Add federation peering endpoint
 - Initialize `FederationManager` alongside existing `PeerManager`
-- Probe-resistant: serve plausible HTTPS page when non-ParolNet connection arrives
+- Probe-resistant: serve plausible HTTPS page when non-RTCI Chat connection arrives
 
 ---
 
 ## Phase 4 — Anti-Censorship
 
 ### Pluggable transports
-**File**: `crates/parolnet-transport/src/pluggable.rs` (replace stub)
+**File**: `crates/rtci-chat-transport/src/pluggable.rs` (replace stub)
 
 ```rust
 #[async_trait]
@@ -155,16 +155,16 @@ pub trait PluggableTransport: Send + Sync {
 }
 ```
 
-**File**: `crates/parolnet-transport/src/domain_front.rs` (NEW)
+**File**: `crates/rtci-chat-transport/src/domain_front.rs` (NEW)
 - TLS SNI shows innocent domain, HTTP Host header targets real backend
 - Leverages existing `tls_camouflage.rs` fingerprint profiles
 
-**File**: `crates/parolnet-transport/src/obfs.rs` (NEW)
+**File**: `crates/rtci-chat-transport/src/obfs.rs` (NEW)
 - Traffic obfuscation with IAT modes (none/constant/adaptive)
 
 ### Bridge relays
-**File**: `crates/parolnet-relay/src/bridge.rs` (NEW)
-- `BridgeDescriptor`: like `RelayDescriptor` but NOT published in main directory (PNP-008 §9)
+**File**: `crates/rtci-chat-relay/src/bridge.rs` (NEW)
+- `BridgeDescriptor`: like `RelayDescriptor` but NOT published in main directory (RCP-008 §9)
 - Distributed only via direct sharing (QR, email, out-of-band)
 - Optional steganographic address encoding (email headers, image EXIF, DNS CNAME chains)
 - Probe resistant: serve plausible HTTPS on unrecognized connections
@@ -175,12 +175,12 @@ pub trait PluggableTransport: Send + Sync {
 
 | Crate | New Files | Modified Files |
 |-------|-----------|----------------|
-| parolnet-protocol | — | `src/gossip.rs` (3 payload types) |
-| parolnet-core | `network_bootstrap.rs`, `seed_relays.rs` | `src/config.rs` |
-| parolnet-mesh | `federation.rs`, `partition.rs` | `src/sync.rs`, `src/lib.rs` |
-| parolnet-relay | `health.rs`, `bridge.rs` | `src/directory.rs` |
-| parolnet-transport | `obfs.rs`, `domain_front.rs` | `src/pluggable.rs` |
-| parolnet-relay-server | — | `src/main.rs` |
+| rtci-chat-protocol | — | `src/gossip.rs` (3 payload types) |
+| rtci-chat-core | `network_bootstrap.rs`, `seed_relays.rs` | `src/config.rs` |
+| rtci-chat-mesh | `federation.rs`, `partition.rs` | `src/sync.rs`, `src/lib.rs` |
+| rtci-chat-relay | `health.rs`, `bridge.rs` | `src/directory.rs` |
+| rtci-chat-transport | `obfs.rs`, `domain_front.rs` | `src/pluggable.rs` |
+| rtci-chat-relay-server | — | `src/main.rs` |
 
 ---
 

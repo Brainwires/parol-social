@@ -50,7 +50,7 @@ function withJsQr(): Decode {
   };
 }
 
-const PROBE = "parolnet";
+const PROBE = "rtci-chat";
 
 /** A QR code of our own on a canvas: what a decoder that works must be able to read. */
 function probeFrame(): HTMLCanvasElement {

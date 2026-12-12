@@ -118,7 +118,7 @@ export interface StoreEnv {
   prepare(): Promise<Prepared>;
   /** The other tabs of this app, or null where tabs cannot talk to each other. */
   tabs: {
-    /** Ask the tab that runs ParolNet to hand over. */
+    /** Ask the tab that runs RTCI Chat to hand over. */
     askToTakeOver(): void;
     onAskedToHandOver(handler: () => void): void;
   } | null;
@@ -154,7 +154,7 @@ const TAKEOVER_TRIES = 20;
 const NO_MEDIA: CallMediaStreams = { local: null, remote: null };
 
 function notReady(): never {
-  throw new EngineError("Stopped", "ParolNet is not running in this tab");
+  throw new EngineError("Stopped", "RTCI Chat is not running in this tab");
 }
 
 export interface EngineStore extends AppStore {

@@ -57,33 +57,33 @@ def json_frame(obj):
     return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 
-PEER = "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e"  # PNP-014 vectors' peer id
-DEVICE = "59572391793d16c784c21f7b06bc4f995e98d1cb61a62ccca32eea87b53ccefd"
+PEER = "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e"  # RCP-014 vectors' peer id
+DEVICE = "cf6b9bd1a2d1d2e34facbf8d43bee601a65ee664b1f2a2a1a476613a9a76abd5"
 FINGERPRINT = "sha-256 " + ":".join(["AB"] * 32)
 
 
 def seeds():
-    pq_bundle = "PNP-002/pq_bundle.json"
-    ratchet = "PNP-015/pq_ratchet.json"
-    cert = "PNP-014/device_certificate.json"
+    pq_bundle = "RCP-002/pq_bundle.json"
+    ratchet = "RCP-015/pq_ratchet.json"
+    cert = "RCP-014/device_certificate.json"
     lists = [
-        ("PNP-014/device_list.json", ["expected.version_1.cbor", "expected.version_2.cbor"]),
-        ("PNP-014/device_list_merge.json",
+        ("RCP-014/device_list.json", ["expected.version_1.cbor", "expected.version_2.cbor"]),
+        ("RCP-014/device_list_merge.json",
          ["expected.branch_a.cbor", "expected.branch_b.cbor", "expected.merge.cbor"]),
-        ("PNP-014/device_list_merge_limit.json", ["expected.unattended_merge_by_a_holder.cbor"]),
-        ("PNP-014/device_list_mutual_removal.json", ["expected.confirmed_merge_on_d1.cbor"]),
+        ("RCP-014/device_list_merge_limit.json", ["expected.unattended_merge_by_a_holder.cbor"]),
+        ("RCP-014/device_list_mutual_removal.json", ["expected.confirmed_merge_on_d1.cbor"]),
     ]
     device_lists = [b for path, fields in lists for b in hexes(path, *fields)]
-    link_payload = hexes("PNP-014/link_code_text.json", "input.link_payload_cbor") + hexes(
-        "PNP-014/link_exchange.json", "expected.qr_cbor"
+    link_payload = hexes("RCP-014/link_code_text.json", "input.link_payload_cbor") + hexes(
+        "RCP-014/link_exchange.json", "expected.qr_cbor"
     )
     link_text = texts(
-        "PNP-014/link_code_text.json", "expected.text", "expected.copy_form", "expected.base45"
+        "RCP-014/link_code_text.json", "expected.text", "expected.copy_form", "expected.base45"
     )
-    federation = "PNP-008/federation_message_signing.json"
-    bridge = "PNP-008/bridge_announcement_signing.json"
-    control = "PNP-010/control_messages.json"
-    stream = vector("PNP-010/record_stream.json")
+    federation = "RCP-008/federation_message_signing.json"
+    bridge = "RCP-008/bridge_announcement_signing.json"
+    control = "RCP-010/control_messages.json"
+    stream = vector("RCP-010/record_stream.json")
     transfer_frames = []
     for attempt in stream["expected"]["attempts"]:
         transfer_frames.append(bytes.fromhex(attempt["resume_frame"]))
@@ -91,7 +91,7 @@ def seeds():
         transfer_frames += [
             bytes.fromhex(r["hex"]) for r in attempt["record_frames"] if "hex" in r
         ]
-    transfer_frames += hexes("PNP-010/empty_file.json", "expected.record_frame")
+    transfer_frames += hexes("RCP-010/empty_file.json", "expected.record_frame")
     # The receiver reads `len (1 byte) || frame` repeatedly: one attempt's frames in order.
     first = stream["expected"]["attempts"][0]
     sequence = [bytes.fromhex(first["start_frame"])] + [
@@ -100,8 +100,8 @@ def seeds():
     receiver_input = b"".join(bytes([len(f)]) + f for f in sequence if len(f) < 256)
 
     return {
-        # PNP-015 §5 wire ratchet headers (classical and post-quantum). No vector holds a
-        # PNP-001 §3.2 cleartext header.
+        # RCP-015 §5 wire ratchet headers (classical and post-quantum). No vector holds a
+        # RCP-001 §3.2 cleartext header.
         "envelope_header": hexes(
             ratchet, "expected.wire_header_classical", "expected.wire_header_pq_epoch1_plain"
         ),
@@ -115,27 +115,27 @@ def seeds():
         + device_lists,
         "device_messages": link_payload + device_lists + hexes(cert, "expected.device_1.cbor"),
         "link_code": link_text,
-        # PNP-003 has no vectors; the base45 contact-code text PNP-014's vector gives for the
+        # RCP-003 has no vectors; the base45 contact-code text RCP-014's vector gives for the
         # same payload is the nearest valid shape.
         "qr_payload": texts(
-            "PNP-014/link_code_text.json", "expected.contact_code_text_would_be"
+            "RCP-014/link_code_text.json", "expected.contact_code_text_would_be"
         )
         + link_payload,
-        # PNP-001 §10.5.1: {v: 1, local: [...], remote: [...]} as CBOR; §10.7 the
-        # authorization header and relay names from the PNP-008 / PNP-001 vectors.
+        # RCP-001 §10.5.1: {v: 1, local: [...], remote: [...]} as CBOR; §10.7 the
+        # authorization header and relay names from the RCP-008 / RCP-001 vectors.
         "channel_binding": [
             b"\xa3" + cbor_text("v") + b"\x01"
             + cbor_text("local") + cbor_array_of_text([FINGERPRINT])
             + cbor_text("remote") + cbor_array_of_text([FINGERPRINT]),
         ]
         + texts(
-            "PNP-008/peers_request.json",
+            "RCP-008/peers_request.json",
             "expected.presence.authorization",
             "expected.lookup.authorization",
         )
-        + texts("PNP-001/relay_register.json", "expected.relay_name", "input.relay_url"),
-        # PNP-001 §10 relay text frames, PNP-014 data-channel frames and PNP-011 call signals,
-        # in the shapes crates/parolnet-app/src/wire.rs and call.rs write and read.
+        + texts("RCP-001/relay_register.json", "expected.relay_name", "input.relay_url"),
+        # RCP-001 §10 relay text frames, RCP-014 data-channel frames and RCP-011 call signals,
+        # in the shapes crates/rtci-chat-app/src/wire.rs and call.rs write and read.
         "relay_text_frames": [
             json_frame({"type": "challenge", "nonce": "5a" * 32}),
             json_frame({"type": "registered", "peer_id": PEER}),
@@ -151,16 +151,16 @@ def seeds():
             json_frame({"action": "ice", "callId": "c1", "candidate": "candidate:1"}),
             json_frame({"action": "answeredElsewhere", "callId": "c1", "deviceId": DEVICE}),
         ],
-        # PNP-004 §3: circuit id (4) || type (1) || payload length (2) || payload; a CREATE
-        # (type 1) with an empty payload. No vectors exist for PNP-004.
+        # RCP-004 §3: circuit id (4) || type (1) || payload length (2) || payload; a CREATE
+        # (type 1) with an empty payload. No vectors exist for RCP-004.
         "relay_cells": [bytes([0, 0, 0, 1, 1, 0, 0])],
-        # PNP-008 §5: the framed sync and heartbeat, and the CBOR inside them.
+        # RCP-008 §5: the framed sync and heartbeat, and the CBOR inside them.
         "federation_frames": hexes(
             federation, "sync.frame", "heartbeat.frame", "sync.cbor", "heartbeat.cbor"
         )
         + hexes(bridge, "announcement.cbor"),
-        # PNP-008's relay descriptor is the nearest valid shape PNP-005 gossip carries; no
-        # PNP-005 or PNP-006 vectors exist.
+        # RCP-008's relay descriptor is the nearest valid shape RCP-005 gossip carries; no
+        # RCP-005 or RCP-006 vectors exist.
         "gossip_and_shaping": hexes(federation, "descriptor.cbor")
         + hexes(bridge, "descriptor.cbor"),
         "file_transfer": hexes(

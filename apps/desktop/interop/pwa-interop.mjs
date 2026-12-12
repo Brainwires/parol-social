@@ -8,17 +8,17 @@
 // `denext task build-wasm && denext task build:test` in web/), served under /pwa/ with the
 // production Content-Security-Policy by web/tests/e2e/static-server.mjs, the relay behind it at
 // the same origin. It is driven through its interface (first run, the add-a-contact screen, the
-// composer, the call buttons), and its state is read from its `window.__parolnetTest` hooks,
+// composer, the call buttons), and its state is read from its `window.__rtciChatTest` hooks,
 // which only the test build has (see `class Web`). In this file "the PWA" means that browser
 // side (the web app is the PWA served under /pwa/).
 //
 // Peers
-//   - "desktop": the headless `parolnet-app` bot (examples/bot.rs), the same core the GPUI app
+//   - "desktop": the headless `rtci-chat-app` bot (examples/bot.rs), the same core the GPUI app
 //     runs, speaking JSON lines on stdout / commands on stdin.
 //   - "pwa": the web app in a headless browser through Playwright (`npx playwright install
 //     chromium firefox webkit`), a fresh profile per case. INTEROP_BROWSER: chromium
 //     (default), firefox, webkit.
-//   - one local relay: the `parolnet-relay` binary in its default signaling-only profile.
+//   - one local relay: the `rtci-chat-relay` binary in its default signaling-only profile.
 //
 // Browsers
 //   chromium  The full browser in its headless mode (Playwright's `chromium` channel), with
@@ -29,14 +29,14 @@
 //             devices, VP8, Opus, data channels), which is what CI runs. Not run on macOS.
 // No request leaves the machine: Chromium by a resolver rule, Firefox and WebKit by an HTTP
 // proxy (for every host but 127.0.0.1) that refuses everything. The relay here announces no
-// STUN server and the PWA's fallback (parol.social) is unreachable, so ICE uses host candidates
+// STUN server and the PWA's fallback (rtci.chat) is unreachable, so ICE uses host candidates
 // only; the run fails if a page reports ICE servers.
 //
 // ICE (INTEROP_ICE)
 //   mdns     (Chromium and Firefox; default on Linux) the browser as shipped: its host
 //            candidates are mDNS `<uuid>.local` names (while the page holds no media
 //            permission); the bot binds the default-route interface and resolves them with an
-//            mDNS query (parolnet-rtc). The test fails unless the bot saw mDNS answers.
+//            mDNS query (rtci-chat-rtc). The test fails unless the bot saw mDNS answers.
 //   loopback (Chromium and Firefox; default elsewhere) the bot on 127.0.0.1, no multicast and
 //            no LAN address (no macOS Local Network prompt on a developer's machine). Chromium:
 //            --allow-loopback-in-peer-connection and
@@ -50,20 +50,20 @@
 // Cases (the same in every browser; none is skipped anywhere)
 //   1. PWA presents its code, the desktop enters it (bot `pair`): bootstrap over the data
 //      channel, messages both ways. Then the desktop is told its network changed (bot
-//      `network-changed`): the browser side does not take ICE restarts (PNP-011 section 8.2:
+//      `network-changed`): the browser side does not take ICE restarts (RCP-011 section 8.2:
 //      it lists no `ice-restart`), so the desktop must send none and leave the connection
 //      alone; messages both ways again.
 //   2. The desktop presents its code, the PWA pastes it ("Paste theirs"): the paste path
 //      pairs like a camera scan, messages both ways.
 //   3. Sender queue: with case 2's pair, the PWA's browser closes; the bot's message waits in
 //      its queue and is delivered when the PWA comes back (same browser profile).
-//   4. Channel binding (PNP-001 §10.5.1): every case above requires both sides to verify the
+//   4. Channel binding (RCP-001 §10.5.1): every case above requires both sides to verify the
 //      other's binding before the path is direct; here the PWA binds a fingerprint it did not
 //      see (as if a relay had swapped the desktop's), and the desktop must refuse the channel.
-//      The pairing that was under way on it ends there (PNP-003 §4): the desktop reports it as
+//      The pairing that was under way on it ends there (RCP-003 §4): the desktop reports it as
 //      failed, removes the contact it had added, and sends it nothing.
 //
-// Pairing with the web app (PNP-003): every pairing goes through the verification code of
+// Pairing with the web app (RCP-003): every pairing goes through the verification code of
 // §5.5. The web app asks for it, both ends show it, the test checks that the two are the
 // same and confirms on both (`compareSas`), and the desktop must report the pairing as
 // complete with the code confirmed.
@@ -71,7 +71,7 @@
 //   5. The desktop video-calls the PWA (the browser's fake camera and microphone); the PWA
 //      accepts; the desktop sends its test pattern (VP8) and a tone (Opus): RTP flows both
 //      ways and the browser decodes the desktop's video and audio. The browser side does not
-//      renegotiate (it lists no `renegotiate`, PNP-011 section 7.5): the desktop's "camera
+//      renegotiate (it lists no `renegotiate`, RCP-011 section 7.5): the desktop's "camera
 //      off" must leave the call as it was set up, and a network change must send no
 //      `reoffer`; media goes on both ways. The desktop hangs up.
 //   6. The PWA video-calls the desktop; the same checks; the PWA hangs up. The browser is then
@@ -86,7 +86,7 @@
 //      getUserMedia stream): the same renomination as case 6 on a chat connection. The PWA
 //      pastes the desktop's code and must be the offerer; bindings verified, messages both
 //      ways, and again after the connection has settled.
-//   8. Files, PNP-010: the desktop offers a file, the web app accepts it in the conversation
+//   8. Files, RCP-010: the desktop offers a file, the web app accepts it in the conversation
 //      and stores it; the web app then offers one (picked in the composer) and the desktop
 //      accepts it. Each is INTEROP_FILE_MIB MiB (default 8; the M1 bar is 100) and is compared
 //      by SHA-256 on the receiving side. INTEROP_FILES=0 skips it; INTEROP_ONLY=files runs it
@@ -95,7 +95,7 @@
 // Every PWA connection records its selected ICE candidate pair changes (`window.__pcs[i]
 // .__pairChanges`); a failure report prints them with the page console and the bot's stderr.
 //
-// Environment: PAROLNET_RELAY_BIN, PAROLNET_BOT_BIN (default: $CARGO_TARGET_DIR or target/,
+// Environment: RTCI_CHAT_RELAY_BIN, RTCI_CHAT_BOT_BIN (default: $CARGO_TARGET_DIR or target/,
 // debug profile), INTEROP_BROWSER, INTEROP_ICE, CHROME_PATH / FIREFOX_PATH / WEBKIT_PATH (a
 // browser binary instead of Playwright's), INTEROP_KEEP=1 (keep temp dirs), INTEROP_VERBOSE=1
 // (page console and bot stderr on stdout).
@@ -116,8 +116,8 @@ const root = resolve(here, "../../..");
 const webOutDir = join(root, "web", "out-test");
 const exe = process.platform === "win32" ? ".exe" : "";
 const targetDir = process.env.CARGO_TARGET_DIR || join(root, "target");
-const relayBin = process.env.PAROLNET_RELAY_BIN || join(targetDir, "debug", `parolnet-relay${exe}`);
-const botBin = process.env.PAROLNET_BOT_BIN || join(targetDir, "debug", "examples", `bot${exe}`);
+const relayBin = process.env.RTCI_CHAT_RELAY_BIN || join(targetDir, "debug", `rtci-chat-relay${exe}`);
+const botBin = process.env.RTCI_CHAT_BOT_BIN || join(targetDir, "debug", "examples", `bot${exe}`);
 const browserName = process.env.INTEROP_BROWSER || "chromium";
 const engines = { chromium, firefox, webkit };
 if (!engines[browserName]) {
@@ -139,7 +139,7 @@ const keep = process.env.INTEROP_KEEP === "1";
 const cleanups = [];
 const openPwas = new Set();
 const openBots = new Set();
-const work = mkdtempSync(join(tmpdir(), "parolnet-interop-"));
+const work = mkdtempSync(join(tmpdir(), "rtci-chat-interop-"));
 cleanups.push(() => keep || rmSync(work, { recursive: true, force: true }));
 
 function log(...args) {
@@ -178,7 +178,7 @@ function lanIPv4() {
 // ── Relay ────────────────────────────────────────────────────
 
 async function startRelay() {
-  if (!existsSync(relayBin)) throw new Error(`relay binary not found: ${relayBin} (cargo build -p parolnet-relay-server)`);
+  if (!existsSync(relayBin)) throw new Error(`relay binary not found: ${relayBin} (cargo build -p rtci-chat-relay-server)`);
   const dir = join(work, "relay");
   // Port 0: the relay picks its own and reports it (web/tests/e2e/relay-process.mjs).
   const { child, port } = await spawnRelay(relayBin, {
@@ -230,7 +230,7 @@ class Bot {
       botBin,
       ["--relay", `ws://127.0.0.1:${relayPort}/ws`, "--data-dir", dir, "--host-only", "--bind", bindIp, ...extraArgs],
       {
-        env: { ...process.env, RUST_LOG: process.env.RUST_LOG || "warn,parolnet_rtc=info,parolnet_app=info" },
+        env: { ...process.env, RUST_LOG: process.env.RUST_LOG || "warn,rtci_chat_rtc=info,rtci_chat_app=info" },
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -311,7 +311,7 @@ async function launchBrowser(profileDir, { media = false } = {}) {
     const args = [
       "--no-first-run",
       "--no-default-browser-check",
-      // Nothing leaves the machine: the PWA's STUN fallback (parol.social) and any other remote
+      // Nothing leaves the machine: the PWA's STUN fallback (rtci.chat) and any other remote
       // host fail to resolve, so ICE uses host candidates only.
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
       "--autoplay-policy=no-user-gesture-required",
@@ -330,7 +330,7 @@ async function launchBrowser(profileDir, { media = false } = {}) {
       args,
     });
   }
-  // Nothing leaves the machine (the PWA's fallback fetch to parol.social among them).
+  // Nothing leaves the machine (the PWA's fallback fetch to rtci.chat among them).
   const proxy = { server: `http://127.0.0.1:${await deadProxy()}`, bypass: "127.0.0.1" };
   if (browserName === "firefox") {
     const prefs = {
@@ -540,22 +540,22 @@ class Client {
 }
 
 /// The web app in web/ (its test build). Actions go through the interface, as a person's
-/// would; state is read from `window.__parolnetTest`
+/// would; state is read from `window.__rtciChatTest`
 /// (docs/web-port/interop.md §11.4), which exposes nothing the interface does not show:
-///   - the identity: `__parolnetTest.ready()`;
-///   - registered with the relay: `__parolnetTest.relayRegistered()` and the console line
+///   - the identity: `__rtciChatTest.ready()`;
+///   - registered with the relay: `__rtciChatTest.relayRegistered()` and the console line
 ///     "Registered with relay", which the engine prints;
-///   - contacts and messages: `__parolnetTest.contacts()` / `messages(peer)` (the database is
+///   - contacts and messages: `__rtciChatTest.contacts()` / `messages(peer)` (the database is
 ///     sealed at rest);
 ///   - the direct channel: the console line "direct channel verified", and
-///     `__parolnetTest.pathState(peer) === "direct"`, which is only true once the binding
+///     `__rtciChatTest.pathState(peer) === "direct"`, which is only true once the binding
 ///     verified;
 ///   - ringing: the dialog `data-testid="incoming-call"` is visible;
-///   - no ICE servers learned: `__parolnetTest.iceServers()` is empty.
+///   - no ICE servers learned: `__rtciChatTest.iceServers()` is empty.
 /// It also fails on any uncaught page error and on any Content-Security-Policy violation.
 class Web extends Client {
   hook(method, ...args) {
-    return this.page.evaluate(([m, a]) => window.__parolnetTest[m](...a), [method, args]);
+    return this.page.evaluate(([m, a]) => window.__rtciChatTest[m](...a), [method, args]);
   }
 
   async goTo(hash) {
@@ -574,12 +574,12 @@ class Web extends Client {
     const first = await until(`web ${this.name}: the app or its first-run screen`, 30_000, () =>
       this.page.evaluate(() => {
         if (document.querySelector('[data-testid="first-run-start"]')) return "first-run";
-        return window.__parolnetTest ? "running" : null;
+        return window.__rtciChatTest ? "running" : null;
       }),
     );
     if (first === "first-run") await this.page.click('[data-testid="first-run-start"]');
     await until(`web ${this.name}: the test hooks (is this the test build?)`, 30_000, () =>
-      this.page.evaluate(() => window.__parolnetTest?.version === 1),
+      this.page.evaluate(() => window.__rtciChatTest?.version === 1),
     );
     this.peerId = (await this.hook("ready")).peerId;
     await until(`web ${this.name}: registered with the relay`, 30_000, async () =>
@@ -604,7 +604,7 @@ class Web extends Client {
     await this.page.click('[data-testid="pairing-code-submit"]');
   }
 
-  /// The six digits of the verification code on screen (PNP-003 §5.5), once it is shown.
+  /// The six digits of the verification code on screen (RCP-003 §5.5), once it is shown.
   async sasDigits() {
     return until(`web ${this.name}: its verification code`, 45_000, async () => {
       const shown = this.page.locator('[data-testid="sas-digits"]');
@@ -708,7 +708,7 @@ async function closing(pwa, tag) {
   if (problems.length) throw new Error(`${tag}: the web app reported ${problems.join("; ")}`);
 }
 
-/// PNP-003 §5.5. The web app asks for the verification code in every pairing, so both ends
+/// RCP-003 §5.5. The web app asks for the verification code in every pairing, so both ends
 /// show it (the bot asks for none and shows it because its contact does). The test stands in
 /// for the two people: the two codes must be the same, then each side says so, and the
 /// desktop reports the pairing as complete with the code confirmed. `from`: where in the bot's
@@ -728,7 +728,7 @@ async function compareSas(bot, pwa, tag, from = 0) {
 }
 
 /// What a pairing code looks like as text: the web app's and the desktop's are base45
-/// (PNP-003) with an underscore for every blank.
+/// (RCP-003) with an underscore for every blank.
 const CODE_AS_TEXT = /^[0-9A-Z_$%*+\-./:]{100,}$/;
 
 async function bothVerified(bot, pwa, tag) {
@@ -852,7 +852,7 @@ async function caseTamperedBindingIsRefused(ctx) {
     45_000,
   );
   await bot.wait("BindingFailed path", (e) => e.event === "path" && e.peer_id === pwa.peerId && e.state === "BindingFailed", 10_000);
-  // The pairing was under way on the refused connection: it is over (PNP-003 §4), and the
+  // The pairing was under way on the refused connection: it is over (RCP-003 §4), and the
   // contact it had added is gone again. Nobody was asked to confirm anything.
   await bot.wait("the pairing to fail", (e) => e.event === "pairing_failed" && e.peer_id === pwa.peerId, 10_000);
   await bot.wait("the contact to be removed", (e) => e.event === "contact_removed" && e.peer_id === pwa.peerId, 10_000);
@@ -1031,7 +1031,7 @@ function writeRandomFile(path, size) {
 }
 
 async function caseFiles(ctx) {
-  const tag = "case 8 (files, PNP-010)";
+  const tag = "case 8 (files, RCP-010)";
   const mib = Number(process.env.INTEROP_FILE_MIB || 8);
   const size = mib * 1024 * 1024 + 12_345;
   const patience = 120_000 + mib * 3_000;
@@ -1112,7 +1112,7 @@ async function caseFiles(ctx) {
 }
 
 async function main() {
-  if (!existsSync(botBin)) throw new Error(`bot binary not found: ${botBin} (cargo build -p parolnet-app --example bot)`);
+  if (!existsSync(botBin)) throw new Error(`bot binary not found: ${botBin} (cargo build -p rtci-chat-app --example bot)`);
   const bindIp = mode === "loopback" ? "127.0.0.1" : lanIPv4();
   log(`${Browser}, the web app (web/), ICE mode ${mode}, desktop host candidate ${bindIp}`);
   const relayPort = await startRelay();

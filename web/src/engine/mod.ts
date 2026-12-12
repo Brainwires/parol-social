@@ -1,5 +1,5 @@
-// The ParolNet web engine: a headless client core with the same shape as the native one
-// (crates/parolnet-app). Commands in, events and immutable snapshots out; no DOM and no
+// The RTCI Chat web engine: a headless client core with the same shape as the native one
+// (crates/rtci-chat-app). Commands in, events and immutable snapshots out; no DOM and no
 // framework. See docs/web-port/engine.md.
 //
 // `test-hooks.ts` is deliberately not re-exported: import it only in test builds.

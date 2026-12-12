@@ -1,5 +1,5 @@
 //! Pictures in the form the platform draws, and the latest-frame slot between the media
-//! threads and the UI. The frames themselves ([`I420Frame`]) live in `parolnet-media`.
+//! threads and the UI. The frames themselves ([`I420Frame`]) live in `rtci-capture`.
 
 use std::sync::{Arc, Mutex};
 

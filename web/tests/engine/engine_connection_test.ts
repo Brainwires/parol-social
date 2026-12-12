@@ -50,9 +50,9 @@ Deno.test(
     ]);
     const offerPc = small.pcs.at(-1)!;
     assert(offerPc.localDescription!.sdp.includes("a=candidate:"));
-    // The description ends its gathering itself (PNP-001-MUST-088).
+    // The description ends its gathering itself (RCP-001-MUST-088).
     assert(offerPc.localDescription!.sdp.includes("a=end-of-candidates"));
-    assertEquals(offerPc.channels[0].label, "parolnet");
+    assertEquals(offerPc.channels[0].label, "rtci-chat");
   }),
 );
 
@@ -76,7 +76,7 @@ Deno.test(
       "rtc_answer",
       "rtc_ice",
     ]);
-    // PNP-001-MUST-089: each side applied the other's indication, as `addIceCandidate`
+    // RCP-001-MUST-089: each side applied the other's indication, as `addIceCandidate`
     // takes it: an empty candidate for the first media section.
     for (const pc of [small.pcs.at(-1)!, large.pcs.at(-1)!]) {
       assertEquals(pc.remoteCandidates, [{
@@ -404,7 +404,7 @@ Deno.test(
         credential: "c",
       }],
     });
-    // Re-register to fetch again with that answer (the reconnect waits 30 s, PNP-006-MUST-024).
+    // Re-register to fetch again with that answer (the reconnect waits 30 s, RCP-006-MUST-024).
     w.relay.socketOf(a.id)!.drop();
     await w.advance(RECONNECT_WAIT_MS + 2_000);
     assertEquals(

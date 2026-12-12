@@ -181,7 +181,7 @@ function seedTransfers(): Map<string, TransferInfo[]> {
 }
 
 /** What a made-up received file holds: never shown, only saved. */
-const SAMPLE_FILE_TEXT = "A sample file from the ParolNet state lab.\n";
+const SAMPLE_FILE_TEXT = "A sample file from the RTCI Chat state lab.\n";
 
 function seedContacts(): Contact[] {
   return SEED_CONTACTS.map(([id, name, , verified], index): Contact => ({

@@ -1,5 +1,5 @@
 //! The spike's receive path: a WHIP-style endpoint on loopback takes an SDP offer, a
-//! `parolnet-rtc` connection answers it, VP8 RTP is reassembled into frames, libvpx decodes
+//! `rtci-chat-rtc` connection answers it, VP8 RTP is reassembled into frames, libvpx decodes
 //! them on their own thread, and the newest picture lands in the [`FrameSlot`].
 //!
 //! The signaling here is test scaffolding only. In the product the offer and answer travel
@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use parolnet_rtc::rtci::media::io::sample_builder::SampleBuilder;
-use parolnet_rtc::rtci::peer_connection::sdp::RTCSessionDescription;
-use parolnet_rtc::rtci::rtp::codec::vp8::Vp8Packet;
-use parolnet_rtc::rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
-use parolnet_rtc::{MediaConfig, RtcConfig, RtcEvent};
+use rtci_chat_rtc::rtci::media::io::sample_builder::SampleBuilder;
+use rtci_chat_rtc::rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci_chat_rtc::rtci::rtp::codec::vp8::Vp8Packet;
+use rtci_chat_rtc::rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
+use rtci_chat_rtc::{MediaConfig, RtcConfig, RtcEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -158,7 +158,7 @@ async fn run_session(
     slot: FrameSlot,
     stats: Arc<Stats>,
 ) -> anyhow::Result<()> {
-    let (rtc, mut events) = parolnet_rtc::spawn(RtcConfig {
+    let (rtc, mut events) = rtci_chat_rtc::spawn(RtcConfig {
         bind: options.rtc_bind,
         media: MediaConfig {
             recv_vp8: true,
@@ -198,7 +198,7 @@ async fn run_session(
 
     let mut video_track = None;
     let mut audio: Option<(
-        parolnet_rtc::rtci::media_stream::MediaStreamTrackId,
+        rtci_chat_rtc::rtci::media_stream::MediaStreamTrackId,
         OpusDecoder,
     )> = None;
     let mut builder = SampleBuilder::new(256, Vp8Packet::default(), 90_000);
@@ -268,7 +268,7 @@ async fn run_session(
             },
             // A gap reaches the builder's time bound while nothing arrives (a stall after a
             // loss): give it up now, not on the next packet.
-            _ = parolnet_rtc::sleep_until(gap_deadline) => {
+            _ = rtci_chat_rtc::sleep_until(gap_deadline) => {
                 let now = Instant::now();
                 if drain_video(&mut builder, now, &sample_tx, &stats, &rtc, video_ssrc, &mut horizon)?
                     && let Some(track) = &video_track
@@ -278,7 +278,7 @@ async fn run_session(
                 }
             }
             Some(()) = keyframe_rx.recv() => {
-                if last_keyframe_request.elapsed() >= parolnet_rtc::KEYFRAME_REQUEST_RETRY
+                if last_keyframe_request.elapsed() >= rtci_chat_rtc::KEYFRAME_REQUEST_RETRY
                     && let Some(track) = &video_track
                 {
                     last_keyframe_request = Instant::now();
@@ -303,7 +303,7 @@ fn drain_video(
     now: Instant,
     sample_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     stats: &Stats,
-    rtc: &parolnet_rtc::RtcHandle,
+    rtc: &rtci_chat_rtc::RtcHandle,
     ssrc: Option<u32>,
     horizon: &mut Option<u16>,
 ) -> anyhow::Result<bool> {

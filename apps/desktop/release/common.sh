@@ -8,14 +8,14 @@ set -euo pipefail
 REL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$REL_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$DESKTOP_DIR/../.." && pwd)"
-DIST_DIR="${PAROLNET_DIST_DIR:-$REPO_ROOT/dist/desktop}"
-GH_REPO="${PAROLNET_GH_REPO:-Brainwires/parol-social}"
+DIST_DIR="${RTCI_CHAT_DIST_DIR:-$REPO_ROOT/dist/desktop}"
+GH_REPO="${RTCI_CHAT_GH_REPO:-Brainwires/rtci-chat}"
 
 # The minisign (rsign2) secret key on a machine that signs (never in the repository), and the
 # public key committed next to this file once setup-keys.sh has made the pair.
-MINISIGN_KEY="${PAROLNET_MINISIGN_KEY:-$HOME/.parolnet/minisign.key}"
-MINISIGN_PUB="$REL_DIR/parolnet-minisign.pub"
-SIGN_COMMENT="ParolNet desktop release"
+MINISIGN_KEY="${RTCI_CHAT_MINISIGN_KEY:-$HOME/.rtci-chat/minisign.key}"
+MINISIGN_PUB="$REL_DIR/rtci-chat-minisign.pub"
+SIGN_COMMENT="RTCI Chat desktop release"
 
 log()  { printf '==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -25,10 +25,10 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1${2:+ ($2)}"
 }
 
-# The release version: $1 (a tag such as v0.2.0 or a bare 0.2.0), else $PAROLNET_VERSION, else
+# The release version: $1 (a tag such as v0.2.0 or a bare 0.2.0), else $RTCI_CHAT_VERSION, else
 # the root workspace's version. A leading "v" is dropped.
 resolve_version() {
-  local v="${1:-${PAROLNET_VERSION:-}}"
+  local v="${1:-${RTCI_CHAT_VERSION:-}}"
   if [[ -z "$v" ]]; then
     v="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' "$REPO_ROOT/Cargo.toml" | head -n1)"
   fi

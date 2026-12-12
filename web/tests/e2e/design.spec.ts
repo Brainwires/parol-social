@@ -327,7 +327,7 @@ test("blocked: the red panel", async ({ page, server }) => {
     "This connection did not pass its security check.",
   );
   await expect(panel).toContainText(
-    "Something between you and Sana changed the connection while it was being set up. ParolNet closed it. Nothing was sent.",
+    "Something between you and Sana changed the connection while it was being set up. RTCI Chat closed it. Nothing was sent.",
   );
   await expect(panel.getByRole("button")).toHaveText([
     "Try again",
@@ -561,7 +561,7 @@ test("empty state invites adding the first contact; adding one names it and open
   await page.getByTestId("pairing-code-input").fill("ab12 cd34");
   await page.getByTestId("pairing-code-submit").click();
   await expect(page.getByTestId("pairing-problem")).toHaveText(
-    "That is not a complete ParolNet code. Ask them to copy the whole code again.",
+    "That is not a complete RTCI Chat code. Ask them to copy the whole code again.",
   );
   await page.getByTestId("pairing-code-input").fill("ab12cd34".repeat(10));
   await page.getByTestId("pairing-code-submit").click();
@@ -797,7 +797,7 @@ test("settings: five groups, a typed confirmation before everything is deleted",
     "Connected. Your contacts can reach you.",
   );
   await expect(page.getByTestId("settings-about")).toContainText(
-    "ParolNet rings and receives only while it is open.",
+    "RTCI Chat rings and receives only while it is open.",
   );
 
   // Theme and language, kept on this device.
@@ -1230,7 +1230,7 @@ test("the passphrase lock, the backup and the restore, from the keyboard", async
   await page.getByTestId("backup-make").click();
   const save = page.getByTestId("backup-save");
   await expect(save).toHaveAttribute("href", /^blob:/);
-  await expect(save).toHaveAttribute("download", /^parolnet-backup-\d{4}-\d{2}-\d{2}\.pnbackup$/);
+  await expect(save).toHaveAttribute("download", /^rtci-chat-backup-\d{4}-\d{2}-\d{2}\.rcbackup$/);
   await expect(page.getByTestId("sheet-backup")).toContainText(
     "Use a backup on one device at a time",
   );

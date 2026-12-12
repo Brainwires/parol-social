@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# parolnet-simnet replay checks and a freeze hunt, for one CI run (agent-test.yml):
-#   1. the simnet suite (and parolnet-rtc's) passes;
+# rtci-chat-simnet replay checks and a freeze hunt, for one CI run (agent-test.yml):
+#   1. the simnet suite (and rtci-chat-rtc's) passes;
 #   2. a seed replays: tests/replay.rs a_seed_replays_exactly, in two processes, whose
 #      digests must match too;
 #   3. the 2% loss sweep over SEEDS (default 1-48), the longest freezes listed;
@@ -9,7 +9,7 @@
 set -uo pipefail
 seeds="${1:-1-48}"
 status=0
-t() { cargo test -q --release -p parolnet-rtc -p parolnet-simnet "$@" 2>&1; }
+t() { cargo test -q --release -p rtci-chat-rtc -p rtci-chat-simnet "$@" 2>&1; }
 
 # SWEEP_ONLY=1: steps 3 and 4 only (a variant's distribution). SIMNET_BEFORE_MS and SIMNET_QUIET
 # reach the timeline (tests/replay.rs).
@@ -20,7 +20,7 @@ grep -E '^test result|FAILED|panicked' suites.log
 
 echo "== 2. replay"
 for n in 1 2; do
-  cargo test -q --release -p parolnet-simnet --test replay -- --exact a_seed_replays_exactly \
+  cargo test -q --release -p rtci-chat-simnet --test replay -- --exact a_seed_replays_exactly \
     --nocapture > "replay-$n.log" 2>&1 || status=1
   grep -E '^figure replay|did not replay|part at|^  [ >][0-9]+: |^(first|second) run|differ|panicked' \
     "replay-$n.log" | cut -c1-400
@@ -33,7 +33,7 @@ fi
 fi
 
 echo "== 3. sweep $seeds"
-SIMNET_SEEDS="$seeds" cargo test -q --release -p parolnet-simnet --test m1 -- --ignored --exact \
+SIMNET_SEEDS="$seeds" cargo test -q --release -p rtci-chat-simnet --test m1 -- --ignored --exact \
   sweep_profile_two_percent_loss --nocapture > sweep.log 2>&1
 worst=$(python3 - sweep.log <<'EOF'
 import re, sys
@@ -55,7 +55,7 @@ read -r worst side freeze <<< "$worst"
 echo "worst: seed $worst, $side receives, longest freeze $freeze"
 
 echo "== 4. timeline, seed $worst"
-SIMNET_SEED="$worst" cargo test -q --release -p parolnet-simnet --test replay -- --ignored --exact \
+SIMNET_SEED="$worst" cargo test -q --release -p rtci-chat-simnet --test replay -- --ignored --exact \
   freeze_timeline --nocapture 2>&1 | grep -E '^(figure timeline|timeline)' > timeline.log
 cat timeline.log
 if grep -qF "$side receives: longest freeze $freeze (" timeline.log; then

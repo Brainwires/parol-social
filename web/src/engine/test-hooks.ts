@@ -1,4 +1,4 @@
-// The `window.__parolnetTest` contract of docs/web-port/interop.md §11.4, for test builds
+// The `window.__rtciChatTest` contract of docs/web-port/interop.md §11.4, for test builds
 // only. Nothing installs it by default: the app calls `installTestHooks(engine)` when it was
 // built for tests. It exposes nothing the UI does not already show (no keys, no session
 // state, no TURN credential).
@@ -19,7 +19,7 @@ export type TestCallState =
   | "connecting"
   | "active";
 
-export interface ParolnetTestHooks {
+export interface RtciChatTestHooks {
   version: 1;
   ready(): Promise<{ peerId: string }>;
   relayRegistered(): boolean;
@@ -32,7 +32,7 @@ export interface ParolnetTestHooks {
   pairWithCode(code: string): Promise<void>;
   /**
    * Not in §11.4: the verification code this device shows for a pairing that waits for it
-   * (PNP-003 §5.5), or null. Both devices must show the same one.
+   * (RCP-003 §5.5), or null. Both devices must show the same one.
    */
   sas(): { peerId: string; digits: string; emoji: string; confirmed: boolean } | null;
   /** Not in §11.4: the person says the code shown is the one on the contact's device. */
@@ -56,7 +56,7 @@ export interface ParolnetTestHooks {
   iceServers(): IceServer[];
   /** Not in §11.4: the engine's own path vocabulary, for tests that need `NoDirectPath`. */
   rawPathState(peerId: string): PathState;
-  /** Not in §11.4: the file transfers (PNP-010) with one contact or all, oldest first. */
+  /** Not in §11.4: the file transfers (RCP-010) with one contact or all, oldest first. */
   transfers(peerId?: string): Promise<TestTransfer[]>;
   /**
    * Not in §11.4: SHA-256 (hex) and length of a received, complete file as it is stored on
@@ -100,27 +100,27 @@ function testPath(path: PathState): TestPathState {
 }
 
 interface HookTarget {
-  __parolnetTest?: ParolnetTestHooks;
+  __rtciChatTest?: RtciChatTestHooks;
   dispatchEvent?(ev: unknown): boolean;
   CustomEvent?: new (type: string, init: { detail: unknown }) => unknown;
 }
 
 /**
- * Install `__parolnetTest` on `target` (default `globalThis`) and announce state changes as
- * `parolnet:test` events (`detail: {kind:'relay', state}`, `{kind:'path', peerId, state}`,
+ * Install `__rtciChatTest` on `target` (default `globalThis`) and announce state changes as
+ * `rtci-chat:test` events (`detail: {kind:'relay', state}`, `{kind:'path', peerId, state}`,
  * `{kind:'message', peerId}`, `{kind:'call', state}`, `{kind:'sas', peerId}`,
  * `{kind:'paired', peerId, sasVerified}`, `{kind:'pairing-failed', peerId, reason}`).
  */
 export function installTestHooks(
   engine: Engine,
   target: HookTarget = globalThis as HookTarget,
-): ParolnetTestHooks {
+): RtciChatTestHooks {
   const announce = (detail: Record<string, unknown>) => {
     if (
       typeof target.CustomEvent === "function" &&
       typeof target.dispatchEvent === "function"
     ) {
-      target.dispatchEvent(new target.CustomEvent("parolnet:test", { detail }));
+      target.dispatchEvent(new target.CustomEvent("rtci-chat:test", { detail }));
     }
   };
   const callState = (): TestCallState => {
@@ -176,7 +176,7 @@ export function installTestHooks(
   const currentCall = () => engine.snapshot().call;
   const lower = (d: Direction) => (d === "Sent" ? "sent" : "received") as "sent" | "received";
 
-  const hooks: ParolnetTestHooks = {
+  const hooks: RtciChatTestHooks = {
     version: 1,
     ready: () => Promise.resolve({ peerId: engine.peerId }),
     relayRegistered: () => engine.snapshot().relay.kind === "Registered",
@@ -260,9 +260,9 @@ export function installTestHooks(
     filesPersist: () => engine.receivedFilesPersist(),
     uninstall: () => {
       unsubscribe();
-      if (target.__parolnetTest === hooks) delete target.__parolnetTest;
+      if (target.__rtciChatTest === hooks) delete target.__rtciChatTest;
     },
   };
-  target.__parolnetTest = hooks;
+  target.__rtciChatTest = hooks;
   return hooks;
 }

@@ -54,9 +54,9 @@ fresh engine. After a restore the storage refuses every write of the engine that
 running on the old rows.
 
 **One tab at a time.** The engine holds a Web Lock; a second tab gets `EngineError("Busy")`
-and shows "ParolNet is open in another tab". The engine has no take-over of its own, so the
+and shows "RTCI Chat is open in another tab". The engine has no take-over of its own, so the
 app adds one: "Use it here" asks the running tab over a `BroadcastChannel` to hand over; that
-tab shuts its engine down (which releases the lock) and says "ParolNet moved to another tab";
+tab shuts its engine down (which releases the lock) and says "RTCI Chat moved to another tab";
 the asking tab retries until the lock is free. A tab that ran an engine before reloads first,
 so it starts with clean wasm state.
 
@@ -86,10 +86,10 @@ open, behind the link that saves them. Nothing about either is logged.
 
 | | `denext task build` | `denext task build:test` |
 |---|---|---|
-| Entry | `src/main.tsx` | `src/main.dev.tsx` (`PAROLNET_BUILD=test`) |
+| Entry | `src/main.tsx` | `src/main.dev.tsx` (`RTCI_CHAT_BUILD=test`) |
 | Output | `web/out` | `web/out-test` |
 | State lab (`#/lab`) | no | yes |
-| `window.__parolnetTest` | no; `scripts/postexport.ts` fails the build if the bundle names it | yes |
+| `window.__rtciChatTest` | no; `scripts/postexport.ts` fails the build if the bundle names it | yes |
 | First-load JavaScript budget (150 KB gzip) | enforced | reported |
 
 `denext task dev` serves the test build.
@@ -206,7 +206,7 @@ Where the old PWA's words came from, for the record:
   64 MiB it used. A worker would fix both.
 - **Backups.** No reader or writer on the desktop; restoring replaces, it does not merge.
 - **No migration from the old PWA.** A person who has the old PWA starts over in the new app
-  (database `parolnet-web`; nothing is read from `parolnet`). Decide whether to migrate or to
+  (database `rtci-chat-web`; nothing is read from `rtci-chat`). Decide whether to migrate or to
   say so on first run.
 - **Receiving while closed.** No push: the app rings and receives only while it is open (it
   says so). Notifications cover a tab in the background only.

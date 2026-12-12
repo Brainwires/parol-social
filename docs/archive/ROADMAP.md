@@ -1,9 +1,9 @@
-# ParolNet Roadmap
+# RTCI Chat Roadmap
 
-> **ParolNet** — "Word/Password Network"
+> **RTCI Chat**
 > A secure and resilient communication platform promoting free expression and open access to information.
 >
-> The name "Parol" carries meaning across language barriers: *parole* (speech/word) in French, *пароль* (password) in Russian, *parola* (password) in Turkish, *parola* (word) in Italian, and shares roots with Spanish *palabra* and Portuguese *palavra*. It embodies the dual mission: **free speech protected by strong security**.
+> Built on the `rtci` sans-I/O WebRTC engine and pure-Rust post-quantum cryptography to embody the dual mission: **free speech protected by strong security**.
 
 ---
 

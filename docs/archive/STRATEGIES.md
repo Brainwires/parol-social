@@ -1,15 +1,15 @@
-# ParolNet Adoption & Distribution Strategy
+# RTCI Chat Adoption & Distribution Strategy
 
-How to take ParolNet from a codebase to a movement. This document outlines strategies for making ParolNet viral — reaching the people who need it most, in places where distribution itself is an act of resistance.
+How to take RTCI Chat from a codebase to a movement. This document outlines strategies for making RTCI Chat viral — reaching the people who need it most, in places where distribution itself is an act of resistance.
 
 ---
 
 ## 1. Grassroots Distribution
 
-The people who need ParolNet most cannot download it from an app store. Distribution must be built into the product design.
+The people who need RTCI Chat most cannot download it from an app store. Distribution must be built into the product design.
 
 ### 1.1 No App Store Required
-- **PWA (Progressive Web App)**: ParolNet runs in any browser. Share a URL, and the user has a secure messenger. No installation, no app store approval, no government takedown request to Apple or Google.
+- **PWA (Progressive Web App)**: RTCI Chat runs in any browser. Share a URL, and the user has a secure messenger. No installation, no app store approval, no government takedown request to Apple or Google.
 - **Sideloading (Android)**: Distribute APK files directly. Android allows installation from "unknown sources" — this is how millions of people in China and Iran already install apps.
 - **F-Droid**: Publish on F-Droid, the open-source Android app store that doesn't require Google Play Services and can't be removed by government pressure.
 
@@ -17,7 +17,7 @@ The people who need ParolNet most cannot download it from an app store. Distribu
 - **QR Code Posters**: Print QR codes linking to the PWA on public walls, in bathrooms, in university buildings, on bus stops. The QR code leads to a URL that serves the app. If one URL is blocked, print new posters with a new URL.
 - **USB Dead Drops**: Pre-load USB drives with the APK and sideloading instructions. Leave them in public places — libraries, cafes, university lounges. Include instructions in the local language.
 - **Bluetooth Airdrop**: Share the APK directly between phones via Bluetooth or nearby share. This requires no internet at all — one person with the app can seed an entire community.
-- **Printed Passphrase Cards**: Small cards with a ParolNet bootstrap passphrase that two people can use to connect. Hand them out at gatherings. Each card is a potential connection into the network.
+- **Printed Passphrase Cards**: Small cards with a RTCI Chat bootstrap passphrase that two people can use to connect. Hand them out at gatherings. Each card is a potential connection into the network.
 
 ### 1.3 Sneakernet & Embassy Networks
 - Partner with embassy networks and international organizations to physically carry USB drives into countries with internet restrictions.
@@ -28,7 +28,7 @@ The people who need ParolNet most cannot download it from an app store. Distribu
 - Host the PWA on dozens of domains across different CDNs and registrars. When one is blocked, others remain.
 - Publish the PWA as a Tor hidden service (.onion address) for users who already have Tor access.
 - Host the APK on IPFS — content-addressed, uncensorable, and distributed.
-- Use domain fronting where available: the ParolNet PWA appears to be loading from a CDN like Cloudflare or AWS, making it indistinguishable from any other website.
+- Use domain fronting where available: the RTCI Chat PWA appears to be loading from a CDN like Cloudflare or AWS, making it indistinguishable from any other website.
 
 ---
 
@@ -55,7 +55,7 @@ Engage these communities through:
 - **International Press Institute (IPI)**: network across Europe and Asia
 - **Local press freedom organizations**: in every target country, there are underground or semi-legal journalist networks
 
-Offer ParolNet as a tool specifically for source protection. A journalist using ParolNet to communicate with sources leaves no metadata trail — no phone records, no email headers, no server logs.
+Offer RTCI Chat as a tool specifically for source protection. A journalist using RTCI Chat to communicate with sources leaves no metadata trail — no phone records, no email headers, no server logs.
 
 ### 2.3 Human Rights & Civil Society
 - **Amnesty International**: field offices in 70+ countries, direct contact with at-risk individuals
@@ -96,14 +96,14 @@ Make it easy for developers to contribute:
 - Publish the protocol specifications as academic papers
 - Collaborate with cryptography researchers on formal verification
 - Engage with university labs working on censorship circumvention (Citizen Lab, OONI, ICLab)
-- Offer ParolNet as a platform for graduate student research
+- Offer RTCI Chat as a platform for graduate student research
 
 ---
 
 ## 4. Media & Awareness
 
 ### 4.1 Narrative Strategy
-ParolNet's story is compelling because it's not abstract — it's about real people:
+RTCI Chat's story is compelling because it's not abstract — it's about real people:
 - **Lead with stories, not technology**: "A journalist in Iran can now communicate with sources without either of them risking arrest" is more powerful than "we use X3DH key agreement with Double Ratchet"
 - **Frame it as a human rights tool**: not a "hacker tool" or "dark web app" — this is the digital equivalent of a sealed letter
 - **Emphasize what makes it different**: "It looks like you're browsing the web. Because to your ISP, you are."
@@ -117,22 +117,22 @@ ParolNet's story is compelling because it's not abstract — it's about real peo
 ### 4.3 Social Media
 - Focus on platforms used by diaspora communities: Twitter/X, Telegram channels, WeChat (carefully), Signal groups
 - Create content in target languages — Persian, Chinese, Russian, Arabic, Korean, Turkish, Kurdish
-- Short explainer videos: "How to connect with ParolNet in 60 seconds"
+- Short explainer videos: "How to connect with RTCI Chat in 60 seconds"
 - Testimonial campaigns from users in safe positions (diaspora, researchers, journalists in free countries)
 
 ### 4.4 Documentation as Advocacy
 - Publish a public threat model: "This is exactly what we protect against, and this is what we don't" — radical transparency builds trust
-- Publish censorship circumvention case studies: how ParolNet bypasses specific DPI systems used by specific governments
-- Maintain a "censorship weather report": real-time status of internet freedom in target countries, showing where ParolNet is most needed
+- Publish censorship circumvention case studies: how RTCI Chat bypasses specific DPI systems used by specific governments
+- Maintain a "censorship weather report": real-time status of internet freedom in target countries, showing where RTCI Chat is most needed
 
 ---
 
 ## 5. Network Effects
 
-ParolNet gets stronger with every user. Make this visible and rewarding.
+RTCI Chat gets stronger with every user. Make this visible and rewarding.
 
 ### 5.1 Relay Volunteering
-- Anyone can run a ParolNet relay node — it's just a server that forwards encrypted traffic
+- Anyone can run a RTCI Chat relay node — it's just a server that forwards encrypted traffic
 - Make relay setup trivially easy: one Docker command, one cloud provider click
 - Relays cost bandwidth but not much compute. A $5/month VPS can serve hundreds of users.
 - Show relay operators their impact: "Your relay has forwarded 50,000 messages this month"
@@ -140,7 +140,7 @@ ParolNet gets stronger with every user. Make this visible and rewarding.
 
 ### 5.2 Mesh Density
 - In mesh mode (no internet), more nearby devices = better message delivery
-- Visualize mesh density: "There are 47 ParolNet nodes within range right now"
+- Visualize mesh density: "There are 47 RTCI Chat nodes within range right now"
 - When internet is shut down, mesh becomes the network. This happened in protests in Hong Kong, Iran, Myanmar. Be ready.
 
 ### 5.3 Bootstrap Virality
@@ -180,13 +180,13 @@ In the target environments, trust is everything. Users risk their lives. The too
   - Development roadmap progress
 
 ### 6.4 No Corporate Ownership
-- ParolNet must never be owned by a company that can be compelled, acquired, or shut down
+- RTCI Chat must never be owned by a company that can be compelled, acquired, or shut down
 - Organizational models: non-profit foundation, open-source collective, or fully decentralized governance
 - No venture capital — VC investors eventually need returns, which creates pressure to monetize or compromise
 - Governance should be transparent and community-driven
 
 ### 6.5 Threat Model Honesty
-- Be explicit about what ParolNet does NOT protect against
+- Be explicit about what RTCI Chat does NOT protect against
 - Document known limitations prominently
 - Never claim to be "unbreakable" or "NSA-proof" — overclaiming destroys trust
 - When vulnerabilities are found, disclose them promptly with clear mitigation guidance
@@ -243,7 +243,7 @@ Organizations that fund censorship circumvention and digital rights tools:
 ## 9. Maintaining Network Integrity
 
 ### 9.1 Federated Trust Model
-ParolNet uses a federated authority system to prevent network infiltration:
+RTCI Chat uses a federated authority system to prevent network infiltration:
 - When a network is created, 2-3 trusted people each receive an **authority key** (Ed25519 keypair)
 - Only relays **endorsed by a threshold of authorities** (e.g. 2-of-3) are accepted by the app
 - Authority public keys are baked into the PWA at build time — users cannot be tricked into connecting to rogue relays
@@ -264,7 +264,7 @@ ParolNet uses a federated authority system to prevent network infiltration:
 ### 9.4 Network Identity
 - Each network has a deterministic identity: `SHA-256(sorted authority pubkeys)`
 - Users can verify they're on the correct network by comparing network IDs
-- Different communities can run entirely separate ParolNet networks with their own authority keys
+- Different communities can run entirely separate RTCI Chat networks with their own authority keys
 - Networks are isolated by design — a compromised network cannot affect other networks
 
 ### 9.5 Key Compromise Response
@@ -299,7 +299,7 @@ ParolNet uses a federated authority system to prevent network infiltration:
 - Archived on the Wayback Machine and Software Heritage
 
 ### 9.3 Protocol Resilience
-- If DPI systems learn to detect ParolNet traffic (despite camouflage), the pluggable transport system allows switching to new transport methods without changing the app
+- If DPI systems learn to detect RTCI Chat traffic (despite camouflage), the pluggable transport system allows switching to new transport methods without changing the app
 - TLS fingerprint profiles can be updated without a software release
 - New relay nodes can be spun up anywhere in the world in minutes
 - The gossip protocol ensures the relay directory is distributed — there is no directory server to take down
@@ -314,7 +314,7 @@ ParolNet uses a federated authority system to prevent network infiltration:
 
 ## 11. Metrics for Success
 
-How do we know if ParolNet is working?
+How do we know if RTCI Chat is working?
 
 | Metric | Target (Year 1) | Target (Year 3) |
 |--------|-----------------|-----------------|
@@ -333,12 +333,12 @@ The ultimate metric is simple: **Can a journalist in Tehran safely communicate w
 
 ## Call to Action
 
-If you're reading this and you can help — contribute code, run a relay, translate documentation, fund development, or simply tell people about ParolNet — you are directly supporting the fundamental right to private communication for millions of people who don't have it.
+If you're reading this and you can help — contribute code, run a relay, translate documentation, fund development, or simply tell people about RTCI Chat — you are directly supporting the fundamental right to private communication for millions of people who don't have it.
 
 The technology is the easy part. Building trust, reaching users, and sustaining the network is the real challenge. That takes a community.
 
 Start here:
-- Run a relay: `docker run parolnet/relay` (coming soon)
+- Run a relay: `docker run rtci-chat/relay` (coming soon)
 - Contribute: See [CONTRIBUTING.md](../../CONTRIBUTING.md)
 - Donate: See funding page (coming soon)
 - Translate: Open an issue with your language

@@ -14,12 +14,12 @@ Code: `web/src/engine/backup.ts`. Tests: `web/tests/engine/backup_test.ts`; in r
 
 ## The file
 
-Name: `parolnet-backup-YYYY-MM-DD.pnbackup` (the device's own date). Media type
+Name: `rtci-chat-backup-YYYY-MM-DD.rcbackup` (the device's own date). Media type
 `application/octet-stream`.
 
 ```
 offset  size  field
-0       8     magic: the ASCII bytes "PNBACKUP"
+0       8     magic: the ASCII bytes "RCBACKUP"
 8       1     format version: 2 (1 is still read)
 9       4     header length H, unsigned, big-endian (at most 4096)
 13      H     header: UTF-8 JSON
@@ -48,7 +48,7 @@ it has nothing to do with a passphrase that locks the device, and the two may di
 
 A reader refuses, before deriving anything: a file without the magic or shorter than a header,
 or a version byte of 0 (`NotABackup`); a version byte above 2, or parameters beyond what
-versions 1 and 2 allow (`Newer`: "made by a newer version of ParolNet"); a file over 256 MiB.
+versions 1 and 2 allow (`Newer`: "made by a newer version of RTCI Chat"); a file over 256 MiB.
 
 ### Plaintext
 
@@ -83,14 +83,14 @@ The rows are the engine's own ([engine.md](engine.md), "Storage schema").
 `version` is the file's version byte again. Format 2 has no `sessions` field, and contents
 that carry one are refused as `Invalid`. A **format 1** file has `"version": 1` and a
 `"sessions"` field (the wasm core's `export_sessions()` JSON, or `""`); it is read as before,
-except that `sessions` is checked to be a string and then dropped, unread (PNP-014-MUST-084).
+except that `sessions` is checked to be a string and then dropped, unread (RCP-014-MUST-084).
 
 **What is in a backup:** the identity; every contact with its name and verification state;
 the person's own relay (TURN) server, password included; optionally the history and the
 queue.
 
 **What is not:** any session (the Double Ratchet state, and in a post-quantum session the
-PNP-015 epoch keys, decapsulation key and pending ciphertext; see "No session in a backup");
+RCP-015 epoch keys, decapsulation key and pending ciphertext; see "No session in a backup");
 file transfers and received files (see below); the pairing code on screen and its pending
 secret; settings that belong to the device (the date of the last backup, the `pq_policy`
 setting); the preferences kept outside the database (theme,
@@ -117,8 +117,8 @@ no `sessions` in a format 2 file). Contents that fail are `Invalid`, and nothing
 
 | Code | Meaning | What the app says |
 |---|---|---|
-| `NotABackup` | no magic, truncated before the ciphertext, a header that does not parse | "That file is not a ParolNet backup." |
-| `Newer` | version byte above 2, or key-derivation settings outside versions 1 and 2 | "That backup was made by a newer version of ParolNet. Update the app, then try again." |
+| `NotABackup` | no magic, truncated before the ciphertext, a header that does not parse | "That file is not a RTCI Chat backup." |
+| `Newer` | version byte above 2, or key-derivation settings outside versions 1 and 2 | "That backup was made by a newer version of RTCI Chat. Update the app, then try again." |
 | `WrongPassphrase` | the tag does not verify | "The passphrase is wrong, or the file is damaged." (the two cannot be told apart) |
 | `Invalid` | decrypted, but not a usable backup | "That backup cannot be used. What is inside it is incomplete." |
 
@@ -152,7 +152,7 @@ files kept on the device are deleted (their keys were in the rows that were repl
 the page reloads into the restored identity. The storage keys and a passphrase lock on the device stay
 as they were.
 
-### One identity, one device; a restore is a new device (PNP-014)
+### One identity, one device; a restore is a new device (RCP-014)
 
 **Today (one device per identity).** A backup restored on a second device while the
 first still runs gives two devices one identity. The relay registers one connection per
@@ -161,7 +161,7 @@ disconnected in turn (with format 1 the two also forked every ratchet). The app 
 where a backup is made and where it is restored: "Use a backup on one device at a time: two
 devices with the same identity keep cutting each other off." Nothing enforces it.
 
-**Under PNP-014 (multi-device accounts, draft; `specs/PNP-014-multi-device.md` §12).** The
+**Under RCP-014 (multi-device accounts, draft; `specs/RCP-014-multi-device.md` §12).** The
 identity secret in the backup is the *account key*, and a backup carries it only when the device
 that made it is link-capable (holds it). A restore is then not a second copy of the same device
 but a **new device of the account**: the restored device generates its own device key and device
@@ -187,13 +187,13 @@ Format 1 held the sessions. Format 2 does not, for two reasons:
   is its only lock, and the file may be kept for years) holds the chain and root keys of that
   moment, and with them what was recorded from then on, until the ratchet has stepped past
   them.
-- **The post-quantum epoch keys.** In a post-quantum session (PNP-002 §11, PNP-015) the state
+- **The post-quantum epoch keys.** In a post-quantum session (RCP-002 §11, RCP-015) the state
   also holds the epoch keys and, while an epoch is under way, an ML-KEM decapsulation key and a
   pending ciphertext. The epochs are what heals a session after a compromise against an
   attacker who can break X25519 later; a backup that keeps them hands that attacker a
   compromise that does not heal. And a restored copy that still holds a `pending_dk` would
   complete an epoch the live session completed differently, after which the two disagree on
-  every later key (PNP-015 §7.4). PNP-015-MUST-023 and PNP-014-MUST-084 forbid sessions in a
+  every later key (RCP-015 §7.4). RCP-015-MUST-023 and RCP-014-MUST-084 forbid sessions in a
   backup for these reasons; format 2 follows them.
 
 What it costs: a restored device cannot write to anyone until each contact is added again.
@@ -203,7 +203,7 @@ a backup matched the contact's device only if nothing at all had passed between 
 the backup was made.
 
 **A restore marks every contact as needing a new pairing** (`restoredMs` on the contact row;
-nothing of a session is restored, PNP-014-MUST-085). For a marked contact:
+nothing of a session is restored, RCP-014-MUST-085). For a marked contact:
 
 - the conversation shows a panel under the header, "Add {name} again to keep talking.", which
   says why ("This device was restored from a backup. Backups hold no secure line to your

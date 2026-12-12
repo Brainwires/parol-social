@@ -1,5 +1,5 @@
-// Re-probing contacts the relay called offline (PNP-001-SHOULD-019). A port of
-// crates/parolnet-app/src/reconnect.rs; times are milliseconds.
+// Re-probing contacts the relay called offline (RCP-001-SHOULD-019). A port of
+// crates/rtci-chat-app/src/reconnect.rs; times are milliseconds.
 //
 // The relay pushes presence only between mutual watchers and keeps at most 256 watched ids.
 // A contact who does not watch us back (yet), one beyond that limit, or one whose push we

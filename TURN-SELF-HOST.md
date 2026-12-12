@@ -1,13 +1,13 @@
-# Your own TURN server for ParolNet
+# Your own TURN server for RTCI Chat
 
-This guide is for someone who chats and calls through the public relay, `parol.social`, and wants
+This guide is for someone who chats and calls through the public relay, `rtci.chat`, and wants
 a TURN server of their own: so that calls and chats connect when both sides sit behind strict
 NATs or firewalls, and, if they choose, so that contacts see the TURN server's address instead of
 theirs.
 
 The one fact everything below rests on:
 
-> **`parol.social` is a signaling-only relay. It never relays anyone's calls, messages or files,
+> **`rtci.chat` is a signaling-only relay. It never relays anyone's calls, messages or files,
 > and it offers no TURN server.** It helps two contacts find each other (registration, presence,
 > the WebRTC offer / answer / ICE candidates) and names a STUN server. Everything else travels
 > directly between the two devices, or through a TURN server that one of the two users runs.
@@ -18,26 +18,26 @@ Where that comes from:
   `STUN_URIS=stun:biscuits.brainwires.net:3478`; there is no TURN server and no TURN port range in
   that deployment. A signaling-only relay "MUST NOT issue TURN credentials: `GET
   /turn-credentials` returns only STUN URIs with empty `username` / `credential`"
-  ([PNP-001 §10.5](specs/PNP-001-wire-protocol.md), MUST-071), and the reference relay answers
-  that way whatever `TURN_SECRET` holds (`crates/parolnet-relay-server/src/main.rs`,
+  ([RCP-001 §10.5](specs/RCP-001-wire-protocol.md), MUST-071), and the reference relay answers
+  that way whatever `TURN_SECRET` holds (`crates/rtci-chat-relay-server/src/main.rs`,
   `stun_only_response`).
 - The apps: neither app has a TURN server built in, and neither takes one from a relay, of either
   profile. From a relay's `/turn-credentials` answer they keep the `stun:` URIs and drop every
   `turn:` / `turns:` URI and any username or credential
-  ([PNP-001 §10.5](specs/PNP-001-wire-protocol.md) "TURN is user-supplied", **PNP-001-MUST-082**;
-  `crates/parolnet-app/src/ice.rs`, `web/src/engine/ice.ts`). The conformance tests
+  ([RCP-001 §10.5](specs/RCP-001-wire-protocol.md) "TURN is user-supplied", **RCP-001-MUST-082**;
+  `crates/rtci-chat-app/src/ice.rs`, `web/src/engine/ice.ts`). The conformance tests
   `a_relays_turn_uris_and_credentials_are_ignored` and
   `the_only_turn_server_is_the_users_with_its_own_credential`
-  (`crates/parolnet-conformance/tests/pnp_001_client_ice.rs`) pin it.
+  (`crates/rtci-chat-conformance/tests/rcp_001_client_ice.rs`) pin it.
 
-So the only TURN server a ParolNet app ever uses is one **you** enter in its settings.
+So the only TURN server a RTCI Chat app ever uses is one **you** enter in its settings.
 
 Contents:
 
 1. [Do you need one?](#1-do-you-need-one)
 2. [What the apps accept](#2-what-the-apps-accept)
 3. [Run coturn](#3-run-coturn)
-4. [Enter the server in ParolNet](#4-enter-the-server-in-parolnet)
+4. [Enter the server in RTCI Chat](#4-enter-the-server-in-rtci-chat)
 5. [Relay-only: what it does and what it costs](#5-relay-only-what-it-does-and-what-it-costs)
 6. [Verify it](#6-verify-it)
 7. [Privacy and security](#7-privacy-and-security)
@@ -71,14 +71,14 @@ the second.
 
 Both apps take one TURN server: an address, a username and a password, and a relay-only switch.
 
-| | Desktop (`apps/desktop`, `parolnet-app`) | Web app (`web/`) |
+| | Desktop (`apps/desktop`, `rtci-chat-app`) | Web app (`web/`) |
 | --- | --- | --- |
 | Address forms | `turn:host`, `turn:host:port`, `turn:host:port?transport=udp`; IPv6 as `turn:[2001:db8::1]:3478` | the same, plus `turn:host:port?transport=tcp` |
 | Not accepted | `turns:` (TLS), `?transport=tcp`, `stun:`, anything else; refused with the reason | `turns:`, `stun:`, any other parameter |
 | Default port | 3478 | 3478 (the browser's default) |
 | Transport to the server | UDP only | UDP, or TCP with `?transport=tcp` |
 | Credential | long-term username and password (static) | long-term username and password (static) |
-| Where it is checked | `TurnSettings::validated` (`crates/parolnet-app/src/lib.rs:655`), `parse_turn_uri` (`crates/parolnet-rtc/src/turn_server.rs:57`) | `validateTurn` (`web/src/engine/ice.ts:68`, the pattern at `:65`) |
+| Where it is checked | `TurnSettings::validated` (`crates/rtci-chat-app/src/lib.rs:655`), `parse_turn_uri` (`crates/rtci-chat-rtc/src/turn_server.rs:57`) | `validateTurn` (`web/src/engine/ice.ts:68`, the pattern at `:65`) |
 
 **Credentials.** The apps hold a *static* long-term credential: a username and a password you set
 on the server (coturn's `lt-cred-mech` with `user=` lines). They do not implement the TURN REST
@@ -90,10 +90,10 @@ does mint REST credentials, but the apps never ask for them: section 8.)
 **TLS.** Neither app accepts `turns:` yet: the desktop refuses it with *"TURN over TLS (turns:) is
 not supported yet; use turn:host:port over UDP"* (`turn_server.rs:63`), and the engine is
 configured with TURN over TCP and TLS off (`SettingEngineBuilder::with_turn_over_streams(false)`,
-`crates/parolnet-rtc/src/lib.rs`). The coturn setup below still listens with TLS on 5349 with a
+`crates/rtci-chat-rtc/src/lib.rs`). The coturn setup below still listens with TLS on 5349 with a
 real certificate, for other WebRTC software you may point at the same server and for when the
-apps add `turns:`; ParolNet itself uses UDP 3478 (and the web app, optionally, TCP 3478). When
-`turns:` arrives, note that a native callee that requires the post-quantum key exchange (PNP-011
+apps add `turns:`; RTCI Chat itself uses UDP 3478 (and the web app, optionally, TCP 3478). When
+`turns:` arrives, note that a native callee that requires the post-quantum key exchange (RCP-011
 section 5.2) applies it to TURN over TLS too (rtci 0.6.10): its TLS must offer X25519MLKEM768 or
 SecP384r1MLKEM1024, which needs coturn built against OpenSSL 3.5 or later.
 Nothing is lost by this: the TURN server only ever carries traffic that is already encrypted end
@@ -103,10 +103,10 @@ to end (section 7).
 saved server; saving with the field empty keeps the stored password
 (`apps/desktop/src/settings.rs:1-7`, `web/src/screens/Settings.tsx:217`,
 `web/src/state/engine-store.ts`, `setTurn`). The desktop wipes it from memory when the value is
-dropped and never prints it (`TurnSettings`'s `Drop` and `Debug`, `crates/parolnet-app/src/lib.rs:669-684`).
+dropped and never prints it (`TurnSettings`'s `Drop` and `Debug`, `crates/rtci-chat-app/src/lib.rs:669-684`).
 
 **Where it is stored.** Desktop: in the app's SQLCipher database with the rest of its state
-(`crates/parolnet-app/src/store.rs`, `State::turn`), keyed from the OS keychain. Web app: in its
+(`crates/rtci-chat-app/src/store.rs`, `State::turn`), keyed from the OS keychain. Web app: in its
 IndexedDB `settings` store, sealed at rest like every row (`web/src/engine/sealed-storage.ts`);
 it is also one of the settings a web backup file carries (`BACKUP_SETTINGS = ["turn"]`,
 `web/src/engine/backup.ts:53`), encrypted under the backup's passphrase. The setting is per
@@ -115,7 +115,7 @@ device: each device of an account has its own.
 ## 3. Run coturn
 
 [coturn](https://github.com/coturn/coturn) is the TURN server this guide uses; it is what the
-ParolNet operators run. You need:
+RTCI Chat operators run. You need:
 
 - a machine with a **public IPv4 address** (a small VPS is plenty for a person or a family),
 - a DNS name for it, e.g. `turn.example.org`, with an `A` record straight to that address. If your
@@ -236,7 +236,7 @@ user-quota=32
 total-quota=128
 # Bytes per second one allocation may carry, each direction: 10 Mbit/s, four times the
 # 2.5 Mbit/s a native call's congestion controller ever asks for
-# (crates/parolnet-rtc/src/lib.rs, `max_bps`).
+# (crates/rtci-chat-rtc/src/lib.rs, `max_bps`).
 max-bps=1250000
 
 # ---- Misc ------------------------------------------------------------------
@@ -244,7 +244,7 @@ no-cli
 no-software-attribute
 ```
 
-The hardening is the set the ParolNet operators' production coturn runs (peer deny list,
+The hardening is the set the RTCI Chat operators' production coturn runs (peer deny list,
 `no-multicast-peers`, `no-tcp-relay`, `listening-ip` / `relay-ip` on the public address,
 quotas, `unauthorized-ratelimit`); the quota values here are sized for a personal server with
 one user per device.
@@ -290,7 +290,7 @@ one:
 | --- | --- | --- |
 | 3478 | UDP | STUN and TURN (what the desktop app uses) |
 | 3478 | TCP | TURN over TCP (the web app with `?transport=tcp`) |
-| 5349 | TCP | TURN over TLS (other clients; not used by ParolNet today) |
+| 5349 | TCP | TURN over TLS (other clients; not used by RTCI Chat today) |
 | 49160-49200 | UDP | the relayed traffic (`min-port` to `max-port`) |
 | 80 | TCP | certbot's HTTP challenge, only while it issues or renews |
 
@@ -314,7 +314,7 @@ docker compose logs -f coturn   # look for the listeners on 3478 / 5349 and no E
 
 Then verify it from outside (section 6) before you enter it in the apps.
 
-## 4. Enter the server in ParolNet
+## 4. Enter the server in RTCI Chat
 
 Do this on each device that should use the server, with that device's own user.
 
@@ -352,7 +352,7 @@ Do this on each device that should use the server, with that device's own user.
 The setting applies at once: connections to contacts that exist are closed and rebuilt with the
 new settings, and contacts that had no path are tried again. A contact you are **in a call with**
 keeps the call's connections until the next reconnect, so change the setting between calls
-(`set_turn`, `crates/parolnet-app/src/engine.rs:1334`; `setTurnSettings`,
+(`set_turn`, `crates/rtci-chat-app/src/engine.rs:1334`; `setTurnSettings`,
 `web/src/engine/engine.ts:3126`). Calls use the same TURN settings as chat
 (`rtc_base`, `engine.rs:1318`; the web app's `peerConfig`).
 
@@ -364,8 +364,8 @@ no direct path to.
 
 **On**: the app gathers and signals relay candidates from your server only: no host candidate, no
 server-reflexive candidate and no mDNS name is gathered or signalled, and connectivity checks go
-only through the server (ICE transport policy `relay`). This is PNP-001-MUST-082, implemented as `IcePolicy::Relay` in the desktop
-(`ice_setup`, `crates/parolnet-app/src/engine.rs:1298`; `crates/parolnet-rtc/src/lib.rs`, mDNS
+only through the server (ICE transport policy `relay`). This is RCP-001-MUST-082, implemented as `IcePolicy::Relay` in the desktop
+(`ice_setup`, `crates/rtci-chat-app/src/engine.rs:1298`; `crates/rtci-chat-rtc/src/lib.rs`, mDNS
 off and `RTCIceTransportPolicy::Relay` when relay-only) and `iceTransportPolicy: "relay"` plus
 candidate filtering in the web app (`peerConfig`, `web/src/engine/ice.ts:91`;
 `web/src/engine/engine.ts`).
@@ -376,11 +376,11 @@ as having no path and the app tells you, at most once a minute, *"Your TURN serv
 (…). Relay-only is on, so no connection is made without it; check the server in Settings."*
 (desktop, `notice_no_relay`, `engine.rs:2845`) or *"Your relay server cannot be reached. “Use
 only this server” is on, so nothing connects without it."* (web app, `noticeNoRelay`). A relay-only connection without a TURN server does not even start
-(`crates/parolnet-rtc/src/lib.rs`, `spawn`). The conformance test
+(`crates/rtci-chat-rtc/src/lib.rs`, `spawn`). The conformance test
 `relay_only_never_falls_back_to_a_direct_connection` and the end-to-end tests
 `relay_only_through_the_users_own_turn_server` and
 `relay_only_without_a_reachable_turn_server_shows_no_path`
-(`crates/parolnet-app/tests/two_peers.rs`) pin this.
+(`crates/rtci-chat-app/tests/two_peers.rs`) pin this.
 
 What it costs:
 
@@ -422,7 +422,7 @@ From a machine other than the TURN server, so that the test crosses the firewall
   error 701, means it did not allocate: check the address, the credentials and UDP 3478. The page
   runs in your browser; the credentials go only to your server.
 
-### In ParolNet
+### In RTCI Chat
 
 - **Relay-only is the test.** With *Use only this server* on, the app has no other path: if the
   contact connects (the conversation is usable, a call starts), it went through your server. If
@@ -432,7 +432,7 @@ From a machine other than the TURN server, so that the test crosses the firewall
   relayed connection: "direct" there means a verified peer-to-peer data channel, not the route.
 - **During a call (desktop):** when the call's connection is weak, the call panel's line ends in
   *"(relayed)"* if the selected pair goes through a TURN server (`CallQuality::summary`,
-  `crates/parolnet-app/src/call.rs`, from the selected candidate pair's types).
+  `crates/rtci-chat-app/src/call.rs`, from the selected candidate pair's types).
 - **Web app in Chrome or Edge:** open `chrome://webrtc-internals` during a chat or call; in the
   connection's stats, the selected (`nominated`, `succeeded`) candidate pair's local candidate has
   `candidateType: relay` and your server's address. Firefox shows the same in `about:webrtc`.
@@ -455,10 +455,10 @@ What it cannot see: **content**. Everything it relays is already encrypted end t
 two devices:
 
 - Chat, files and call signals go over the per-contact data channel, which runs over DTLS and
-  whose DTLS fingerprints are bound into the E2EE session (PNP-001 §10.5.1), and are themselves
-  sealed by the session (and files by PNP-010's per-file records).
+  whose DTLS fingerprints are bound into the E2EE session (RCP-001 §10.5.1), and are themselves
+  sealed by the session (and files by RCP-010's per-file records).
 - Calls are DTLS-SRTP, the DTLS certificate fingerprints carried in E2EE call signals
-  ([PNP-011](specs/PNP-011-calls.md); [THREAT_MODEL.md](THREAT_MODEL.md) §2). There is no SFrame
+  ([RCP-011](specs/RCP-011-calls.md); [THREAT_MODEL.md](THREAT_MODEL.md) §2). There is no SFrame
   in 1:1 calls (SFrame is for SFU calls, M2, not built). Between two native clients the DTLS key
   exchange is post-quantum; with a browser peer it is as the browser's DTLS is (THREAT_MODEL.md
   §8).
@@ -466,11 +466,11 @@ two devices:
   TURN as not post-quantum, "it carries what is already encrypted end to end", and §5 states
   what a TURN server learns.
 
-The relay (`parol.social`) sees your server's address: a data connection's offer and answer cross
-it in plaintext ([PNP-001 §10.5.1](specs/PNP-001-wire-protocol.md); the DTLS fingerprints in them
+The relay (`rtci.chat`) sees your server's address: a data connection's offer and answer cross
+it in plaintext ([RCP-001 §10.5.1](specs/RCP-001-wire-protocol.md); the DTLS fingerprints in them
 are bound into the session so it cannot sit in the middle), and with relay-only their candidates
 name your TURN server. It sees your own address anyway, since your device connects to it. A
-call's offer and answer travel inside the E2EE session (PNP-011).
+call's offer and answer travel inside the E2EE session (RCP-011).
 
 Credential handling:
 
@@ -489,26 +489,26 @@ credentials. A family can share one server, each person with their own users.
 
 ## 8. Standalone coturn or the relay profile?
 
-The ParolNet relay has a second profile, the **relay profile** (`SIGNALING_ONLY=0`): it adds
+The RTCI Chat relay has a second profile, the **relay profile** (`SIGNALING_ONLY=0`): it adds
 store-and-forward, tokens, federation and TURN credentials. With `TURN_SECRET` (coturn's
 `static-auth-secret`) and `TURN_URIS` set, its `GET /turn-credentials` mints TURN REST credentials
 (HMAC-SHA1 over `expiry:random`, valid for at most an hour) for coturn's `use-auth-secret`, but
-only to a request signed with the `PNP-Ed25519` scheme by a peer registered on that relay at that
+only to a request signed with the `RCP-Ed25519` scheme by a peer registered on that relay at that
 moment, rate-limited per address; an unsigned request gets STUN URIs only
-([PNP-001 §10.5](specs/PNP-001-wire-protocol.md), **PNP-001-MUST-092**;
-`crates/parolnet-relay-server/src/turn.rs`). [ops/turn.md](ops/turn.md) is the operator's runbook
+([RCP-001 §10.5](specs/RCP-001-wire-protocol.md), **RCP-001-MUST-092**;
+`crates/rtci-chat-relay-server/src/turn.rs`). [ops/turn.md](ops/turn.md) is the operator's runbook
 for that setup, with `ops/turn/coturn.conf.example`.
 
-**This does not give the ParolNet apps a TURN server.** Neither app sends that signed request, and
-both drop every TURN URI and credential a relay offers, whatever its profile (PNP-001-MUST-082:
+**This does not give the RTCI Chat apps a TURN server.** Neither app sends that signed request, and
+both drop every TURN URI and credential a relay offers, whatever its profile (RCP-001-MUST-082:
 "The reference native client applies the first sentence to relays of either profile"; the web
 app's `stunUrisFromAnswer` keeps `stun:` URIs only). The relay profile's TURN is for other
-clients built on ParolNet's crates or protocol that implement MUST-092's request.
+clients built on RTCI Chat's crates or protocol that implement MUST-092's request.
 
 So:
 
-- **To give your own ParolNet apps a TURN server** (this guide's case): a standalone coturn with
-  static `lt-cred-mech` users, entered in each app's settings. You can keep using `parol.social`
+- **To give your own RTCI Chat apps a TURN server** (this guide's case): a standalone coturn with
+  static `lt-cred-mech` users, entered in each app's settings. You can keep using `rtci.chat`
   for signaling; the two are independent.
 - **Run the relay profile** only if you operate a relay for other reasons (store-and-forward,
   federation, a community of your own) and want to hand short-lived TURN credentials to clients of
@@ -522,7 +522,7 @@ So:
 
 | What you see | Likely cause |
 | --- | --- |
-| Save refused: *"TURN over TLS (turns:) is not supported yet…"* (desktop) | Use `turn:host:3478`; ParolNet does not use TLS to the TURN server yet |
+| Save refused: *"TURN over TLS (turns:) is not supported yet…"* (desktop) | Use `turn:host:3478`; RTCI Chat does not use TLS to the TURN server yet |
 | Save refused: *"TURN over TCP is not supported yet…"* (desktop) | Drop `?transport=tcp`; only the web app takes it |
 | *"Your TURN server cannot be used (…)"* / *"Your relay server cannot be reached."* | Server down, UDP 3478 blocked (server or provider firewall), wrong password, `user-quota` reached |
 | Trickle-ICE shows no `relay` candidate, `turnutils_uclient` gets no answer | UDP 3478 not open, or coturn bound to the wrong address (`listening-ip`) |

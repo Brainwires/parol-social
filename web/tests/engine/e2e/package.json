@@ -1,5 +1,5 @@
 {
-  "name": "parolnet-web-engine-e2e",
+  "name": "rtci-chat-web-engine-e2e",
   "private": true,
   "type": "module",
   "description": "Playwright driver of the web engine's end-to-end test (see run.mjs).",

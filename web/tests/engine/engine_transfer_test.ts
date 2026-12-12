@@ -1,7 +1,7 @@
-// File transfer (PNP-010) in the web engine: offer, accept, decline, cancel, the record
+// File transfer (RCP-010) in the web engine: offer, accept, decline, cancel, the record
 // stream over a channel of its own, resume after a lost connection and after a reload,
 // tampering, the limits, and what is stored. The crypto and the protocol rules are the real
-// parolnet-wasm; the network, clock and storage are fakes.
+// rtci-chat-wasm; the network, clock and storage are fakes.
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { MemoryFileStore } from "../../src/engine/files.ts";
 import type { FileSource } from "../../src/engine/platform.ts";

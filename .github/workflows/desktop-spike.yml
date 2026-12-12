@@ -64,7 +64,7 @@ jobs:
           "$VCPKG_INSTALLATION_ROOT/vcpkg" install "libvpx:${{ matrix.triplet }}"
 
       - name: Perl for the vendored OpenSSL (Windows)
-        # parolnet-store's SQLCipher links an OpenSSL libcrypto that openssl-src builds from
+        # rtci-chat-store's SQLCipher links an OpenSSL libcrypto that openssl-src builds from
         # source. Its Configure needs a native Windows perl: Git Bash's own perl (first on PATH
         # in these steps) lacks the modules it uses.
         if: runner.os == 'Windows'
@@ -120,21 +120,21 @@ jobs:
 
       - name: Media check (echo cancellation ERLE, synthetic camera through libvpx)
         run: |
-          bin=apps/desktop/target/release/parolnet-desktop
+          bin=apps/desktop/target/release/rtci-chat-desktop
           [ -f "$bin.exe" ] && bin="$bin.exe"
           "$bin" --media-check
 
       - name: Headless decode check
         run: |
-          bin=apps/desktop/target/release/parolnet-desktop
+          bin=apps/desktop/target/release/rtci-chat-desktop
           [ -f "$bin.exe" ] && bin="$bin.exe"
           apps/desktop/spike/ci-run.sh headless "$bin" spike-out
 
       - name: Call check against the bot (desktop call media, no window)
         # The relay and the bot come from the root workspace (its own toolchain pin).
         run: |
-          cargo build --locked -p parolnet-relay-server --bin parolnet-relay -p parolnet-app --example bot
-          bin=apps/desktop/target/release/parolnet-desktop
+          cargo build --locked -p rtci-chat-relay-server --bin rtci-chat-relay -p rtci-chat-app --example bot
+          bin=apps/desktop/target/release/rtci-chat-desktop
           [ -f "$bin.exe" ] && bin="$bin.exe"
           node apps/desktop/interop/desktop-call.mjs "$bin"
 
@@ -142,11 +142,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" \
-            apps/desktop/spike/ci-run.sh window apps/desktop/target/release/parolnet-desktop spike-out
+            apps/desktop/spike/ci-run.sh window apps/desktop/target/release/rtci-chat-desktop spike-out
       - name: Window and screenshot
         if: runner.os != 'Linux'
         run: |
-          bin=apps/desktop/target/release/parolnet-desktop
+          bin=apps/desktop/target/release/rtci-chat-desktop
           [ -f "$bin.exe" ] && bin="$bin.exe"
           apps/desktop/spike/ci-run.sh window "$bin" spike-out
 

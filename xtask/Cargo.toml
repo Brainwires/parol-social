@@ -21,38 +21,38 @@ anyhow = "1"
 
 [features]
 # `cargo run --manifest-path xtask/Cargo.toml --features pq-vectors -- pq-vectors`: regenerate
-# the post-quantum vectors of PNP-002 §11 and PNP-015 from parolnet-crypto's deterministic
-# hooks. Off by default: it enables parolnet-crypto's `test-hooks`, which must never reach a
+# the post-quantum vectors of RCP-002 §11 and RCP-015 from rtci-chat-crypto's deterministic
+# hooks. Off by default: it enables rtci-chat-crypto's `test-hooks`, which must never reach a
 # production build through feature unification.
 pq-vectors = [
     "spec-vectors",
-    "dep:parolnet-core",
+    "dep:rtci-chat-core",
     "dep:x25519-dalek",
     "dep:curve25519-dalek",
     "dep:ciborium",
 ]
 # `cargo run --manifest-path xtask/Cargo.toml --features spec-vectors -- spec-vectors`:
-# regenerate the PNP-014 certificate, list and register vectors and PNP-001's register vector
+# regenerate the RCP-014 certificate, list and register vectors and RCP-001's register vector
 # (`xtask/src/spec_vectors.rs`). Needs the protocol crates but no test hook; `pq-vectors`
 # implies it.
 spec-vectors = [
-    "dep:parolnet-crypto",
-    "dep:parolnet-protocol",
+    "dep:rtci-chat-crypto",
+    "dep:rtci-chat-protocol",
     "dep:hex",
     "dep:sha2",
     "dep:ed25519-dalek",
 ]
 
-[dependencies.parolnet-crypto]
+[dependencies.rtci-chat-crypto]
 workspace = true
 features = ["test-hooks"]
 optional = true
 
-[dependencies.parolnet-protocol]
+[dependencies.rtci-chat-protocol]
 workspace = true
 optional = true
 
-[dependencies.parolnet-core]
+[dependencies.rtci-chat-core]
 workspace = true
 optional = true
 

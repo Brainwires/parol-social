@@ -26,8 +26,8 @@ import { clearPrefs } from "./prefs.ts";
 import { relayUrl } from "./relay-url.ts";
 import { loadWasm } from "./wasm.ts";
 
-const TABS_CHANNEL = "parolnet-web-tabs";
-const TAKEOVER_KEY = "parolnet.takeover";
+const TABS_CHANNEL = "rtci-chat-web-tabs";
+const TAKEOVER_KEY = "rtci-chat.takeover";
 
 export interface EnvOptions {
   onEngine?(engine: Engine | null): void;

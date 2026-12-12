@@ -97,7 +97,7 @@ Deno.test("qr: arbitrary bytes round-trip", async () => {
 });
 
 Deno.test("qr: the path draws exactly the dark modules, inside a quiet zone", () => {
-  const matrix = encodeQr(new TextEncoder().encode("parolnet"));
+  const matrix = encodeQr(new TextEncoder().encode("rtci-chat"));
   const { d, viewBox } = qrPath(matrix);
   assertEquals(viewBox, `0 0 ${matrix.size + 8} ${matrix.size + 8}`);
   let drawn = 0;

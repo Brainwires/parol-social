@@ -1,13 +1,13 @@
 // The desktop app's call media against the headless bot (no window, no browser):
 //
-//   node apps/desktop/interop/desktop-call.mjs <parolnet-desktop binary>
+//   node apps/desktop/interop/desktop-call.mjs <rtci-chat-desktop binary>
 //
 // A relay (signaling-only), the bot showing its code and accepting calls, and
-// `parolnet-desktop --call-check --video`: the desktop pairs, video-calls the bot and runs its
+// `rtci-chat-desktop --call-check --video`: the desktop pairs, video-calls the bot and runs its
 // call session (the test pattern through libvpx). Passes when the desktop decoded the bot's
 // VP8 and Opus (call-check's own exit status) and the bot received the desktop's VP8.
 //
-// Environment: PAROLNET_RELAY_BIN, PAROLNET_BOT_BIN (default: $CARGO_TARGET_DIR or target/,
+// Environment: RTCI_CHAT_RELAY_BIN, RTCI_CHAT_BOT_BIN (default: $CARGO_TARGET_DIR or target/,
 // debug), INTEROP_VERBOSE=1, INTEROP_LOG (the RUST_LOG of the bot and the desktop; on a
 // failure both sides' output is printed).
 
@@ -22,13 +22,13 @@ import { spawnRelay } from "../../../web/tests/e2e/relay-process.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const exe = process.platform === "win32" ? ".exe" : "";
 const target = process.env.CARGO_TARGET_DIR || join(root, "target");
-const relayBin = process.env.PAROLNET_RELAY_BIN || join(target, "debug", `parolnet-relay${exe}`);
-const botBin = process.env.PAROLNET_BOT_BIN || join(target, "debug", "examples", `bot${exe}`);
+const relayBin = process.env.RTCI_CHAT_RELAY_BIN || join(target, "debug", `rtci-chat-relay${exe}`);
+const botBin = process.env.RTCI_CHAT_BOT_BIN || join(target, "debug", "examples", `bot${exe}`);
 const desktopBin = process.argv[2];
 const verbose = process.env.INTEROP_VERBOSE === "1";
-const work = mkdtempSync(join(tmpdir(), "parolnet-desktop-call-"));
+const work = mkdtempSync(join(tmpdir(), "rtci-chat-desktop-call-"));
 const children = [];
-const appLog = process.env.INTEROP_LOG || "parolnet_app=debug,parolnet_rtc=info,warn";
+const appLog = process.env.INTEROP_LOG || "rtci_chat_app=debug,rtci_chat_rtc=info,warn";
 // Both sides' output, printed when the check fails.
 const botOut = [];
 let botErr = "";

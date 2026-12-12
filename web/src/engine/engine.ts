@@ -1,7 +1,7 @@
 // The engine: one serial mailbox owns the identity, sessions, contacts, outbox and every
 // contact connection. Commands from the UI, relay frames, WebRTC callbacks and timers all
 // become mailbox tasks, so the logic reads like the native actor it mirrors
-// (crates/parolnet-app/src/engine.rs). No DOM, no framework: everything comes in through
+// (crates/rtci-chat-app/src/engine.rs). No DOM, no framework: everything comes in through
 // `Platform`.
 import { fromHex, fromUtf8, utf8, wipe } from "./bytes.ts";
 import { CallManager } from "./calls.ts";
@@ -105,14 +105,14 @@ export const RETRY_MAX_ATTEMPTS = 8;
 export const OFFERS_PER_WINDOW = 3;
 export const OFFER_WINDOW_MS = 10_000;
 export const TICK_MS = 15_000;
-/** How long after a post-quantum session held a message the nudge of PNP-015-SHOULD-001 goes. */
+/** How long after a post-quantum session held a message the nudge of RCP-015-SHOULD-001 goes. */
 export const PQ_MAINTENANCE_MS = 6_000;
 const PENDING_ICE_MAX = 32;
 /** Late candidates sent as `rtc_ice` per attempt. */
 const LATE_ICE_MAX = 4;
 /** Non-trickle: wait this long for ICE gathering before sending the description. */
 export const GATHER_CAP_MS = 3_000;
-/** PNP-001-MUST-081. */
+/** RCP-001-MUST-081. */
 export const BINDING_TIMEOUT_MS = 20_000;
 /** `rate_limited`: pause offers 60 s × 2^hits (exponent capped at 4), at most 10 min. */
 export const RATE_LIMIT_BASE_MS = 60_000;
@@ -120,7 +120,7 @@ export const RATE_LIMIT_MAX_MS = 600_000;
 /** How long after `registered` the first connections wait for the relay's STUN list. */
 const STUN_WAIT_MS = 3_000;
 
-/** The sender-side queue (crates/parolnet-app/src/store.rs). */
+/** The sender-side queue (crates/rtci-chat-app/src/store.rs). */
 export const QUEUE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const QUEUE_MAX_PER_PEER = 500;
 export const QUEUE_MAX_ENTRIES = 2000;
@@ -140,18 +140,18 @@ export interface EngineConfig {
   reconnect?: ReconnectConfig;
   /** Name given to new contacts (default: the first 8 hex digits of the PeerId). */
   defaultContactName?: string;
-  /** File offers above this size are declined without asking (PNP-010 §8; default 4 GiB). */
+  /** File offers above this size are declined without asking (RCP-010 §8; default 4 GiB). */
   maxAcceptSize?: number;
   /**
-   * Ask for the verification code (the SAS of PNP-003 §5.5) in every pairing: both devices
+   * Ask for the verification code (the SAS of RCP-003 §5.5) in every pairing: both devices
    * then show it and the contact is made only once both people confirmed it. On unless
-   * turned off (PNP-003-SHOULD-004, -SHOULD-006); a device that turns it off still shows and
+   * turned off (RCP-003-SHOULD-004, -SHOULD-006); a device that turns it off still shows and
    * checks the code when the contact's device asks for it.
    */
   requestSas?: boolean;
 }
 
-/** One pairing (PNP-003) under way with a peer. The protocol state is in wasm. */
+/** One pairing (RCP-003) under way with a peer. The protocol state is in wasm. */
 interface PairingSlot {
   /** We scanned or pasted the peer's code (the initiator), else we showed ours. */
   readonly initiator: boolean;
@@ -159,7 +159,7 @@ interface PairingSlot {
   outbox: string[];
   /**
    * Our next envelope is the bootstrap-completing one: it carries our identity key as
-   * `source_hint` (PNP-001-MUST-063).
+   * `source_hint` (RCP-001-MUST-063).
    */
   hint: boolean;
   /** A handshake message went out or came in: losing the connection now ends the pairing. */
@@ -290,7 +290,7 @@ export class Engine {
   private readonly pairings = new Map<string, PairingSlot>();
   private stun: string[] = [];
   private turn: TurnSettings | null = null;
-  /** PNP-002 §11.7: the stored `pq_policy` (the `settings` row `pqPolicy`). */
+  /** RCP-002 §11.7: the stored `pq_policy` (the `settings` row `pqPolicy`). */
   private pqPolicy: PqPolicy = "required";
   private nextMessageId = 1;
   private nextOutboxId = 1;
@@ -382,7 +382,7 @@ export class Engine {
       throw new EngineError("Config", "the relay URL must be ws:// or wss://");
     }
     if (platform.lock && !(await platform.lock.acquire())) {
-      throw new EngineError("Busy", "ParolNet is already open in another tab");
+      throw new EngineError("Busy", "RTCI Chat is already open in another tab");
     }
     const { wasm, storage } = platform;
     try {
@@ -433,7 +433,7 @@ export class Engine {
     }
     // A pairing lives in memory only, so a contact still marked as pairing was never
     // finished (the page was closed or reloaded meanwhile). The session stored for it is the
-    // bootstrap session, or a PNP-002 session the contact never saw confirmed: it is not
+    // bootstrap session, or a RCP-002 session the contact never saw confirmed: it is not
     // loaded, and the rest is cleaned up below.
     const unfinished = [...this.contacts.values()].filter((c) => c.pairing !== undefined);
     const sessions = await storage.get<SessionsRow>("sessions", "blob");
@@ -797,7 +797,7 @@ export class Engine {
     );
   }
 
-  /** The 60-digit safety number to compare with a contact out of band (PNP-002 §10). */
+  /** The 60-digit safety number to compare with a contact out of band (RCP-002 §10). */
   safetyNumber(peerId: string): string | null {
     if (!isPeerId(peerId)) return null;
     try {
@@ -1053,7 +1053,7 @@ export class Engine {
     this.relay.send({ type: "watch", peer_ids: ids });
   }
 
-  // ── Pairing (PNP-003) ────────────────────────────────────────────
+  // ── Pairing (RCP-003) ────────────────────────────────────────────
 
   /**
    * Show this to a contact (as a QR code or text). A new call replaces the previous code.
@@ -1165,7 +1165,7 @@ export class Engine {
   }
 
   /**
-   * Pair with a contact's code (PNP-003 §5.1, §5.4), in either form (`PairingCode.code` or
+   * Pair with a contact's code (RCP-003 §5.1, §5.4), in either form (`PairingCode.code` or
    * `.text`). `via` says how the user obtained it: a camera scan means the two devices were
    * together (`verified: "in-person"` once the pairing completes); a pasted code proves
    * nothing. Starts the pairing and connects. The contact is returned at once, marked
@@ -1179,7 +1179,7 @@ export class Engine {
       let started: PairingStarted;
       try {
         // Validated in the core: decoded, well-formed, not older than 30 minutes
-        // (PNP-003-MUST-010, -MUST-011).
+        // (RCP-003-MUST-010, -MUST-011).
         started = wasm.pairing_initiate(String(code), this.requestSas(), clock.now());
       } catch (e) {
         switch ((e as Error)?.message) {
@@ -1203,7 +1203,7 @@ export class Engine {
         true,
       );
       // It takes the place of a pairing still under way with that peer. The bootstrap
-      // session carries the handshake and is replaced by the PNP-002 session; queued texts
+      // session carries the handshake and is replaced by the RCP-002 session; queued texts
       // stay as they are (plaintext until flushed) and go out under that one.
       this.pairings.set(peer, {
         initiator: true,
@@ -1257,7 +1257,7 @@ export class Engine {
 
   /**
    * The user says the verification code is the one the contact's device shows
-   * (PNP-003-MUST-028). The pairing goes on once the contact has confirmed too.
+   * (RCP-003-MUST-028). The pairing goes on once the contact has confirmed too.
    * `EngineError("NoPairing")` when no code is waiting for an answer.
    */
   confirmSas(peerId: string): Promise<void> {
@@ -1285,7 +1285,7 @@ export class Engine {
 
   /**
    * The user says the verification codes differ (or will not compare them): the pairing is
-   * aborted, its secrets are erased and a contact it added is removed (PNP-003 §4).
+   * aborted, its secrets are erased and a contact it added is removed (RCP-003 §4).
    */
   rejectSas(peerId: string): Promise<void> {
     return this.post(async () => {
@@ -1314,7 +1314,7 @@ export class Engine {
   /**
    * Send the waiting handshake messages on the open data channel, as HANDSHAKE envelopes of
    * the session held with the peer. A scanner's first one is the bootstrap-completing
-   * envelope and carries our identity key (PNP-001 §5.3.1). As everywhere, the advanced
+   * envelope and carries our identity key (RCP-001 §5.3.1). As everywhere, the advanced
    * ratchet is saved before the envelope goes on the wire.
    */
   private async flushPairing(peer: string): Promise<void> {
@@ -1352,10 +1352,10 @@ export class Engine {
   }
 
   /**
-   * The presenter's side of PNP-001 §5.3.1 step 6: the scanner's first envelope decrypted
+   * The presenter's side of RCP-001 §5.3.1 step 6: the scanner's first envelope decrypted
    * under the session the code's seed materialised. That used the code up (one bootstrap per
-   * code, PNP-003-MUST-040). The core accepted it only as a BootstrapHandshake with a valid
-   * proof (PNP-003-MUST-022); otherwise the bootstrap is aborted and nothing is kept.
+   * code, RCP-003-MUST-040). The core accepted it only as a BootstrapHandshake with a valid
+   * proof (RCP-003-MUST-022); otherwise the bootstrap is aborted and nothing is kept.
    */
   private async onBootstrap(
     peer: string,
@@ -1431,7 +1431,7 @@ export class Engine {
       steps = wasm.pairing_on_message(peer, payloadHex, clock.now());
     } catch (e) {
       // A proof or a confirmation that did not verify, a replay, a broken handshake: the
-      // core has aborted the pairing and erased its secrets (PNP-003-MUST-022, -MUST-029).
+      // core has aborted the pairing and erased its secrets (RCP-003-MUST-022, -MUST-029).
       await this.abortPairing(peer, pairingFailure(e));
       return;
     }
@@ -1450,7 +1450,7 @@ export class Engine {
           await this.flushPairing(peer);
           break;
         case "sas":
-          // PNP-003-MUST-026, -MUST-027: shown as digits and as emoji.
+          // RCP-003-MUST-026, -MUST-027: shown as digits and as emoji.
           slot.sas = { digits: String(step.digits), emoji: String(step.emoji) };
           this.emitSas(peer);
           break;
@@ -1476,8 +1476,8 @@ export class Engine {
   }
 
   /**
-   * The PNP-002 session is ESTABLISHED and the core has erased the Bootstrap Secret
-   * (PNP-003-MUST-024): the contact is made, and content flows from here on.
+   * The RCP-002 session is ESTABLISHED and the core has erased the Bootstrap Secret
+   * (RCP-003-MUST-024): the contact is made, and content flows from here on.
    */
   private async pairingEstablished(
     peer: string,
@@ -1488,7 +1488,7 @@ export class Engine {
     this.pairings.delete(peer);
     let first: string | null = null;
     if (slot.initiator) {
-      // PNP-002-MUST-021: the first Double Ratchet message confirms the session to the peer.
+      // RCP-002-MUST-021: the first Double Ratchet message confirms the session to the peer.
       try {
         first = wasm.envelope_encode(
           peer,
@@ -1530,7 +1530,7 @@ export class Engine {
   }
 
   /**
-   * Abort a pairing (PNP-003 §4: back to NO_CONTACT). Everything in memory happens here, at
+   * Abort a pairing (RCP-003 §4: back to NO_CONTACT). Everything in memory happens here, at
    * once: the core erases the pairing's secrets and removes its session, a contact the
    * pairing added goes, the connection is closed. Returns what is left to do in storage, or
    * null when no pairing was under way.
@@ -1626,7 +1626,7 @@ export class Engine {
       const { wasm, clock } = this.p;
       const contact = this.contactOrThrow(peerId);
       if (!wasm.has_session(peerId)) {
-        // A backup holds no session (PNP-015-MUST-023, PNP-014-MUST-084): a contact that came
+        // A backup holds no session (RCP-015-MUST-023, RCP-014-MUST-084): a contact that came
         // back from one is reached again only by pairing again.
         if (contact.restoredMs !== undefined) {
           throw new EngineError(
@@ -1841,7 +1841,7 @@ export class Engine {
 
   /**
    * Send the queued texts for `peer`, oldest first, if its channel is verified
-   * (PNP-001-SHOULD-018). Each chunk is encrypted, the advanced ratchet is saved, and only
+   * (RCP-001-SHOULD-018). Each chunk is encrypted, the advanced ratchet is saved, and only
    * then does anything go on the wire: a crash can skip a message number or send a message
    * twice, but never reuses a message key. Returns the ids of the messages sent; the one in
    * `quiet` gets no `MessageState` event (its caller reports it).
@@ -1855,7 +1855,7 @@ export class Engine {
       const chunk = this.outbox.filter((e) => e.peerId === peer).slice(0, FLUSH_CHUNK);
       if (chunk.length === 0) return sent;
       // Each entry's envelopes in wire order: with a post-quantum key or ciphertext due and a
-      // text near the limit, an empty CONTROL that carries it comes first (PNP-015 §5.7).
+      // text near the limit, an empty CONTROL that carries it comes first (RCP-015 §5.7).
       const ready: { entry: OutboxRow; envelopes: string[] }[] = [];
       const failed: OutboxRow[] = [];
       for (const entry of chunk) {
@@ -1928,7 +1928,7 @@ export class Engine {
     }
   }
 
-  /** PNP-001-MUST-079: our CHANNEL_BINDING, once the channel is open and we hold a session. */
+  /** RCP-001-MUST-079: our CHANNEL_BINDING, once the channel is open and we hold a session. */
   private async sendBinding(peer: string, conn: Conn): Promise<void> {
     const { wasm, log } = this.p;
     if (!conn.open || conn.bindingSent) return;
@@ -1960,7 +1960,7 @@ export class Engine {
     if (this.live(peer, conn)) this.sendRaw(conn, envelope);
   }
 
-  /** PNP-001-MUST-080: check the peer's binding against our view of the connection. */
+  /** RCP-001-MUST-080: check the peer's binding against our view of the connection. */
   private async onBinding(
     peer: string,
     conn: Conn,
@@ -2212,7 +2212,7 @@ export class Engine {
       return;
     }
     // rtc_ice: a candidate, or the peer's end of candidates (an empty `candidate`), which is
-    // applied or held the same way (PNP-001-MUST-089); `addIceCandidate` takes it as is, and
+    // applied or held the same way (RCP-001-MUST-089); `addIceCandidate` takes it as is, and
     // one of a generation the connection does not have is refused there and ignored here.
     const candidate = parseIcePayload(payload);
     if (!candidate) return; // malformed
@@ -2403,7 +2403,7 @@ export class Engine {
       const c = ev.candidate;
       if (!c) {
         // Gathering is complete on every transport (the legacy null candidate): the peer
-        // gets our end of candidates (PNP-001-MUST-088). The per-transport empty
+        // gets our end of candidates (RCP-001-MUST-088). The per-transport empty
         // candidates some browsers surface before it are not sent on their own.
         void this.internal(() => this.onGatheringDone(peer, conn));
         return;
@@ -2426,12 +2426,12 @@ export class Engine {
     }
     pc.ondatachannel = (ev) => {
       const channel = ev.channel;
-      // The answerer's one `parolnet` channel.
+      // The answerer's one `rtci-chat` channel.
       if (!initiator && channel.label === DATA_CHANNEL_LABEL && !conn.dc) {
         this.attachChannel(peer, conn, channel);
         return;
       }
-      // Anything else is a file-transfer channel the contact opened (PNP-010 §5.1), or is
+      // Anything else is a file-transfer channel the contact opened (RCP-010 §5.1), or is
       // closed: the transfers decide, in the mailbox, with the connection as it is then.
       const early = this.files.adopt(channel);
       void this.internal(() =>
@@ -2540,7 +2540,7 @@ export class Engine {
       return;
     }
     conn.descriptionSent = true;
-    // PNP-001-MUST-088: the description ends our gathering when it says so; otherwise an
+    // RCP-001-MUST-088: the description ends our gathering when it says so; otherwise an
     // `rtc_ice` does, now or once gathering completes.
     conn.endSent = hasEndOfCandidates(local.sdp);
     if (!conn.endSent && conn.pc.iceGatheringState === "complete") {
@@ -2560,7 +2560,7 @@ export class Engine {
   }
 
   /**
-   * Our end-of-candidates indication as `rtc_ice` (PNP-001-MUST-088), once per connection:
+   * Our end-of-candidates indication as `rtc_ice` (RCP-001-MUST-088), once per connection:
    * it is not one of the `LATE_ICE_MAX` candidates, and is sent after the channel opened too.
    */
   private sendEndOfCandidates(peer: string, conn: Conn): void {
@@ -2594,7 +2594,7 @@ export class Engine {
       conn.dc.send(identityFrame(this.peerId));
     } catch { /* the close handler deals with it */ }
     this.markOnline(peer);
-    // PNP-001 §10.5.1: the bootstrap-completing envelope first (we scanned the peer's code:
+    // RCP-001 §10.5.1: the bootstrap-completing envelope first (we scanned the peer's code:
     // it carries the pairing's BOOTSTRAP_INIT), then our binding. Everything else waits for
     // the peer's binding.
     this.connTimer(peer, conn, BINDING_TIMEOUT_MS, () => {
@@ -2788,7 +2788,7 @@ export class Engine {
         await this.save(await this.dropOps(expired));
         this.announceDropped(expired);
       }
-      // The timeouts of PNP-003 §4 and of the PNP-002 handshake.
+      // The timeouts of RCP-003 §4 and of the RCP-002 handshake.
       for (const peer of this.p.wasm.pairing_timeouts(this.p.clock.now())) {
         await this.abortPairing(String(peer).toLowerCase(), "Timeout");
       }
@@ -2848,7 +2848,7 @@ export class Engine {
       try {
         const d = wasm.envelope_decode(peer, envelopeHex);
         if (d.held) {
-          // PNP-015 §6.3: the session holds it for its epoch key; nothing changed. The
+          // RCP-015 §6.3: the session holds it for its epoch key; nothing changed. The
           // holder's nudge (SHOULD-001) follows from `pqMaintenance`.
           log.debug(`[Engine] an envelope from ${shortId(peer)} waits for its epoch key`);
           this.armPqMaintenance();
@@ -2862,11 +2862,11 @@ export class Engine {
         this.rollbackSessions();
       }
     }
-    // PNP-001 §5.3.1: while our code is valid, the scanner's first envelope materialises
+    // RCP-001 §5.3.1: while our code is valid, the scanner's first envelope materialises
     // our session. The core refuses it unless its cleartext source_hint (the scanner's
     // identity key) hashes to the PeerId this channel was signalled with, or anyone holding
     // the code could pair us with a third party's identity; and what it carries has to be
-    // the scanner's BootstrapHandshake (PNP-003 §5.4).
+    // the scanner's BootstrapHandshake (RCP-003 §5.4).
     if (msgType === null && this.pairingOpen()) {
       let answered: PairingAnswered | null = null;
       try {
@@ -2879,20 +2879,20 @@ export class Engine {
     }
     if (msgType === null) return;
 
-    // The responder of a PNP-002 handshake waits for the session's first message: this is it.
+    // The responder of a RCP-002 handshake waits for the session's first message: this is it.
     if (this.pairings.has(peer)) {
       const steps = wasm.pairing_first_message(peer);
       if (steps.length > 0) await this.applySteps(peer, steps);
     }
 
     await this.onDecrypted(peer, conn, msgType, plaintextHex);
-    // The envelopes that waited for this one's post-quantum epoch (PNP-015-MUST-019), each
+    // The envelopes that waited for this one's post-quantum epoch (RCP-015-MUST-019), each
     // as a newly arrived one.
     for (const r of released) {
       if (!this.live(peer, conn)) return;
       await this.onDecrypted(peer, conn, r.msg_type, r.plaintext_hex);
     }
-    // A pending PNP-015 ciphertext the peer showed it lacks goes out at once.
+    // A pending RCP-015 ciphertext the peer showed it lacks goes out at once.
     await this.pqMaintenance();
   }
 
@@ -2907,7 +2907,7 @@ export class Engine {
     const ops: WriteOp[] = [this.sessionsOp()];
     const events: AppEvent[] = [];
 
-    // PNP-001-MUST-081 / SHOULD-018: until the binding verifies, only a pairing's own
+    // RCP-001-MUST-081 / SHOULD-018: until the binding verifies, only a pairing's own
     // messages and the binding itself are acted on. The same holds while a pairing is under
     // way, whose session is about to be replaced.
     const early = msgType === MsgType.CONTROL || msgType === MsgType.HANDSHAKE ||
@@ -2973,13 +2973,13 @@ export class Engine {
       }
     }
     // CONTROL carries nothing (the first message of a new session, a post-quantum nudge or
-    // repeat); DECOY and unknown types are discarded (PNP-001-MUST-008).
+    // repeat); DECOY and unknown types are discarded (RCP-001-MUST-008).
   }
 
-  // ── The post-quantum ratchets (PNP-015) ──────────────────────────
+  // ── The post-quantum ratchets (RCP-015) ──────────────────────────
 
   /**
-   * The empty CONTROL messages the post-quantum sessions owe (PNP-015-SHOULD-001 and the
+   * The empty CONTROL messages the post-quantum sessions owe (RCP-015-SHOULD-001 and the
    * repeat of MUST-014): for every peer whose session is due and has no text queued to carry
    * it, one on its verified channel. Looks again after a few seconds while a session holds a
    * message or owes a repeat. A core without `pq_due` has only classical sessions.
@@ -3047,7 +3047,7 @@ export class Engine {
     return this.verifiedConn(peer) === conn && this.sendRaw(conn, envelope);
   }
 
-  // ── File transfer (PNP-010) ──────────────────────────────────────
+  // ── File transfer (RCP-010) ──────────────────────────────────────
 
   /** A FILE_TRANSFER message on the contact's verified channel; false when there is none. */
   private async sendTransferControl(peer: string, body: Uint8Array): Promise<boolean> {
@@ -3170,7 +3170,7 @@ export class Engine {
   // ── Settings ─────────────────────────────────────────────────────
 
   /**
-   * Choose the `pq_policy` of PNP-002 §11.7 (MUST-060) and store it on this device: from now
+   * Choose the `pq_policy` of RCP-002 §11.7 (MUST-060) and store it on this device: from now
    * on a contact whose app offers no post-quantum key is refused (`required`, the default)
    * or gets a classical session (`allowed`). A session that exists keeps its kind for its
    * lifetime (MUST-060): a change to `required` tears none down.

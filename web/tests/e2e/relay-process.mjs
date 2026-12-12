@@ -1,14 +1,14 @@
 // Starts the relay binary for a test on a port it chooses itself, the way the Rust harnesses do
-// (crates/parolnet-app/tests/support, crates/parolnet-conformance/tests/common): RELAY_PORT=0,
+// (crates/rtci-chat-app/tests/support, crates/rtci-chat-conformance/tests/common): RELAY_PORT=0,
 // then wait for the one line the relay prints on stdout once it serves,
-// `PAROLNET_RELAY_LISTENING=<addr>`. Picking a free port first (bind port 0, read it, close,
+// `RTCI_CHAT_RELAY_LISTENING=<addr>`. Picking a free port first (bind port 0, read it, close,
 // hand the number over) let two relays started together get the same port, and a readiness
 // probe reach another test's relay. Node built-ins only: the web app's browser tests, the
 // engine e2e harness and the desktop interop scripts all import it.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-const LISTENING = "PAROLNET_RELAY_LISTENING=";
+const LISTENING = "RTCI_CHAT_RELAY_LISTENING=";
 
 /**
  * Spawns `bin` with `env` plus `RELAY_PORT=0` and resolves with the child and the port it

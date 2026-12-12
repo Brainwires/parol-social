@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# ParolNet relay image: the relay binary behind nginx, which also serves the landing page (/)
+# RTCI Chat relay image: the relay binary behind nginx, which also serves the landing page (/)
 # and the web app (/pwa/). Everything is built from source here; nothing has to be prebuilt on
 # the host. `docker compose up -d --build` is the whole deployment.
 #
@@ -62,8 +62,8 @@ COPY xtask xtask
 RUN --mount=type=cache,id=pn-relay-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=pn-relay-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=pn-relay-target,target=/build/target \
-    cargo build --release --locked -p parolnet-relay-server --features analytics \
-    && cp target/release/parolnet-relay /parolnet-relay
+    cargo build --release --locked -p rtci-chat-relay-server --features analytics \
+    && cp target/release/rtci-chat-relay /rtci-chat-relay
 
 # ── Stage 2: the web toolchain ───────────────────────────────────────────────────────────────
 # Debian (glibc), not Alpine: Denext ships prebuilt binaries for *-unknown-linux-gnu only
@@ -108,7 +108,7 @@ RUN cd web && denext deno install --frozen
 
 # The wasm core. Its inputs are the Rust workspace and the build script, not the app's sources.
 # AUTHORITY_PUBKEYS (comma-separated 64-char hex Ed25519 keys) and AUTHORITY_THRESHOLD reach
-# crates/parolnet-wasm/build.rs through the environment; empty keys mean the dev placeholder
+# crates/rtci-chat-wasm/build.rs through the environment; empty keys mean the dev placeholder
 # keys.
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
@@ -130,7 +130,7 @@ COPY web/ web/
 RUN cd web && denext task build
 
 # ── Stage 4: runtime (nginx + relay) ─────────────────────────────────────────────────────────
-# No TURN server: the default relay profile is signaling-only (PNP-001 §10.5) and carries no
+# No TURN server: the default relay profile is signaling-only (RCP-001 §10.5) and carries no
 # user traffic. Relay-profile operators who want TURN run their own TURN server and set
 # SIGNALING_ONLY=0, TURN_SECRET and TURN_URIS (see ops/turn.md).
 #
@@ -138,7 +138,7 @@ RUN cd web && denext task build
 # `nginx` user (uid 101) and listens on 8080. The relay runs as the same user. Everything
 # written at runtime: nginx's pid file and client/proxy/fastcgi/uwsgi/scgi temp directories
 # (under /tmp, the image's nginx.conf), the active nginx config (/etc/nginx/conf.d, written by
-# the entrypoint), the abuse log (/var/log/nginx/parolnet/access.log; on stdout when that
+# the entrypoint), the abuse log (/var/log/nginx/rtci-chat/access.log; on stdout when that
 # directory is not writable), and the relay's /data (relay.key, relay-authority.cbor). nginx's
 # error log is the image's symlink to stderr. docker-compose.yml and CI mount the root
 # filesystem read-only with tmpfs on /tmp, /etc/nginx/conf.d and (CI) the log directory;
@@ -149,15 +149,15 @@ USER root
 # Nginx configs (both profiles) kept outside conf.d, which may be a tmpfs: the entrypoint
 # copies the one the profile needs to /etc/nginx/conf.d/default.conf at startup. Both include
 # the shared security headers.
-COPY server/nginx.conf /etc/nginx/parolnet-signaling.conf
-COPY server/nginx.relay.conf /etc/nginx/parolnet-relay.conf
-COPY server/nginx-security-headers.conf /etc/nginx/snippets/parolnet-security-headers.conf
+COPY server/nginx.conf /etc/nginx/rtci-chat-signaling.conf
+COPY server/nginx.relay.conf /etc/nginx/rtci-chat-relay.conf
+COPY server/nginx-security-headers.conf /etc/nginx/snippets/rtci-chat-security-headers.conf
 # Abuse log directory and the (possibly empty) fail2ban ban list directory that the nginx
 # configs include (ops/fail2ban.md); /data for the relay's identity; conf.d for the active
 # config. All writable by the runtime user, for a run without the compose file's mounts.
-RUN mkdir -p /var/log/nginx/parolnet /etc/nginx/banned /data \
- && cp /etc/nginx/parolnet-signaling.conf /etc/nginx/conf.d/default.conf \
- && chown -R 101:101 /var/log/nginx/parolnet /etc/nginx/conf.d /data \
+RUN mkdir -p /var/log/nginx/rtci-chat /etc/nginx/banned /data \
+ && cp /etc/nginx/rtci-chat-signaling.conf /etc/nginx/conf.d/default.conf \
+ && chown -R 101:101 /var/log/nginx/rtci-chat /etc/nginx/conf.d /data \
  && chmod 0700 /data
 # File descriptors: the relay caps sockets at 5000 (RELAY_MAX_CONNS) and the stock
 # worker_connections (1024) would refuse accepts long before that (production-readiness S2).
@@ -174,20 +174,20 @@ COPY --from=web /src/web/out/ /usr/share/nginx/html/pwa/
 # Build metadata, baked into the image's environment, printed by the entrypoint at startup and
 # reported by /health (`commit`, `built`). scripts/deploy.sh passes all three and checks /health
 # after the deploy. (The web app's About screen shows the wasm core's crate version; it reads
-# no build metadata.) /etc/parolnet/build-source says whether the source-check stage verified
+# no build metadata.) /etc/rtci-chat/build-source says whether the source-check stage verified
 # the context against the commit.
-COPY --from=source-check /build-source.txt /etc/parolnet/build-source
+COPY --from=source-check /build-source.txt /etc/rtci-chat/build-source
 ARG BUILD_DATE=""
 ARG BUILD_COMMIT=""
 ARG BUILD_VERSION=""
 ARG DEV_MODE=false
-ENV PAROLNET_BUILD_DATE="$BUILD_DATE" \
-    PAROLNET_BUILD_COMMIT="$BUILD_COMMIT" \
-    PAROLNET_BUILD_VERSION="$BUILD_VERSION" \
-    PAROLNET_DEV_MODE="$DEV_MODE"
+ENV RTCI_CHAT_BUILD_DATE="$BUILD_DATE" \
+    RTCI_CHAT_BUILD_COMMIT="$BUILD_COMMIT" \
+    RTCI_CHAT_BUILD_VERSION="$BUILD_VERSION" \
+    RTCI_CHAT_DEV_MODE="$DEV_MODE"
 
 # Relay binary
-COPY --from=relay-builder /parolnet-relay /usr/local/bin/parolnet-relay
+COPY --from=relay-builder /rtci-chat-relay /usr/local/bin/rtci-chat-relay
 
 # Entrypoint script
 COPY server/entrypoint.sh /entrypoint.sh
@@ -203,7 +203,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # RELAY_PUBLIC_NAMES (comma-separated host or host:port, no port = 443) is the name clients dial
 # this relay under. A client signs its registration for the name it dialed and the relay refuses
-# any other (PNP-001 §10.7). It has no default here on purpose: without it the relay registers
+# any other (RCP-001 §10.7). It has no default here on purpose: without it the relay registers
 # only clients that dialed a loopback address (a local `docker run -p 1411:80`), and a public
 # deployment has to say what it is called: `-e RELAY_PUBLIC_NAMES=relay.example.org`, or the
 # `environment:` entry in docker-compose.yml.

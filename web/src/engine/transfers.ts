@@ -1,7 +1,7 @@
-// File transfer (PNP-010) for the web engine. The protocol's rules and all cryptography are
-// in parolnet-wasm (crates/parolnet-transfer through crates/parolnet-wasm/src/transfer.rs);
+// File transfer (RCP-010) for the web engine. The protocol's rules and all cryptography are
+// in rtci-chat-wasm (crates/rtci-chat-transfer through crates/rtci-chat-wasm/src/transfer.rs);
 // this file keeps the transfers, stores what must survive a reload, talks to the data
-// channel and reads or writes the file. crates/parolnet-app/src/engine/transfers.rs and
+// channel and reads or writes the file. crates/rtci-chat-app/src/engine/transfers.rs and
 // transfer.rs are the reference: the names and the flow are the same.
 //
 // - The offer and the accept / decline / cancel / complete messages are FILE_TRANSFER (0x15)
@@ -15,7 +15,7 @@
 // - After a lost connection the receiver opens a new channel and names the next record it
 //   needs. After a reload a received part in OPFS is read back into the hash and continued;
 //   a file being sent is gone with the page (a web page keeps no file handle), so that
-//   transfer is cancelled with reason "unavailable" (PNP-010-MAY-001).
+//   transfer is cancelled with reason "unavailable" (RCP-010-MAY-001).
 //
 // Everything runs in the engine's mailbox except the sender's read-and-send loop, which
 // re-enters it through `host.internal` for anything that changes a transfer.
@@ -77,7 +77,7 @@ export interface TransferRow {
   peerId: string;
   outgoing: boolean;
   phase: Phase;
-  /** As offered; shown and used only through `pnp010_sanitize_file_name`. */
+  /** As offered; shown and used only through `rcp010_sanitize_file_name`. */
   name: string;
   size: number;
   mime: string;
@@ -129,7 +129,7 @@ export interface TransferHost {
   cancel(handle: unknown): void;
   /** Run inside the engine's mailbox. */
   internal(fn: () => Promise<void> | void): void;
-  /** Offers above this size are declined without asking (PNP-010 §8). */
+  /** Offers above this size are declined without asking (RCP-010 §8). */
   maxAcceptSize?: number;
 }
 
@@ -191,7 +191,7 @@ export class TransferManager {
   }
 
   private get limits(): TransferLimits {
-    return this.limitsCache ??= this.wasm.pnp010_limits();
+    return this.limitsCache ??= this.wasm.rcp010_limits();
   }
 
   private now(): number {
@@ -282,7 +282,7 @@ export class TransferManager {
       id: row.id,
       peerId: row.peerId,
       direction: row.outgoing ? "Sent" : "Received",
-      name: this.wasm.pnp010_sanitize_file_name(row.name),
+      name: this.wasm.rcp010_sanitize_file_name(row.name),
       size: row.size,
       mime: row.mime,
       state: Object.freeze(state),
@@ -320,7 +320,7 @@ export class TransferManager {
     for (const row of this.rows.values()) {
       if (isFinal(row.phase)) continue;
       if (this.now() - row.updatedMs > this.limits.transferMaxAgeMs) {
-        // PNP-010-SHOULD-003.
+        // RCP-010-SHOULD-003.
         ops.push(...await this.settle(row, false, 4));
       } else if (row.outgoing) {
         // The page that held the file is gone.
@@ -388,7 +388,7 @@ export class TransferManager {
 
   // ── Commands ───────────────────────────────────────────────────
 
-  /** SHA-256 (hex) of the file, read in pieces (PNP-010-MUST-005). Runs outside the mailbox. */
+  /** SHA-256 (hex) of the file, read in pieces (RCP-010-MUST-005). Runs outside the mailbox. */
   async hash(file: FileSource): Promise<string> {
     const hasher = new this.wasm.TransferHasher();
     try {
@@ -416,7 +416,7 @@ export class TransferManager {
     }
     let o: TransferControl;
     try {
-      o = this.wasm.pnp010_new_offer(file.name || "file", file.size, file.type ?? "", sha256);
+      o = this.wasm.rcp010_new_offer(file.name || "file", file.size, file.type ?? "", sha256);
     } catch {
       throw new EngineError("Transfer", "this file cannot be offered (its size or name)");
     }
@@ -462,7 +462,7 @@ export class TransferManager {
     this.storeKey(row).fill(0);
     await this.saveRow(row);
     this.emit(row);
-    // The accept goes first, then the channel (PNP-010-MUST-010).
+    // The accept goes first, then the channel (RCP-010-MUST-010).
     await this.flushControls(row.peerId);
     await this.pump(row.peerId);
     if (!this.host.verified(row.peerId)) this.host.connect(row.peerId);
@@ -553,7 +553,7 @@ export class TransferManager {
 
   /**
    * Make a transfer that is not over cancelled: the key is erased, what was received is
-   * removed, its attempt ends (PNP-010-MUST-009, -035). Returns the write; `end` also
+   * removed, its attempt ends (RCP-010-MUST-009, -035). Returns the write; `end` also
    * saves, announces and tells the contact.
    */
   private async settle(row: TransferRow, byPeer: boolean, reason: number): Promise<WriteOp[]> {
@@ -586,7 +586,7 @@ export class TransferManager {
 
   // ── Control messages ───────────────────────────────────────────
 
-  /** Send what this device still owes the contact (PNP-010-MUST-006). */
+  /** Send what this device still owes the contact (RCP-010-MUST-006). */
   async flushControls(peer: string): Promise<void> {
     for (const row of [...this.rows.values()]) {
       if (row.peerId !== peer || row.pending === null) continue;
@@ -601,7 +601,7 @@ export class TransferManager {
             await this.saveRow(row);
             continue;
           }
-          body = this.wasm.pnp010_encode_offer(
+          body = this.wasm.rcp010_encode_offer(
             row.id,
             row.name,
             row.size,
@@ -610,7 +610,7 @@ export class TransferManager {
             row.key,
           );
         } else {
-          body = this.wasm.pnp010_encode_control(
+          body = this.wasm.rcp010_encode_control(
             pending.t,
             row.id,
             pending.t === "cancel" ? pending.reason : 0,
@@ -637,14 +637,14 @@ export class TransferManager {
   async onControl(peer: string, body: Uint8Array): Promise<void> {
     let c: TransferControl;
     try {
-      c = this.wasm.pnp010_decode_control(body);
+      c = this.wasm.rcp010_decode_control(body);
     } catch {
-      // PNP-010-MUST-001: what does not decode is ignored.
+      // RCP-010-MUST-001: what does not decode is ignored.
       return;
     }
     const existing = this.rows.get(c.id);
     const row = existing && existing.peerId === peer ? existing : undefined;
-    const next = this.wasm.pnp010_on_control(
+    const next = this.wasm.rcp010_on_control(
       row ? (row.outgoing ? "sender" : "receiver") : undefined,
       row?.phase,
       c.t,
@@ -693,10 +693,10 @@ export class TransferManager {
       if (r.peerId === peer && !r.outgoing && r.phase === "offered") waiting++;
     }
     const max = this.host.maxAcceptSize ?? this.limits.defaultMaxAcceptSize;
-    if (!this.wasm.pnp010_admit_offer(c.size ?? -1, max, waiting, withinRate)) {
-      // PNP-010 §8: declined without asking the user; the sender is told.
+    if (!this.wasm.rcp010_admit_offer(c.size ?? -1, max, waiting, withinRate)) {
+      // RCP-010 §8: declined without asking the user; the sender is told.
       try {
-        await this.host.sendControl(peer, this.wasm.pnp010_encode_control("decline", c.id, 0));
+        await this.host.sendControl(peer, this.wasm.rcp010_encode_control("decline", c.id, 0));
       } catch { /* the sender's offer simply stays unanswered */ }
       return;
     }
@@ -724,7 +724,7 @@ export class TransferManager {
 
   // ── Channels ───────────────────────────────────────────────────
 
-  /** The contact's connection verified: send what is owed, open channels (PNP-010-MUST-024). */
+  /** The contact's connection verified: send what is owed, open channels (RCP-010-MUST-024). */
   async onVerified(peer: string): Promise<void> {
     await this.flushControls(peer);
     await this.pump(peer);
@@ -751,7 +751,7 @@ export class TransferManager {
 
   /**
    * Open channels for the accepted transfers this device receives from `peer`, at most
-   * four at once (PNP-010-MUST-033).
+   * four at once (RCP-010-MUST-033).
    */
   async pump(peer: string): Promise<void> {
     if (this.stopped) return;
@@ -774,7 +774,7 @@ export class TransferManager {
       }
       let dc: DataChannel | null = null;
       try {
-        dc = this.host.openChannel(peer, this.wasm.pnp010_label(row.id));
+        dc = this.host.openChannel(peer, this.wasm.rcp010_label(row.id));
       } catch {
         dc = null;
       }
@@ -799,7 +799,7 @@ export class TransferManager {
         row.key,
         records,
       );
-      // PNP-010-MUST-025: the stored plaintext goes into the final hash. A segment that
+      // RCP-010-MUST-025: the stored plaintext goes into the final hash. A segment that
       // was changed, cut short or moved at rest does not open, and throws here.
       if (row.segs.length > 0) {
         if (typeof row.storeKey !== "string") throw new Error("stored without a key");
@@ -899,7 +899,7 @@ export class TransferManager {
     let chunk: Uint8Array | undefined;
     try {
       // A text message, a malformed frame, a frame out of place, a record that does not
-      // verify: nothing of it is stored and the attempt is over (PNP-010-MUST-013, -019, -020).
+      // verify: nothing of it is stored and the attempt is over (RCP-010-MUST-013, -019, -020).
       if (!message) throw new Error("not binary");
       chunk = receiver.on_message(message);
     } catch {
@@ -951,13 +951,13 @@ export class TransferManager {
       await writer.abort();
       return;
     }
-    // PNP-010-SHOULD-002: stored first, then counted.
+    // RCP-010-SHOULD-002: stored first, then counted.
     await writer.close();
     row.segs.push(records);
     await this.saveRow(row);
   }
 
-  /** Every record is stored: the final check (PNP-010-MUST-022), then `complete`. */
+  /** Every record is stored: the final check (RCP-010-MUST-022), then `complete`. */
   private async finish(row: TransferRow, run: Run): Promise<void> {
     const receiver = run.receiver;
     if (!receiver || row.phase !== "accepted") return;
@@ -977,7 +977,7 @@ export class TransferManager {
     }
     row.phase = "complete";
     row.key = null;
-    // PNP-010-MUST-023: only now; it waits here if it cannot go out.
+    // RCP-010-MUST-023: only now; it waits here if it cannot go out.
     row.pending = { t: "complete" };
     await this.saveRow(row);
     this.emit(row);
@@ -1028,7 +1028,7 @@ export class TransferManager {
     this.emit(row);
     if (row.outgoing) return;
     if ((run.receiver?.record_failures() ?? 0) >= this.limits.maxRecordFailures) {
-      // PNP-010-SHOULD-005.
+      // RCP-010-SHOULD-005.
       this.host.emit({
         kind: "Notice",
         code: "Transfer",
@@ -1065,7 +1065,7 @@ export class TransferManager {
   }
 
   /**
-   * A data channel the contact opened under `pn-` (PNP-010 §5.1). Admitted only for an
+   * A data channel the contact opened under `pn-` (RCP-010 §5.1). Admitted only for an
    * accepted transfer this device sends, on a verified connection, at most four at once;
    * anything else is closed. `early`: what `adopt` collected in the meantime.
    */
@@ -1081,11 +1081,11 @@ export class TransferManager {
         dc.close();
       } catch { /* already closed */ }
     };
-    const id = this.wasm.pnp010_label_id(dc.label);
+    const id = this.wasm.rcp010_label_id(dc.label);
     const candidate = id === undefined ? undefined : this.rows.get(id);
     const row = candidate && candidate.peerId === peer ? candidate : undefined;
     const verified = conn !== null;
-    const admitted = this.wasm.pnp010_admit_channel(
+    const admitted = this.wasm.rcp010_admit_channel(
       dc.label,
       verified,
       conn && row ? this.openCount(peer, conn, true, row.id) : 0,
@@ -1125,7 +1125,7 @@ export class TransferManager {
         const message = this.bytesOf(data);
         let start: Uint8Array | null = null;
         // The receiver speaks once: RESUME. Anything else, or anything more, is out of
-        // place (PNP-010-MUST-015, -020).
+        // place (RCP-010-MUST-015, -020).
         if (!started && message && run.sender) {
           try {
             start = run.sender.begin(message);
@@ -1182,7 +1182,7 @@ export class TransferManager {
 
   /**
    * Read the file a block at a time, seal each record and send it, pausing on the channel's
-   * buffer (PNP-010-SHOULD-001). Runs outside the mailbox; it touches only its attempt.
+   * buffer (RCP-010-SHOULD-001). Runs outside the mailbox; it touches only its attempt.
    */
   private async sendLoop(
     row: TransferRow,
@@ -1209,7 +1209,7 @@ export class TransferManager {
         } catch {
           return fail(1);
         }
-        // PNP-010-SHOULD-004: a file that is no longer what was offered is not sent.
+        // RCP-010-SHOULD-004: a file that is no longer what was offered is not sent.
         if (block.length !== end - offset || source.size !== row.size) return fail(1);
         let at = 0;
         do {
@@ -1235,7 +1235,7 @@ export class TransferManager {
       return fail(null);
     }
     // Everything is on its way. The transfer is complete when the receiver says so
-    // (PNP-010-MUST-023); the channel stays open until then.
+    // (RCP-010-MUST-023); the channel stays open until then.
     run.bytes = sender.sent_bytes();
     this.host.internal(() => {
       if (!attempt.closed && this.rows.has(row.id)) this.emit(row);

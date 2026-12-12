@@ -1,10 +1,10 @@
-//! PNP-014 §4 to §9 messages between the devices of an account and of a link exchange: list
+//! RCP-014 §4 to §9 messages between the devices of an account and of a link exchange: list
 //! updates, link grants, sync, the link handshake, SAS confirmation and the link payload a
 //! QR code or link code carries. No panic on any input.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use parolnet_protocol::device::{
+use rtci_chat_protocol::device::{
     DeviceLinkMessage, DeviceListMessage, DeviceSyncMessage, DeviceSyncReceived, DeviceSyncSent,
     LinkBundle, LinkHandshake, LinkPayload, LinkSasConfirm, StateKind,
 };

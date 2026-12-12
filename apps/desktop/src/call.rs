@@ -1,4 +1,4 @@
-//! A call's media on the desktop, built from `parolnet-media`:
+//! A call's media on the desktop, built from `rtci-audio`, `rtci-capture`, and `rtci-video`:
 //!
 //! - **video out** (`call-video` thread): the camera (or the test pattern when there is no
 //!   camera or synthetic media is selected) → I420 at the send size → libvpx VP8 → the call's
@@ -11,7 +11,7 @@
 //!   [`CallSession::start_video`];
 //! - **audio** (`call-audio` thread): microphone → echo cancellation, noise suppression and
 //!   gain (AEC3) → Opus, and the contact's Opus → playout buffer → the processor's reverse
-//!   stream → speakers ([`parolnet_media::duplex`]);
+//!   stream → speakers ([`rtci_audio::duplex`]);
 //! - **receive** (a tokio task): VP8 into the decoder thread and the video slot, Opus into the
 //!   playout buffer.
 //!
@@ -25,9 +25,6 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use parolnet_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
-use parolnet_rtc::rtci::media::io::sample_builder::SampleBuilder;
-use parolnet_rtc::rtci::rtp::codec::vp8::Vp8Packet;
 use rtci_audio::duplex::{AudioDuplex, DuplexError, PlayoutBuffer};
 use rtci_audio::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
 use rtci_audio::processing::{ProcessingConfig, new_processor};
@@ -36,6 +33,9 @@ use rtci_audio::{
     AudioSink, AudioSource, DeviceInfo, FRAME_20MS, MediaError, SAMPLE_RATE, audio_io,
 };
 use rtci_capture::{I420Frame, PatternPixel, PatternSource, VideoFormat, VideoSource, camera};
+use rtci_chat_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
+use rtci_chat_rtc::rtci::media::io::sample_builder::SampleBuilder;
+use rtci_chat_rtc::rtci::rtp::codec::vp8::Vp8Packet;
 use rtci_video::codec::libvpx::{VpxCodec, VpxEncoder};
 use rtci_video::encoder::VideoEncoder as _;
 
@@ -51,18 +51,18 @@ static SILENCE: [f32; FRAME_20MS] = [0.0; FRAME_20MS];
 /// With the camera off: one black frame per second.
 const BLACK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// What the call sends as video: 640x360 by default, 1280x720 with `PAROLNET_VIDEO=720p`.
+/// What the call sends as video: 640x360 by default, 1280x720 with `RTCI_CHAT_VIDEO=720p`.
 pub fn send_format() -> (VideoFormat, u32) {
-    match std::env::var("PAROLNET_VIDEO").as_deref() {
+    match std::env::var("RTCI_CHAT_VIDEO").as_deref() {
         Ok("720p") | Ok("720") => (VideoFormat::P720, 1800),
         _ => (VideoFormat::P360, 900),
     }
 }
 
-/// Whether `PAROLNET_SYNTHETIC_MEDIA` selects the synthetic sources (test pattern, tone, no
+/// Whether `RTCI_CHAT_SYNTHETIC_MEDIA` selects the synthetic sources (test pattern, tone, no
 /// devices) for the window's calls too. `--call-check` always uses them.
 pub fn synthetic_from_env() -> bool {
-    std::env::var("PAROLNET_SYNTHETIC_MEDIA").is_ok_and(|v| !v.is_empty() && v != "0")
+    std::env::var("RTCI_CHAT_SYNTHETIC_MEDIA").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Which devices a call uses.
@@ -347,7 +347,7 @@ pub fn encoder_kbps(target_bps: u32, format_kbps: u32) -> u32 {
     if target_bps == 0 {
         return format_kbps;
     }
-    (parolnet_app::video_bitrate_for(target_bps) / 1000).clamp(30, format_kbps.max(30))
+    (rtci_chat_app::video_bitrate_for(target_bps) / 1000).clamp(30, format_kbps.max(30))
 }
 
 /// A frame interval in the 90 kHz RTP clock, kept between 1 ms and 2 s.
@@ -625,7 +625,7 @@ impl AudioWorker {
     }
 
     fn run(self, microphone: Option<String>, speaker: Option<String>) {
-        let processing = match std::env::var("PAROLNET_AUDIO_PROCESSING").as_deref() {
+        let processing = match std::env::var("RTCI_CHAT_AUDIO_PROCESSING").as_deref() {
             Ok("off") | Ok("0") => ProcessingConfig::OFF,
             _ => ProcessingConfig::CALL,
         };
@@ -861,11 +861,11 @@ async fn receive(
             },
             // A gap reaches the builder's time bound while nothing arrives (a stall after a
             // loss): give it up now, not on the next packet.
-            _ = parolnet_rtc::sleep_until(gap_deadline) => {
+            _ = rtci_chat_rtc::sleep_until(gap_deadline) => {
                 drain(&mut builder, Instant::now(), video_ssrc, &mut horizon, &mut last_request);
             }
             Some(()) = want_rx.recv() => {
-                if last_request.elapsed() >= parolnet_rtc::KEYFRAME_REQUEST_RETRY {
+                if last_request.elapsed() >= rtci_chat_rtc::KEYFRAME_REQUEST_RETRY {
                     last_request = Instant::now();
                     let _ = frames.request_keyframe();
                 }
@@ -908,7 +908,7 @@ mod tests {
     #[test]
     fn the_send_format_defaults_to_360p() {
         // The variable is not set in the test environment.
-        if std::env::var_os("PAROLNET_VIDEO").is_none() {
+        if std::env::var_os("RTCI_CHAT_VIDEO").is_none() {
             let (format, kbps) = send_format();
             assert_eq!((format.width, format.height, format.fps), (640, 360, 30));
             assert_eq!(kbps, 900);

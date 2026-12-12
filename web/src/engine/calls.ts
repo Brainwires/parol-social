@@ -1,6 +1,6 @@
 // 1:1 voice and video calls. A call runs on its own RTCPeerConnection, set up by `offer` /
 // `answer` CALL_SIGNAL envelopes on the contact's verified data channel, so its DTLS
-// fingerprints are authenticated end to end (crates/parolnet-app/src/call.rs and the call
+// fingerprints are authenticated end to end (crates/rtci-chat-app/src/call.rs and the call
 // half of engine.rs are the reference).
 //
 // Differences from the old PWA, on purpose: offers and answers are non-trickle (the SDP
@@ -354,7 +354,7 @@ export class CallManager {
     if (!host.platform.media) {
       throw new EngineError("Media", "no microphone or camera access here");
     }
-    // PNP-001-MUST-081: call signals only on a verified channel.
+    // RCP-001-MUST-081: call signals only on a verified channel.
     if (!host.isVerified(peer)) {
       host.connect(peer);
       throw new EngineError(
@@ -615,7 +615,7 @@ export class CallManager {
         return;
       }
       c.descriptionSent = true;
-      // PNP-011-MUST-035: the description ends our gathering when it says so; otherwise an
+      // RCP-011-MUST-035: the description ends our gathering when it says so; otherwise an
       // `ice` signal does, now or once gathering completes.
       c.endSent = hasEndOfCandidates(sdp);
       if (!c.endSent && pc.iceGatheringState === "complete") {
@@ -732,7 +732,7 @@ export class CallManager {
   }
 
   /**
-   * Our end-of-candidates indication as an `ice` signal (PNP-011-MUST-035), once per call; it
+   * Our end-of-candidates indication as an `ice` signal (RCP-011-MUST-035), once per call; it
    * is not one of the `CALL_LATE_ICE_MAX` candidates.
    */
   private async sendEndOfCandidates(c: Call, pc: PeerConnection): Promise<void> {
@@ -800,7 +800,7 @@ export class CallManager {
       }
       case "ice": {
         // A candidate, or the contact's end of candidates (an empty `candidate`), which is
-        // applied or held the same way (PNP-011-MUST-036); `addIceCandidate` takes it as is,
+        // applied or held the same way (RCP-011-MUST-036); `addIceCandidate` takes it as is,
         // and one of a generation the call does not have is refused there and ignored here.
         if (!c) return;
         if (c.remoteSet && c.pc && c.pc.remoteDescription) {

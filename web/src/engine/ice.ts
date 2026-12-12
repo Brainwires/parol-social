@@ -1,5 +1,5 @@
 // ICE servers: STUN from the home relay's `/turn-credentials`, TURN only from the user
-// (PNP-001-MUST-082; crates/parolnet-app/src/ice.rs is the reference).
+// (RCP-001-MUST-082; crates/rtci-chat-app/src/ice.rs is the reference).
 //
 // The engine asks exactly one host for ICE servers: the relay it is registered with. There is
 // no fallback to any other host. From the answer it keeps `stun:` URIs and nothing else, so a
@@ -120,7 +120,7 @@ export function hasEndOfCandidates(sdp: string): boolean {
 
 /**
  * The end-of-candidates indication for a local description (RFC 8838 section 13;
- * PNP-001-MUST-088, PNP-011-MUST-035): an empty `candidate` for the description's ICE
+ * RCP-001-MUST-088, RCP-011-MUST-035): an empty `candidate` for the description's ICE
  * generation (its `a=ice-ufrag`) and its first media section, whose transport BUNDLE makes
  * every section's. The receiver hands it to `addIceCandidate` as it is (W3C webrtc-pc: an
  * empty `candidate` is an end-of-candidates indication).

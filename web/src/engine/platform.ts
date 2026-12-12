@@ -12,11 +12,11 @@ export interface DecodedEnvelope {
   timestamp: number | bigint;
   /**
    * The envelope is under the next epoch of a post-quantum session and waits in the session
-   * for its key (PNP-015 §6.3): nothing else here means anything, and nothing changed.
+   * for its key (RCP-015 §6.3): nothing else here means anything, and nothing changed.
    */
   held?: boolean;
   /**
-   * Envelopes the session released with this one (PNP-015-MUST-019), in the order held; each
+   * Envelopes the session released with this one (RCP-015-MUST-019), in the order held; each
    * is processed as a newly arrived envelope.
    */
   released?: DecodedEnvelope[];
@@ -35,7 +35,7 @@ export interface CreatedCode {
 }
 
 /**
- * What to do next in a pairing, in order (crates/parolnet-wasm/src/pairing.rs):
+ * What to do next in a pairing, in order (crates/rtci-chat-wasm/src/pairing.rs):
  * - `send`: send `payload_hex` as a HANDSHAKE envelope of the session held with the peer now;
  * - `sas`: show the verification code and ask whether the contact shows the same;
  * - `session`: call `pairing_install_session` (after every `send` before it was encrypted);
@@ -65,7 +65,7 @@ export interface PairingAnswered {
 }
 
 /**
- * The parolnet-wasm exports the engine uses (crates/parolnet-wasm/src/lib.rs). One wasm
+ * The rtci-chat-wasm exports the engine uses (crates/rtci-chat-wasm/src/lib.rs). One wasm
  * instance holds one identity and its sessions in a module-global, so one engine needs one
  * instance of its own.
  */
@@ -79,7 +79,7 @@ export interface WasmApi {
   /** Ed25519 public key, hex. */
   get_public_key(): string;
   /**
-   * The canonical name (`host:port`) of the relay at a host and port (PNP-001 §10.7).
+   * The canonical name (`host:port`) of the relay at a host and port (RCP-001 §10.7).
    * Throws when the host is not one a relay can have.
    */
   relay_name(host: string, port: number): string;
@@ -98,7 +98,7 @@ export interface WasmApi {
     sourceHintHex?: string | null,
   ): string;
   /**
-   * `envelope_encode` for content, with the carrier rule of PNP-015 §5.7: the envelopes to
+   * `envelope_encode` for content, with the carrier rule of RCP-015 §5.7: the envelopes to
    * send, in order (hex). Two when a post-quantum key or ciphertext is due and the message
    * would not fit the largest bucket with it: an empty CONTROL that carries it, then the
    * message. Advances the ratchet once per envelope.
@@ -127,7 +127,7 @@ export interface WasmApi {
     remoteSdp: string,
   ): boolean;
 
-  // ── PNP-003 pairing (crates/parolnet-wasm/src/pairing.rs) ──
+  // ── RCP-003 pairing (crates/rtci-chat-wasm/src/pairing.rs) ──
   // One pairing per peer is kept in wasm memory with its secrets; these calls return what
   // the engine has to carry or show. Errors are short codes in the Error's message.
   /** Makes a code and keeps its pending half (in wasm memory), replacing an earlier one. */
@@ -153,7 +153,7 @@ export interface WasmApi {
   pairing_first_message(peerIdHex: string): PairingStep[];
   /** The user says the code matches. Throws `wrong-state` when none is waiting. */
   pairing_confirm_sas(peerIdHex: string, nowMs: number): PairingStep[];
-  /** Carries out a `session` step: the PNP-002 session replaces the bootstrap session. */
+  /** Carries out a `session` step: the RCP-002 session replaces the bootstrap session. */
   pairing_install_session(peerIdHex: string): void;
   /** Aborts a pairing: its secrets and its session are gone. True when there was one. */
   pairing_abort(peerIdHex: string): boolean;
@@ -180,16 +180,16 @@ export interface WasmApi {
   /** Drops one peer's session (its keys are zeroized). Feature-detected: older cores lack it. */
   remove_session?(peerIdHex: string): void;
   /**
-   * The local `pq_policy` of PNP-002 §11.7: `false` (the default, `required`) makes no
+   * The local `pq_policy` of RCP-002 §11.7: `false` (the default, `required`) makes no
    * session with a contact whose bundle has no post-quantum key; `true` (`allowed`) makes a
    * classical one, which `session_kind` reports. Feature-detected: older cores lack it.
    */
   set_pq_policy?(allowed: boolean): void;
-  /** `"post-quantum"`, `"classical"`, or `undefined` without a session (PNP-002-SHOULD-015). */
+  /** `"post-quantum"`, `"classical"`, or `undefined` without a session (RCP-002-SHOULD-015). */
   session_kind?(peerIdHex: string): string | undefined;
   /**
    * The peers whose post-quantum session owes an empty CONTROL message now
-   * (PNP-015-SHOULD-001 and the repeat of MUST-014): send one when nothing else is queued.
+   * (RCP-015-SHOULD-001 and the repeat of MUST-014): send one when nothing else is queued.
    */
   pq_due?(nowSecs: bigint): string[];
   /** A session holds a message or owes a repeat: `pq_due` is to be asked again shortly. */
@@ -201,10 +201,10 @@ export interface WasmApi {
   /** Forgets the pending bootstrap: the code shown for it stops working. */
   clear_pending_bootstrap?(): void;
 
-  // ── PNP-010 file transfer (crates/parolnet-wasm/src/transfer.rs) ──
+  // ── RCP-010 file transfer (crates/rtci-chat-wasm/src/transfer.rs) ──
   /** A new offer with a fresh id and file key. Throws when a field is outside the limits. */
-  pnp010_new_offer(name: string, size: number, mime: string, sha256Hex: string): TransferControl;
-  pnp010_encode_offer(
+  rcp010_new_offer(name: string, size: number, mime: string, sha256Hex: string): TransferControl;
+  rcp010_encode_offer(
     idHex: string,
     name: string,
     size: number,
@@ -213,34 +213,34 @@ export interface WasmApi {
     keyHex: string,
   ): Uint8Array;
   /** `kind`: accept, decline, cancel (with `reason`) or complete. */
-  pnp010_encode_control(kind: string, idHex: string, reason: number): Uint8Array;
-  /** Throws when the body is not a well-formed PNP-010 message. */
-  pnp010_decode_control(body: Uint8Array): TransferControl;
+  rcp010_encode_control(kind: string, idHex: string, reason: number): Uint8Array;
+  /** Throws when the body is not a well-formed RCP-010 message. */
+  rcp010_decode_control(body: Uint8Array): TransferControl;
   /** `ignore`, `new`, or the phase the transfer moves to. */
-  pnp010_on_control(
+  rcp010_on_control(
     role: string | undefined,
     phase: string | undefined,
     kind: string,
   ): string;
   /** The transfer id to serve, `close`, or `foreign`. */
-  pnp010_admit_channel(
+  rcp010_admit_channel(
     label: string,
     verified: boolean,
     open: number,
     role: string | undefined,
     phase: string | undefined,
   ): string;
-  pnp010_label_id(label: string): string | undefined;
-  pnp010_label(idHex: string): string;
-  pnp010_admit_offer(
+  rcp010_label_id(label: string): string | undefined;
+  rcp010_label(idHex: string): string;
+  rcp010_admit_offer(
     size: number,
     maxSize: number,
     pending: number,
     withinRate: boolean,
   ): boolean;
-  pnp010_sanitize_file_name(offered: string): string;
-  pnp010_numbered_file_name(name: string, n: number): string;
-  pnp010_limits(): TransferLimits;
+  rcp010_sanitize_file_name(offered: string): string;
+  rcp010_numbered_file_name(name: string, n: number): string;
+  rcp010_limits(): TransferLimits;
   TransferOfferLimiter: new (nowMs: number) => WasmOfferLimiter;
   TransferHasher: new () => WasmTransferHasher;
   TransferSender: new (idHex: string, size: number, keyHex: string) => WasmTransferSender;
@@ -265,7 +265,7 @@ export interface TransferControl {
   reason?: number;
 }
 
-/** The constants of PNP-010 (`pnp010_limits`). */
+/** The constants of RCP-010 (`rcp010_limits`). */
 export interface TransferLimits {
   msgType: number;
   chunkSize: number;

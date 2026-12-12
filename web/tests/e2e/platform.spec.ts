@@ -31,7 +31,7 @@ test("renders under /pwa/ with the CSP header, no errors, nothing leaves localho
   expect(
     await page.evaluate(() =>
       new Promise((resolve) => {
-        const open = indexedDB.open("parolnet-web");
+        const open = indexedDB.open("rtci-chat-web");
         open.onsuccess = () => {
           const rows = open.result.transaction("identity").objectStore("identity").count();
           rows.onsuccess = () => resolve(rows.result);
@@ -53,7 +53,7 @@ test("the production export has no state lab and no test hooks", async ({ page, 
   await page.goto(server.url + "#/lab");
   await expect(page.getByTestId("first-run")).toBeVisible();
   await expect(page.getByTestId("lab")).toHaveCount(0);
-  expect(await page.evaluate(() => "__parolnetTest" in window)).toBe(false);
+  expect(await page.evaluate(() => "__rtciChatTest" in window)).toBe(false);
 });
 
 test("no layout shift while wasm loads", async ({ page, server, browserName }) => {
@@ -112,14 +112,14 @@ test("the service worker controls the page and the app starts offline", async ({
 });
 
 test("a new build is offered and applied on reload", async ({ page, server }) => {
-  const next = await mkdtemp(join(tmpdir(), "parolnet-next-"));
+  const next = await mkdtemp(join(tmpdir(), "rtci-chat-next-"));
   try {
     // "Deploy" a second build: the same files with one changed and a new precache version.
     await cp(OUT_DIR, next, { recursive: true });
     const manifestPath = join(next, "manifest.webmanifest");
     await writeFile(
       manifestPath,
-      (await readFile(manifestPath, "utf8")).replace('"ParolNet"', '"ParolNet "'),
+      (await readFile(manifestPath, "utf8")).replace('"RTCI Chat"', '"RTCI Chat "'),
     );
     const swPath = join(next, "sw.js");
     const sw = await readFile(swPath, "utf8");
@@ -164,19 +164,19 @@ test("a new build is offered and applied on reload", async ({ page, server }) =>
     expect(await workerVersion(page)).toBe("next-build");
     await expect(page.getByTestId("update-ready")).toHaveCount(0);
     const caches = await page.evaluate(() => caches.keys());
-    expect(caches).toEqual(["parolnet-web-next-build"]);
+    expect(caches).toEqual(["rtci-chat-web-next-build"]);
   } finally {
     await rm(next, { recursive: true, force: true });
   }
 });
 
 test("replaces the previous PWA's worker and caches without the person doing anything", async ({ page, server }) => {
-  // The previous PWA: its worker at /pwa/sw.js, its cache "parolnet-v10", cache-first.
+  // The previous PWA: its worker at /pwa/sw.js, its cache "rtci-chat-v10", cache-first.
   server.setRoot(LEGACY_DIR);
   await page.goto(server.url);
   await expect(page.locator("#legacy")).toBeVisible();
   await controlled(page);
-  expect(await page.evaluate(() => caches.keys())).toEqual(["parolnet-v10"]);
+  expect(await page.evaluate(() => caches.keys())).toEqual(["rtci-chat-v10"]);
 
   // The new app is deployed. The old page is still open; the browser checks sw.js for an
   // update (on its own on a navigation; here the test asks for it).
@@ -188,7 +188,7 @@ test("replaces the previous PWA's worker and caches without the person doing any
   await controlled(page);
   const caches = await page.evaluate(() => caches.keys());
   expect(caches).toHaveLength(1);
-  expect(caches[0]).toMatch(/^parolnet-web-[0-9a-f]{16}$/);
+  expect(caches[0]).toMatch(/^rtci-chat-web-[0-9a-f]{16}$/);
   expect(
     await page.evaluate(() => navigator.serviceWorker.getRegistrations().then((r) => r.length)),
   ).toBe(1);

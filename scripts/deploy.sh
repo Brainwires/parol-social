@@ -19,14 +19,14 @@
 # was not replaced fails step 5.
 #
 # Environment:
-#   SERVICE      compose service to deploy (default parolnet)
+#   SERVICE      compose service to deploy (default rtci-chat)
 #   HEALTH_URL   its /health through nginx on the host (default http://127.0.0.1:1411/health)
 #   HEALTH_WAIT  seconds to wait for /health (default 180)
 #   NO_PULL=1    deploy the checked-out commit without `git pull` (a rollback: check out the
 #                commit first)
 set -euo pipefail
 
-SERVICE="${SERVICE:-parolnet}"
+SERVICE="${SERVICE:-rtci-chat}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:1411/health}"
 HEALTH_WAIT="${HEALTH_WAIT:-180}"
 MANIFEST=build-manifest.sha256

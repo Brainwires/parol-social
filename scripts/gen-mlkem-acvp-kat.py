@@ -3,7 +3,7 @@
 
 Reads the raw ACVP-Server JSON files (FIPS 203 final, `"revision": "FIPS203"`; never the
 initial public draft, whose vectors differ) and writes
-crates/parolnet-crypto/src/mlkem_acvp_kat.rs. Nothing is transcribed by hand.
+crates/rtci-chat-crypto/src/mlkem_acvp_kat.rs. Nothing is transcribed by hand.
 
 Usage (download the two files raw from the commit you name, into a directory of their own):
 
@@ -12,7 +12,7 @@ Usage (download the two files raw from the commit you name, into a directory of 
       curl -sSfL -o "$DL/$n.json" \\
         "https://raw.githubusercontent.com/usnistgov/ACVP-Server/$SHA/gen-val/json-files/$n/internalProjection.json"
     done
-    python3 -I scripts/gen-mlkem-acvp-kat.py "$DL" "$SHA" > crates/parolnet-crypto/src/mlkem_acvp_kat.rs
+    python3 -I scripts/gen-mlkem-acvp-kat.py "$DL" "$SHA" > crates/rtci-chat-crypto/src/mlkem_acvp_kat.rs
 """
 
 import hashlib

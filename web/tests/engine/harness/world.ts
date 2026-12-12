@@ -1,9 +1,9 @@
 // A small world for engine tests: a fake clock, relay and WebRTC network, and "devices" that
-// each run a real engine over a real parolnet-wasm instance (so the crypto, the pairing code
+// each run a real engine over a real rtci-chat-wasm instance (so the crypto, the pairing code
 // and the channel binding are the real thing) with in-memory storage.
 //
 // The wasm package is the one `denext task build-wasm` builds (web/.wasm-pkg), or the one
-// PAROLNET_WASM_PKG names.
+// RTCI_CHAT_WASM_PKG names.
 import { Engine, type EngineConfig } from "../../../src/engine/engine.ts";
 import type {
   FetchResponse,
@@ -28,25 +28,25 @@ import {
   tick,
 } from "./fakes.ts";
 
-/** PAROLNET_WASM_PKG, else the app's own build (`denext task build-wasm` writes web/.wasm-pkg). */
-const pkgDir = Deno.env.get("PAROLNET_WASM_PKG") ??
+/** RTCI_CHAT_WASM_PKG, else the app's own build (`denext task build-wasm` writes web/.wasm-pkg). */
+const pkgDir = Deno.env.get("RTCI_CHAT_WASM_PKG") ??
   new URL("../../../.wasm-pkg", import.meta.url).pathname;
 let wasmBytes: Uint8Array | null = null;
 let instances = 0;
 
-/** A fresh parolnet-wasm instance: its own identity and sessions. */
+/** A fresh rtci-chat-wasm instance: its own identity and sessions. */
 export async function newWasm(): Promise<WasmApi> {
   try {
-    wasmBytes ??= await Deno.readFile(`${pkgDir}/parolnet_wasm_bg.wasm`);
+    wasmBytes ??= await Deno.readFile(`${pkgDir}/rtci_chat_wasm_bg.wasm`);
   } catch {
     throw new Error(
-      `parolnet-wasm is not built: run \`denext task build-wasm\` (looked in ${pkgDir})`,
+      `rtci-chat-wasm is not built: run \`denext task build-wasm\` (looked in ${pkgDir})`,
     );
   }
   // A distinct module specifier gives a distinct module instance, and with it a distinct
   // wasm memory.
   const mod = await import(
-    `file://${pkgDir}/parolnet_wasm.js?instance=${++instances}`
+    `file://${pkgDir}/rtci_chat_wasm.js?instance=${++instances}`
   );
   await mod.default({ module_or_path: wasmBytes });
   return wasmApi(mod);
@@ -64,7 +64,7 @@ export interface DeviceOptions {
    * these constraints rejects with (a `DOMException` name), or nothing to succeed.
    */
   media?: boolean | { fail(constraints: MediaConstraints): string | undefined };
-  /** Exports this device's core lacks: the engine runs as on an older parolnet-wasm. */
+  /** Exports this device's core lacks: the engine runs as on an older rtci-chat-wasm. */
   without?: readonly (keyof WasmApi)[];
   /** Where received files are kept (default: the engine's own memory store). */
   files?: FileStore;

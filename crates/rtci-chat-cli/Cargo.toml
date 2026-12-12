@@ -1,0 +1,34 @@
+[package]
+name = "rtci-chat-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+description = "Headless RTCI Chat test client — QR bootstrap / messaging over the relay WS"
+
+[[bin]]
+name = "rtci-chat-cli"
+path = "src/main.rs"
+
+[dependencies]
+rtci-chat-core = { path = "../rtci-chat-core", features = ["native", "mesh"] }
+rtci-chat-crypto = { path = "../rtci-chat-crypto" }
+rtci-chat-protocol = { path = "../rtci-chat-protocol" }
+rtci-chat-relay = { path = "../rtci-chat-relay" }
+
+clap = { version = "4", features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = { workspace = true, features = ["native-tls"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+voprf = { workspace = true }
+ed25519-dalek = { workspace = true }
+ciborium = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+anyhow = "1"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

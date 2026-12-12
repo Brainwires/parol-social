@@ -1,13 +1,13 @@
 #!/bin/sh
 # Build metadata baked in at image build time (production-readiness S12; /health reports the
 # commit too). (The web app at /pwa/ reads no build metadata, so none is written.)
-# DEV_MODE env var wins over the baked-in PAROLNET_DEV_MODE build arg.
-_dev="${DEV_MODE:-${PAROLNET_DEV_MODE:-false}}"
-echo "Build: version=${PAROLNET_BUILD_VERSION:-unknown} commit=${PAROLNET_BUILD_COMMIT:-unknown} date=${PAROLNET_BUILD_DATE:-unknown} | dev=${_dev}"
-if [ -r /etc/parolnet/build-source ]; then
-    echo "Build $(cat /etc/parolnet/build-source)"
+# DEV_MODE env var wins over the baked-in RTCI_CHAT_DEV_MODE build arg.
+_dev="${DEV_MODE:-${RTCI_CHAT_DEV_MODE:-false}}"
+echo "Build: version=${RTCI_CHAT_BUILD_VERSION:-unknown} commit=${RTCI_CHAT_BUILD_COMMIT:-unknown} date=${RTCI_CHAT_BUILD_DATE:-unknown} | dev=${_dev}"
+if [ -r /etc/rtci-chat/build-source ]; then
+    echo "Build $(cat /etc/rtci-chat/build-source)"
 fi
-if [ -z "${PAROLNET_BUILD_COMMIT:-}" ]; then
+if [ -z "${RTCI_CHAT_BUILD_COMMIT:-}" ]; then
     echo "WARNING: this image records no commit (built without BUILD_COMMIT); deploy with scripts/deploy.sh"
 fi
 
@@ -19,11 +19,11 @@ _profile=$(printf '%s' "${SIGNALING_ONLY:-1}" | tr '[:upper:]' '[:lower:]' | tr 
 case "$_profile" in
     0|false|off|no)
         echo "Relay profile: relay (SIGNALING_ONLY=${SIGNALING_ONLY})"
-        _nginx_conf=/etc/nginx/parolnet-relay.conf
+        _nginx_conf=/etc/nginx/rtci-chat-relay.conf
         ;;
     *)
         echo "Relay profile: signaling-only"
-        _nginx_conf=/etc/nginx/parolnet-signaling.conf
+        _nginx_conf=/etc/nginx/rtci-chat-signaling.conf
         ;;
 esac
 # The active nginx config goes to conf.d, which is a tmpfs under the compose file (the root
@@ -33,11 +33,11 @@ cp "$_nginx_conf" /etc/nginx/conf.d/default.conf 2>/dev/null \
     || echo "nginx config in /etc/nginx/conf.d left as mounted"
 
 # The abuse log (ops/fail2ban.md: the host's fail2ban reads it, logrotate keeps 14 days) is
-# written to /var/log/nginx/parolnet, a host directory in docker-compose.yml. With the root
+# written to /var/log/nginx/rtci-chat, a host directory in docker-compose.yml. With the root
 # filesystem read-only (S1) and nothing mounted there, nginx would refuse to start; a run
 # without the mount (a plain `docker run`, a smoke test) gets the log on stdout instead and
 # is told so. Production keeps the file: the mount is writable.
-_abuse_dir=/var/log/nginx/parolnet
+_abuse_dir=/var/log/nginx/rtci-chat
 if [ ! -w "$_abuse_dir" ] && [ -w /etc/nginx/conf.d/default.conf ]; then
     sed -i "s#$_abuse_dir/access.log#/dev/stdout#" /etc/nginx/conf.d/default.conf
     echo "NOTE: $_abuse_dir is not writable; the abuse log goes to stdout (mount a writable directory there, owned by uid 101, to keep it for fail2ban)"
@@ -58,8 +58,8 @@ fi
 # panic=abort, a bad config) left the container "Up" with /ws answering 502 forever. The
 # image's HEALTHCHECK probes /health through nginx as a second line.
 echo "Running as uid $(id -u); nginx on 8080"
-echo "Starting ParolNet relay on port 9000..."
-/usr/local/bin/parolnet-relay &
+echo "Starting RTCI Chat relay on port 9000..."
+/usr/local/bin/rtci-chat-relay &
 RELAY=$!
 
 echo "Starting nginx..."
@@ -80,7 +80,7 @@ while kill -0 "$RELAY" 2>/dev/null && kill -0 "$NGINX" 2>/dev/null; do
 done
 if ! kill -0 "$RELAY" 2>/dev/null; then
     wait "$RELAY"; RELAY_STATUS=$?
-    echo "ParolNet relay exited with status $RELAY_STATUS; stopping nginx"
+    echo "RTCI Chat relay exited with status $RELAY_STATUS; stopping nginx"
     kill -TERM "$NGINX" 2>/dev/null
     wait "$NGINX" 2>/dev/null
     exit "$RELAY_STATUS"

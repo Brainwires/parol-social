@@ -1,5 +1,5 @@
 // Hex, UTF-8 and the little CBOR the engine has to read itself: the pairing code's public
-// fields (PNP-003) and an envelope's cleartext `source_hint` (PNP-001 §3.2). Everything
+// fields (RCP-003) and an envelope's cleartext `source_hint` (RCP-001 §3.2). Everything
 // secret stays inside wasm; nothing here handles key material.
 
 const HEX = "0123456789abcdef";
@@ -127,9 +127,9 @@ export function cborDecode(bytes: Uint8Array): Cbor {
 /**
  * The cleartext `source_hint` of an envelope (hex), or `null` when it has none or is
  * malformed. An envelope is the CBOR array `[cleartext_header, ratchet_header, ciphertext]`
- * (PNP-001 v0.23: the padding is inside the ciphertext); the header is `[version, msg_type,
+ * (RCP-001 v0.23: the padding is inside the ciphertext); the header is `[version, msg_type,
  * dest, message_id, timestamp, ttl_hops, source_hint | null]`. On the scanner's bootstrap envelope the hint is its Ed25519 identity
- * key (PNP-001-MUST-063).
+ * key (RCP-001-MUST-063).
  */
 export function envelopeSourceHint(envelopeHex: string): string | null {
   // The header sits in the first few hundred bytes; never decode the whole padded frame.
