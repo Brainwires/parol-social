@@ -18,15 +18,18 @@ use gpui::{
 };
 use gpui_component::Root;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
 use rtci_chat_app::KeyStorage;
 use rtci_chat_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
-    DeliveryState, Direction, PathRoute, PathState, RelayState, TransferInfo, pairing_code_text,
+    DeliveryState, DeviceView, Direction, LINK_DEVICE_WARNING, PathRoute, PathState, RelayState,
+    TransferInfo, link_code_for_copying, pairing_code_text,
 };
 
 use crate::call::{CallSession, DeviceLists, MediaOptions};
+use crate::devices;
 use crate::settings::SettingsView;
 use crate::transfer::{self, Action, TimelineItem};
 use crate::ui::VideoView;
@@ -274,6 +277,7 @@ enum Pane {
     Welcome,
     Pair,
     Chat,
+    Devices,
     Settings,
 }
 
@@ -306,6 +310,12 @@ struct ContactRow {
     /// A session with one of the contact's devices is classical, not post-quantum
     /// (RCP-002-MUST-060, SHOULD-015): the conversation says so.
     classical: bool,
+    /// The contact's linked devices (RCP-014 §5.2).
+    devices: Vec<DeviceView>,
+    /// Signal-style device-change or conflict notice shown in the conversation banner.
+    device_notice: Option<String>,
+    /// Whether the contact's device lists forked with no common device (RCP-014-MUST-094).
+    devices_in_conflict: bool,
 }
 
 /// The marker on a conversation whose session is classical (RCP-002-SHOULD-015).
@@ -321,6 +331,15 @@ struct SasPrompt {
     emoji: String,
     /// The user confirmed; the contact's confirmation is awaited.
     confirmed: bool,
+}
+
+/// The Short Authentication String of a device-link exchange (RCP-014 §6.4).
+struct LinkSasPrompt {
+    digits: String,
+    emoji: String,
+    confirmed: bool,
+    /// True when this device scanned the new device's code (linker role).
+    is_linker: bool,
 }
 
 /// A file being read for its hash before `offer_file` returns.
@@ -348,6 +367,25 @@ pub struct ChatView {
     pairing_expires: Option<std::time::Instant>,
     /// A pairing waiting for the user to compare its Short Authentication String.
     sas: Option<SasPrompt>,
+    /// Own account's linked devices (RCP-014 §3.3).
+    own_devices: Vec<DeviceView>,
+    /// Own account's device lists forked: `(on_every_branch, needs_user)` (RCP-014 §5.6).
+    own_devices_forked: Option<(bool, bool)>,
+    /// This device was remotely unlinked from its account (RCP-014-MUST-049).
+    own_device_removed: bool,
+    /// Current `rclink:` code shown while linking this device to an existing account.
+    link_code: Option<String>,
+    link_qr: Option<QrRows>,
+    /// Active device-link SAS confirmation prompt (RCP-014 §6.4).
+    link_sas: Option<LinkSasPrompt>,
+    /// Whether the current link exchange was started in the linker role.
+    link_role_is_linker: bool,
+    /// Input for pasting a new device's `rclink:` code (linker role).
+    link_code_input: Entity<InputState>,
+    /// Optional human-readable label for a newly linked device (linker role).
+    link_label_input: Entity<InputState>,
+    /// Whether the newly linked device should receive the account key (default: false).
+    link_capable_new: bool,
     notice: Option<String>,
     code_input: Entity<InputState>,
     composer: Entity<InputState>,
@@ -377,6 +415,11 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Paste your contact's code"));
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Contact name"));
+        let link_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Paste rclink: code"));
+        let link_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional device label (e.g. Laptop)")
+        });
         cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.send(window, cx);
@@ -434,6 +477,7 @@ impl ChatView {
             }
             let _ = this.update(cx, |view, cx| {
                 view.relay = snapshot.relay;
+                view.own_devices = snapshot.devices;
                 view.contacts = snapshot
                     .contacts
                     .into_iter()
@@ -442,6 +486,9 @@ impl ChatView {
                         contact: c.contact,
                         path: c.path,
                         route: c.route,
+                        devices: c.devices,
+                        device_notice: None,
+                        devices_in_conflict: false,
                     })
                     .collect();
                 view.messages = loaded;
@@ -467,6 +514,16 @@ impl ChatView {
             qr: None,
             pairing_expires: None,
             sas: None,
+            own_devices: Vec::new(),
+            own_devices_forked: None,
+            own_device_removed: false,
+            link_code: None,
+            link_qr: None,
+            link_sas: None,
+            link_role_is_linker: false,
+            link_code_input,
+            link_label_input,
+            link_capable_new: false,
             notice: None,
             show_safety: false,
             runtime,
@@ -500,6 +557,9 @@ impl ChatView {
                             path: PathState::Unknown,
                             route: None,
                             classical: false,
+                            devices: Vec::new(),
+                            device_notice: None,
+                            devices_in_conflict: false,
                         });
                         // A contact who just scanned our code: open the chat.
                         if matches!(self.pane, Pane::Pair) {
@@ -636,23 +696,333 @@ impl ChatView {
                 });
             }
             AppEvent::Transfer(t) => self.on_transfer(t),
-            // The device layer's events (RCP-014): shown in the UI in phase 4d.
-            AppEvent::PairingNeedsLinkCapableDevice { .. }
-            | AppEvent::ContactDeviceAdded { .. }
-            | AppEvent::ContactDeviceRemoved { .. }
-            | AppEvent::ContactDevices { .. }
-            | AppEvent::ContactDevicesInConflict { .. }
-            | AppEvent::OwnDevices { .. }
-            | AppEvent::OwnDevicesForked { .. }
-            | AppEvent::OwnDeviceRemoved
-            | AppEvent::AccountRotated { .. }
-            | AppEvent::ContactRotated { .. }
-            | AppEvent::LinkSas { .. }
-            | AppEvent::LinkFailed { .. }
-            | AppEvent::DeviceLinked { .. }
-            | AppEvent::LinkComplete { .. }
-            | AppEvent::CallElsewhere { .. } => {}
+            // Phase 4d: Multi-Device (RCP-014) events wired to live state & UI.
+            AppEvent::OwnDevices { devices, .. } => {
+                self.own_devices = devices;
+                self.own_devices_forked = None;
+            }
+            AppEvent::OwnDevicesForked {
+                on_every_branch,
+                needs_user,
+            } => {
+                self.own_devices_forked = Some((on_every_branch, needs_user));
+                self.notice = Some(devices::fork_warning_text(on_every_branch, needs_user));
+            }
+            AppEvent::OwnDeviceRemoved => {
+                self.own_device_removed = true;
+                self.own_devices.clear();
+                self.own_devices_forked = None;
+                self.contacts.clear();
+                self.messages.clear();
+                self.transfers.clear();
+                self.selected = None;
+                self.link_code = None;
+                self.link_qr = None;
+                self.link_sas = None;
+                self.pane = Pane::Devices;
+                self.notice = Some(
+                    "This device was removed from the account. All local data was erased.".into(),
+                );
+            }
+            AppEvent::ContactDevices {
+                peer_id, devices, ..
+            } => {
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.devices = devices;
+                    row.devices_in_conflict = false;
+                }
+            }
+            AppEvent::ContactDeviceAdded { peer_id, device } => {
+                let name = self.name_of(&peer_id);
+                let banner = devices::contact_device_added_banner(&name, &device);
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    if !row.devices.iter().any(|d| d.device_id == device.device_id) {
+                        row.devices.push(device);
+                    }
+                    row.device_notice = Some(banner);
+                }
+            }
+            AppEvent::ContactDeviceRemoved { peer_id, device } => {
+                let name = self.name_of(&peer_id);
+                let banner = devices::contact_device_removed_banner(&name, &device);
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.devices.retain(|d| d.device_id != device.device_id);
+                    row.device_notice = Some(banner);
+                }
+            }
+            AppEvent::ContactDevicesInConflict { peer_id } => {
+                let name = self.name_of(&peer_id);
+                let banner = devices::contact_conflict_banner(&name);
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == peer_id)
+                {
+                    row.devices_in_conflict = true;
+                    row.device_notice = Some(banner);
+                }
+            }
+            AppEvent::LinkSas { digits, emoji } => {
+                self.link_sas = Some(LinkSasPrompt {
+                    digits,
+                    emoji,
+                    confirmed: false,
+                    is_linker: self.link_role_is_linker,
+                });
+            }
+            AppEvent::LinkFailed { reason } => {
+                self.link_code = None;
+                self.link_qr = None;
+                self.link_sas = None;
+                self.notice = Some(format!("Device linking stopped: {reason}"));
+            }
+            AppEvent::DeviceLinked {
+                peer_id,
+                device_id,
+                link_capable,
+            } => {
+                self.link_code = None;
+                self.link_qr = None;
+                self.link_sas = None;
+                self.own_device_removed = false;
+                let role = if link_capable {
+                    "link-capable"
+                } else {
+                    "linked"
+                };
+                self.notice = Some(format!(
+                    "Linked to account {} as {} device {}.",
+                    rtci_chat_app::short_id(&peer_id),
+                    role,
+                    rtci_chat_app::short_id(&device_id),
+                ));
+                self.reload_snapshot(cx);
+            }
+            AppEvent::LinkComplete {
+                device_id,
+                confirmed,
+            } => {
+                self.link_sas = None;
+                self.notice = Some(if confirmed {
+                    format!(
+                        "Device {} linked and confirmed.",
+                        rtci_chat_app::short_id(&device_id)
+                    )
+                } else {
+                    format!(
+                        "Device {} added to your account (confirmation timed out).",
+                        rtci_chat_app::short_id(&device_id)
+                    )
+                });
+            }
+            AppEvent::PairingNeedsLinkCapableDevice { peer_id } => {
+                let name = self.name_of(&peer_id);
+                self.notice = Some(format!(
+                    "{name} uses a single-device client: pair with them from a link-capable device."
+                ));
+            }
+            AppEvent::AccountRotated { peer_id } => {
+                self.notice = Some(format!(
+                    "Account key rotated to {}.",
+                    rtci_chat_app::short_id(&peer_id)
+                ));
+                self.reload_snapshot(cx);
+            }
+            AppEvent::ContactRotated {
+                old_peer_id,
+                new_peer_id,
+            } => {
+                if let Some(row) = self
+                    .contacts
+                    .iter_mut()
+                    .find(|r| r.contact.peer_id == old_peer_id)
+                {
+                    let name = row.contact.name.clone();
+                    row.contact.peer_id = new_peer_id.clone();
+                    row.device_notice = Some(format!(
+                        "{name} rotated their account key. Verify their new safety number."
+                    ));
+                }
+                if let Some(msgs) = self.messages.remove(&old_peer_id) {
+                    self.messages.insert(new_peer_id.clone(), msgs);
+                }
+                if let Some(xfers) = self.transfers.remove(&old_peer_id) {
+                    self.transfers.insert(new_peer_id.clone(), xfers);
+                }
+                if self.selected.as_deref() == Some(old_peer_id.as_str()) {
+                    self.selected = Some(new_peer_id);
+                }
+            }
+            AppEvent::CallElsewhere {
+                peer_id,
+                device_id,
+                held,
+                ..
+            } => {
+                let short = rtci_chat_app::short_id(&device_id);
+                if held {
+                    let who = peer_id
+                        .as_deref()
+                        .map(|p| self.name_of(p))
+                        .unwrap_or_else(|| "a contact".to_owned());
+                    self.notice = Some(format!("Call with {who} is active on device {short}."));
+                }
+            }
         }
+        cx.notify();
+    }
+
+    /// Reload contacts, messages and own devices from the core (after linking or rotation).
+    fn reload_snapshot(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(snapshot) = app.snapshot().await else {
+                return;
+            };
+            let mut loaded = HashMap::new();
+            for c in &snapshot.contacts {
+                if let Ok(list) = app.messages(&c.contact.peer_id).await {
+                    loaded.insert(c.contact.peer_id.clone(), list);
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.relay = snapshot.relay;
+                view.own_devices = snapshot.devices;
+                view.contacts = snapshot
+                    .contacts
+                    .into_iter()
+                    .map(|c| ContactRow {
+                        classical: c.classical_session,
+                        contact: c.contact,
+                        path: c.path,
+                        route: c.route,
+                        devices: c.devices,
+                        device_notice: None,
+                        devices_in_conflict: false,
+                    })
+                    .collect();
+                view.messages = loaded;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn unlink_device(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let result = app.remove_device(&device_id).await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => {
+                        view.notice = Some(format!(
+                            "Device {} unlinked and revoked.",
+                            rtci_chat_app::short_id(&device_id)
+                        ));
+                    }
+                    Err(e) => view.notice = Some(format!("Could not unlink device: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn merge_fork(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let result = app.merge_fork().await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => {
+                        view.own_devices_forked = None;
+                        view.notice = Some("Device lists merged.".into());
+                    }
+                    Err(e) => view.notice = Some(format!("Could not merge device lists: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_device_link(&mut self, cx: &mut Context<Self>) {
+        self.link_role_is_linker = false;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let result = app.start_device_link().await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(code) => {
+                        view.link_qr = qr_rows(&code);
+                        view.link_code = Some(code);
+                    }
+                    Err(e) => view.notice = Some(format!("Could not start device link: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn link_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.link_code_input.read(cx).value().trim().to_owned();
+        if code.is_empty() {
+            return;
+        }
+        self.link_role_is_linker = true;
+        let app = self.app.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = app.link_device(&code).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match result {
+                    Ok(()) => {
+                        view.link_code_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        view.notice = Some("Connecting to the new device…".into());
+                    }
+                    Err(e) => view.notice = Some(format!("Could not link device: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_link_sas(&mut self, cx: &mut Context<Self>) {
+        let is_linker = self.link_sas.as_ref().is_some_and(|s| s.is_linker);
+        if let Some(sas) = self.link_sas.as_mut() {
+            sas.confirmed = true;
+        }
+        let label = if is_linker {
+            let raw = self.link_label_input.read(cx).value().trim().to_owned();
+            (!raw.is_empty()).then_some(raw)
+        } else {
+            None
+        };
+        let link_capable = is_linker && self.link_capable_new;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.confirm_link_sas(label, link_capable).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Could not confirm device link: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1544,6 +1914,18 @@ impl ChatView {
                     .child(list),
             )
             .child(
+                Button::new("linked-devices")
+                    .label(devices::linked_devices_button_label(
+                        self.own_devices.len(),
+                        self.own_devices_forked.is_some(),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pane = Pane::Devices;
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("settings")
                     .label("Settings")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1552,6 +1934,322 @@ impl ChatView {
                         cx.notify();
                     })),
             )
+    }
+
+    /// The verification step of a device link (RCP-014 §6.4): shown above any pane while
+    /// both screens compare their Short Authentication String.
+    fn render_link_sas(&self, sas: &LinkSasPrompt, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_1()
+            .border_color(rgb(0xd29922))
+            .rounded_md()
+            .bg(rgb(0x161b22))
+            .child(heading("Confirm linked device"))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xe6edf3))
+                    .child(sas_spaced(&sas.digits)),
+            )
+            .child(div().text_2xl().child(sas.emoji.clone()))
+            .child(muted(
+                "Compare this code with the other device you are linking. Confirm on both \
+                 screens only if they match.",
+            ));
+        if sas.confirmed {
+            panel = panel.child(muted("Waiting for the other device to confirm."));
+        } else {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("link-sas-confirm")
+                            .label("The codes match")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_link_sas(cx))),
+                    )
+                    .child(
+                        Button::new("link-sas-reject")
+                            .label("They do not match")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.cancel_link();
+                                this.link_sas = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        panel
+    }
+
+    /// Phase 4d: Linked Devices management panel (RCP-014 §3.3, §5.6, §6, §7.1).
+    fn render_devices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let link_capable = devices::is_this_device_link_capable(&self.own_devices);
+        let mut page = div()
+            .id("linked-devices-pane")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(heading("Linked devices"))
+            .child(muted(
+                "Each device holds its own keys and sessions. Only link-capable devices hold \
+                 the account key and can add or unlink other devices.",
+            ));
+
+        if self.own_device_removed {
+            page = page.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0xf85149))
+                    .bg(rgb(0x3d1d1d))
+                    .text_sm()
+                    .text_color(rgb(0xffa198))
+                    .child(
+                        "This device was removed from its account and all local data was erased.",
+                    ),
+            );
+        }
+
+        if let Some((on_every_branch, needs_user)) = self.own_devices_forked {
+            let mut banner = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(0xd29922))
+                .bg(rgb(0x2b2210))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xd29922))
+                        .child("Device list conflict detected"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xe6edf3))
+                        .child(devices::fork_warning_text(on_every_branch, needs_user)),
+                );
+            if link_capable {
+                banner = banner.child(
+                    Button::new("merge-device-fork")
+                        .label("Merge device lists")
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.merge_fork(cx))),
+                );
+            }
+            page = page.child(banner);
+        }
+
+        let mut list = div().flex().flex_col().gap_2().max_w(px(620.));
+        if self.own_devices.is_empty() {
+            list = list.child(muted("No linked devices loaded yet."));
+        } else {
+            for dev in &self.own_devices {
+                let label = devices::device_display_label(dev);
+                let short = rtci_chat_app::short_id(&dev.device_id);
+                let mut badges = div().flex().gap_2();
+                if dev.this_device {
+                    badges = badges.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x1f6feb))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .child("This device"),
+                    );
+                }
+                if dev.link_capable {
+                    badges = badges.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x238636))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .child("Link-capable"),
+                    );
+                }
+                if dev.post_quantum {
+                    badges = badges.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x30363d))
+                            .text_xs()
+                            .text_color(rgb(0xc9d1d9))
+                            .child("PQ"),
+                    );
+                }
+
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0x30363d))
+                    .bg(rgb(0x161b22))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xe6edf3))
+                                            .child(label),
+                                    )
+                                    .child(badges),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(rgb(0x8b949e))
+                                    .child(format!("ID: {short}")),
+                            ),
+                    );
+                if devices::can_unlink_device(&self.own_devices, dev) {
+                    let target_id = dev.device_id.clone();
+                    row = row.child(
+                        Button::new(SharedString::from(format!("unlink-{short}")))
+                            .label("Unlink")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.unlink_device(target_id.clone(), cx)
+                            })),
+                    );
+                }
+                list = list.child(row);
+            }
+        }
+        page = page.child(list);
+
+        if link_capable {
+            let link_section = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .max_w(px(560.))
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(0x30363d))
+                .child(heading("Link a new device"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xd29922))
+                        .child(LINK_DEVICE_WARNING),
+                )
+                .child(Input::new(&self.link_code_input))
+                .child(Input::new(&self.link_label_input))
+                .child(
+                    Checkbox::new("link-capable-new")
+                        .label("Allow this device to link and unlink other devices (copies account key)")
+                        .checked(self.link_capable_new)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.link_capable_new = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("link-new-device")
+                        .label("Link device")
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.link_device(window, cx))),
+                );
+            page = page.child(link_section);
+        }
+
+        if self.contacts.is_empty() && self.own_devices.len() <= 1 {
+            let mut join_section = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .max_w(px(560.))
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(0x30363d))
+                .child(heading("Link this device to an existing account"))
+                .child(muted(
+                    "Show a link code here and paste or scan it on a link-capable device of your \
+                     existing account. Only fresh devices without contacts can join an account.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("show-link-code")
+                                .label(if self.link_code.is_some() {
+                                    "Make a new link code"
+                                } else {
+                                    "Show link code"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.start_device_link(cx))),
+                        )
+                        .when(self.link_code.is_some(), |d| {
+                            d.child(Button::new("cancel-link-code").label("Cancel").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.cancel_link();
+                                    this.link_code = None;
+                                    this.link_qr = None;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                );
+            if let Some(qr) = &self.link_qr {
+                join_section = join_section.child(render_qr(qr));
+            }
+            if let Some(code) = self.link_code.as_deref().map(link_code_for_copying) {
+                join_section = join_section
+                    .child(
+                        div()
+                            .max_w(px(560.))
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(rgb(0x8b949e))
+                            .child(code.clone()),
+                    )
+                    .child(
+                        Button::new("copy-link-code")
+                            .label("Copy link code")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
+                            })),
+                    );
+            }
+            page = page.child(join_section);
+        }
+
+        page
     }
 
     fn render_pair(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1641,6 +2339,9 @@ impl ChatView {
         let path = row.map(|r| r.path).unwrap_or(PathState::Unknown);
         let route = row.and_then(|r| r.route);
         let classical = row.is_some_and(|r| r.classical);
+        let contact_device_count = row.map(|r| r.devices.len()).unwrap_or(0);
+        let device_notice = row.and_then(|r| r.device_notice.clone());
+        let devices_in_conflict = row.is_some_and(|r| r.devices_in_conflict);
         let status = path_text(path, route, &name, self.queued(peer));
         let peer_owned = peer.to_owned();
 
@@ -1668,6 +2369,14 @@ impl ChatView {
                             .text_color(rgb(path_badge(path).1))
                             .child(status),
                     )
+                    .when(contact_device_count > 1, |c| {
+                        c.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x8b949e))
+                                .child(format!("{contact_device_count} linked devices")),
+                        )
+                    })
                     .when(classical, |c| {
                         c.child(
                             div()
@@ -1717,6 +2426,64 @@ impl ChatView {
                     .on_click(cx.listener(move |this, _, _, _| this.app.connect(&peer_owned))),
             );
         }
+
+        let device_banner = device_notice.map(|msg| {
+            let dismiss_peer = peer.to_owned();
+            let border = if devices_in_conflict {
+                0xf85149
+            } else {
+                0xd29922
+            };
+            let bg = if devices_in_conflict {
+                0x3d1d1d
+            } else {
+                0x2b2210
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(border))
+                .bg(rgb(bg))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(rgb(0xe6edf3))
+                        .child(msg),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("device-banner-verify")
+                                .label("Verify safety number")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_safety = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("device-banner-dismiss")
+                                .label("Dismiss")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(r) = this
+                                        .contacts
+                                        .iter_mut()
+                                        .find(|r| r.contact.peer_id == dismiss_peer)
+                                    {
+                                        r.device_notice = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
 
         let safety = self
             .show_safety
@@ -1816,6 +2583,7 @@ impl ChatView {
                 this.offer_paths(drop_peer.clone(), paths.paths().to_vec(), cx)
             }))
             .child(header)
+            .children(device_banner)
             .children(safety)
             .child(
                 div()
@@ -1992,6 +2760,7 @@ impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = match (&self.pane, self.selected.clone()) {
             (Pane::Pair, _) => self.render_pair(cx).into_any_element(),
+            (Pane::Devices, _) => self.render_devices(cx).into_any_element(),
             (Pane::Settings, _) => self.settings.clone().into_any_element(),
             (Pane::Chat, Some(peer)) => self.render_chat(&peer, cx).into_any_element(),
             _ => div()
@@ -2011,6 +2780,12 @@ impl Render for ChatView {
                 .child(self.render_sas(sas, cx))
                 .into_any_element()
         });
+        let link_sas = self.link_sas.as_ref().map(|sas| {
+            div()
+                .p_3()
+                .child(self.render_link_sas(sas, cx))
+                .into_any_element()
+        });
         let call = self.render_call(cx);
         let mut right = div()
             .flex_1()
@@ -2019,6 +2794,7 @@ impl Render for ChatView {
             .flex_col()
             .children(call)
             .children(sas)
+            .children(link_sas)
             .child(div().flex_1().min_h_0().child(main));
         if let Some(n) = &self.notice {
             right = right.child(

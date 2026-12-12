@@ -1025,6 +1025,9 @@ impl Engine {
         if !self.registered {
             return;
         }
+        if !self.state.pending_revocations.is_empty() {
+            self.flush_pending_revocations();
+        }
         let peer_ids = std::iter::once(self.me.clone())
             .chain(self.state.contacts.iter().map(|c| c.peer_id.clone()))
             .take(WATCH_MAX)
@@ -1175,6 +1178,12 @@ impl Engine {
                 let _ = reply.send(self.confirm_link_sas(label, link_capable));
             }
             Command::CancelLink(reason) => self.cancel_link(&reason),
+            Command::RemoveDevice { device_id, reply } => {
+                let _ = reply.send(self.remove_device(&device_id));
+            }
+            Command::MergeFork(reply) => {
+                let _ = reply.send(self.merge_fork());
+            }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -1937,6 +1946,7 @@ impl Engine {
                     self.connect(&route, true);
                 }
                 self.flush_unsent_descriptions();
+                self.flush_pending_revocations();
                 self.run_probes();
             }
             SigEvent::Disconnected { reason } => {
@@ -2002,8 +2012,29 @@ impl Engine {
                     self.signaling_backoff_until = Some(Instant::now() + wait);
                     tracing::warn!(?wait, "signaling rate-limited; pausing offers");
                 }
+                "device_revoked" => {
+                    // RCP-014-MUST-050: a relay refusal MUST NOT wipe the device; only an
+                    // AK-signed device list does. Inform the user.
+                    tracing::warn!("relay refused registration: device revoked");
+                    self.emit(AppEvent::Notice(
+                        "The relay rejected this device as revoked.".into(),
+                    ));
+                }
                 _ => tracing::debug!(%code, %message, "relay error"),
             },
+            ServerFrame::Revoked { peer_id, device_id } => {
+                let before = self.state.pending_revocations.len();
+                self.state
+                    .pending_revocations
+                    .retain(|r| !(r.peer_id == peer_id && r.device_id == device_id));
+                if self.state.pending_revocations.len() != before {
+                    self.save();
+                }
+                tracing::info!(
+                    device = %crate::short_id(&device_id),
+                    "relay confirmed device revocation"
+                );
+            }
             ServerFrame::Challenge { .. }
             | ServerFrame::Registered { .. }
             | ServerFrame::Pong
@@ -3179,6 +3210,9 @@ impl Engine {
         self.rotate_prekeys();
         if !self.registered {
             return;
+        }
+        if !self.state.pending_revocations.is_empty() {
+            self.flush_pending_revocations();
         }
         for route in self.waiting_routes() {
             let st = self.peer_mut(&route);

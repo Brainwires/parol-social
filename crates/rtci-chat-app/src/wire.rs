@@ -205,6 +205,12 @@ pub enum ClientFrame {
     Ping {
         ts: u64,
     },
+    /// Revoke a removed device at the relay (RCP-014 §8.4, MUST-047, MUST-062).
+    DeviceRevoke {
+        peer_id: String,
+        device_id: String,
+        signature: String,
+    },
 }
 
 impl ClientFrame {
@@ -273,6 +279,11 @@ pub enum ServerFrame {
         peer_id: Option<String>,
         /// The device a `peer_offline` names (RCP-014-MUST-057).
         device_id: Option<String>,
+    },
+    /// The relay accepted a `device_revoke` (RCP-014 §8.4).
+    Revoked {
+        peer_id: String,
+        device_id: String,
     },
     Pong,
     Other(String),
@@ -344,6 +355,10 @@ impl ServerFrame {
                 message: raw.message.unwrap_or_default(),
                 peer_id: raw.peer_id,
                 device_id: raw.device_id.filter(|d| is_peer_id(d)),
+            }),
+            "revoked" => Some(ServerFrame::Revoked {
+                peer_id: raw.peer_id?,
+                device_id: raw.device_id?,
             }),
             "pong" => Some(ServerFrame::Pong),
             other => Some(ServerFrame::Other(other.to_owned())),
@@ -639,6 +654,15 @@ mod tests {
             ClientFrame::Ping { ts: 5 }.to_json(),
             r#"{"type":"ping","ts":5}"#
         );
+        assert_eq!(
+            ClientFrame::DeviceRevoke {
+                peer_id: "aa".into(),
+                device_id: "bb".into(),
+                signature: "cc".into(),
+            }
+            .to_json(),
+            r#"{"type":"device_revoke","peer_id":"aa","device_id":"bb","signature":"cc"}"#
+        );
     }
 
     #[test]
@@ -716,6 +740,13 @@ mod tests {
         assert_eq!(
             ServerFrame::parse(r#"{"type":"stats"}"#),
             Some(ServerFrame::Other("stats".into()))
+        );
+        assert_eq!(
+            ServerFrame::parse(r#"{"type":"revoked","peer_id":"p","device_id":"d"}"#),
+            Some(ServerFrame::Revoked {
+                peer_id: "p".into(),
+                device_id: "d".into(),
+            })
         );
     }
 

@@ -35,7 +35,7 @@ use rtci_chat_crypto::{CryptoError, IdentityKeyPair, SessionKind};
 use rtci_chat_protocol::PeerId;
 use rtci_chat_protocol::device::{
     DeviceEntry, DeviceLinkMessage, DeviceList, DeviceSyncReceived, DeviceSyncSent, LinkBundle,
-    MergeOutcome, StateKind,
+    MergeOutcome, StateKind, sign_device_revoke,
 };
 use rtci_chat_protocol::identity_rotation::{IdentityRotationPayload, verify_identity_rotation};
 use rtci_chat_protocol::message::MessageType;
@@ -43,8 +43,8 @@ use zeroize::Zeroize;
 
 use super::{Engine, Outgoing, Route, decode_32, dropped_owners, now_secs, peer_id_of};
 use crate::signaling::{DeviceRegistration, Registration, Signer};
-use crate::store::{PendingContent, PendingRaw, QueuedEnvelope, State, Store};
-use crate::wire::{CertJson, DcFrame, DeviceIdentity, msg_type};
+use crate::store::{PendingContent, PendingRaw, PendingRevocation, QueuedEnvelope, State, Store};
+use crate::wire::{CertJson, ClientFrame, DcFrame, DeviceIdentity, msg_type};
 use crate::{AppError, AppEvent, ChatMessage, DeliveryState, DeviceView, Direction, now_ms};
 
 const MT_DEVICE_LINK: u8 = MessageType::DeviceLink as u8;
@@ -1594,6 +1594,99 @@ impl Engine {
     /// with this client's epoch schedule.
     pub(super) fn with_schedule(&self, session: Ratchet) -> Ratchet {
         session.with_pq_schedule(self.cfg.pq_schedule)
+    }
+
+    // ── Unlinking and fork resolution (§7.1, §5.6) ────────────────
+
+    /// Remotely unlink another device of this account (RCP-014 §7.1, MUST-047): issue a new
+    /// device list without `device_id_hex`, push it to contacts and siblings, deliver
+    /// `Unlink` to the removed device if a session exists, and send a signed `device_revoke`
+    /// to the home relay (§8.4).
+    pub(super) fn remove_device(&mut self, device_id_hex: &str) -> Result<(), AppError> {
+        let device_id_clean = device_id_hex.trim().to_ascii_lowercase();
+        let device_id = decode_32(&device_id_clean)
+            .ok_or_else(|| AppError::Config("invalid device id".into()))?;
+        if self.devices.own_lists().is_forked() {
+            return Err(AppError::Link(
+                "this account's device lists are forked: merge first".into(),
+            ));
+        }
+        let (_list, actions) = self
+            .devices
+            .remove_device(self.client.sessions(), &device_id, now_secs())
+            .map_err(|e| match e {
+                CoreError::NotLinkCapable => AppError::NotLinkCapable,
+                CoreError::DeviceRemoved => AppError::DeviceRemoved,
+                other => AppError::Link(other.to_string()),
+            })?;
+        // RCP-014-MUST-047 / §8.4: revoke at the relay with the account key.
+        if let Some(ak) = self.devices.own().account_key() {
+            let sig = hex::encode(sign_device_revoke(ak, &device_id));
+            let pending = PendingRevocation {
+                peer_id: self.me.clone(),
+                device_id: device_id_clean.clone(),
+                signature: sig.clone(),
+            };
+            if !self
+                .state
+                .pending_revocations
+                .iter()
+                .any(|r| r.peer_id == pending.peer_id && r.device_id == pending.device_id)
+            {
+                self.state.pending_revocations.push(pending);
+            }
+            if self.registered {
+                self.sig.send(ClientFrame::DeviceRevoke {
+                    peer_id: self.me.clone(),
+                    device_id: device_id_clean.clone(),
+                    signature: sig,
+                });
+            }
+        }
+        // Deliver the `Unlink` envelope straight onto the removed device's open channel
+        // before `DropQueue` tears that channel down.
+        let removed_route = Route::device(&self.me, &device_id_clean);
+        self.deliver_now(&removed_route, actions);
+        self.persist_sessions();
+        self.save();
+        tracing::info!(
+            device = %crate::short_id(&device_id_clean),
+            "device unlinked and revocation queued"
+        );
+        Ok(())
+    }
+
+    /// Resolve a fork in this account's device lists (RCP-014 §5.6).
+    pub(super) fn merge_fork(&mut self) -> Result<(), AppError> {
+        let actions = self
+            .devices
+            .merge_fork(self.client.sessions(), now_secs(), None)
+            .map_err(|e| match e {
+                CoreError::NotLinkCapable => AppError::NotLinkCapable,
+                CoreError::DeviceRemoved => AppError::DeviceRemoved,
+                other => AppError::Link(other.to_string()),
+            })?;
+        self.apply_actions(actions);
+        self.persist_sessions();
+        self.save();
+        Ok(())
+    }
+
+    /// Send any unacknowledged relay device revocations for the current account
+    /// (RCP-014-MUST-047, MUST-063).
+    pub(super) fn flush_pending_revocations(&self) {
+        if !self.registered {
+            return;
+        }
+        for rev in &self.state.pending_revocations {
+            if rev.peer_id == self.me {
+                self.sig.send(ClientFrame::DeviceRevoke {
+                    peer_id: rev.peer_id.clone(),
+                    device_id: rev.device_id.clone(),
+                    signature: rev.signature.clone(),
+                });
+            }
+        }
     }
 
     // ── Identity rotation (§13) ───────────────────────────────────

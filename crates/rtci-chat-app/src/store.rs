@@ -136,6 +136,15 @@ pub struct PendingRaw {
     pub body: String,
 }
 
+/// A signed relay revocation (RCP-014 §8.4, MUST-047) waiting for acknowledgement from the
+/// home relay (`{"type":"revoked"}`). Kept across reconnects and retried on registration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRevocation {
+    pub peer_id: String,
+    pub device_id: String,
+    pub signature: String,
+}
+
 /// Message changes since the last save (see [`State::push_message`]).
 #[derive(Debug, Default)]
 struct MessageChanges {
@@ -199,6 +208,10 @@ pub struct State {
     /// Device-layer envelopes waiting for a session that can send (see [`PendingRaw`]).
     #[serde(default)]
     pub pending_raw: Vec<PendingRaw>,
+    /// Signed relay revocations waiting for the relay's `revoked` acknowledgement
+    /// (RCP-014 §8.4, MUST-047, MUST-063).
+    #[serde(default)]
+    pub pending_revocations: Vec<PendingRevocation>,
     #[serde(skip)]
     changes: Mutex<MessageChanges>,
 }

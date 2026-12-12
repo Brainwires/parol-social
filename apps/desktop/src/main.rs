@@ -28,6 +28,7 @@
 mod call;
 mod call_check;
 mod chat;
+mod devices;
 mod frame;
 #[cfg(target_os = "macos")]
 mod macos;

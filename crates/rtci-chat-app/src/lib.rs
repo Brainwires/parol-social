@@ -775,6 +775,11 @@ pub(crate) enum Command {
     LinkDevice(String, oneshot::Sender<Result<(), AppError>>),
     ConfirmLinkSas(Option<String>, bool, oneshot::Sender<Result<(), AppError>>),
     CancelLink(String),
+    RemoveDevice {
+        device_id: String,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    MergeFork(oneshot::Sender<Result<(), AppError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1102,6 +1107,24 @@ impl AppHandle {
         let _ = self.tx.send(engine::Input::Command(Command::CancelLink(
             "cancelled on this device".into(),
         )));
+    }
+
+    /// Unlink (remotely remove) another device of this account (RCP-014 §7.1, MUST-047):
+    /// issues a new device list without `device_id`, pushes it to every contact and sibling,
+    /// sends `Unlink` to the removed device if a session exists, and sends a signed
+    /// `device_revoke` to the home relay (§8.4). Refused if this device is not link-capable
+    /// ([`AppError::NotLinkCapable`]), if `device_id` is this device itself, or if removing
+    /// it would leave no link-capable device (RCP-014-MUST-048).
+    pub async fn remove_device(&self, device_id: &str) -> Result<(), AppError> {
+        let device_id = device_id.to_owned();
+        self.ask(|reply| Command::RemoveDevice { device_id, reply })
+            .await?
+    }
+
+    /// Resolve a fork in this account's device lists by issuing a merged list
+    /// (RCP-014 §5.6, MUST-093, MUST-095, SHOULD-010). Only a link-capable device can.
+    pub async fn merge_fork(&self) -> Result<(), AppError> {
+        self.ask(Command::MergeFork).await?
     }
 
     /// Close every connection, save state and stop the core.
