@@ -34,6 +34,16 @@ pub enum MessageType {
     DeviceLink = 0x17,
     /// A copy, for the sender's own devices, of a message the sender sent (PNP-014 §4.4).
     DeviceSync = 0x18,
+    /// RFC 9420 MLS Welcome inviting a device into a group (PNP-012 §7.1).
+    MlsWelcome = 0x19,
+    /// RFC 9420 MLS Commit advancing a group epoch (PNP-012 §7.1).
+    MlsCommit = 0x1A,
+    /// RFC 9420 MLS Application message carrying bucket-padded content (PNP-012 §7.1, §8).
+    MlsApp = 0x1B,
+    /// RFC 9420 MLS Proposal queued for the next Commit (PNP-012 §7.1).
+    MlsProposal = 0x1C,
+    /// RFC 9420 MLS KeyPackage published by a device (PNP-012 §7.1).
+    MlsKeyPackage = 0x1D,
 }
 
 impl MessageType {
@@ -56,7 +66,12 @@ impl MessageType {
     /// assert_eq!(MessageType::from_u8(0x16), Some(MessageType::DeviceList));
     /// assert_eq!(MessageType::from_u8(0x17), Some(MessageType::DeviceLink));
     /// assert_eq!(MessageType::from_u8(0x18), Some(MessageType::DeviceSync));
-    /// assert_eq!(MessageType::from_u8(0x19), None);
+    /// assert_eq!(MessageType::from_u8(0x19), Some(MessageType::MlsWelcome));
+    /// assert_eq!(MessageType::from_u8(0x1A), Some(MessageType::MlsCommit));
+    /// assert_eq!(MessageType::from_u8(0x1B), Some(MessageType::MlsApp));
+    /// assert_eq!(MessageType::from_u8(0x1C), Some(MessageType::MlsProposal));
+    /// assert_eq!(MessageType::from_u8(0x1D), Some(MessageType::MlsKeyPackage));
+    /// assert_eq!(MessageType::from_u8(0x1E), None);
     /// ```
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -83,6 +98,11 @@ impl MessageType {
             0x16 => Some(Self::DeviceList),
             0x17 => Some(Self::DeviceLink),
             0x18 => Some(Self::DeviceSync),
+            0x19 => Some(Self::MlsWelcome),
+            0x1A => Some(Self::MlsCommit),
+            0x1B => Some(Self::MlsApp),
+            0x1C => Some(Self::MlsProposal),
+            0x1D => Some(Self::MlsKeyPackage),
             _ => None,
         }
     }
