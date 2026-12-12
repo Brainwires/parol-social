@@ -308,12 +308,49 @@ impl FingerprintProfile {
             .map_err(|e| ProfileError::Tls(e.to_string()))?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // Honor the profile's leading group order rather than rustls 0.23.49's default
+        // PostQuantumAndClassical selector, which would append a PQ share even when a
+        // profile explicitly places a classical group first.
+        config.kx_selector = &ProfileKeyShareSelector;
         config.alpn_protocols = self
             .alpn_protocols
             .iter()
             .map(|p| p.as_bytes().to_vec())
             .collect();
         Ok(config)
+    }
+}
+
+/// [`rustls::client::KeyShareSelector`] that follows the profile's `supported_groups` order:
+/// always sends `supported[0]`, and when `supported[0]` is a post-quantum hybrid also sends the
+/// first classical group so classical-only servers finish in 1 RTT without injecting a PQ share
+/// into classical-first profiles.
+#[derive(Debug)]
+struct ProfileKeyShareSelector;
+
+impl rustls::client::KeyShareSelector for ProfileKeyShareSelector {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        supported: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        if let Some(hint) = hint {
+            return rustls::client::KeyShareSelection::new().with(hint);
+        }
+        let Some(first) = supported.first() else {
+            return rustls::client::KeyShareSelection::new();
+        };
+        let mut selection = rustls::client::KeyShareSelection::new().with(0);
+        // Only pair a classical fallback when the leading group itself is a PQ hybrid
+        // (X25519MLKEM768 = 0x11EC, SecP384r1MLKEM1024 = 0x11ED, SecP256r1MLKEM768 = 0x11EB).
+        if matches!(u16::from(first.name()), 0x11EB..=0x11ED)
+            && let Some(idx) = supported
+                .iter()
+                .position(|g| !matches!(u16::from(g.name()), 0x11EB..=0x11ED))
+        {
+            selection.insert(idx);
+        }
+        selection
     }
 }
 
