@@ -4,6 +4,7 @@ members = [
     "crates/rtci-chat-crypto",
     "crates/rtci-chat-protocol",
     "crates/rtci-chat-mls",
+    "crates/rtci-chat-sframe",
     "crates/rtci-chat-transport",
     "crates/rtci-chat-mesh",
     "crates/rtci-chat-relay",
@@ -36,6 +37,7 @@ rust-version = "1.91"
 rtci-chat-crypto = { path = "crates/rtci-chat-crypto" }
 rtci-chat-protocol = { path = "crates/rtci-chat-protocol" }
 rtci-chat-mls = { path = "crates/rtci-chat-mls" }
+rtci-chat-sframe = { path = "crates/rtci-chat-sframe" }
 rtci-chat-transport = { path = "crates/rtci-chat-transport" }
 rtci-chat-mesh = { path = "crates/rtci-chat-mesh" }
 rtci-chat-relay = { path = "crates/rtci-chat-relay" }
@@ -55,6 +57,7 @@ rtci = "0.8.3"
 rtci-stream-driver = { version = "0.8.3", default-features = false, features = ["peer", "runtime-tokio"] }
 rtci-audio = { version = "0.8.3", default-features = false }
 rtci-capture = { version = "0.8.3", default-features = false }
+rtci-sframe = { version = "0.8.3", default-features = false }
 rtci-simnet = { version = "0.8.3", default-features = false }
 rtci-turn = { version = "0.8.3", default-features = false }
 rtci-video = { version = "0.8.3", default-features = false }
