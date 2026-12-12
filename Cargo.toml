@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/parolnet-crypto",
     "crates/parolnet-protocol",
+    "crates/parolnet-mls",
     "crates/parolnet-transport",
     "crates/parolnet-mesh",
     "crates/parolnet-relay",
@@ -34,6 +35,7 @@ rust-version = "1.91"
 # Workspace internal
 parolnet-crypto = { path = "crates/parolnet-crypto" }
 parolnet-protocol = { path = "crates/parolnet-protocol" }
+parolnet-mls = { path = "crates/parolnet-mls" }
 parolnet-transport = { path = "crates/parolnet-transport" }
 parolnet-mesh = { path = "crates/parolnet-mesh" }
 parolnet-relay = { path = "crates/parolnet-relay" }

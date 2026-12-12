@@ -14,6 +14,7 @@ path = "src/lib.rs"
 parolnet-clause = { path = "../parolnet-clause" }
 parolnet-crypto = { workspace = true }
 parolnet-protocol = { workspace = true }
+parolnet-mls = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
@@ -29,6 +30,7 @@ parolnet-clause = { path = "../parolnet-clause" }
 # `test-hooks`: state near a counter limit without 2^16 sends (PNP-009-MUST-078 to MUST-081).
 parolnet-crypto = { workspace = true, features = ["test-hooks"] }
 parolnet-protocol = { workspace = true }
+parolnet-mls = { workspace = true }
 parolnet-transport = { workspace = true }
 parolnet-mesh = { workspace = true }
 parolnet-relay = { workspace = true }

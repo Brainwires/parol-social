@@ -1,12 +1,16 @@
 # PNP-001: ParolNet Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.25
-### Date: 2026-12-07
+### Version: 0.26
+### Date: 2026-12-12
 
 ---
 
 ## Changelog
+
+**v0.26 (2026-12-12) — Message types 0x19–0x1D for PNP-012 (MLS Groups)**
+
+- §3.4: codes `0x19 MLS_WELCOME`, `0x1A MLS_COMMIT`, `0x1B MLS_APP`, `0x1C MLS_PROPOSAL`, and `0x1D MLS_KEY_PACKAGE` are allocated to PNP-012 (MLS Groups, DRAFT). The reserved range is now `0x1E–0xFF`. No clause changes.
 
 **v0.25 (2026-12-07) — The register answer names its key's algorithm (wire-incompatible)**
 
@@ -299,7 +303,7 @@ In a post-quantum session (PNP-002 §11) the ratchet-header part of the AAD is t
 
 ### 3.4 Message Types
 
-Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0B are allocated by PNP-007 (Media & File Transfer). Codes 0x0C–0x12 are allocated by PNP-009 (Group Communication). Code 0x13 is allocated by PNP-002 (Handshake Protocol) for identity rotation. Code 0x15 is allocated by PNP-010 (File Transfer). Codes 0x16–0x18 are allocated by PNP-014 (Multi-Device Accounts). PNP-001 is the canonical registry — new message types MUST be assigned here in future revisions.
+Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0B are allocated by PNP-007 (Media & File Transfer). Codes 0x0C–0x12 are allocated by PNP-009 (Group Communication). Code 0x13 is allocated by PNP-002 (Handshake Protocol) for identity rotation. Code 0x15 is allocated by PNP-010 (File Transfer). Codes 0x16–0x18 are allocated by PNP-014 (Multi-Device Accounts). Codes 0x19–0x1D are allocated by PNP-012 (MLS Groups). PNP-001 is the canonical registry — new message types MUST be assigned here in future revisions.
 
 | Code | Name | Allocated By | Description |
 |------|------|-------------|-------------|
@@ -327,8 +331,13 @@ Codes 0x01–0x06 and 0x14 are allocated by this specification. Codes 0x07–0x0
 | 0x16 | DEVICE_LIST | PNP-014 | A signed device list of an account, or a request for one (PNP-014 §4.2) |
 | 0x17 | DEVICE_LINK | PNP-014 | Linking and unlinking between devices of one account (PNP-014 §4.3) |
 | 0x18 | DEVICE_SYNC | PNP-014 | A copy, for the sender's own devices, of a message the sender sent (PNP-014 §4.4) |
+| 0x19 | MLS_WELCOME | PNP-012 | RFC 9420 MLS Welcome inviting a device into a group (PNP-012 §7.1) |
+| 0x1A | MLS_COMMIT | PNP-012 | RFC 9420 MLS Commit advancing a group epoch (PNP-012 §7.1) |
+| 0x1B | MLS_APP | PNP-012 | RFC 9420 MLS Application message carrying bucket-padded group content (PNP-012 §7.1, §8) |
+| 0x1C | MLS_PROPOSAL | PNP-012 | RFC 9420 MLS Proposal queued for the next Commit (PNP-012 §7.1) |
+| 0x1D | MLS_KEY_PACKAGE | PNP-012 | RFC 9420 MLS KeyPackage published by a device (PNP-012 §7.1) |
 
-Codes 0x19–0xFF are reserved for future assignment.
+Codes 0x1E–0xFF are reserved for future assignment.
 
 Implementations MUST treat unrecognized message type codes as DECOY and silently discard them after decryption. **PNP-001-MUST-008**
 

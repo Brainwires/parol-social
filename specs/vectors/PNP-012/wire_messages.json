@@ -1,0 +1,25 @@
+{
+  "clauses": [
+    "PNP-012-MUST-017",
+    "PNP-012-MUST-018"
+  ],
+  "description": "PNP-001 §3.4 MLS message type codes (0x19..=0x1D) and deterministic CBOR encodings for MlsGroupMessageBody and MlsKeyPackageBody (PNP-012 §7).",
+  "input": {
+    "group_id": "259883ce93cf9f919735f4c693ec809c7e2b05d75e458197b208f87d44f4fe1b",
+    "epoch": 7,
+    "sample_mls_bytes": "00010002deadbeef"
+  },
+  "expected": {
+    "message_types": {
+      "MLS_WELCOME": 25,
+      "MLS_COMMIT": 26,
+      "MLS_APP": 27,
+      "MLS_PROPOSAL": 28,
+      "MLS_KEY_PACKAGE": 29
+    },
+    "first_reserved_code": 30,
+    "group_message_body_cbor": "a4617601636d6c734800010002deadbeef6565706f6368076867726f75705f69645820259883ce93cf9f919735f4c693ec809c7e2b05d75e458197b208f87d44f4fe1b",
+    "key_package_body_cbor": "a26176016b6b65795f7061636b6167654800010002deadbeef",
+    "max_mls_message_bytes": 65536
+  }
+}

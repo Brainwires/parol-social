@@ -1753,7 +1753,7 @@ fn the_codes_of_section_4_1_are_allocated() {
     assert_eq!(MessageType::from_u8(0x16), Some(MessageType::DeviceList));
     assert_eq!(MessageType::from_u8(0x17), Some(MessageType::DeviceLink));
     assert_eq!(MessageType::from_u8(0x18), Some(MessageType::DeviceSync));
-    assert_eq!(MessageType::from_u8(0x19), None);
+    assert_eq!(MessageType::from_u8(0x1E), None);
     assert_eq!(HandshakeType::LinkInit as u8, 0x20);
     assert_eq!(HandshakeType::LinkResp as u8, 0x21);
     assert_eq!(HandshakeType::LinkSasConfirm as u8, 0x22);
