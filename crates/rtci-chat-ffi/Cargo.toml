@@ -1,0 +1,29 @@
+[package]
+name = "rtci-chat-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Mobile Core C-ABI (ABI v1) and Swift/Kotlin bindings for RTCI Chat on iOS and Android"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+rtci-chat-app.workspace = true
+rtci-chat-crypto.workspace = true
+rtci-chat-protocol.workspace = true
+rtci-chat-rtc.workspace = true
+rtci-chat-store.workspace = true
+rtci-chat-transfer.workspace = true
+
+base64.workspace = true
+chacha20poly1305.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

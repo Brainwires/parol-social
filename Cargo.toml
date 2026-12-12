@@ -19,6 +19,7 @@ members = [
     "crates/rtci-chat-rtc",
     "crates/rtci-chat-store",
     "crates/rtci-chat-app",
+    "crates/rtci-chat-ffi",
     "crates/rtci-chat-transfer",
     "crates/rtci-chat-simnet",
     "xtask",
@@ -46,6 +47,7 @@ rtci-chat-relay = { path = "crates/rtci-chat-relay" }
 rtci-chat-core = { path = "crates/rtci-chat-core", default-features = false }
 rtci-chat-rtc = { path = "crates/rtci-chat-rtc" }
 rtci-chat-app = { path = "crates/rtci-chat-app" }
+rtci-chat-ffi = { path = "crates/rtci-chat-ffi" }
 rtci-chat-store = { path = "crates/rtci-chat-store" }
 rtci-chat-transfer = { path = "crates/rtci-chat-transfer" }
 
