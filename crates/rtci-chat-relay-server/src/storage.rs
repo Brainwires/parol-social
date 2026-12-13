@@ -349,6 +349,7 @@ impl From<std::io::Error> for SealedStorageError {
 /// byte buffer automatically on drop (zero-on-pop / zero-on-expire / zero-on-evict;
 /// RCP-016-MUST-021).
 struct StoredSealedEnvelope {
+    receipt_id: u64,
     envelope_bytes: Vec<u8>,
     stored_at_ms: u64,
     expires_at_ms: u64,
@@ -381,6 +382,8 @@ struct DurableMailboxRecord {
 
 #[derive(Serialize, Deserialize)]
 struct DurableEnvelopeEntry {
+    #[serde(default)]
+    receipt_id: u64,
     #[serde(with = "serde_bytes")]
     envelope_bytes: Vec<u8>,
     stored_at_ms: u64,
@@ -410,6 +413,7 @@ pub struct SealedMailboxStore {
     mailboxes: HashMap<[u8; 32], Vec<StoredSealedEnvelope>>,
     auth_verifiers: HashMap<[u8; 32], Vec<DeliveryAuthVerifier>>,
     total_bytes: usize,
+    next_receipt_id: u64,
     config: SealedMailboxConfig,
     persistence: Option<PersistentBacking>,
 }
@@ -419,6 +423,9 @@ impl Default for SealedMailboxStore {
         Self::new()
     }
 }
+
+/// One peeked sealed envelope entry paired with its two-phase receipt ID.
+pub type PeekedSealedEnvelope = (u64, Zeroizing<Vec<u8>>);
 
 impl SealedMailboxStore {
     /// Create an in-memory hardened mailbox store with default RCP-016 §8.4 limits.
@@ -432,6 +439,7 @@ impl SealedMailboxStore {
             mailboxes: HashMap::new(),
             auth_verifiers: HashMap::new(),
             total_bytes: 0,
+            next_receipt_id: 1,
             config,
             persistence: None,
         }
@@ -457,6 +465,7 @@ impl SealedMailboxStore {
             mailboxes: HashMap::new(),
             auth_verifiers: HashMap::new(),
             total_bytes: 0,
+            next_receipt_id: 1,
             config,
             persistence: Some(PersistentBacking {
                 path: path.clone(),
@@ -581,6 +590,8 @@ impl SealedMailboxStore {
             .clamp(MIN_SEALED_TTL_MS, MAX_SEALED_TTL_MS);
         let expires_at_ms = now_ms.saturating_add(clamped_ttl);
 
+        let receipt_id = self.next_receipt_id;
+        self.next_receipt_id = self.next_receipt_id.wrapping_add(1).max(1);
         let queue = self.mailboxes.entry(mailbox_target).or_default();
         let mut freed = 0usize;
         for _ in 0..planned_evictions.count {
@@ -589,6 +600,7 @@ impl SealedMailboxStore {
             // `evicted` drops here and zeroizes its buffer (RCP-016-MUST-021).
         }
         queue.push(StoredSealedEnvelope {
+            receipt_id,
             envelope_bytes,
             stored_at_ms: now_ms,
             expires_at_ms,
@@ -639,6 +651,93 @@ impl SealedMailboxStore {
             "sealed mailbox drained"
         );
         Ok(delivered)
+    }
+
+    /// Two-phase receive (step 1): return `(receipt_id, envelope_bytes)` for all non-expired
+    /// sealed envelopes queued for `mailbox_target` WITHOUT deleting them yet.
+    ///
+    /// Expired envelopes are purged and zeroized immediately (RCP-016-MUST-020, MUST-021).
+    /// Call [`ack`](Self::ack) once the client has persisted the decrypted messages to delete
+    /// and zeroize the delivered receipts.
+    pub fn peek_with_ids(
+        &mut self,
+        mailbox_target: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<Vec<PeekedSealedEnvelope>, SealedStorageError> {
+        let mut expired = 0usize;
+        let mut freed = 0usize;
+        let mut out = Vec::new();
+        let mut remove_empty = false;
+
+        if let Some(queue) = self.mailboxes.get_mut(mailbox_target) {
+            let before = queue.len();
+            queue.retain(|entry| {
+                let keep = now_ms < entry.expires_at_ms;
+                if !keep {
+                    freed += entry.envelope_bytes.len();
+                }
+                keep
+            });
+            expired = before - queue.len();
+            for entry in queue.iter() {
+                out.push((
+                    entry.receipt_id,
+                    Zeroizing::new(entry.envelope_bytes.clone()),
+                ));
+            }
+            remove_empty = queue.is_empty();
+        }
+        if remove_empty {
+            self.mailboxes.remove(mailbox_target);
+        }
+        self.total_bytes -= freed;
+        if expired > 0 {
+            self.flush_if_persistent()?;
+        }
+        Ok(out)
+    }
+
+    /// Two-phase receive (step 2): delete and zeroize the queued envelopes in `mailbox_target`
+    /// whose receipt IDs are listed in `ids` (RCP-016-MUST-021).
+    ///
+    /// Returns the number of envelopes removed and zeroized.
+    pub fn ack(
+        &mut self,
+        mailbox_target: &[u8; 32],
+        ids: &[u64],
+    ) -> Result<usize, SealedStorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let Some(queue) = self.mailboxes.get_mut(mailbox_target) else {
+            return Ok(0);
+        };
+        let mut removed = 0usize;
+        let mut freed = 0usize;
+        queue.retain(|entry| {
+            let acked = ids.contains(&entry.receipt_id);
+            if acked {
+                removed += 1;
+                freed += entry.envelope_bytes.len();
+            }
+            // Dropped entries run `StoredSealedEnvelope::drop` and zeroize `envelope_bytes`.
+            !acked
+        });
+        let empty = queue.is_empty();
+        if empty {
+            self.mailboxes.remove(mailbox_target);
+        }
+        self.total_bytes -= freed;
+        if removed > 0 {
+            self.flush_if_persistent()?;
+            tracing::debug!(
+                active_mailboxes = self.mailboxes.len(),
+                total_bytes = self.total_bytes,
+                acked = removed,
+                "sealed mailbox receipts acknowledged and zeroized"
+            );
+        }
+        Ok(removed)
     }
 
     /// Purge and zeroize all expired sealed envelopes across all mailboxes (`now_ms >= expires_at_ms`)
@@ -718,6 +817,7 @@ impl SealedMailboxStore {
             let entries = queue
                 .iter()
                 .map(|e| DurableEnvelopeEntry {
+                    receipt_id: e.receipt_id,
                     envelope_bytes: e.envelope_bytes.clone(),
                     stored_at_ms: e.stored_at_ms,
                     expires_at_ms: e.expires_at_ms,
@@ -862,8 +962,19 @@ impl SealedMailboxStore {
                         "persisted envelope failed outer wire validation".into(),
                     ));
                 }
+                let receipt_id = if entry.receipt_id == 0 {
+                    let id = self.next_receipt_id;
+                    self.next_receipt_id = self.next_receipt_id.wrapping_add(1).max(1);
+                    id
+                } else {
+                    if entry.receipt_id >= self.next_receipt_id {
+                        self.next_receipt_id = entry.receipt_id.wrapping_add(1).max(1);
+                    }
+                    entry.receipt_id
+                };
                 self.total_bytes += entry.envelope_bytes.len();
                 live_entries.push(StoredSealedEnvelope {
+                    receipt_id,
                     envelope_bytes: entry.envelope_bytes,
                     stored_at_ms: entry.stored_at_ms,
                     expires_at_ms: entry.expires_at_ms,

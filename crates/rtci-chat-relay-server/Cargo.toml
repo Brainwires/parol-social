@@ -21,7 +21,10 @@ zeroize.workspace = true
 rtci-chat-mesh.workspace = true
 rtci-chat-mls.workspace = true
 rtci-chat-protocol.workspace = true
+rtci-chat-sfu.workspace = true
 rtci-chat-transport.workspace = true
+rtci.workspace = true
+bytes = "1.12"
 axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 serde.workspace = true
@@ -52,6 +55,7 @@ serde_bytes.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+rtci-chat-sframe.workspace = true
 tokio-tungstenite.workspace = true
 
 [features]

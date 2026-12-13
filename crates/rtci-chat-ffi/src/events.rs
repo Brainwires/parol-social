@@ -8,8 +8,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use rtci_chat_app::{
-    AppEvent, CallInfo, ChatMessage, Contact, DeliveryState, DeviceView, GroupMessage, GroupView,
-    PathRoute, PathState, RelayState,
+    AppEvent, CallInfo, ChatMessage, Contact, DeliveryState, DeviceView, GroupCallInfo,
+    GroupMessage, GroupView, PathRoute, PathState, RelayState,
 };
 use serde::Serialize;
 use tokio::sync::{Notify, mpsc};
@@ -182,6 +182,13 @@ pub(crate) enum FfiEvent {
         group_id: String,
         epoch: u64,
     },
+    GroupCall {
+        call: GroupCallInfo,
+    },
+    GroupCallSpeaker {
+        call_id: String,
+        peer_id: String,
+    },
 }
 
 impl From<AppEvent> for FfiEvent {
@@ -332,6 +339,10 @@ impl From<AppEvent> for FfiEvent {
             AppEvent::GroupMessage(message) => Self::GroupMessage { message },
             AppEvent::GroupForkDetected { group_id, epoch } => {
                 Self::GroupForkDetected { group_id, epoch }
+            }
+            AppEvent::GroupCall(call) => Self::GroupCall { call },
+            AppEvent::GroupCallSpeaker { call_id, peer_id } => {
+                Self::GroupCallSpeaker { call_id, peer_id }
             }
         }
     }

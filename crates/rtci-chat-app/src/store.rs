@@ -1159,6 +1159,21 @@ impl Store {
         Ok(self.writer.submit(ops)?)
     }
 
+    /// Read a key from the SQLCipher-encrypted `kv` settings table (zero schema bump).
+    pub fn load_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let key = key.to_owned();
+        let bytes = self.writer.call(move |db| db.setting(&key))??;
+        Ok(bytes.and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    /// Persist a key/value pair into the SQLCipher-encrypted `kv` settings table.
+    pub fn put_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        Ok(self.writer.submit(vec![Op::PutSetting {
+            key: key.to_owned(),
+            value: value.as_bytes().to_vec(),
+        }])?)
+    }
+
     /// Persist what changed in `state` since the last save (or load). Returns without
     /// waiting for the commit; an error can also report that an earlier commit failed.
     pub fn save_state(&self, state: &State) -> Result<(), AppError> {

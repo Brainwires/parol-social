@@ -344,6 +344,10 @@ impl MlsEngine {
         self.groups.values().map(ActiveGroup::view).collect()
     }
 
+    pub(crate) fn group(&self, group_id: &str) -> Option<&MlsGroup> {
+        self.groups.get(group_id).map(|g| &g.group)
+    }
+
     /// Stored chat history for one MLS group.
     pub(crate) fn group_messages(&self, group_id: &str) -> Vec<GroupMessage> {
         self.groups

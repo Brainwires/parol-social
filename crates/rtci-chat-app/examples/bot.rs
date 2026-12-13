@@ -457,6 +457,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "group_id": group_id,
                         "epoch": epoch,
                     })),
+                    AppEvent::GroupCall(info) => out(json!({
+                        "event": "group_call",
+                        "call": info,
+                    })),
+                    AppEvent::GroupCallSpeaker { call_id, peer_id } => out(json!({
+                        "event": "group_call_speaker",
+                        "call_id": call_id,
+                        "peer_id": peer_id,
+                    })),
                 }
             }
             line = stdin.next_line() => {

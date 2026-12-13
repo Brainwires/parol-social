@@ -32,6 +32,7 @@ fn relay_only_call(
             send_opus: sends,
             recv_vp8: true,
             send_vp8: sends,
+            ..Default::default()
         },
         polite: !sends,
         srtp_key_lifetime: lifetime,

@@ -24,9 +24,9 @@ use gpui_component::progress::Progress;
 use rtci_chat_app::KeyStorage;
 use rtci_chat_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
-    DeliveryState, DeviceView, Direction, EphemeralPreset, GroupMessage, GroupView,
-    LINK_DEVICE_WARNING, PathRoute, PathState, Reaction, RelayState, TransferInfo,
-    link_code_for_copying, pairing_code_text,
+    DeliveryState, DeviceView, Direction, EphemeralPreset, GroupCallInfo, GroupCallState,
+    GroupMessage, GroupView, LINK_DEVICE_WARNING, PathRoute, PathState, Reaction, RelayState,
+    TransferInfo, link_code_for_copying, pairing_code_text,
 };
 
 use crate::call::{CallSession, DeviceLists, MediaOptions};
@@ -467,6 +467,10 @@ pub struct ChatView {
     group_add_peer_input: Entity<InputState>,
     new_group_members: BTreeSet<String>,
     show_group_members: bool,
+    /// Active RCP-013 SFrame + SFU group calls keyed by `group_id`.
+    active_group_calls: HashMap<String, GroupCallInfo>,
+    /// Last reported active speaker (`call_id -> peer_id`) from RFC 6464 audio level.
+    group_call_speaker: HashMap<String, String>,
 }
 
 impl ChatView {
@@ -644,6 +648,8 @@ impl ChatView {
             group_add_peer_input,
             new_group_members: BTreeSet::new(),
             show_group_members: false,
+            active_group_calls: HashMap::new(),
+            group_call_speaker: HashMap::new(),
         }
     }
 
@@ -1075,6 +1081,17 @@ impl ChatView {
                     "Security warning: fork detected in group {} at epoch {epoch}. Sending halted.",
                     rtci_chat_app::short_id(&group_id)
                 ));
+            }
+            AppEvent::GroupCall(info) => {
+                if info.state == GroupCallState::Ended {
+                    self.active_group_calls.remove(&info.group_id);
+                    self.group_call_speaker.remove(&info.call_id);
+                } else {
+                    self.active_group_calls.insert(info.group_id.clone(), info);
+                }
+            }
+            AppEvent::GroupCallSpeaker { call_id, peer_id } => {
+                self.group_call_speaker.insert(call_id, peer_id);
             }
         }
         cx.notify();

@@ -18,6 +18,7 @@ fn config() -> RtcConfig {
             recv_opus: true,
             send_vp8: true,
             send_opus: true,
+            ..Default::default()
         },
         ..Default::default()
     }

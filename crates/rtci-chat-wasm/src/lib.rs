@@ -21,6 +21,8 @@ pub mod circuit;
 pub mod federation;
 pub mod mls;
 pub mod pairing;
+pub mod sealed_sender;
+pub mod sframe;
 pub mod storage;
 pub mod transfer;
 pub mod websocket;

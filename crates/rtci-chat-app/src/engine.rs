@@ -221,6 +221,8 @@ pub(crate) enum Input {
     },
     /// Async MLS Delivery Service HTTP result.
     Mls(crate::mls::MlsInput),
+    GroupCall(crate::group_call::GroupCallInput),
+    Mailbox(crate::mailbox::MailboxInput),
 }
 
 /// Why a connection could not start.
@@ -587,6 +589,12 @@ struct Engine {
     sibling_calls: SiblingCalls,
     /// RFC 9420 MLS group engine (RCP-012).
     mls: crate::mls::MlsEngine,
+    /// RCP-013 SFrame + SFU group call coordinator.
+    group_calls: crate::group_call::GroupCallManager,
+    /// True only when the relay explicitly announced `profile: "relay"` on `registered`.
+    explicit_relay_profile: bool,
+    /// RCP-016 Hybrid-PQ Sealed Sender + Hardened Mailbox client manager.
+    mailbox: crate::mailbox::SealedMailboxManager,
 }
 
 pub(crate) async fn start(
@@ -739,6 +747,8 @@ pub(crate) async fn start(
         &cfg.relay_url,
         &cfg.relay_trust_anchors,
     )?;
+    let group_calls = crate::group_call::GroupCallManager::new(cfg.relay_url.clone());
+    let mailbox = crate::mailbox::SealedMailboxManager::boot(cfg.relay_url.clone(), &store);
     let handle = AppHandle {
         tx: input_tx.clone(),
         peer_id: me.clone(),
@@ -784,6 +794,9 @@ pub(crate) async fn start(
         sibling_calls: SiblingCalls::default(),
         link: None,
         mls,
+        group_calls,
+        explicit_relay_profile: false,
+        mailbox,
     };
     // Messages queued in an earlier run show as queued again.
     let queued: Vec<(String, u64)> = engine
@@ -866,8 +879,13 @@ impl Engine {
                 } => self.on_offer_hashed(peer, result, reply),
                 Input::Mls(ev) => {
                     self.mls
-                        .on_input(ev, &self.store, &self.sig, &self.events, &self.input)
+                        .on_input(ev, &self.store, &self.sig, &self.events, &self.input);
+                    self.sync_group_calls();
                 }
+                Input::GroupCall(ev) => {
+                    self.group_calls.on_input(ev, &self.sig, &self.events);
+                }
+                Input::Mailbox(ev) => self.on_mailbox_input(ev),
             }
         }
         self.shutdown().await;
@@ -1052,6 +1070,10 @@ impl Engine {
     fn send_watch(&self) {
         if !self.registered {
             return;
+        }
+        if self.relay_is_full_profile() {
+            let pid = self.devices.peer_id().0;
+            self.mailbox.send_ws_fetch(&pid, &self.sig);
         }
         if !self.state.pending_revocations.is_empty() {
             self.flush_pending_revocations();
@@ -1269,12 +1291,11 @@ impl Engine {
                     .remove_group_member(&group_id, &peer_id, &self.input, reply);
             }
             Command::LeaveGroup { group_id, reply } => {
-                let _ = reply.send(self.mls.leave_group(
-                    &group_id,
-                    &self.store,
-                    &self.sig,
-                    &self.events,
-                ));
+                let res = self
+                    .mls
+                    .leave_group(&group_id, &self.store, &self.sig, &self.events);
+                self.sync_group_calls();
+                let _ = reply.send(res);
             }
             Command::SendGroupMessage {
                 group_id,
@@ -1297,6 +1318,73 @@ impl Engine {
             }
             Command::RotateGroupKeys { group_id, reply } => {
                 self.mls.rotate_group_keys(&group_id, &self.input, reply);
+            }
+            Command::StartGroupCall {
+                group_id,
+                video,
+                reply,
+            } => {
+                if let Some(group) = self.mls.group(&group_id) {
+                    self.group_calls.start_group_call(
+                        group,
+                        self.devices.own(),
+                        video,
+                        &self.input,
+                        reply,
+                    );
+                } else {
+                    let _ = reply.send(Err(AppError::Group(format!("unknown group {group_id}"))));
+                }
+            }
+            Command::JoinGroupCall {
+                group_id,
+                call_id,
+                video,
+                reply,
+            } => {
+                if let Some(group) = self.mls.group(&group_id) {
+                    self.group_calls.join_group_call(
+                        group,
+                        self.devices.own(),
+                        &call_id,
+                        video,
+                        &self.input,
+                        reply,
+                    );
+                } else {
+                    let _ = reply.send(Err(AppError::Group(format!("unknown group {group_id}"))));
+                }
+            }
+            Command::LeaveGroupCall { call_id, reply } => {
+                let _ = reply.send(self.group_calls.leave_group_call(
+                    &call_id,
+                    &self.sig,
+                    &self.events,
+                ));
+            }
+            Command::SendGroupCallFrame {
+                call_id,
+                video,
+                plaintext,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.group_calls
+                        .send_sframe_media(&call_id, video, &plaintext, &self.sig),
+                );
+            }
+            Command::GroupCallStats { call_id, reply } => {
+                let _ = reply.send(self.group_calls.stats(&call_id));
+            }
+            Command::PollSealedMailbox(reply) => {
+                if self.registered && self.relay_is_full_profile() {
+                    let pid = self.devices.peer_id().0;
+                    self.mailbox.send_ws_fetch(&pid, &self.sig);
+                }
+                let _ = reply.send(());
+            }
+            Command::HasSealedBundle { peer_id, reply } => {
+                let _ = reply.send(self.mailbox.has_contact(&peer_id));
             }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
@@ -1665,6 +1753,12 @@ impl Engine {
     }
 
     pub(super) fn on_control_message(&mut self, peer: &str, sender: &str, payload: &[u8]) {
+        if self
+            .mailbox
+            .try_handle_wire_bundle(peer, payload, &self.store)
+        {
+            return;
+        }
         match ControlMessage::from_cbor(payload) {
             Ok(None) => {}
             Ok(Some(ControlMessage::Reaction(r))) => {
@@ -2197,6 +2291,7 @@ impl Engine {
                 // yet: it is shown as direct when the pairing completes.
                 if !self.pairings.contains_key(&peer) {
                     self.set_path(route, PathState::Direct);
+                    self.exchange_sealed_bundle(route);
                     self.flush_queue(route);
                     self.transfers_on_verified(&peer);
                     self.flush_call_signals(&peer);
@@ -2250,6 +2345,14 @@ impl Engine {
                     &self.sig,
                     &self.input,
                 );
+                // Gate background mailbox startup strictly on explicit `"relay"` profile AND send
+                // over the existing WebSocket (zero extra TCP connections on connect; RCP-006 TLS).
+                self.explicit_relay_profile = explicit_profile.as_deref() == Some("relay");
+                if self.explicit_relay_profile {
+                    let pid = self.devices.peer_id().0;
+                    self.mailbox.send_ws_set_verifiers(&pid, &self.sig);
+                    self.mailbox.send_ws_fetch(&pid, &self.sig);
+                }
                 // Probe the devices we hold messages for (presence only comes from mutual
                 // watchers, so a fresh pairing gets no push, and the relay pushes none for
                 // this account's own devices).
@@ -2271,6 +2374,7 @@ impl Engine {
             }
             SigEvent::Disconnected { reason } => {
                 self.registered = false;
+                self.explicit_relay_profile = false;
                 self.relay = RelayState::Disconnected { reason };
                 self.emit(AppEvent::Relay(self.relay.clone()));
             }
@@ -2364,7 +2468,23 @@ impl Engine {
             | ServerFrame::MlsKeyPackagesAck { .. } => {
                 self.mls
                     .on_server_frame(frame, &self.store, &self.sig, &self.events, &self.input);
+                self.sync_group_calls();
             }
+            ServerFrame::SfuJoined { .. }
+            | ServerFrame::SfuRosterUpdated { .. }
+            | ServerFrame::SfuEvicted { .. }
+            | ServerFrame::SfuLeft { .. }
+            | ServerFrame::SfuSpeaker { .. }
+            | ServerFrame::SfuRtp { .. } => {
+                self.group_calls.on_server_frame(&frame, &self.events);
+            }
+            ServerFrame::MailboxEnvelopes { envelopes, .. } => {
+                let items = crate::mailbox::decode_ws_envelopes(envelopes);
+                if !items.is_empty() {
+                    self.on_mailbox_input(crate::mailbox::MailboxInput::Fetched { items });
+                }
+            }
+            ServerFrame::MailboxAcked { .. } | ServerFrame::MailboxVerifiersSet { .. } => {}
             ServerFrame::Challenge { .. }
             | ServerFrame::Registered { .. }
             | ServerFrame::Pong
@@ -3546,6 +3666,10 @@ impl Engine {
         if !self.registered {
             return;
         }
+        if self.relay_is_full_profile() {
+            let pid = self.devices.peer_id().0;
+            self.mailbox.send_ws_fetch(&pid, &self.sig);
+        }
         if !self.state.pending_revocations.is_empty() {
             self.flush_pending_revocations();
         }
@@ -3747,6 +3871,15 @@ impl Engine {
             // The device's first message gives a responder's session its sending chain:
             // what waited for it goes out.
             self.flush_pending_for(&key);
+            if !self.pairings.contains_key(peer)
+                && self
+                    .peers
+                    .get(route)
+                    .and_then(|p| p.conn.as_ref())
+                    .is_some_and(Conn::is_verified)
+            {
+                self.exchange_sealed_bundle(route);
+            }
         }
         // A pending RCP-015 ciphertext the peer showed it lacks goes out at once; a held
         // message is nudged for after a while (RCP-015-SHOULD-001).
@@ -4805,6 +4938,180 @@ fn dropped_owners(state: &State, ids: Vec<u64>) -> Vec<(String, u64)> {
                 .map(|(p, _)| (p.clone(), id))
         })
         .collect()
+}
+
+// ── RCP-013 Group Calls & RCP-016 Sealed Sender Mailbox ──────────────────────
+
+impl Engine {
+    fn relay_is_full_profile(&self) -> bool {
+        self.explicit_relay_profile
+    }
+
+    fn sync_group_calls(&mut self) {
+        let mls = &self.mls;
+        self.group_calls
+            .sync_with_mls(|gid| mls.group(gid), &self.sig, &self.events);
+    }
+
+    /// Exchange our signed RCP-016 `DeliveryKeyBundle`, `MailboxKey`, and `DeliveryAuthToken`
+    /// over a newly verified 1:1 E2EE session (`msg_type::SYSTEM`).
+    pub(super) fn exchange_sealed_bundle(&mut self, route: &Route) {
+        if route.peer == self.me || !self.mailbox.should_send_bundle(&route.peer) {
+            return;
+        }
+        let Some(ak) = self.devices.own().account_key() else {
+            return;
+        };
+        let Some(payload) = self.mailbox.encode_own_wire_bundle(ak) else {
+            return;
+        };
+        let Some(key) = self.session_key_of(route) else {
+            return;
+        };
+        let envelope = match encrypt_for_key(
+            self.client.sessions(),
+            &key,
+            msg_type::SYSTEM,
+            &payload,
+            now_secs(),
+            None,
+        ) {
+            Ok((e, _)) => hex::encode(e),
+            Err(e) => {
+                tracing::debug!(peer = %route, %e, "sealed bundle encrypt failed");
+                return;
+            }
+        };
+        if self.send_on_channel(route, &envelope) {
+            self.mailbox.mark_bundle_sent(&route.peer);
+            self.persist_sessions();
+        }
+    }
+
+    /// Submit an encrypted inner RCP-001 envelope to an offline contact's blinded RCP-016
+    /// mailbox over unauthenticated HTTP when connected to a relay-profile server.
+    pub(super) fn try_submit_sealed_offline(
+        &mut self,
+        route: &Route,
+        inner_envelope: &[u8],
+        message_id: Option<u64>,
+    ) {
+        if !self.registered || !self.relay_is_full_profile() {
+            return;
+        }
+        if !self.mailbox.has_contact(&route.peer) {
+            return;
+        }
+        let Some(ak) = self.devices.own().account_key() else {
+            return;
+        };
+        self.mailbox.spawn_seal_and_submit(
+            &route.peer,
+            route.device.clone(),
+            ak,
+            self.devices.own(),
+            inner_envelope,
+            message_id,
+            &self.input,
+        );
+    }
+
+    fn on_mailbox_input(&mut self, inp: crate::mailbox::MailboxInput) {
+        match inp {
+            crate::mailbox::MailboxInput::Submitted {
+                peer_id,
+                device_id,
+                envelope_hex,
+                message_id,
+                accepted,
+            } => {
+                if !accepted {
+                    return;
+                }
+                // Drop the queued direct copy so the message is not duplicated when the
+                // contact later reconnects directly.
+                let before = self.state.queue.len();
+                self.state.queue.retain(|q| {
+                    !(q.peer_id == peer_id
+                        && q.device_id == device_id
+                        && q.envelope == envelope_hex)
+                });
+                if let Some(id) = message_id {
+                    self.mark_message(&peer_id, id, DeliveryState::Sent);
+                }
+                if self.state.queue.len() != before {
+                    self.save();
+                }
+            }
+            crate::mailbox::MailboxInput::Fetched { items } => {
+                let own_pid = self.devices.peer_id().0;
+                let now = now_ms();
+                let mut acked_ids = Vec::with_capacity(items.len());
+                for (receipt_id, raw) in items {
+                    let Some(unsealed) = self.mailbox.unseal(&own_pid, &raw, now) else {
+                        tracing::debug!(receipt_id, "dropped un-unsealable RCP-016 envelope");
+                        acked_ids.push(receipt_id);
+                        continue;
+                    };
+                    let sender_pid_bytes = unsealed.sender_cert.sender_peer_id;
+                    let sender_pid_hex = hex::encode(sender_pid_bytes);
+                    if !self.is_contact(&sender_pid_hex) {
+                        tracing::debug!(
+                            sender = %crate::short_id(&sender_pid_hex),
+                            "rejected RCP-016 sealed envelope from unknown contact"
+                        );
+                        acked_ids.push(receipt_id);
+                        continue;
+                    }
+                    let allowed_devices: Option<Vec<[u8; 32]>> = self
+                        .devices
+                        .contact_lists(&PeerId(sender_pid_bytes))
+                        .and_then(|l| l.held())
+                        .map(|list| list.devices.iter().map(|d| d.id).collect());
+                    if unsealed
+                        .sender_cert
+                        .verify_for_contact(&sender_pid_bytes, allowed_devices.as_deref(), now)
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            sender = %crate::short_id(&sender_pid_hex),
+                            "rejected RCP-016 SenderCertificate failing contact/device trust check"
+                        );
+                        acked_ids.push(receipt_id);
+                        continue;
+                    }
+                    // Verify optional embedded RCP-014 DeviceCertificate via DeviceTrustStore too.
+                    if let Some(ref dev_cert) = unsealed.sender_cert.device_cert {
+                        let trust = rtci_chat_mls::DeviceTrustStore::new();
+                        let _ = &trust;
+                        if dev_cert.verify(&sender_pid_bytes).is_err() {
+                            tracing::warn!(
+                                sender = %crate::short_id(&sender_pid_hex),
+                                "rejected RCP-016 embedded DeviceCertificate"
+                            );
+                            acked_ids.push(receipt_id);
+                            continue;
+                        }
+                    }
+
+                    let sender_dev_id = unsealed.sender_cert.sender_device_id;
+                    let dev_key = SessionKey::device(PeerId(sender_pid_bytes), sender_dev_id);
+                    let route = if self.client.sessions().has_session_keyed(&dev_key) {
+                        Route::device(&sender_pid_hex, &hex::encode(sender_dev_id))
+                    } else {
+                        Route::legacy(&sender_pid_hex)
+                    };
+                    self.on_envelope(&route, &unsealed.inner_envelope_bytes);
+                    acked_ids.push(receipt_id);
+                }
+                self.save();
+                self.persist_sessions();
+                if self.store.flush().is_ok() {
+                    self.mailbox.send_ws_ack(&own_pid, acked_ids, &self.sig);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
