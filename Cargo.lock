@@ -3873,6 +3873,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtci-chat-ffi"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "hex",
+ "rand 0.8.8",
+ "rtci-chat-app",
+ "rtci-chat-crypto",
+ "rtci-chat-protocol",
+ "rtci-chat-rtc",
+ "rtci-chat-store",
+ "rtci-chat-transfer",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "rtci-chat-mesh"
 version = "0.1.0"
 dependencies = [
