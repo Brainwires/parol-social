@@ -6,6 +6,7 @@ import { AddContact } from "./screens/AddContact.tsx";
 import { CallLayer } from "./screens/Call.tsx";
 import { Conversation, ConversationPlaceholder } from "./screens/Conversation.tsx";
 import { ConversationList } from "./screens/ConversationList.tsx";
+import { GroupScreen, NewGroup } from "./screens/Group.tsx";
 import { SasScreen } from "./screens/SasCheck.tsx";
 import { Settings } from "./screens/Settings.tsx";
 import { FirstRun, Loading, Locked, OtherTab, StartFailed } from "./screens/Start.tsx";
@@ -38,6 +39,10 @@ function Frame() {
           ? <SasScreen sas={sas} />
           : current.name === "conversation"
           ? <Conversation key={current.peerId} peerId={current.peerId} />
+          : current.name === "group"
+          ? <GroupScreen key={current.groupId} groupId={current.groupId} />
+          : current.name === "new-group"
+          ? <NewGroup />
           : current.name === "add"
           ? <AddContact />
           : current.name === "settings"

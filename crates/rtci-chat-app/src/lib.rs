@@ -64,6 +64,7 @@
 pub mod call;
 mod engine;
 pub mod ice;
+mod mls;
 pub mod qr;
 pub mod reconnect;
 pub mod relay_socket;
@@ -162,6 +163,12 @@ pub enum AppError {
     /// another device, a link already under way, or this device's own state.
     #[error("device link: {0}")]
     Link(String),
+    /// MLS group operation error (RCP-012).
+    #[error("group: {0}")]
+    Group(String),
+    /// Unknown MLS group id.
+    #[error("unknown group {0}")]
+    UnknownGroup(String),
     #[error("the app core has stopped")]
     Stopped,
 }
@@ -354,6 +361,47 @@ pub struct Reaction {
     pub sender_peer_id: String,
     pub emoji: String,
     pub timestamp_ms: u64,
+}
+
+/// One verified device leaf in an MLS group's ratchet tree (RCP-012 §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberView {
+    pub leaf_index: u32,
+    pub peer_id: String,
+    pub device_id: String,
+    pub device_key: String,
+}
+
+/// Summary view of an active MLS group (RCP-012).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupView {
+    pub group_id: String,
+    pub name: String,
+    pub epoch: u64,
+    pub members: Vec<GroupMemberView>,
+    pub fork_detected: bool,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// One chat message inside an MLS group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMessage {
+    pub id: u64,
+    pub group_id: String,
+    pub epoch: u64,
+    pub sender_peer_id: String,
+    pub sender_device_id: String,
+    pub direction: Direction,
+    pub text: String,
+    pub timestamp_ms: u64,
+    pub state: DeliveryState,
+    #[serde(default)]
+    pub wire_id: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
 }
 
 /// The direct path to a contact.
@@ -650,6 +698,22 @@ pub enum AppEvent {
         peer_id: String,
         device_id: Option<String>,
     },
+    /// A new MLS group was created locally or joined via Welcome (RCP-012).
+    GroupCreated(GroupView),
+    /// An MLS group advanced epoch, changed members, or updated metadata.
+    GroupUpdated(GroupView),
+    /// This device left or was removed from an MLS group.
+    GroupRemoved {
+        group_id: String,
+    },
+    /// An encrypted MLS group message was sent or received.
+    GroupMessage(GroupMessage),
+    /// A conflicting Commit was detected for an already-committed epoch (RCP-012-MUST-015):
+    /// further sends to this group are halted.
+    GroupForkDetected {
+        group_id: String,
+        epoch: u64,
+    },
 }
 
 /// A contact with its live state.
@@ -705,6 +769,8 @@ pub struct Snapshot {
     pub connected_siblings: Vec<String>,
     pub relay: RelayState,
     pub contacts: Vec<ContactView>,
+    /// Active RFC 9420 MLS groups (RCP-012).
+    pub groups: Vec<GroupView>,
     pub pairing_open: bool,
     /// The pairing code to display, while one is waiting for a contact: `None` as soon as a
     /// contact bootstrapped with it, it expired or it was cancelled (RCP-003-MUST-009,
@@ -835,6 +901,39 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), AppError>>,
     },
     MergeFork(oneshot::Sender<Result<(), AppError>>),
+    CreateGroup {
+        name: String,
+        member_peer_ids: Vec<String>,
+        reply: oneshot::Sender<Result<GroupView, AppError>>,
+    },
+    AddGroupMember {
+        group_id: String,
+        peer_id: String,
+        reply: oneshot::Sender<Result<GroupView, AppError>>,
+    },
+    RemoveGroupMember {
+        group_id: String,
+        peer_id: String,
+        reply: oneshot::Sender<Result<GroupView, AppError>>,
+    },
+    LeaveGroup {
+        group_id: String,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    SendGroupMessage {
+        group_id: String,
+        text: String,
+        reply: oneshot::Sender<Result<GroupMessage, AppError>>,
+    },
+    GroupMessages {
+        group_id: String,
+        reply: oneshot::Sender<Vec<GroupMessage>>,
+    },
+    Groups(oneshot::Sender<Vec<GroupView>>),
+    RotateGroupKeys {
+        group_id: String,
+        reply: oneshot::Sender<Result<GroupView, AppError>>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1250,6 +1349,95 @@ impl AppHandle {
     /// (RCP-014 §5.6, MUST-093, MUST-095, SHOULD-010). Only a link-capable device can.
     pub async fn merge_fork(&self) -> Result<(), AppError> {
         self.ask(Command::MergeFork).await?
+    }
+
+    /// Create a new MLS group (RCP-012) and optionally add initial member accounts by `PeerId`.
+    pub async fn create_group(
+        &self,
+        name: &str,
+        member_peer_ids: &[String],
+    ) -> Result<GroupView, AppError> {
+        let name = name.to_owned();
+        let member_peer_ids = member_peer_ids.to_vec();
+        self.ask(|reply| Command::CreateGroup {
+            name,
+            member_peer_ids,
+            reply,
+        })
+        .await?
+    }
+
+    /// Fetch KeyPackages for `peer_id` from the Delivery Service and add all of its active
+    /// devices to `group_id` via an atomic two-phase MLS Commit.
+    pub async fn add_group_member(
+        &self,
+        group_id: &str,
+        peer_id: &str,
+    ) -> Result<GroupView, AppError> {
+        let (group_id, peer_id) = (group_id.to_owned(), peer_id.to_owned());
+        self.ask(|reply| Command::AddGroupMember {
+            group_id,
+            peer_id,
+            reply,
+        })
+        .await?
+    }
+
+    /// Remove all leaves belonging to `peer_id` from `group_id` via a PCS-updating Commit.
+    pub async fn remove_group_member(
+        &self,
+        group_id: &str,
+        peer_id: &str,
+    ) -> Result<GroupView, AppError> {
+        let (group_id, peer_id) = (group_id.to_owned(), peer_id.to_owned());
+        self.ask(|reply| Command::RemoveGroupMember {
+            group_id,
+            peer_id,
+            reply,
+        })
+        .await?
+    }
+
+    /// Leave an MLS group, proposing removal of our own leaf and erasing local group state.
+    pub async fn leave_group(&self, group_id: &str) -> Result<(), AppError> {
+        let group_id = group_id.to_owned();
+        self.ask(|reply| Command::LeaveGroup { group_id, reply })
+            .await?
+    }
+
+    /// Encrypt and broadcast a text message to an MLS group (padded per RCP-012-MUST-020).
+    pub async fn send_group_message(
+        &self,
+        group_id: &str,
+        text: &str,
+    ) -> Result<GroupMessage, AppError> {
+        check_text_len(text)?;
+        let (group_id, text) = (group_id.to_owned(), text.to_owned());
+        self.ask(|reply| Command::SendGroupMessage {
+            group_id,
+            text,
+            reply,
+        })
+        .await?
+    }
+
+    /// Fetch persisted message history for an MLS group.
+    pub async fn group_messages(&self, group_id: &str) -> Result<Vec<GroupMessage>, AppError> {
+        let group_id = group_id.to_owned();
+        self.ask(|reply| Command::GroupMessages { group_id, reply })
+            .await
+    }
+
+    /// List all active MLS groups.
+    pub async fn groups(&self) -> Result<Vec<GroupView>, AppError> {
+        self.ask(Command::Groups).await
+    }
+
+    /// Perform a PCS leaf self-update Commit on `group_id` (RCP-012-MUST-025).
+    pub async fn rotate_group_keys(&self, group_id: &str) -> Result<GroupView, AppError> {
+        let group_id = group_id.to_owned();
+        self.ask(|reply| Command::RotateGroupKeys { group_id, reply })
+            .await?
     }
 
     /// Close every connection, save state and stop the core.

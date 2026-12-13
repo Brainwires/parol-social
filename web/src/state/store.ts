@@ -9,6 +9,8 @@ import type {
   ChatMessage,
   Contact,
   ContactView,
+  GroupMessage,
+  GroupView,
   NoticeCode,
   PairingCode,
   PairingFailure,
@@ -82,6 +84,10 @@ export interface AppStore {
   readonly selfOnline: ReadonlySignal<boolean>;
   /** People, in the order they were added, each with its live state. */
   readonly contacts: ReadonlySignal<readonly ContactView[]>;
+  /** Active RFC 9420 MLS groups (RCP-012). */
+  readonly groups: ReadonlySignal<readonly GroupView[]>;
+  /** Messages by MLS group id, oldest first. */
+  readonly groupMessages: ReadonlySignal<ReadonlyMap<string, readonly GroupMessage[]>>;
   /** Messages by contact, oldest first. */
   readonly messages: ReadonlySignal<ReadonlyMap<string, readonly ChatMessage[]>>;
   /** Emoji reactions by contact. */
@@ -207,6 +213,18 @@ export interface AppStore {
 
   setTurn(settings: TurnInput | null): Promise<void>;
   dismissNotice(): void;
+  /** Create a new MLS group (RCP-012). */
+  createGroup(name: string, memberPeerIds: readonly string[]): Promise<GroupView>;
+  /** Add a contact account to an MLS group. */
+  addGroupMember(groupId: string, peerId: string): Promise<GroupView>;
+  /** Remove a contact account from an MLS group. */
+  removeGroupMember(groupId: string, peerId: string): Promise<GroupView>;
+  /** Leave an MLS group and clear local group state. */
+  leaveGroup(groupId: string): Promise<void>;
+  /** Send an encrypted text message to an MLS group. */
+  sendGroupMessage(groupId: string, text: string): Promise<GroupMessage>;
+  /** Perform a PCS key rotation commit on an MLS group. */
+  rotateGroupKeys(groupId: string): Promise<GroupView>;
   /** Delete everything on this device and start over. */
   wipe(): Promise<void>;
 }
@@ -230,6 +248,14 @@ export interface FakeControls {
 
 export function messagesOf(store: AppStore, peerId: string): readonly ChatMessage[] {
   return store.messages.value.get(peerId) ?? [];
+}
+
+export function groupOf(store: AppStore, groupId: string): GroupView | undefined {
+  return store.groups.value.find((g) => g.groupId === groupId);
+}
+
+export function groupMessagesOf(store: AppStore, groupId: string): readonly GroupMessage[] {
+  return store.groupMessages.value.get(groupId) ?? [];
 }
 
 export function reactionsOf(store: AppStore, peerId: string): readonly Reaction[] {

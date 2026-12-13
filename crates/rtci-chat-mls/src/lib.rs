@@ -89,4 +89,59 @@ mod tests {
             "4cf31f1c18bce3a54ca41d8021530c0c123dd035c7af05324e799c15f77def39"
         );
     }
+
+    #[test]
+    fn key_package_entry_export_and_import_survives_restart() {
+        let ak_a = IdentityKeyPair::from_secret_bytes(&[11; 32]);
+        let dk_a = DeviceKeyPair::from_secret_bytes(&[12; 32]);
+        let cert_a = DeviceCertificate::sign(&ak_a, &dk_a.public_key_bytes(), NOW);
+        let dev_a = MlsDevice::new(&dk_a, &cert_a, DeviceTrustStore::new()).unwrap();
+
+        let ak_b = IdentityKeyPair::from_secret_bytes(&[13; 32]);
+        let dk_b = DeviceKeyPair::from_secret_bytes(&[14; 32]);
+        let cert_b = DeviceCertificate::sign(&ak_b, &dk_b.public_key_bytes(), NOW);
+        let dev_b_before = MlsDevice::new(&dk_b, &cert_b, DeviceTrustStore::new()).unwrap();
+
+        let kp_b = dev_b_before.generate_key_package(NOW, 86_400).unwrap();
+        let kp_id = MlsDevice::key_package_id(&kp_b).unwrap();
+        let secret_blob = dev_b_before
+            .export_key_package_entry(&kp_id)
+            .expect("key package secret must be exported");
+
+        // Simulate client restart: fresh MlsDevice with empty KeyPackage storage.
+        let dev_b_after = MlsDevice::new(&dk_b, &cert_b, DeviceTrustStore::new()).unwrap();
+        assert_eq!(dev_b_after.active_key_package_count(), 0);
+        dev_b_after
+            .import_key_package_entry(kp_id.clone(), &secret_blob)
+            .unwrap();
+        assert_eq!(dev_b_after.active_key_package_count(), 1);
+        assert_eq!(dev_b_after.active_key_package_ids(), vec![kp_id.clone()]);
+
+        // Alice creates a group and adds Bob using his pre-restart KeyPackage.
+        let mut group_a = dev_a.create_group(NOW).unwrap();
+        let commit = group_a.add_members(&[&kp_b], NOW + 1).unwrap();
+        let mut group_b = dev_b_after
+            .join_from_welcome(commit.welcome_bytes.as_ref().unwrap(), NOW + 2)
+            .unwrap();
+
+        // Consuming the KeyPackage deletes it from local storage (RCP-012-MUST-011).
+        assert_eq!(dev_b_after.active_key_package_count(), 0);
+        assert!(dev_b_after.export_key_package_entry(&kp_id).is_none());
+
+        let ct = group_a
+            .encrypt_application_message(b"welcome after restart")
+            .unwrap();
+        let dec = group_b.decrypt_application_message(&ct, NOW + 3).unwrap();
+        assert_eq!(&*dec.plaintext, b"welcome after restart");
+
+        // Malformed secret blobs are rejected cleanly.
+        assert!(matches!(
+            dev_b_after.import_key_package_entry(vec![1, 2, 3], &[]),
+            Err(MlsError::InvalidPersistedState(_))
+        ));
+        assert!(matches!(
+            dev_b_after.import_key_package_entry(vec![1, 2, 3], &[99, 0, 1]),
+            Err(MlsError::InvalidPersistedState(_))
+        ));
+    }
 }

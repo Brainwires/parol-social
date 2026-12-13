@@ -219,6 +219,8 @@ pub(crate) enum Input {
         result: std::io::Result<crate::transfer::Hashed>,
         reply: tokio::sync::oneshot::Sender<Result<crate::TransferInfo, AppError>>,
     },
+    /// Async MLS Delivery Service HTTP result.
+    Mls(crate::mls::MlsInput),
 }
 
 /// Why a connection could not start.
@@ -583,6 +585,8 @@ struct Engine {
     link: Option<link::LinkSlot>,
     /// The calls this account's other devices hold (RCP-014-MUST-078).
     sibling_calls: SiblingCalls,
+    /// RFC 9420 MLS group engine (RCP-012).
+    mls: crate::mls::MlsEngine,
 }
 
 pub(crate) async fn start(
@@ -729,6 +733,12 @@ pub(crate) async fn start(
 
     let reconnect = cfg.reconnect.clone();
     let xfer = transfers::Transfers::new(&cfg);
+    let mls = crate::mls::MlsEngine::boot(
+        devices.own(),
+        &store,
+        &cfg.relay_url,
+        &cfg.relay_trust_anchors,
+    )?;
     let handle = AppHandle {
         tx: input_tx.clone(),
         peer_id: me.clone(),
@@ -773,6 +783,7 @@ pub(crate) async fn start(
         expiry_wake_ms: None,
         sibling_calls: SiblingCalls::default(),
         link: None,
+        mls,
     };
     // Messages queued in an earlier run show as queued again.
     let queued: Vec<(String, u64)> = engine
@@ -853,6 +864,10 @@ impl Engine {
                     result,
                     reply,
                 } => self.on_offer_hashed(peer, result, reply),
+                Input::Mls(ev) => {
+                    self.mls
+                        .on_input(ev, &self.store, &self.sig, &self.events, &self.input)
+                }
             }
         }
         self.shutdown().await;
@@ -1222,6 +1237,67 @@ impl Engine {
             Command::MergeFork(reply) => {
                 let _ = reply.send(self.merge_fork());
             }
+            Command::CreateGroup {
+                name,
+                member_peer_ids,
+                reply,
+            } => {
+                self.mls.create_group(
+                    name,
+                    member_peer_ids,
+                    &self.store,
+                    &self.sig,
+                    &self.events,
+                    &self.input,
+                    reply,
+                );
+            }
+            Command::AddGroupMember {
+                group_id,
+                peer_id,
+                reply,
+            } => {
+                self.mls
+                    .add_group_member(&group_id, &peer_id, &self.input, reply);
+            }
+            Command::RemoveGroupMember {
+                group_id,
+                peer_id,
+                reply,
+            } => {
+                self.mls
+                    .remove_group_member(&group_id, &peer_id, &self.input, reply);
+            }
+            Command::LeaveGroup { group_id, reply } => {
+                let _ = reply.send(self.mls.leave_group(
+                    &group_id,
+                    &self.store,
+                    &self.sig,
+                    &self.events,
+                ));
+            }
+            Command::SendGroupMessage {
+                group_id,
+                text,
+                reply,
+            } => {
+                let _ = reply.send(self.mls.send_group_message(
+                    &group_id,
+                    &text,
+                    &self.store,
+                    &self.sig,
+                    &self.events,
+                ));
+            }
+            Command::GroupMessages { group_id, reply } => {
+                let _ = reply.send(self.mls.group_messages(&group_id));
+            }
+            Command::Groups(reply) => {
+                let _ = reply.send(self.mls.groups());
+            }
+            Command::RotateGroupKeys { group_id, reply } => {
+                self.mls.rotate_group_keys(&group_id, &self.input, reply);
+            }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -1277,6 +1353,7 @@ impl Engine {
                     ephemeral_secs: self.state.ephemeral_timers.get(&c.peer_id).copied(),
                 })
                 .collect(),
+            groups: self.mls.groups(),
             pairing_open: self.pairing_open(),
             pairing_code: self.shown_code().map(|pb| pb.code.clone()),
             pairing_expires_ms: self.shown_code().map(|pb| pb.expires_ms),
@@ -2156,12 +2233,23 @@ impl Engine {
                     self.emit(AppEvent::Relay(self.relay.clone()));
                 }
             }
-            SigEvent::Registered { profile } => {
+            SigEvent::Registered {
+                profile,
+                explicit_profile,
+            } => {
                 self.registered = true;
                 self.rate_limit_hits = 0;
-                self.relay = RelayState::Registered { profile };
+                self.relay = RelayState::Registered {
+                    profile: profile.clone(),
+                };
                 self.emit(AppEvent::Relay(self.relay.clone()));
                 self.send_watch();
+                self.mls.on_relay_registered(
+                    explicit_profile.as_deref(),
+                    &self.store,
+                    &self.sig,
+                    &self.input,
+                );
                 // Probe the devices we hold messages for (presence only comes from mutual
                 // watchers, so a fresh pairing gets no push, and the relay pushes none for
                 // this account's own devices).
@@ -2266,6 +2354,16 @@ impl Engine {
                     device = %crate::short_id(&device_id),
                     "relay confirmed device revocation"
                 );
+            }
+            ServerFrame::MlsCommitAck { .. }
+            | ServerFrame::MlsCommitConflict { .. }
+            | ServerFrame::MlsCommit { .. }
+            | ServerFrame::MlsWelcome { .. }
+            | ServerFrame::MlsApp { .. }
+            | ServerFrame::MlsProposal { .. }
+            | ServerFrame::MlsKeyPackagesAck { .. } => {
+                self.mls
+                    .on_server_frame(frame, &self.store, &self.sig, &self.events, &self.input);
             }
             ServerFrame::Challenge { .. }
             | ServerFrame::Registered { .. }

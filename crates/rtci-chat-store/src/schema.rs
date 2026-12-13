@@ -150,6 +150,56 @@ const MIGRATIONS: &[Step] = &[
     ) WITHOUT ROWID;
     ",
     ),
+    // 7 → 8: RFC 9420 MLS groups (RCP-012): persisted group snapshots, verified member roster,
+    // group message history, and unconsumed single-use KeyPackage init-key secrets.
+    Step::Sql(
+        "
+    CREATE TABLE mls_groups (
+        group_id   TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        epoch      INTEGER NOT NULL,
+        state      BLOB NOT NULL,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE mls_group_members (
+        group_id   TEXT NOT NULL,
+        leaf_index INTEGER NOT NULL,
+        peer_id    TEXT NOT NULL,
+        device_id  TEXT NOT NULL,
+        device_key TEXT NOT NULL,
+        PRIMARY KEY (group_id, leaf_index)
+    ) WITHOUT ROWID;
+    CREATE INDEX mls_group_members_by_peer ON mls_group_members (group_id, peer_id);
+
+    CREATE TABLE mls_messages (
+        group_id         TEXT NOT NULL,
+        id               INTEGER NOT NULL,
+        epoch            INTEGER NOT NULL,
+        sender_peer_id   TEXT NOT NULL,
+        sender_device_id TEXT NOT NULL,
+        direction        INTEGER NOT NULL,
+        state            INTEGER NOT NULL,
+        timestamp_ms     INTEGER NOT NULL,
+        text             TEXT NOT NULL,
+        wire_id          TEXT,
+        expires_at_ms    INTEGER,
+        reply_to_id      TEXT,
+        PRIMARY KEY (group_id, id)
+    ) WITHOUT ROWID;
+    CREATE INDEX mls_messages_by_time ON mls_messages (group_id, timestamp_ms);
+
+    CREATE TABLE mls_key_packages (
+        kp_id        TEXT PRIMARY KEY,
+        key_package  BLOB NOT NULL,
+        secret       BLOB NOT NULL,
+        created_secs INTEGER NOT NULL,
+        expires_secs INTEGER NOT NULL,
+        uploaded     INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    ",
+    ),
 ];
 
 /// Step 4: `data = 0xA0 || data` for every session row, byte for byte, as a BLOB. Not done
@@ -403,7 +453,7 @@ mod tests {
 
         migrate(&mut conn).unwrap();
         assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert!(version(&conn).unwrap() >= 7);
 
         let (text, wire_id, expires_at_ms, reply_to_id): (
             String,
@@ -430,6 +480,57 @@ mod tests {
         conn.execute(
             "INSERT INTO reactions (message_id, sender_peer_id, emoji, timestamp_ms)
              VALUES ('deadbeef', 'aa', '👍', 2000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// Migration 7 → 8 preserves existing messaging tables and adds the four RCP-012 MLS tables.
+    #[test]
+    fn v7_to_v8_migration_adds_mls_tables() {
+        let mut conn = database_at(7);
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, direction, state, timestamp_ms, text, wire_id)
+             VALUES ('aa', 1, 0, 1, 1000, 'keep me', '00112233445566778899aabbccddeeff')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 8);
+
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM messages WHERE peer_id = 'aa' AND id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "keep me");
+
+        conn.execute(
+            "INSERT INTO mls_groups (group_id, name, epoch, state, created_ms, updated_ms)
+             VALUES ('g1', 'Team', 0, x'0102', 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mls_group_members (group_id, leaf_index, peer_id, device_id, device_key)
+             VALUES ('g1', 0, 'aa', 'd1', 'dk1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mls_messages
+             (group_id, id, epoch, sender_peer_id, sender_device_id, direction, state, timestamp_ms, text)
+             VALUES ('g1', 1, 0, 'aa', 'd1', 0, 1, 200, 'hello group')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mls_key_packages (kp_id, key_package, secret, created_secs, expires_secs, uploaded)
+             VALUES ('kp1', x'aa', x'bb', 1000, 2000, 0)",
             [],
         )
         .unwrap();

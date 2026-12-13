@@ -105,6 +105,33 @@ pub(crate) enum FfiCommand {
     SafetyNumber {
         peer_id: String,
     },
+    CreateGroup {
+        name: String,
+        #[serde(default)]
+        member_peer_ids: Vec<String>,
+    },
+    AddGroupMember {
+        group_id: String,
+        peer_id: String,
+    },
+    RemoveGroupMember {
+        group_id: String,
+        peer_id: String,
+    },
+    LeaveGroup {
+        group_id: String,
+    },
+    SendGroupMessage {
+        group_id: String,
+        text: String,
+    },
+    GroupMessages {
+        group_id: String,
+    },
+    Groups,
+    RotateGroupKeys {
+        group_id: String,
+    },
     Shutdown,
 }
 
@@ -273,6 +300,41 @@ pub(crate) async fn dispatch_command(
         FfiCommand::SafetyNumber { peer_id } => {
             let number = app.safety_number(&peer_id);
             json!({ "safety_number": number })
+        }
+        FfiCommand::CreateGroup {
+            name,
+            member_peer_ids,
+        } => {
+            let group = app.create_group(&name, &member_peer_ids).await?;
+            serde_json::to_value(group).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::AddGroupMember { group_id, peer_id } => {
+            let group = app.add_group_member(&group_id, &peer_id).await?;
+            serde_json::to_value(group).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::RemoveGroupMember { group_id, peer_id } => {
+            let group = app.remove_group_member(&group_id, &peer_id).await?;
+            serde_json::to_value(group).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::LeaveGroup { group_id } => {
+            app.leave_group(&group_id).await?;
+            json!({ "ok": true })
+        }
+        FfiCommand::SendGroupMessage { group_id, text } => {
+            let msg = app.send_group_message(&group_id, &text).await?;
+            serde_json::to_value(msg).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::GroupMessages { group_id } => {
+            let msgs = app.group_messages(&group_id).await?;
+            serde_json::to_value(msgs).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::Groups => {
+            let groups = app.groups().await?;
+            serde_json::to_value(groups).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::RotateGroupKeys { group_id } => {
+            let group = app.rotate_group_keys(&group_id).await?;
+            serde_json::to_value(group).map_err(|e| FfiError::Runtime(e.to_string()))?
         }
         FfiCommand::Shutdown => {
             app.shutdown().await;

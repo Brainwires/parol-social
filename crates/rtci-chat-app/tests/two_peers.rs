@@ -36,12 +36,14 @@ impl Drop for Relay {
 }
 
 fn unique_dir(tag: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let d = std::env::temp_dir().join(format!(
-        "rtci-chat-app-{tag}-{}-{nanos}",
+        "rtci-chat-app-{tag}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&d).unwrap();

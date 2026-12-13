@@ -7,7 +7,7 @@
 //! channels, so the GPUI side awaits them without a tokio context. No protocol logic lives
 //! here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
@@ -24,8 +24,9 @@ use gpui_component::progress::Progress;
 use rtci_chat_app::KeyStorage;
 use rtci_chat_app::{
     AppConfig, AppEvent, AppHandle, CallEnd, CallInfo, CallMedia, CallState, ChatMessage, Contact,
-    DeliveryState, DeviceView, Direction, EphemeralPreset, LINK_DEVICE_WARNING, PathRoute,
-    PathState, Reaction, RelayState, TransferInfo, link_code_for_copying, pairing_code_text,
+    DeliveryState, DeviceView, Direction, EphemeralPreset, GroupMessage, GroupView,
+    LINK_DEVICE_WARNING, PathRoute, PathState, Reaction, RelayState, TransferInfo,
+    link_code_for_copying, pairing_code_text,
 };
 
 use crate::call::{CallSession, DeviceLists, MediaOptions};
@@ -277,6 +278,8 @@ enum Pane {
     Welcome,
     Pair,
     Chat,
+    NewGroup,
+    Group,
     Devices,
     Settings,
 }
@@ -454,6 +457,16 @@ pub struct ChatView {
     call_media: MediaOptions,
     /// The devices to choose from, once the menus were opened.
     call_devices: Option<DeviceLists>,
+    /// Active RFC 9420 MLS groups (RCP-012).
+    groups: Vec<GroupView>,
+    selected_group: Option<String>,
+    group_messages: HashMap<String, Vec<GroupMessage>>,
+    group_fork_epoch: HashMap<String, u64>,
+    group_name_input: Entity<InputState>,
+    group_composer: Entity<InputState>,
+    group_add_peer_input: Entity<InputState>,
+    new_group_members: BTreeSet<String>,
+    show_group_members: bool,
 }
 
 impl ChatView {
@@ -473,6 +486,20 @@ impl ChatView {
         let link_label_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional device label (e.g. Laptop)")
         });
+        let group_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Group name"));
+        let group_composer = cx.new(|cx| InputState::new(window, cx).placeholder("Message group"));
+        let group_add_peer_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Member PeerId (hex)"));
+        cx.subscribe_in(
+            &group_composer,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.send_group_message(window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.send(window, cx);
@@ -532,9 +559,17 @@ impl ChatView {
             for t in app2.transfers(None).await.unwrap_or_default() {
                 files.entry(t.peer_id.clone()).or_default().push(t);
             }
+            let mut loaded_group_msgs = HashMap::new();
+            for g in &snapshot.groups {
+                if let Ok(list) = app2.group_messages(&g.group_id).await {
+                    loaded_group_msgs.insert(g.group_id.clone(), list);
+                }
+            }
             let _ = this.update(cx, |view, cx| {
                 view.relay = snapshot.relay;
                 view.own_devices = snapshot.devices;
+                view.groups = snapshot.groups;
+                view.group_messages = loaded_group_msgs;
                 view.contacts = snapshot
                     .contacts
                     .into_iter()
@@ -600,6 +635,15 @@ impl ChatView {
             code_input,
             composer,
             name_input,
+            groups: Vec::new(),
+            selected_group: None,
+            group_messages: HashMap::new(),
+            group_fork_epoch: HashMap::new(),
+            group_name_input,
+            group_composer,
+            group_add_peer_input,
+            new_group_members: BTreeSet::new(),
+            show_group_members: false,
         }
     }
 
@@ -999,6 +1043,39 @@ impl ChatView {
                     self.notice = Some(format!("Call with {who} is active on device {short}."));
                 }
             }
+            AppEvent::GroupCreated(g) | AppEvent::GroupUpdated(g) => {
+                match self.groups.iter_mut().find(|x| x.group_id == g.group_id) {
+                    Some(existing) => *existing = g,
+                    None => self.groups.push(g),
+                }
+            }
+            AppEvent::GroupRemoved { group_id } => {
+                self.groups.retain(|g| g.group_id != group_id);
+                self.group_messages.remove(&group_id);
+                self.group_fork_epoch.remove(&group_id);
+                if self.selected_group.as_deref() == Some(group_id.as_str()) {
+                    self.selected_group = None;
+                    if matches!(self.pane, Pane::Group) {
+                        self.pane = Pane::Welcome;
+                    }
+                }
+            }
+            AppEvent::GroupMessage(m) => {
+                let list = self.group_messages.entry(m.group_id.clone()).or_default();
+                if !list.iter().any(|x| x.id == m.id) {
+                    list.push(m);
+                }
+            }
+            AppEvent::GroupForkDetected { group_id, epoch } => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.group_id == group_id) {
+                    g.fork_detected = true;
+                }
+                self.group_fork_epoch.insert(group_id.clone(), epoch);
+                self.notice = Some(format!(
+                    "Security warning: fork detected in group {} at epoch {epoch}. Sending halted.",
+                    rtci_chat_app::short_id(&group_id)
+                ));
+            }
         }
         cx.notify();
     }
@@ -1020,9 +1097,17 @@ impl ChatView {
                     loaded_reactions.insert(c.contact.peer_id.clone(), list);
                 }
             }
+            let mut loaded_group_msgs = HashMap::new();
+            for g in &snapshot.groups {
+                if let Ok(list) = app.group_messages(&g.group_id).await {
+                    loaded_group_msgs.insert(g.group_id.clone(), list);
+                }
+            }
             let _ = this.update(cx, |view, cx| {
                 view.relay = snapshot.relay;
                 view.own_devices = snapshot.devices;
+                view.groups = snapshot.groups;
+                view.group_messages = loaded_group_msgs;
                 view.contacts = snapshot
                     .contacts
                     .into_iter()
@@ -1822,6 +1907,157 @@ impl ChatView {
         .detach();
     }
 
+    fn select_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.selected_group = Some(group_id.clone());
+        self.selected = None;
+        self.pane = Pane::Group;
+        self.notice = None;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(msgs) = app.group_messages(&group_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.group_messages.insert(group_id, msgs);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn create_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.group_name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.notice = Some("Enter a group name.".into());
+            cx.notify();
+            return;
+        }
+        let members: Vec<String> = self.new_group_members.iter().cloned().collect();
+        self.group_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_group_members.clear();
+        let app = self.app.clone();
+        cx.spawn(
+            async move |this, cx| match app.create_group(&name, &members).await {
+                Ok(g) => {
+                    let gid = g.group_id.clone();
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(slot) = view.groups.iter_mut().find(|x| x.group_id == gid) {
+                            *slot = g;
+                        } else {
+                            view.groups.push(g);
+                        }
+                        view.selected_group = Some(gid);
+                        view.selected = None;
+                        view.pane = Pane::Group;
+                        view.notice = None;
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.notice = Some(format!("Create group failed: {e}"));
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn send_group_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group_id) = self.selected_group.clone() else {
+            return;
+        };
+        if self
+            .groups
+            .iter()
+            .find(|g| g.group_id == group_id)
+            .is_some_and(|g| g.fork_detected)
+        {
+            self.notice = Some("Sending halted: fork detected in this group.".into());
+            cx.notify();
+            return;
+        }
+        let text = self.group_composer.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.group_composer
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.send_group_message(&group_id, &text).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Group send failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_group_member_peer(&mut self, group_id: String, peer_id: String, cx: &mut Context<Self>) {
+        let peer_id = peer_id.trim().to_owned();
+        if peer_id.is_empty() {
+            return;
+        }
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.add_group_member(&group_id, &peer_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Add member failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_group_member_peer(
+        &mut self,
+        group_id: String,
+        peer_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.remove_group_member(&group_id, &peer_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Remove member failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn rotate_group_keys(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.rotate_group_keys(&group_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Key rotation failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn leave_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = app.leave_group(&group_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Leave group failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn toggle_reaction(
         &mut self,
         peer: String,
@@ -2042,6 +2278,33 @@ impl ChatView {
                         }),
                 );
         }
+        let mut group_list = div().flex().flex_col().gap_1();
+        for g in &self.groups {
+            let gid = g.group_id.clone();
+            let selected = matches!(self.pane, Pane::Group)
+                && self.selected_group.as_deref() == Some(gid.as_str());
+            let subtitle = if g.fork_detected {
+                "FORK DETECTED".to_owned()
+            } else {
+                format!("{} members · ep {}", g.members.len(), g.epoch)
+            };
+            let sub_color = if g.fork_detected { 0xf85149 } else { 0x8b949e };
+            group_list = group_list.child(
+                div()
+                    .id(SharedString::from(format!("group-{gid}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(0x2d333b)))
+                    .hover(|d| d.bg(rgb(0x262c33)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_group(gid.clone(), cx);
+                    }))
+                    .child(div().text_color(rgb(0xe6edf3)).child(g.name.clone()))
+                    .child(div().text_xs().text_color(rgb(sub_color)).child(subtitle)),
+            );
+        }
         div()
             .w(px(260.))
             .h_full()
@@ -2077,21 +2340,52 @@ impl ChatView {
                     ),
             )
             .child(
-                Button::new("add-contact")
-                    .label("Add contact")
-                    .primary()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pane = Pane::Pair;
-                        this.notice = None;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("add-contact")
+                            .label("Add contact")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pane = Pane::Pair;
+                                this.notice = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("new-group")
+                            .label("New group")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pane = Pane::NewGroup;
+                                this.notice = None;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
                     .id("contacts")
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(list),
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x8b949e))
+                                    .child(format!("GROUPS ({})", self.groups.len())),
+                            )
+                            .child(group_list),
+                    ),
             )
             .child(
                 Button::new("linked-devices")
@@ -3092,6 +3386,301 @@ impl ChatView {
             .when(sent, |d| d.justify_end())
             .child(bubble.child(buttons))
     }
+
+    fn render_new_group(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut picker = div().flex().flex_col().gap_1();
+        for row in &self.contacts {
+            let peer = row.contact.peer_id.clone();
+            let checked = self.new_group_members.contains(&peer);
+            let label = format!(
+                "{} ({})",
+                row.contact.name,
+                rtci_chat_app::short_id(&row.contact.peer_id)
+            );
+            picker = picker.child(
+                Checkbox::new(SharedString::from(format!("new-group-member-{peer}")))
+                    .label(label)
+                    .checked(checked)
+                    .on_click(cx.listener(move |this, is_checked: &bool, _, cx| {
+                        if *is_checked {
+                            this.new_group_members.insert(peer.clone());
+                        } else {
+                            this.new_group_members.remove(&peer);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(heading("New MLS group (RCP-012)"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x8b949e))
+                    .child("End-to-end encrypted group chat with RFC 9420 MLS forward secrecy and post-compromise security."),
+            )
+            .child(Input::new(&self.group_name_input))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x8b949e))
+                    .child("Select initial contacts (optional)"),
+            )
+            .child(picker)
+            .child(
+                Button::new("create-mls-group")
+                    .label("Create group")
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.create_group(window, cx);
+                    })),
+            )
+    }
+
+    fn render_group(&self, group_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(group) = self.groups.iter().find(|g| g.group_id == group_id) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x8b949e))
+                .child("Group no longer available.")
+                .into_any_element();
+        };
+
+        let gid = group.group_id.clone();
+        let gid_rot = gid.clone();
+        let gid_leave = gid.clone();
+        let my_peer = self.app.peer_id().to_owned();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .p_3()
+            .border_b_1()
+            .border_color(rgb(0x30363d))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xe6edf3))
+                            .child(group.name.clone()),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x8b949e)).child(format!(
+                        "MLS group {} · epoch {} · {} members",
+                        rtci_chat_app::short_id(&group.group_id),
+                        group.epoch,
+                        group.members.len()
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("toggle-group-members")
+                            .label(if self.show_group_members {
+                                "Hide members"
+                            } else {
+                                "Members"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_group_members = !this.show_group_members;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rotate-group-keys")
+                            .label("Rotate keys")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rotate_group_keys(gid_rot.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("leave-group")
+                            .label("Leave")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.leave_group(gid_leave.clone(), cx);
+                            })),
+                    ),
+            );
+
+        let fork_banner = group.fork_detected.then(|| {
+            let ep = self
+                .group_fork_epoch
+                .get(&group.group_id)
+                .copied()
+                .unwrap_or(group.epoch);
+            div()
+                .px_3()
+                .py_2()
+                .bg(rgb(0x3d1d1d))
+                .border_b_1()
+                .border_color(rgb(0xf85149))
+                .text_sm()
+                .text_color(rgb(0xffa198))
+                .child(format!(
+                    "Fork detected at epoch {ep} (RCP-012-MUST-015): conflicting commits observed. Sending is halted."
+                ))
+        });
+
+        let roster_panel = self.show_group_members.then(|| {
+            let mut rows = div().flex().flex_col().gap_1();
+            let member_peers: BTreeSet<String> =
+                group.members.iter().map(|m| m.peer_id.clone()).collect();
+            for peer_id in &member_peers {
+                let label = if *peer_id == my_peer {
+                    format!("You ({})", rtci_chat_app::short_id(peer_id))
+                } else {
+                    format!(
+                        "{} ({})",
+                        self.name_of(peer_id),
+                        rtci_chat_app::short_id(peer_id)
+                    )
+                };
+                let gid_rem = gid.clone();
+                let pid_rem = peer_id.clone();
+                let mut row_el = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(rgb(0xe6edf3))
+                    .child(label);
+                if *peer_id != my_peer && !group.fork_detected {
+                    row_el = row_el.child(
+                        Button::new(SharedString::from(format!("rm-member-{peer_id}")))
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_group_member_peer(gid_rem.clone(), pid_rem.clone(), cx);
+                            })),
+                    );
+                }
+                rows = rows.child(row_el);
+            }
+            let gid_add = gid.clone();
+            div()
+                .p_3()
+                .bg(rgb(0x161b22))
+                .border_b_1()
+                .border_color(rgb(0x30363d))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0x8b949e))
+                        .child("Group members"),
+                )
+                .child(rows)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&self.group_add_peer_input)))
+                        .child(
+                            Button::new("add-group-member-btn")
+                                .label("Add member")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let pid = this
+                                        .group_add_peer_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
+                                    this.group_add_peer_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.add_group_member_peer(gid_add.clone(), pid, cx);
+                                })),
+                        ),
+                )
+        });
+
+        let mut thread = div().flex().flex_col().gap_2().p_3();
+        if let Some(msgs) = self.group_messages.get(group_id) {
+            for m in msgs {
+                let is_sent = m.direction == Direction::Sent;
+                let sender_label = if is_sent {
+                    "You".to_owned()
+                } else {
+                    self.name_of(&m.sender_peer_id)
+                };
+                thread = thread.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .when(is_sent, |d| d.items_end())
+                        .child(
+                            div()
+                                .max_w(px(520.))
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(if is_sent {
+                                    rgb(0x1f6feb)
+                                } else {
+                                    rgb(0x21262d)
+                                })
+                                .text_color(rgb(0xe6edf3))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xc9d1d9))
+                                        .child(format!("{sender_label} · ep {}", m.epoch)),
+                                )
+                                .child(m.text.clone()),
+                        ),
+                );
+            }
+        }
+
+        let composer_bar = div()
+            .flex()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(0x30363d))
+            .child(div().flex_1().child(Input::new(&self.group_composer)))
+            .child(
+                Button::new("send-group-msg")
+                    .label("Send")
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.send_group_message(window, cx);
+                    })),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(fork_banner)
+            .children(roster_panel)
+            .child(
+                div()
+                    .id("group-thread")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(thread),
+            )
+            .child(composer_bar)
+            .into_any_element()
+    }
 }
 
 fn heading(text: &'static str) -> impl IntoElement {
@@ -3133,18 +3722,24 @@ fn render_qr(qr: &QrRows) -> impl IntoElement {
 
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = match (&self.pane, self.selected.clone()) {
-            (Pane::Pair, _) => self.render_pair(cx).into_any_element(),
-            (Pane::Devices, _) => self.render_devices(cx).into_any_element(),
-            (Pane::Settings, _) => self.settings.clone().into_any_element(),
-            (Pane::Chat, Some(peer)) => self.render_chat(&peer, cx).into_any_element(),
+        let main = match (
+            &self.pane,
+            self.selected.clone(),
+            self.selected_group.clone(),
+        ) {
+            (Pane::Pair, _, _) => self.render_pair(cx).into_any_element(),
+            (Pane::NewGroup, _, _) => self.render_new_group(cx).into_any_element(),
+            (Pane::Group, _, Some(gid)) => self.render_group(&gid, cx).into_any_element(),
+            (Pane::Devices, _, _) => self.render_devices(cx).into_any_element(),
+            (Pane::Settings, _, _) => self.settings.clone().into_any_element(),
+            (Pane::Chat, Some(peer), _) => self.render_chat(&peer, cx).into_any_element(),
             _ => div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(0x8b949e))
-                .child("Pick a contact, or add one.")
+                .child("Pick a contact or group, or create one.")
                 .into_any_element(),
         };
         // RCP-003-MUST-042: while a pairing waits for it, the verification step is on top

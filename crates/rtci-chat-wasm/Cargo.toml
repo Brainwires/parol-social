@@ -15,6 +15,7 @@ wasm-opt = false
 
 [dependencies]
 rtci-chat-crypto.workspace = true
+rtci-chat-mls.workspace = true
 rtci-chat-protocol.workspace = true
 rtci-chat-transfer.workspace = true
 rtci-chat-core = { workspace = true, features = ["wasm"] }

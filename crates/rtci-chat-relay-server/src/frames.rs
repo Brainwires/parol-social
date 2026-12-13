@@ -49,6 +49,30 @@ pub struct IncomingMessage {
     /// The one device of `to` a frame is for (RCP-014 §8.2); without it a frame goes to
     /// every registered device of `to`.
     pub to_device: Option<String>,
+    /// 32-byte MLS `group_id` (lowercase hex) for `mls_subscribe`, `mls_commit`, `mls_app`,
+    /// `mls_proposal` frames (RCP-012 §6.3).
+    pub group_id: Option<String>,
+    /// Batch of 32-byte MLS `group_id`s (lowercase hex) for `mls_subscribe`.
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    /// MLS group epoch on `mls_commit`, `mls_app`, `mls_proposal`.
+    pub epoch: Option<u64>,
+    /// Optional base64-encoded opaque RFC 9420 `MLSMessage(Welcome)` attached to an `mls_commit`.
+    pub welcome: Option<String>,
+    /// Target recipients for `welcome` (opaque delivery without inspecting Welcome contents).
+    #[serde(default)]
+    pub welcome_targets: Vec<MlsWelcomeTarget>,
+    /// Batch of base64-encoded opaque RFC 9420 `KeyPackage`s for `mls_upload_key_packages`.
+    #[serde(default)]
+    pub key_packages: Vec<String>,
+}
+
+/// Target account/device to receive an opaque `mls_welcome` frame.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MlsWelcomeTarget {
+    pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 /// A device certificate in a `register` frame (RCP-014 §8.1): `alg`, `ak` (hex), `dk_alg`,
@@ -105,6 +129,21 @@ pub struct OutgoingMessage {
     /// (`revoke_failed` with `revocations_full`, RCP-014-MUST-063).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 32-byte MLS `group_id` (lowercase hex) on `mls_*` frames (RCP-012).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// MLS epoch on `mls_commit_ack`, `mls_commit`, `mls_welcome`, `mls_app`, `mls_proposal`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    /// Current canonical epoch on `mls_commit_conflict`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u64>,
+    /// `SHA-256(commit_bytes)` (lowercase hex) on `mls_commit_ack` and `mls_commit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_digest: Option<String>,
+    /// Uploaded KeyPackage pool count on `mls_key_packages_ack`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 impl OutgoingMessage {

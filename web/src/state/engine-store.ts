@@ -9,6 +9,8 @@ import type {
   CallInfo,
   ChatMessage,
   ContactView,
+  GroupMessage,
+  GroupView,
   PairingCode,
   Reaction,
   RelayState,
@@ -171,6 +173,8 @@ export function createEngineStore(env: StoreEnv): EngineStore {
   const relay = signal<RelayState>({ kind: "Connecting" });
   const selfOnline = signal(false);
   const contacts = signal<readonly ContactView[]>([]);
+  const groups = signal<readonly GroupView[]>([]);
+  const groupMessages = signal<ReadonlyMap<string, readonly GroupMessage[]>>(new Map());
   const messages = signal<ReadonlyMap<string, readonly ChatMessage[]>>(new Map());
   const reactions = signal<ReadonlyMap<string, readonly Reaction[]>>(new Map());
   const transfers = signal<ReadonlyMap<string, readonly TransferInfo[]>>(new Map());
@@ -206,6 +210,17 @@ export function createEngineStore(env: StoreEnv): EngineStore {
       return;
     }
     if (!(await launch()) && wantsTakeover) takeOver();
+  }
+
+  let nextGroupMsgId = 0;
+
+  function groupThread(
+    groupId: string,
+    change: (list: readonly GroupMessage[]) => GroupMessage[],
+  ): void {
+    const next = new Map(groupMessages.value);
+    next.set(groupId, change(next.get(groupId) ?? []));
+    groupMessages.value = next;
   }
 
   function thread(peerId: string, change: (list: readonly ChatMessage[]) => ChatMessage[]): void {
@@ -397,6 +412,33 @@ export function createEngineStore(env: StoreEnv): EngineStore {
           notice.value = { code: event.code, peerId: event.peerId };
         }
         break;
+      case "GroupCreated":
+      case "GroupUpdated": {
+        const idx = groups.value.findIndex((g) => g.groupId === event.group.groupId);
+        groups.value = idx >= 0
+          ? groups.value.map((g) => (g.groupId === event.group.groupId ? event.group : g))
+          : [...groups.value, event.group];
+        break;
+      }
+      case "GroupRemoved": {
+        groups.value = groups.value.filter((g) => g.groupId !== event.groupId);
+        const next = new Map(groupMessages.value);
+        next.delete(event.groupId);
+        groupMessages.value = next;
+        break;
+      }
+      case "GroupMessage":
+        groupThread(
+          event.message.groupId,
+          (list) =>
+            list.some((m) => m.id === event.message.id) ? list.slice() : [...list, event.message],
+        );
+        break;
+      case "GroupForkDetected":
+        groups.value = groups.value.map((g) =>
+          g.groupId === event.groupId ? { ...g, forkDetected: true } : g
+        );
+        break;
     }
     sync();
     env.onEvent?.(event, store);
@@ -514,6 +556,8 @@ export function createEngineStore(env: StoreEnv): EngineStore {
     relay,
     selfOnline,
     contacts,
+    groups,
+    groupMessages,
     messages,
     reactions,
     transfers,
@@ -741,6 +785,115 @@ export function createEngineStore(env: StoreEnv): EngineStore {
     },
     dismissNotice() {
       notice.value = null;
+    },
+    createGroup(name, memberPeerIds) {
+      const running = live();
+      const trimmed = name.trim();
+      if (!trimmed) return Promise.reject(new EngineError("Group", "group name cannot be empty"));
+      const now = Date.now();
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      const groupId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      const uniquePeers = [
+        running.peerId,
+        ...new Set(memberPeerIds.filter((p) => p !== running.peerId)),
+      ];
+      const group: GroupView = {
+        groupId,
+        name: trimmed,
+        epoch: uniquePeers.length > 1 ? 1 : 0,
+        members: uniquePeers.map((peerId, leafIndex) => ({
+          leafIndex,
+          peerId,
+          deviceId: peerId,
+          deviceKey: peerId,
+        })),
+        forkDetected: false,
+        createdMs: now,
+        updatedMs: now,
+      };
+      groups.value = [...groups.value, group];
+      return Promise.resolve(group);
+    },
+    addGroupMember(groupId, peerId) {
+      live();
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      if (found.members.some((m) => m.peerId === peerId)) return Promise.resolve(found);
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+        members: [
+          ...found.members,
+          { leafIndex: found.members.length, peerId, deviceId: peerId, deviceKey: peerId },
+        ],
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
+    },
+    removeGroupMember(groupId, peerId) {
+      live();
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+        members: found.members.filter((m) => m.peerId !== peerId),
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
+    },
+    leaveGroup(groupId) {
+      live();
+      groups.value = groups.value.filter((g) => g.groupId !== groupId);
+      const next = new Map(groupMessages.value);
+      next.delete(groupId);
+      groupMessages.value = next;
+      return Promise.resolve();
+    },
+    sendGroupMessage(groupId, text) {
+      const running = live();
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const msg: GroupMessage = {
+        id: ++nextGroupMsgId,
+        groupId,
+        epoch: found.epoch,
+        senderPeerId: running.peerId,
+        senderDeviceId: running.peerId,
+        direction: "Sent",
+        text,
+        timestampMs: Date.now(),
+        state: "Sent",
+      };
+      groupThread(groupId, (list) => [...list, msg]);
+      return Promise.resolve(msg);
+    },
+    rotateGroupKeys(groupId) {
+      live();
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
     },
 
     async wipe() {

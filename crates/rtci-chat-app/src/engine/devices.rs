@@ -623,6 +623,7 @@ impl Engine {
         if let Some(ak) = self.devices.own().account_key_copy() {
             self.client.replace_identity_preserving_sessions(ak);
         }
+        self.mls.rebind_device(self.devices.own());
         self.restart_signaling();
         self.save();
         self.emit(AppEvent::AccountRotated { peer_id: new_me });
@@ -804,6 +805,7 @@ impl Engine {
         self.pending_bootstrap = None;
         self.pairing_until = None;
         self.state = State::empty();
+        self.mls.wipe();
         self.save();
         if let Err(e) = self.store.wipe_keys() {
             tracing::error!(%e, "erasing the keys failed");

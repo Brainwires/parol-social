@@ -53,9 +53,15 @@ pub struct DeviceRegistration {
 #[derive(Debug)]
 pub enum SigEvent {
     Connecting,
-    Registered { profile: String },
+    Registered {
+        profile: String,
+        /// The profile value explicitly sent by the relay (`None` when omitted).
+        explicit_profile: Option<String>,
+    },
     Frame(ServerFrame),
-    Disconnected { reason: String },
+    Disconnected {
+        reason: String,
+    },
 }
 
 /// Keepalive timing of one relay socket (RCP-001 §10.3).
@@ -430,7 +436,8 @@ async fn serve(
                     ServerFrame::Registered { profile, .. } => {
                         *registered = true;
                         let _ = events.send(SigEvent::Registered {
-                            profile: profile.unwrap_or_else(|| "relay".into()),
+                            profile: profile.clone().unwrap_or_else(|| "relay".into()),
+                            explicit_profile: profile,
                         });
                     }
                     ServerFrame::Pong => {}

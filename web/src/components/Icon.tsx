@@ -29,6 +29,8 @@ const PATHS = {
   scan: "M4 8.5V4h4.5M15.5 4H20v4.5M20 15.5V20h-4.5M8.5 20H4v-4.5M4 12h16",
   check: "M5 12.5l4.5 4.5L19 7.5",
   chevron: "M6 9.5l6 6 6-6",
+  users:
+    "M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6M8 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M2 20c0-3 2.7-5 6-5s6 2 6 5M15 15.5c2.6.4 5 1.9 5 4.5",
 } as const;
 
 export type IconName = keyof typeof PATHS;

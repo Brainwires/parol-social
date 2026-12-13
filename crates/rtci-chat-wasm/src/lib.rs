@@ -19,6 +19,7 @@
 
 pub mod circuit;
 pub mod federation;
+pub mod mls;
 pub mod pairing;
 pub mod storage;
 pub mod transfer;
@@ -2331,6 +2332,7 @@ pub fn panic_wipe() {
     // The CallManager is behind a Mutex internally; we replace it.
     // Note: we can't easily replace it due to LazyLock, so we prune finished calls.
     state.call_manager.prune_finished();
+    mls::wipe_mls_state();
 }
 
 /// Argon2id (RFC 9106, version 0x13): stretch a passphrase into `len` bytes of key. The web

@@ -1137,6 +1137,28 @@ impl Store {
             .submit(vec![Op::PurgeExpiredMessages { now_ms }])?)
     }
 
+    /// Load all persisted MLS group records from encrypted storage.
+    pub fn load_mls_groups(&self) -> Result<Vec<rtci_chat_store::MlsGroupRecord>, AppError> {
+        Ok(self.writer.call(|db| db.mls_groups())??)
+    }
+
+    /// Load all persisted MLS group messages from encrypted storage.
+    pub fn load_mls_messages(&self) -> Result<Vec<rtci_chat_store::MlsMessageRecord>, AppError> {
+        Ok(self.writer.call(|db| db.mls_messages())??)
+    }
+
+    /// Load all persisted unconsumed MLS KeyPackage records from encrypted storage.
+    pub fn load_mls_key_packages(
+        &self,
+    ) -> Result<Vec<rtci_chat_store::MlsKeyPackageRecord>, AppError> {
+        Ok(self.writer.call(|db| db.mls_key_packages())??)
+    }
+
+    /// Submit a batch of store operations atomically on the writer thread.
+    pub fn submit_ops(&self, ops: Vec<Op>) -> Result<(), AppError> {
+        Ok(self.writer.submit(ops)?)
+    }
+
     /// Persist what changed in `state` since the last save (or load). Returns without
     /// waiting for the commit; an error can also report that an earlier commit failed.
     pub fn save_state(&self, state: &State) -> Result<(), AppError> {

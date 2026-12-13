@@ -3,7 +3,13 @@ use rtci_chat_relay_server::challenge::{
     verify_device_register, verify_register,
 };
 use rtci_chat_relay_server::devices::{DeviceSlot, Registry, RegistryError, RevocationStore};
-use rtci_chat_relay_server::frames::{IncomingMessage, OutgoingMessage};
+use rtci_chat_relay_server::frames::{IncomingMessage, MlsWelcomeTarget, OutgoingMessage};
+use rtci_chat_relay_server::mls_ds::{
+    CommitConflictResponse, CommitEntryJson, FetchCommitsResponse, FetchKeyPackagesResponse,
+    KeyPackageEntryJson, MlsDeliveryService, MlsDsError, SubmitCommitRequest, SubmitCommitResponse,
+    UploadKeyPackagesRequest, UploadKeyPackagesResponse, decode_opaque_mls_b64,
+    encode_opaque_mls_b64, parse_hex32,
+};
 use rtci_chat_relay_server::outbound::{Outbound, SendError};
 use rtci_chat_relay_server::peers_auth::{FederationPeers, PeersAuthError, authenticate, may_ask};
 use rtci_chat_relay_server::policy::{
@@ -24,7 +30,7 @@ use rtci_chat_relay_server::ws_conn::WsConnection;
 use axum::{
     Json, Router,
     extract::{
-        Query,
+        Path, Query,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
@@ -1814,6 +1820,11 @@ async fn main() {
 
     // Flipped to `true` on SIGTERM: every socket task closes its client (S4).
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mls_ds: Option<Arc<Mutex<MlsDeliveryService>>> = if policy.signaling_only {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(MlsDeliveryService::new())))
+    };
     let ws_ctx = WsCtx {
         shutdown: shutdown_rx,
         policy: policy.clone(),
@@ -1830,6 +1841,7 @@ async fn main() {
         revocations: revocations.clone(),
         relay_names: relay_names.clone(),
         relay_pubkey: pubkey_bytes,
+        mls_ds: mls_ds.clone(),
     };
 
     // Who may ask what over HTTP with a `RCP-Ed25519` signature (RCP-008 §10.8; TURN
@@ -2045,6 +2057,53 @@ async fn main() {
                         let il = il.clone();
                         let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
                         async move { handle_tokens_issue(ta, il, client_ip, body).await }
+                    }
+                }),
+            );
+    }
+
+    // Opaque MLS Delivery Service endpoints (RCP-012 §6.3, relay profile only).
+    if let Some(ref ds) = mls_ds {
+        app = app
+            .route(
+                "/v1/mls/key-packages",
+                post({
+                    let ds = ds.clone();
+                    move |body: Json<UploadKeyPackagesRequest>| {
+                        let ds = ds.clone();
+                        async move { handle_mls_upload_key_packages(ds, body).await }
+                    }
+                }),
+            )
+            .route(
+                "/v1/mls/key-packages/{peer_id}",
+                get({
+                    let ds = ds.clone();
+                    move |Path(peer_id): Path<String>| {
+                        let ds = ds.clone();
+                        async move { handle_mls_fetch_key_packages(ds, peer_id).await }
+                    }
+                }),
+            )
+            .route(
+                "/v1/mls/groups/{group_id}/commit",
+                post({
+                    let ds = ds.clone();
+                    let peers = peers.clone();
+                    move |Path(group_id): Path<String>, body: Json<SubmitCommitRequest>| {
+                        let ds = ds.clone();
+                        let peers = peers.clone();
+                        async move { handle_mls_submit_commit(ds, peers, group_id, body).await }
+                    }
+                }),
+            )
+            .route(
+                "/v1/mls/groups/{group_id}/commits",
+                get({
+                    let ds = ds.clone();
+                    move |Path(group_id): Path<String>, query: Query<HashMap<String, String>>| {
+                        let ds = ds.clone();
+                        async move { handle_mls_fetch_commits(ds, group_id, query).await }
                     }
                 }),
             );
@@ -2562,6 +2621,275 @@ struct WsCtx {
     relay_names: Arc<RelayNames>,
     /// This relay's Ed25519 identity key, for clients that pin it.
     relay_pubkey: [u8; 32],
+    /// Opaque MLS Delivery Service (RCP-012 §6.3). `None` on a signaling-only relay.
+    mls_ds: Option<Arc<Mutex<MlsDeliveryService>>>,
+}
+
+fn mls_ds_error_response(err: MlsDsError) -> axum::response::Response {
+    match err {
+        MlsDsError::BadRequest(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+        MlsDsError::PayloadTooLarge(msg) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+        MlsDsError::CapacityReached(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+        MlsDsError::Conflict { current_epoch, .. } => (
+            StatusCode::CONFLICT,
+            Json(CommitConflictResponse {
+                error: "commit_conflict".into(),
+                current_epoch,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_mls_upload_key_packages(
+    ds: Arc<Mutex<MlsDeliveryService>>,
+    Json(req): Json<UploadKeyPackagesRequest>,
+) -> axum::response::Response {
+    let mut decoded = Vec::with_capacity(req.key_packages.len());
+    for kp_b64 in &req.key_packages {
+        match decode_opaque_mls_b64(kp_b64) {
+            Ok(bytes) => decoded.push(bytes),
+            Err(e) => return mls_ds_error_response(e),
+        }
+    }
+    let res = ds
+        .lock()
+        .await
+        .upload_key_packages(&req.peer_id, &req.device_id, decoded);
+    match res {
+        Ok(stored) => (StatusCode::OK, Json(UploadKeyPackagesResponse { stored })).into_response(),
+        Err(e) => mls_ds_error_response(e),
+    }
+}
+
+async fn handle_mls_fetch_key_packages(
+    ds: Arc<Mutex<MlsDeliveryService>>,
+    peer_id: String,
+) -> axum::response::Response {
+    if parse_hex32(&peer_id).is_none() {
+        return mls_ds_error_response(MlsDsError::BadRequest("invalid peer_id"));
+    }
+    let popped = ds.lock().await.pop_key_packages_for_peer(&peer_id);
+    let key_packages = popped
+        .into_iter()
+        .map(|entry| KeyPackageEntryJson {
+            device_id: entry.device_id,
+            key_package: encode_opaque_mls_b64(&entry.key_package),
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(FetchKeyPackagesResponse {
+            peer_id,
+            key_packages,
+        }),
+    )
+        .into_response()
+}
+
+/// Fan out an accepted opaque MLS Commit to subscribed WS clients and deliver optional Welcome.
+#[allow(clippy::too_many_arguments)]
+async fn fanout_mls_commit_and_welcome(
+    ds: &Arc<Mutex<MlsDeliveryService>>,
+    peers: &PeerMap,
+    group_id: [u8; 32],
+    group_id_hex: &str,
+    epoch_before: u64,
+    epoch_after: u64,
+    commit_digest_hex: &str,
+    commit_b64: &str,
+    welcome_b64: Option<&str>,
+    welcome_targets: &[MlsWelcomeTarget],
+    exclude_conn: Option<u64>,
+) {
+    let commit_frame = OutgoingMessage {
+        msg_type: "mls_commit".into(),
+        group_id: Some(group_id_hex.to_owned()),
+        epoch: Some(epoch_before),
+        commit_digest: Some(commit_digest_hex.to_owned()),
+        payload: Some(commit_b64.to_owned()),
+        ..Default::default()
+    }
+    .to_json();
+
+    let subscribers = ds.lock().await.subscribers_for(&group_id);
+    {
+        let reg = peers.lock().await;
+        for sub in subscribers {
+            if exclude_conn == Some(sub.conn) {
+                continue;
+            }
+            if let Some(sock) = reg.by_conn(&sub.peer_id, sub.conn) {
+                sock.send_text(&commit_frame);
+            }
+        }
+    }
+
+    if let Some(wb64) = welcome_b64
+        && !welcome_targets.is_empty()
+    {
+        let welcome_frame = OutgoingMessage {
+            msg_type: "mls_welcome".into(),
+            group_id: Some(group_id_hex.to_owned()),
+            epoch: Some(epoch_after),
+            payload: Some(wb64.to_owned()),
+            ..Default::default()
+        }
+        .to_json();
+        for target in welcome_targets {
+            if parse_hex32(&target.peer_id).is_none() {
+                continue;
+            }
+            let dev_slot = match target.device_id.as_deref() {
+                None => None,
+                Some(h) => match parse_id_hex(h) {
+                    Some(d) => Some(d),
+                    None => continue,
+                },
+            };
+            let recipients: Vec<Socket> = {
+                let reg = peers.lock().await;
+                match dev_slot {
+                    Some(d) => reg
+                        .device(&target.peer_id, DeviceSlot::Named(d))
+                        .cloned()
+                        .into_iter()
+                        .collect(),
+                    None => reg.sockets(&target.peer_id).cloned().collect(),
+                }
+            };
+            if !recipients.is_empty() {
+                let mut guard = ds.lock().await;
+                for sock in &recipients {
+                    sock.send_text(&welcome_frame);
+                    guard.subscribe(
+                        group_id,
+                        target.peer_id.clone(),
+                        target.device_id.clone(),
+                        sock.conn,
+                    );
+                }
+            } else {
+                ds.lock().await.queue_offline(
+                    target.peer_id.clone(),
+                    target.device_id.clone(),
+                    welcome_frame.clone(),
+                );
+            }
+        }
+    }
+}
+
+async fn handle_mls_submit_commit(
+    ds: Arc<Mutex<MlsDeliveryService>>,
+    peers: PeerMap,
+    group_id_hex: String,
+    Json(req): Json<SubmitCommitRequest>,
+) -> axum::response::Response {
+    let Some(group_id) = parse_hex32(&group_id_hex) else {
+        return mls_ds_error_response(MlsDsError::BadRequest("invalid group_id"));
+    };
+    let commit_bytes = match decode_opaque_mls_b64(&req.commit) {
+        Ok(b) => b,
+        Err(e) => return mls_ds_error_response(e),
+    };
+    if let Some(ref w) = req.welcome
+        && let Err(e) = decode_opaque_mls_b64(w)
+    {
+        return mls_ds_error_response(e);
+    }
+
+    let submit_res = ds
+        .lock()
+        .await
+        .submit_commit(group_id, req.epoch, commit_bytes);
+    let sequenced = match submit_res {
+        Ok(s) => s,
+        Err(e) => return mls_ds_error_response(e),
+    };
+
+    let digest_hex = hex::encode(sequenced.commit_digest);
+    fanout_mls_commit_and_welcome(
+        &ds,
+        &peers,
+        group_id,
+        &group_id_hex,
+        sequenced.epoch_before,
+        sequenced.epoch_after,
+        &digest_hex,
+        &req.commit,
+        req.welcome.as_deref(),
+        &req.welcome_targets,
+        None,
+    )
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(SubmitCommitResponse {
+            group_id: group_id_hex,
+            epoch_before: sequenced.epoch_before,
+            epoch_after: sequenced.epoch_after,
+            commit_digest: digest_hex,
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_mls_fetch_commits(
+    ds: Arc<Mutex<MlsDeliveryService>>,
+    group_id_hex: String,
+    Query(params): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let Some(group_id) = parse_hex32(&group_id_hex) else {
+        return mls_ds_error_response(MlsDsError::BadRequest("invalid group_id"));
+    };
+    let since_epoch = match params.get("since_epoch") {
+        None => 0,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                return mls_ds_error_response(MlsDsError::BadRequest("invalid since_epoch"));
+            }
+        },
+    };
+    let (current_epoch, entries) = {
+        let guard = ds.lock().await;
+        (
+            guard.current_epoch(&group_id),
+            guard.commits_since(&group_id, since_epoch),
+        )
+    };
+    let commits = entries
+        .into_iter()
+        .map(|c| CommitEntryJson {
+            epoch_before: c.epoch_before,
+            epoch_after: c.epoch_after,
+            commit_digest: hex::encode(c.commit_digest),
+            commit: encode_opaque_mls_b64(&c.commit_bytes),
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(FetchCommitsResponse {
+            group_id: group_id_hex,
+            current_epoch,
+            commits,
+        }),
+    )
+        .into_response()
 }
 
 fn send_json(tx: &Outbound, msg: &OutgoingMessage) {
@@ -2680,6 +3008,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
         revocations,
         relay_names,
         relay_pubkey,
+        mls_ds,
     } = ctx;
 
     let (mut sender, mut receiver) = socket.split();
@@ -3081,6 +3410,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 // The account's set of devices changed: tell its mutual
                 // watchers (RCP-014-MUST-061).
                 push_presence(&peers, &watches, &peer_id).await;
+
+                // Deliver buffered opaque MLS frames (e.g., Welcomes queued while offline).
+                if let Some(ref ds) = mls_ds {
+                    let dev_hex = slot.id().map(hex::encode);
+                    let pending_mls = ds.lock().await.drain_offline(&peer_id, dev_hex.as_deref());
+                    for frame in pending_mls {
+                        let _ = tx.send(Message::Text(frame.into()));
+                    }
+                }
 
                 // Deliver stored messages (relay profile only): the
                 // account's and this device's (RCP-014-MUST-057, MUST-058).
@@ -3514,6 +3852,223 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 }
             }
 
+            "mls_upload_key_packages" => {
+                let Some(ref ds) = mls_ds else {
+                    continue;
+                };
+                let Some(ref peer_id) = my_peer_id else {
+                    continue;
+                };
+                let device_id = my_slot
+                    .and_then(|s| s.id().map(hex::encode))
+                    .or(incoming.device_id)
+                    .unwrap_or_else(|| peer_id.clone());
+                let mut decoded = Vec::with_capacity(incoming.key_packages.len());
+                let mut invalid: Option<(&'static str, &'static str)> = None;
+                for kp_b64 in &incoming.key_packages {
+                    match decode_opaque_mls_b64(kp_b64) {
+                        Ok(bytes) => decoded.push(bytes),
+                        Err(MlsDsError::PayloadTooLarge(msg)) => {
+                            invalid = Some(("payload_too_large", msg));
+                            break;
+                        }
+                        Err(_) => {
+                            invalid = Some(("invalid_mls_frame", "malformed key package payload"));
+                            break;
+                        }
+                    }
+                }
+                if let Some((code, msg)) = invalid {
+                    send_error(&tx, code, msg);
+                    continue;
+                }
+                match ds
+                    .lock()
+                    .await
+                    .upload_key_packages(peer_id, &device_id, decoded)
+                {
+                    Ok(count) => send_json(
+                        &tx,
+                        &OutgoingMessage {
+                            msg_type: "mls_key_packages_ack".into(),
+                            count: Some(count),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(MlsDsError::PayloadTooLarge(msg)) => {
+                        send_error(&tx, "payload_too_large", msg);
+                    }
+                    Err(MlsDsError::CapacityReached(msg)) => {
+                        send_error(&tx, "rate_limited", msg);
+                    }
+                    Err(_) => {
+                        send_error(&tx, "invalid_mls_frame", "invalid key package upload");
+                    }
+                }
+            }
+
+            "mls_subscribe" => {
+                let Some(ref ds) = mls_ds else {
+                    continue;
+                };
+                let me_pid = my_peer_id.clone().unwrap_or_default();
+                let my_dev = my_slot.and_then(|s| s.id().map(hex::encode));
+                let mut gids = Vec::new();
+                if let Some(ref g) = incoming.group_id
+                    && let Some(parsed) = parse_hex32(g)
+                {
+                    gids.push(parsed);
+                }
+                for g in &incoming.group_ids {
+                    if let Some(parsed) = parse_hex32(g) {
+                        gids.push(parsed);
+                    }
+                }
+                let mut guard = ds.lock().await;
+                for gid in gids {
+                    guard.subscribe(gid, me_pid.clone(), my_dev.clone(), me.conn);
+                }
+            }
+
+            "mls_commit" => {
+                let Some(ref ds) = mls_ds else {
+                    continue;
+                };
+                let (Some(group_id_hex), Some(epoch), Some(commit_b64)) =
+                    (incoming.group_id, incoming.epoch, incoming.payload)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_mls_frame",
+                        "mls_commit requires group_id, epoch, and payload",
+                    );
+                    continue;
+                };
+                let Some(group_id) = parse_hex32(&group_id_hex) else {
+                    send_error(&tx, "invalid_mls_frame", "invalid group_id");
+                    continue;
+                };
+                let commit_bytes = match decode_opaque_mls_b64(&commit_b64) {
+                    Ok(b) => b,
+                    Err(MlsDsError::PayloadTooLarge(msg)) => {
+                        send_error(&tx, "payload_too_large", msg);
+                        continue;
+                    }
+                    Err(_) => {
+                        send_error(&tx, "invalid_mls_frame", "malformed mls_commit payload");
+                        continue;
+                    }
+                };
+                if let Some(ref w) = incoming.welcome
+                    && let Err(e) = decode_opaque_mls_b64(w)
+                {
+                    let code = match e {
+                        MlsDsError::PayloadTooLarge(_) => "payload_too_large",
+                        _ => "invalid_mls_frame",
+                    };
+                    send_error(&tx, code, "invalid mls welcome payload");
+                    continue;
+                }
+                let submit_res = ds.lock().await.submit_commit(group_id, epoch, commit_bytes);
+                match submit_res {
+                    Ok(seq) => {
+                        let digest_hex = hex::encode(seq.commit_digest);
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "mls_commit_ack".into(),
+                                group_id: Some(group_id_hex.clone()),
+                                epoch: Some(seq.epoch_after),
+                                commit_digest: Some(digest_hex.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        fanout_mls_commit_and_welcome(
+                            ds,
+                            &peers,
+                            group_id,
+                            &group_id_hex,
+                            seq.epoch_before,
+                            seq.epoch_after,
+                            &digest_hex,
+                            &commit_b64,
+                            incoming.welcome.as_deref(),
+                            &incoming.welcome_targets,
+                            Some(me.conn),
+                        )
+                        .await;
+                    }
+                    Err(MlsDsError::Conflict { current_epoch, .. }) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "mls_commit_conflict".into(),
+                                group_id: Some(group_id_hex),
+                                epoch: Some(current_epoch),
+                                current_epoch: Some(current_epoch),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(MlsDsError::PayloadTooLarge(msg)) => {
+                        send_error(&tx, "payload_too_large", msg);
+                    }
+                    Err(_) => {
+                        send_error(&tx, "mls_commit_failed", "commit rejected");
+                    }
+                }
+            }
+
+            "mls_app" | "mls_proposal" => {
+                let Some(ref ds) = mls_ds else {
+                    continue;
+                };
+                let (Some(group_id_hex), Some(epoch), Some(payload_b64)) =
+                    (incoming.group_id, incoming.epoch, incoming.payload)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_mls_frame",
+                        "mls frame requires group_id, epoch, and payload",
+                    );
+                    continue;
+                };
+                let Some(group_id) = parse_hex32(&group_id_hex) else {
+                    send_error(&tx, "invalid_mls_frame", "invalid group_id");
+                    continue;
+                };
+                match decode_opaque_mls_b64(&payload_b64) {
+                    Ok(_) => {}
+                    Err(MlsDsError::PayloadTooLarge(msg)) => {
+                        send_error(&tx, "payload_too_large", msg);
+                        continue;
+                    }
+                    Err(_) => {
+                        send_error(&tx, "invalid_mls_frame", "malformed mls payload");
+                        continue;
+                    }
+                }
+                let outgoing = OutgoingMessage {
+                    msg_type: incoming.msg_type.clone(),
+                    group_id: Some(group_id_hex),
+                    epoch: Some(epoch),
+                    payload: Some(payload_b64),
+                    ..Default::default()
+                }
+                .to_json();
+                let subscribers = ds.lock().await.subscribers_for(&group_id);
+                let reg = peers.lock().await;
+                for sub in subscribers {
+                    if sub.conn == me.conn {
+                        continue;
+                    }
+                    if let Some(sock) = reg.by_conn(&sub.peer_id, sub.conn) {
+                        sock.send_text(&outgoing);
+                    }
+                }
+                stats.record_message_routed();
+            }
+
             _ => {
                 send_error(&tx, "unknown_type", "unknown frame type");
             }
@@ -3559,6 +4114,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     }
     // The watch set is this socket's, gone with it.
     watches.lock().await.remove(&watch_key);
+    if let Some(ref ds) = mls_ds {
+        ds.lock().await.unsubscribe_conn(me.conn);
+    }
 
     // Let a queued close frame go out before tearing down the writer.
     drop(tx);

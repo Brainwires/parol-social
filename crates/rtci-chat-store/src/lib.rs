@@ -53,8 +53,9 @@ pub use key::{FileKeyProvider, KEY_FILE, KeyError, KeyProvider, MemoryKeyProvide
 pub use key::{KEYCHAIN_SERVICE, KeychainKeyProvider};
 pub use legacy::{LEGACY_IDENTITY_FILE, LEGACY_STATE_FILE};
 pub use model::{
-    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord, Op, OwnDeviceRecord,
-    QueuedRecord, ReactionRecord, SessionRecord,
+    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord,
+    MlsGroupMemberRecord, MlsGroupRecord, MlsKeyPackageRecord, MlsMessageRecord, Op,
+    OwnDeviceRecord, QueuedRecord, ReactionRecord, SessionRecord,
 };
 pub use schema::SCHEMA_VERSION;
 pub use writer::Writer;

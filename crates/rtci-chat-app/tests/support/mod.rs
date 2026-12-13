@@ -26,6 +26,8 @@ impl Drop for Relay {
 }
 
 pub fn unique_dir(tag: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -34,7 +36,7 @@ pub fn unique_dir(tag: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let d = base.join(format!(
-        "rtci-chat-xfer-{tag}-{}-{nanos}",
+        "rtci-chat-xfer-{tag}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&d).unwrap();
@@ -105,9 +107,14 @@ async fn listening_port(stdout: ChildStdout) -> u16 {
 /// A relay on a port it bound itself (`RELAY_PORT=0`): a port picked here and bound later
 /// by the relay could be taken in between by another test's relay.
 pub async fn start_relay() -> Relay {
+    start_relay_with_envs(&[]).await
+}
+
+/// Start a relay with extra environment overrides (e.g., `SIGNALING_ONLY=0` for the relay profile).
+pub async fn start_relay_with_envs(envs: &[(&str, &str)]) -> Relay {
     let dir = unique_dir("relay");
-    let mut child = Command::new(relay_binary())
-        .env_clear()
+    let mut cmd = Command::new(relay_binary());
+    cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RELAY_PORT", "0")
         .env("RELAY_KEY_FILE", dir.join("relay.key"))
@@ -117,9 +124,11 @@ pub async fn start_relay() -> Relay {
         .env("RELAY_MAX_PEERS_PER_IP", "16")
         .env("RELAY_MAX_CONNS_PER_IP", "32")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn relay");
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn relay");
     let stdout = child.stdout.take().unwrap();
     // Built before the wait so that a relay that never reports is killed.
     let mut relay = Relay {
