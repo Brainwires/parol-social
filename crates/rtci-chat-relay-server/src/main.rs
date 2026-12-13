@@ -3852,6 +3852,61 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 }
             }
 
+            "mls_upload_key_packages" => {
+                let Some(ref ds) = mls_ds else {
+                    continue;
+                };
+                let Some(ref peer_id) = my_peer_id else {
+                    continue;
+                };
+                let device_id = my_slot
+                    .and_then(|s| s.id().map(hex::encode))
+                    .or(incoming.device_id)
+                    .unwrap_or_else(|| peer_id.clone());
+                let mut decoded = Vec::with_capacity(incoming.key_packages.len());
+                let mut invalid: Option<(&'static str, &'static str)> = None;
+                for kp_b64 in &incoming.key_packages {
+                    match decode_opaque_mls_b64(kp_b64) {
+                        Ok(bytes) => decoded.push(bytes),
+                        Err(MlsDsError::PayloadTooLarge(msg)) => {
+                            invalid = Some(("payload_too_large", msg));
+                            break;
+                        }
+                        Err(_) => {
+                            invalid = Some(("invalid_mls_frame", "malformed key package payload"));
+                            break;
+                        }
+                    }
+                }
+                if let Some((code, msg)) = invalid {
+                    send_error(&tx, code, msg);
+                    continue;
+                }
+                match ds
+                    .lock()
+                    .await
+                    .upload_key_packages(peer_id, &device_id, decoded)
+                {
+                    Ok(count) => send_json(
+                        &tx,
+                        &OutgoingMessage {
+                            msg_type: "mls_key_packages_ack".into(),
+                            count: Some(count),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(MlsDsError::PayloadTooLarge(msg)) => {
+                        send_error(&tx, "payload_too_large", msg);
+                    }
+                    Err(MlsDsError::CapacityReached(msg)) => {
+                        send_error(&tx, "rate_limited", msg);
+                    }
+                    Err(_) => {
+                        send_error(&tx, "invalid_mls_frame", "invalid key package upload");
+                    }
+                }
+            }
+
             "mls_subscribe" => {
                 let Some(ref ds) = mls_ds else {
                     continue;

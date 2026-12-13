@@ -2233,7 +2233,10 @@ impl Engine {
                     self.emit(AppEvent::Relay(self.relay.clone()));
                 }
             }
-            SigEvent::Registered { profile } => {
+            SigEvent::Registered {
+                profile,
+                explicit_profile,
+            } => {
                 self.registered = true;
                 self.rate_limit_hits = 0;
                 self.relay = RelayState::Registered {
@@ -2241,8 +2244,12 @@ impl Engine {
                 };
                 self.emit(AppEvent::Relay(self.relay.clone()));
                 self.send_watch();
-                self.mls
-                    .on_relay_registered(&profile, &self.store, &self.sig, &self.input);
+                self.mls.on_relay_registered(
+                    explicit_profile.as_deref(),
+                    &self.store,
+                    &self.sig,
+                    &self.input,
+                );
                 // Probe the devices we hold messages for (presence only comes from mutual
                 // watchers, so a fresh pairing gets no push, and the relay pushes none for
                 // this account's own devices).
@@ -2353,7 +2360,8 @@ impl Engine {
             | ServerFrame::MlsCommit { .. }
             | ServerFrame::MlsWelcome { .. }
             | ServerFrame::MlsApp { .. }
-            | ServerFrame::MlsProposal { .. } => {
+            | ServerFrame::MlsProposal { .. }
+            | ServerFrame::MlsKeyPackagesAck { .. } => {
                 self.mls
                     .on_server_frame(frame, &self.store, &self.sig, &self.events, &self.input);
             }

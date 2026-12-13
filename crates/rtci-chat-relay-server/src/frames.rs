@@ -62,6 +62,9 @@ pub struct IncomingMessage {
     /// Target recipients for `welcome` (opaque delivery without inspecting Welcome contents).
     #[serde(default)]
     pub welcome_targets: Vec<MlsWelcomeTarget>,
+    /// Batch of base64-encoded opaque RFC 9420 `KeyPackage`s for `mls_upload_key_packages`.
+    #[serde(default)]
+    pub key_packages: Vec<String>,
 }
 
 /// Target account/device to receive an opaque `mls_welcome` frame.
@@ -138,6 +141,9 @@ pub struct OutgoingMessage {
     /// `SHA-256(commit_bytes)` (lowercase hex) on `mls_commit_ack` and `mls_commit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_digest: Option<String>,
+    /// Uploaded KeyPackage pool count on `mls_key_packages_ack`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 impl OutgoingMessage {

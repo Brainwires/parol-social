@@ -80,9 +80,6 @@ pub(crate) type CommitRetry = (
 
 /// Async results posted back into the `Engine` actor loop by background DS HTTP tasks.
 pub(crate) enum MlsInput {
-    KeyPackagesUploaded {
-        kp_ids: Vec<String>,
-    },
     PeerKeyPackagesFetched {
         group_id: String,
         fetched: Result<Vec<FetchedKeyPackage>, String>,
@@ -232,7 +229,7 @@ pub(crate) struct MlsEngine {
     relay_trust_anchors: Vec<Vec<u8>>,
     groups: BTreeMap<String, ActiveGroup>,
     stored_kps: BTreeMap<String, StoredKpMeta>,
-    kp_upload_in_flight: bool,
+    pending_kp_upload_ids: Vec<String>,
 }
 
 impl MlsEngine {
@@ -320,7 +317,7 @@ impl MlsEngine {
             relay_trust_anchors: relay_trust_anchors.to_vec(),
             groups,
             stored_kps,
-            kp_upload_in_flight: false,
+            pending_kp_upload_ids: Vec::new(),
         })
     }
 
@@ -339,7 +336,7 @@ impl MlsEngine {
     pub(crate) fn wipe(&mut self) {
         self.groups.clear();
         self.stored_kps.clear();
-        self.kp_upload_in_flight = false;
+        self.pending_kp_upload_ids.clear();
     }
 
     /// All active MLS groups for `Snapshot` / `AppHandle::groups`.
@@ -358,16 +355,20 @@ impl MlsEngine {
     /// Called whenever the relay WebSocket completes registration.
     pub(crate) fn on_relay_registered(
         &mut self,
-        profile: &str,
+        explicit_profile: Option<&str>,
         store: &Store,
         sig: &SigHandle,
         input: &mpsc::UnboundedSender<Input>,
     ) {
-        // Only talk to MLS Delivery Service endpoints when the relay runs the relay profile.
-        if profile != "relay" {
+        // Only talk to MLS Delivery Service endpoints when the relay explicitly advertises
+        // the full `relay` profile (never against `signaling-only` or relays that omit
+        // `profile`, preserving RCP-006's single-connection invariant).
+        if explicit_profile != Some("relay") {
             return;
         }
-        self.replenish_and_upload_key_packages(store, input);
+        // Any prior socket dropped before acking; allow a fresh WS upload on this socket.
+        self.pending_kp_upload_ids.clear();
+        self.replenish_and_upload_key_packages(store, sig);
         let group_ids: Vec<String> = self.groups.keys().cloned().collect();
         if !group_ids.is_empty() {
             sig.send(ClientFrame::MlsSubscribe {
@@ -382,12 +383,9 @@ impl MlsEngine {
     }
 
     /// Ensure we hold `DEFAULT_KEY_PACKAGE_POOL_SIZE` fresh KeyPackages persisted in SQLCipher
-    /// and upload any not yet uploaded to the relay DS.
-    fn replenish_and_upload_key_packages(
-        &mut self,
-        store: &Store,
-        input: &mpsc::UnboundedSender<Input>,
-    ) {
+    /// and upload any not yet uploaded over the existing relay WebSocket (zero extra TCP
+    /// connections, preserving RCP-006-MUST-022).
+    fn replenish_and_upload_key_packages(&mut self, store: &Store, sig: &SigHandle) {
         let now = now_secs();
         let expired_ids: Vec<String> = self
             .stored_kps
@@ -450,7 +448,7 @@ impl MlsEngine {
             }
         }
 
-        if self.kp_upload_in_flight {
+        if !self.pending_kp_upload_ids.is_empty() {
             return;
         }
         let to_upload: Vec<(String, Vec<u8>)> = self
@@ -462,49 +460,15 @@ impl MlsEngine {
         if to_upload.is_empty() {
             return;
         }
-        let Some(base) = self.relay_http_base.clone() else {
-            return;
-        };
-        self.kp_upload_in_flight = true;
-        let peer_id = self.me_peer_id.clone();
-        let device_id = self.me_device_id.clone();
-        let anchors = self.relay_trust_anchors.clone();
-        let input = input.clone();
         let kp_ids: Vec<String> = to_upload.iter().map(|(id, _)| id.clone()).collect();
         let kp_b64s: Vec<String> = to_upload
             .iter()
             .map(|(_, bytes)| BASE64.encode(bytes))
             .collect();
-
-        tokio::spawn(async move {
-            let Ok(client) = build_http_client(&anchors) else {
-                let _ = input.send(Input::Mls(MlsInput::KeyPackagesUploaded {
-                    kp_ids: Vec::new(),
-                }));
-                return;
-            };
-            let url = format!("{base}/v1/mls/key-packages");
-            let body = serde_json::json!({
-                "peer_id": peer_id,
-                "device_id": device_id,
-                "key_packages": kp_b64s,
-            });
-            let ok = match client
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_string())
-                .send()
-                .await
-            {
-                Ok(resp) => resp.status().is_success(),
-                Err(e) => {
-                    tracing::debug!(%e, "MLS KeyPackage upload failed");
-                    false
-                }
-            };
-            let _ = input.send(Input::Mls(MlsInput::KeyPackagesUploaded {
-                kp_ids: if ok { kp_ids } else { Vec::new() },
-            }));
+        self.pending_kp_upload_ids = kp_ids;
+        sig.send(ClientFrame::MlsUploadKeyPackages {
+            device_id: self.me_device_id.clone(),
+            key_packages: kp_b64s,
         });
     }
 
@@ -809,6 +773,19 @@ impl MlsEngine {
                     let _ = g.group.process_proposal(&bytes, now_secs());
                 }
             }
+            ServerFrame::MlsKeyPackagesAck { .. } => {
+                let kp_ids = std::mem::take(&mut self.pending_kp_upload_ids);
+                if !kp_ids.is_empty() {
+                    let mut ops = Vec::with_capacity(kp_ids.len());
+                    for id in kp_ids {
+                        if let Some(meta) = self.stored_kps.get_mut(&id) {
+                            meta.uploaded = true;
+                        }
+                        ops.push(Op::MarkMlsKeyPackageUploaded { kp_id: id });
+                    }
+                    let _ = store.submit_ops(ops);
+                }
+            }
             ServerFrame::MlsCommitAck { .. } | ServerFrame::MlsCommitConflict { .. } => {}
             _ => {}
         }
@@ -824,19 +801,6 @@ impl MlsEngine {
         input: &mpsc::UnboundedSender<Input>,
     ) {
         match msg {
-            MlsInput::KeyPackagesUploaded { kp_ids } => {
-                self.kp_upload_in_flight = false;
-                if !kp_ids.is_empty() {
-                    let mut ops = Vec::with_capacity(kp_ids.len());
-                    for id in kp_ids {
-                        if let Some(meta) = self.stored_kps.get_mut(&id) {
-                            meta.uploaded = true;
-                        }
-                        ops.push(Op::MarkMlsKeyPackageUploaded { kp_id: id });
-                    }
-                    let _ = store.submit_ops(ops);
-                }
-            }
             MlsInput::PeerKeyPackagesFetched {
                 group_id,
                 fetched,
@@ -1353,7 +1317,7 @@ impl MlsEngine {
 
         // Replenish KeyPackage pool when below half capacity (RCP-012-SHOULD-001).
         if self.stored_kps.len() < DEFAULT_KEY_PACKAGE_POOL_SIZE / 2 {
-            self.replenish_and_upload_key_packages(store, input);
+            self.replenish_and_upload_key_packages(store, sig);
         }
     }
 

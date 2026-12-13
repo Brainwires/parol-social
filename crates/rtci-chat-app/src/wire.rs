@@ -237,6 +237,11 @@ pub enum ClientFrame {
         epoch: u64,
         payload: String,
     },
+    /// Upload opaque single-use RFC 9420 `KeyPackage`s over the existing WebSocket (RCP-012).
+    MlsUploadKeyPackages {
+        device_id: String,
+        key_packages: Vec<String>,
+    },
 }
 
 /// Target recipient for an opaque MLS Welcome frame.
@@ -349,6 +354,9 @@ pub enum ServerFrame {
         epoch: u64,
         payload: String,
     },
+    MlsKeyPackagesAck {
+        count: usize,
+    },
     Pong,
     Other(String),
 }
@@ -387,6 +395,8 @@ struct RawServerFrame {
     current_epoch: Option<u64>,
     #[serde(default)]
     commit_digest: Option<String>,
+    #[serde(default)]
+    count: Option<usize>,
 }
 
 impl ServerFrame {
@@ -461,6 +471,9 @@ impl ServerFrame {
                 group_id: raw.group_id?,
                 epoch: raw.epoch?,
                 payload: raw.payload?,
+            }),
+            "mls_key_packages_ack" => Some(ServerFrame::MlsKeyPackagesAck {
+                count: raw.count.unwrap_or(0),
             }),
             "pong" => Some(ServerFrame::Pong),
             other => Some(ServerFrame::Other(other.to_owned())),
