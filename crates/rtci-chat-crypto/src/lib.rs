@@ -58,6 +58,15 @@ pub use sealed_sender::{
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+/// Generate a fresh X25519 [`x25519_dalek::StaticSecret`] from OS entropy,
+/// wiping the temporary seed buffer on drop.
+pub fn random_x25519_secret() -> x25519_dalek::StaticSecret {
+    use rand_core::{OsRng, RngCore};
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    x25519_dalek::StaticSecret::from(*bytes)
+}
+
 // ── Core AEAD abstraction ──────────────────────────────────────────
 
 /// Authenticated encryption with associated data.

@@ -25,7 +25,7 @@ const NOW: u64 = 1_700_000_000;
 /// Initiator and responder over one shared secret.
 fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
     let shared_secret = [0x42u8; 32];
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let alice =
         DoubleRatchetSession::initialize_initiator(shared_secret, &bob_ratchet_pub).unwrap();

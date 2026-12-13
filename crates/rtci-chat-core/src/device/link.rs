@@ -47,7 +47,7 @@ use rtci_chat_protocol::device::{
     LinkCodeError, LinkHandshake, LinkHandshakeType, LinkPayload, LinkSasConfirm, MAX_DEVICES,
     MAX_STATE_DATA, StateKind, decode_link_code, encode_link_code,
 };
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 use zeroize::Zeroize;
 
 use super::handshake::{
@@ -196,7 +196,7 @@ fn random<const N: usize>() -> [u8; N] {
 /// A new X25519 ephemeral public key for this exchange; the secret is not needed (the
 /// exchange makes no DH: the SAS and the proofs bind the public key).
 fn ephemeral_public() -> [u8; 32] {
-    let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let secret = rtci_chat_crypto::random_x25519_secret();
     PublicKey::from(&secret).to_bytes()
 }
 

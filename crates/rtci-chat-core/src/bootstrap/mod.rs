@@ -139,14 +139,14 @@ pub fn generate_qr_payload_with_ratchet(
     relay_hint: Option<&str>,
 ) -> Result<QrGenerationResult, CoreError> {
     use rand::RngCore;
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use x25519_dalek::PublicKey;
 
     // RCP-003-MUST-006: a fresh 32-byte seed from the operating system's CSPRNG.
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
 
     // Generate X25519 ratchet keypair for Double Ratchet initialization
-    let ratchet_secret = StaticSecret::random_from_rng(rand::thread_rng());
+    let ratchet_secret = rtci_chat_crypto::random_x25519_secret();
     let ratchet_public = PublicKey::from(&ratchet_secret);
 
     let now_secs = crate::now_epoch_secs();

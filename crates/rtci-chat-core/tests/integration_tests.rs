@@ -11,7 +11,7 @@ use rtci_chat_protocol::padding::BucketPadding;
 use rtci_chat_protocol::{BUCKET_SIZES, PaddingStrategy};
 use rtci_chat_relay::circuit::EstablishedCircuit;
 use rtci_chat_relay::onion::{self, HopKeys};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 
 /// End-to-end Double Ratchet message exchange between two peers.
 ///
@@ -22,7 +22,7 @@ fn test_end_to_end_message_exchange() {
     let shared_secret = [0x42u8; 32];
 
     // Bob generates his ratchet keypair
-    let bob_ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet_secret = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *PublicKey::from(&bob_ratchet_secret).as_bytes();
 
     let mut alice = DoubleRatchetSession::initialize_initiator(shared_secret, &bob_ratchet_pub)

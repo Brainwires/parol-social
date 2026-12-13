@@ -1014,7 +1014,7 @@ mod tests {
     /// RCP-002-MUST-028): root key, chain keys, DH secret, skipped keys.
     #[test]
     fn close_wipes_the_double_ratchet_as_well() {
-        let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_sk = crate::random_x25519_secret();
         let bob_pub: [u8; 32] = *PublicKey::from(&bob_sk).as_bytes();
         let sk = SharedSecret([0x42u8; 32]);
         let mut a = PqRatchetSession::initialize_initiator(&sk, &bob_pub, 1_000).unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
 
     fn pair() -> (PqRatchetSession, PqRatchetSession) {
         let sk = SharedSecret([0x42u8; 32]);
-        let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_ratchet = crate::random_x25519_secret();
         let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
         let alice = PqRatchetSession::initialize_initiator(&sk, &bob_pub, 1_000).unwrap();
         let bob = PqRatchetSession::initialize_responder(&sk, bob_ratchet, 1_000).unwrap();

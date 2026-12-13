@@ -26,7 +26,7 @@ use rtci_chat_relay::{
 use rtci_chat_transport::Connection;
 use std::time::Duration;
 use tokio::time::Instant;
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -123,7 +123,7 @@ fn extend(
         .expect("a CREATE for the next hop");
 
     // The next hop answers.
-    let next_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let next_secret = rtci_chat_crypto::random_x25519_secret();
     let (created, _) = CircuitHandshake::handle_create(&create, &next_secret).unwrap();
     node.process(out_link, created, Instant::now());
 
@@ -290,7 +290,7 @@ fn a_create_asking_for_another_onion_cipher_is_rejected() {
 
     // A relay that gets one anyway (written by hand here) answers DESTROY and opens no
     // circuit.
-    let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let secret = rtci_chat_crypto::random_x25519_secret();
     let mut body = PublicKey::from(&secret).as_bytes().to_vec();
     ciborium::into_writer(&aes, &mut body).unwrap();
     let node = StandardRelayNode::new();
@@ -958,7 +958,7 @@ async fn the_circuit_is_destroyed_before_a_counter_reaches_2_to_the_32() {
 async fn a_created_that_fails_key_confirmation_destroys_the_circuit() {
     // The primitive.
     let (create, secret) = CircuitHandshake::create_cell(5);
-    let relay_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let relay_secret = rtci_chat_crypto::random_x25519_secret();
     let (mut created, _) = CircuitHandshake::handle_create(&create, &relay_secret).unwrap();
     assert!(CircuitHandshake::process_created(&created, &secret).is_ok());
     created.payload[40] ^= 1;

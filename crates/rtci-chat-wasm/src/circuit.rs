@@ -263,7 +263,7 @@ pub fn onion_decrypt(
 /// Build a CREATE cell carrying our ephemeral X25519 public key.
 /// Returns `(cell, our_secret)`.
 pub fn create_cell(circuit_id: u32) -> (WasmRelayCell, StaticSecret) {
-    let secret = StaticSecret::random_from_rng(rand::thread_rng());
+    let secret = rtci_chat_crypto::random_x25519_secret();
     let public = PublicKey::from(&secret);
 
     let mut payload = [0u8; CELL_PAYLOAD_SIZE];
@@ -311,7 +311,7 @@ pub fn process_created(
 /// Build an EXTEND cell carrying target PeerId + our ephemeral X25519 pubkey.
 /// Returns `(cell, our_secret)`.
 pub fn extend_cell(circuit_id: u32, target_peer_id: &[u8; 32]) -> (WasmRelayCell, StaticSecret) {
-    let secret = StaticSecret::random_from_rng(rand::thread_rng());
+    let secret = rtci_chat_crypto::random_x25519_secret();
     let public = PublicKey::from(&secret);
 
     let mut payload = [0u8; CELL_PAYLOAD_SIZE];
@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(create_cell_val.circuit_id, circuit_id);
 
         // Relay side: handle CREATE — generate ephemeral key, do DH, build CREATED
-        let relay_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let relay_secret = rtci_chat_crypto::random_x25519_secret();
         let relay_public = PublicKey::from(&relay_secret);
 
         // Extract client pubkey from CREATE cell
@@ -1069,7 +1069,7 @@ mod tests {
         assert_eq!(&ext_cell.payload[..32], &target);
 
         // Next-hop relay generates key, does DH
-        let relay_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let relay_secret = rtci_chat_crypto::random_x25519_secret();
         let relay_public = PublicKey::from(&relay_secret);
 
         // Build EXTENDED response

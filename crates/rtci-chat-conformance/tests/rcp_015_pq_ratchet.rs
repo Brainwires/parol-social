@@ -21,7 +21,7 @@ use rtci_chat_crypto::{
 use rtci_chat_protocol::envelope::{decode_ratchet_header, encode_ratchet_header};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 use zeroize::ZeroizeOnDrop;
 
 // ── Vector helpers ─────────────────────────────────────────────────────────────
@@ -62,7 +62,7 @@ const AAD: &[u8] = b"cleartext header";
 /// An initiator and a responder from one secret, both at epoch 0.
 fn pair() -> (PqRatchetSession, PqRatchetSession) {
     let sk = SharedSecret([0x42u8; 32]);
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let alice = PqRatchetSession::initialize_initiator(&sk, &bob_pub, T0).unwrap();
     let bob = PqRatchetSession::initialize_responder(&sk, bob_ratchet, T0).unwrap();
@@ -179,7 +179,7 @@ fn epoch_and_message_keys_match_the_vector() {
 
     // A session from this SK starts at epoch 0 with K_0 (MUST-020): a message encrypted by
     // it decrypts under the same K_0 on the other side and under nothing else.
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let mut a = PqRatchetSession::initialize_initiator(&sk, &bob_pub, T0).unwrap();
     let mut b = PqRatchetSession::initialize_responder(&sk, bob_ratchet, T0).unwrap();
@@ -354,7 +354,7 @@ fn a_ratchet_header_with_another_element_count_or_a_wrong_length_is_rejected() {
     assert_eq!(snapshot(&b), before);
 
     let sk = [0x42u8; 32];
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let mut ca = DoubleRatchetSession::initialize_initiator(sk, &bob_pub).unwrap();
     let mut cb = DoubleRatchetSession::initialize_responder(sk, bob_ratchet).unwrap();
@@ -1080,7 +1080,7 @@ fn out_of_order_delivery_within_and_across_epochs() {
 #[test]
 fn a_classical_session_is_the_double_ratchet_as_it_stands() {
     let sk = [0x42u8; 32];
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let mut a = DoubleRatchetSession::initialize_initiator(sk, &bob_pub).unwrap();
     let mut b = DoubleRatchetSession::initialize_responder(sk, bob_ratchet).unwrap();

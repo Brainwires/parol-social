@@ -885,8 +885,8 @@ fn receiver_timestamp_window_is_minus_30_to_plus_5_minutes() {
 fn double_ratchet_nonces_do_not_repeat_within_session() {
     use rtci_chat_crypto::RatchetSession;
     use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
-    use x25519_dalek::{PublicKey as X25519Pub, StaticSecret};
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    use x25519_dalek::PublicKey as X25519Pub;
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *X25519Pub::from(&bob_sk).as_bytes();
     let mut alice = DoubleRatchetSession::initialize_initiator([0x42u8; 32], &bob_pub).unwrap();
     let mut nonces: std::collections::HashSet<[u8; 12]> = Default::default();

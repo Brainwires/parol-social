@@ -563,7 +563,7 @@ async fn a_single_device_store_becomes_the_first_device_and_keeps_its_legacy_con
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sk);
         sk
     };
-    let rk_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let rk_secret = rtci_chat_crypto::random_x25519_secret();
     let rk_public = x25519_dalek::PublicKey::from(&rk_secret);
     let app_session = DoubleRatchetSession::initialize_initiator(sk, rk_public.as_bytes()).unwrap();
     let peer_session = DoubleRatchetSession::initialize_responder(sk, rk_secret).unwrap();

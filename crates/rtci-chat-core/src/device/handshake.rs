@@ -30,7 +30,7 @@ use rtci_chat_crypto::pqxdh::{
 };
 use rtci_chat_crypto::x3dh::DeviceX3dhKeyAgreement;
 use rtci_chat_crypto::{Aead as _, MlKemDecapsulationKey, SessionKind, SharedSecret};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::own::OwnDevice;
@@ -398,7 +398,7 @@ pub fn respond(
         own.take_pq_one_time_prekey(id);
     }
 
-    let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let ratchet_secret = rtci_chat_crypto::random_x25519_secret();
     let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();
     let ad_response = match (&pq_secret, &header) {
         (Some((_, pqpk)), Some(h)) => handshake_ad_response(
@@ -431,7 +431,7 @@ pub fn respond(
     let resp = to_cbor(&HandshakeResponse {
         msg_type: HANDSHAKE_RESPONSE,
         ik_b: our_dk.to_vec(),
-        ek_b: PublicKey::from(&StaticSecret::random_from_rng(rand::rngs::OsRng))
+        ek_b: PublicKey::from(&rtci_chat_crypto::random_x25519_secret())
             .as_bytes()
             .to_vec(),
         nonce: random::<16>().to_vec(),

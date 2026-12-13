@@ -123,16 +123,31 @@ mod serde_sig64 {
 /// Recipient hybrid `X25519` + `ML-KEM-1024` keypair for unsealing RCP-016 envelopes.
 ///
 /// Both private keys are zeroized automatically on drop (RCP-016-MUST-001, MUST-003).
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DeliveryKeyPair {
     /// Caller-assigned rotation identifier for this delivery keypair.
-    #[zeroize(skip)]
     delivery_key_id: u32,
     /// Static X25519 secret key (zeroized by `x25519-dalek` on drop).
     x25519_secret: StaticSecret,
     /// ML-KEM-1024 decapsulation key seed (64 bytes, zeroized on drop).
     ml_kem_dk: MlKemDecapsulationKey,
 }
+
+impl Zeroize for DeliveryKeyPair {
+    fn zeroize(&mut self) {
+        // Replacing `x25519_secret` drops the previous `StaticSecret`, which runs
+        // `x25519-dalek`'s `Drop` impl and zeroizes its 32-byte scalar.
+        self.x25519_secret = StaticSecret::from([0u8; 32]);
+        self.ml_kem_dk.zeroize();
+    }
+}
+
+impl Drop for DeliveryKeyPair {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DeliveryKeyPair {}
 
 impl core::fmt::Debug for DeliveryKeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -147,7 +162,7 @@ impl core::fmt::Debug for DeliveryKeyPair {
 impl DeliveryKeyPair {
     /// Generate a fresh random hybrid `X25519` + `ML-KEM-1024` delivery keypair from OS randomness.
     pub fn generate(delivery_key_id: u32) -> Self {
-        let x25519_secret = StaticSecret::random_from_rng(OsRng);
+        let x25519_secret = crate::random_x25519_secret();
         let ml_kem_dk = MlKemDecapsulationKey::generate();
         Self {
             delivery_key_id,
@@ -870,7 +885,7 @@ impl SealedEnvelope {
         let payload = Zeroizing::new(encode_sealed_payload(sender_cert, inner_envelope_bytes)?);
         let padded = Zeroizing::new(pad_sealed_payload(&payload, None)?);
 
-        let eph_sk = StaticSecret::random_from_rng(OsRng);
+        let eph_sk = crate::random_x25519_secret();
         let ephemeral_x25519_pub = X25519Public::from(&eph_sk).to_bytes();
         let recipient_x25519 = X25519Public::from(recipient.x25519_pub);
         let dh_shared = eph_sk.diffie_hellman(&recipient_x25519);
@@ -1004,7 +1019,7 @@ impl SealedEnvelope {
         raw_inner_plaintext: &[u8],
     ) -> Result<Self, CryptoError> {
         recipient.check()?;
-        let eph_sk = StaticSecret::random_from_rng(OsRng);
+        let eph_sk = crate::random_x25519_secret();
         let ephemeral_x25519_pub = X25519Public::from(&eph_sk).to_bytes();
         let recipient_x25519 = X25519Public::from(recipient.x25519_pub);
         let dh_shared = eph_sk.diffie_hellman(&recipient_x25519);

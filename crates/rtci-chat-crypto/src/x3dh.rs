@@ -13,7 +13,6 @@ use crate::{
     CryptoError, DeviceKeyPair, DevicePreKeyBundle, IdentityKeyPair, KeyAgreement, OneTimePreKey,
     PreKeyBundle, SharedSecret, X3dhHeader, kdf::hkdf_sha256_fixed,
 };
-use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -73,7 +72,7 @@ fn initiate_core(
     one_time_prekey: Option<&OneTimePreKey>,
 ) -> Result<(SharedSecret, X3dhHeader), CryptoError> {
     // Generate ephemeral key
-    let ek_a = StaticSecret::random_from_rng(OsRng);
+    let ek_a = crate::random_x25519_secret();
     let (ikm, header) = initiator_dh_ikm(
         our_key,
         their_key,
