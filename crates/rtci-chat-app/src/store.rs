@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rtci_chat_store::{
     ContactRecord, Database, DeviceListsRecord, FileKeyProvider, MessageRecord, Op,
-    OwnDeviceRecord, QueuedRecord, SessionRecord, Writer,
+    OwnDeviceRecord, QueuedRecord, ReactionRecord, SessionRecord, Writer,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 pub use rtci_chat_store::KeychainKeyProvider;
 pub use rtci_chat_store::{KeyProvider, MemoryKeyProvider};
 
-use crate::{AppError, ChatMessage, Contact, DeliveryState, Direction, PairingMark};
+use crate::{AppError, ChatMessage, Contact, DeliveryState, Direction, PairingMark, Reaction};
 
 /// Sender queue limits (as the PWA: `QUEUE_LIMITS` in `pwa/src/relay-profile.js`).
 pub const QUEUE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -136,6 +136,15 @@ pub struct PendingRaw {
     pub body: String,
 }
 
+/// A signed relay revocation (RCP-014 §8.4, MUST-047) waiting for acknowledgement from the
+/// home relay (`{"type":"revoked"}`). Kept across reconnects and retried on registration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRevocation {
+    pub peer_id: String,
+    pub device_id: String,
+    pub signature: String,
+}
+
 /// Message changes since the last save (see [`State::push_message`]).
 #[derive(Debug, Default)]
 struct MessageChanges {
@@ -174,6 +183,12 @@ pub struct State {
     pub queue: VecDeque<QueuedEnvelope>,
     #[serde(skip)]
     pub messages: BTreeMap<String, Vec<ChatMessage>>,
+    /// Per-conversation disappearing-messages timers in seconds (`peer_id` -> secs).
+    #[serde(skip)]
+    pub ephemeral_timers: BTreeMap<String, u32>,
+    /// Emoji reactions keyed by `(message_id, sender_peer_id, emoji)`.
+    #[serde(skip)]
+    pub reactions: BTreeMap<(String, String, String), Reaction>,
     #[serde(skip)]
     pub next_message_id: u64,
     /// The user's own TURN server ("Relay through my own TURN server"), if they set one.
@@ -199,6 +214,10 @@ pub struct State {
     /// Device-layer envelopes waiting for a session that can send (see [`PendingRaw`]).
     #[serde(default)]
     pub pending_raw: Vec<PendingRaw>,
+    /// Signed relay revocations waiting for the relay's `revoked` acknowledgement
+    /// (RCP-014 §8.4, MUST-047, MUST-063).
+    #[serde(default)]
+    pub pending_revocations: Vec<PendingRevocation>,
     #[serde(skip)]
     changes: Mutex<MessageChanges>,
 }
@@ -443,6 +462,67 @@ impl State {
         self.next_message_id += 1;
         self.next_message_id
     }
+
+    /// Remove all expired disappearing messages (`expires_at_ms <= now_ms`) and their
+    /// reactions from in-memory state. Returns `(peer_id, expired_local_ids)` pairs.
+    pub fn purge_expired(&mut self, now_ms: u64) -> Vec<(String, Vec<u64>)> {
+        let mut purged_by_peer: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut expired_wire_ids: BTreeSet<String> = BTreeSet::new();
+        let mut removed_keys: Vec<(String, u64)> = Vec::new();
+        for (peer, list) in self.messages.iter_mut() {
+            let mut ids = Vec::new();
+            list.retain(|m| {
+                let expired = m.expires_at_ms.is_some_and(|exp| now_ms >= exp);
+                if expired {
+                    ids.push(m.id);
+                    removed_keys.push((peer.clone(), m.id));
+                    if let Some(wid) = &m.wire_id {
+                        expired_wire_ids.insert(wid.clone());
+                    }
+                }
+                !expired
+            });
+            if !ids.is_empty() {
+                purged_by_peer.push((peer.clone(), ids));
+            }
+        }
+        if !expired_wire_ids.is_empty() {
+            self.reactions
+                .retain(|(mid, _, _), _| !expired_wire_ids.contains(mid));
+        }
+        if !removed_keys.is_empty() {
+            self.changes_mut().removed.extend(removed_keys);
+        }
+        purged_by_peer
+    }
+
+    /// The earliest `expires_at_ms` across all stored messages, if any.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.messages
+            .values()
+            .flatten()
+            .filter_map(|m| m.expires_at_ms)
+            .min()
+    }
+
+    /// Return all reactions on messages in `peer_id`'s conversation.
+    pub fn reactions_for_peer(&self, peer_id: &str) -> Vec<Reaction> {
+        let wire_ids: BTreeSet<&str> = self
+            .messages
+            .get(peer_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.wire_id.as_deref())
+            .collect();
+        if wire_ids.is_empty() {
+            return Vec::new();
+        }
+        self.reactions
+            .values()
+            .filter(|r| wire_ids.contains(r.message_id.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 // ── Records ───────────────────────────────────────────────────────
@@ -495,6 +575,9 @@ fn message_record(m: &ChatMessage) -> MessageRecord {
             DeliveryState::Received => rtci_chat_store::DeliveryState::Received,
             DeliveryState::Dropped => rtci_chat_store::DeliveryState::Dropped,
         },
+        wire_id: m.wire_id.clone(),
+        expires_at_ms: m.expires_at_ms,
+        reply_to_id: m.reply_to_id.clone(),
     }
 }
 
@@ -514,6 +597,27 @@ fn message_from(r: MessageRecord) -> ChatMessage {
             rtci_chat_store::DeliveryState::Received => DeliveryState::Received,
             rtci_chat_store::DeliveryState::Dropped => DeliveryState::Dropped,
         },
+        wire_id: r.wire_id,
+        expires_at_ms: r.expires_at_ms,
+        reply_to_id: r.reply_to_id,
+    }
+}
+
+fn reaction_record(r: &Reaction) -> ReactionRecord {
+    ReactionRecord {
+        message_id: r.message_id.clone(),
+        sender_peer_id: r.sender_peer_id.clone(),
+        emoji: r.emoji.clone(),
+        timestamp_ms: r.timestamp_ms,
+    }
+}
+
+fn reaction_from(r: ReactionRecord) -> Reaction {
+    Reaction {
+        message_id: r.message_id,
+        sender_peer_id: r.sender_peer_id,
+        emoji: r.emoji,
+        timestamp_ms: r.timestamp_ms,
     }
 }
 
@@ -541,6 +645,8 @@ struct Shadow {
     /// The stored queue in order, with each row's position key.
     queue: Vec<(i64, QueuedEnvelope)>,
     messages: HashMap<String, Shape>,
+    ephemeral_timers: BTreeMap<String, u32>,
+    reactions: BTreeMap<(String, String, String), Reaction>,
     next_message_id: u64,
     settings: Vec<u8>,
 }
@@ -570,6 +676,8 @@ impl Shadow {
                 .iter()
                 .map(|(p, list)| (p.clone(), shape(list)))
                 .collect(),
+            ephemeral_timers: state.ephemeral_timers.clone(),
+            reactions: state.reactions.clone(),
             next_message_id: state.next_message_id,
             settings: settings_bytes(state)?,
         })
@@ -819,6 +927,50 @@ fn diff(shadow: &mut Shadow, state: &State, rewrite_messages: bool) -> Result<Ve
         shadow.messages.insert(peer_id.clone(), shape(list));
     }
 
+    // Per-conversation disappearing-message timers.
+    for (peer_id, &secs) in &state.ephemeral_timers {
+        if shadow.ephemeral_timers.get(peer_id) != Some(&secs) {
+            ops.push(Op::SetConversationEphemeralTimer {
+                peer_id: peer_id.clone(),
+                expires_in_secs: Some(secs),
+            });
+            shadow.ephemeral_timers.insert(peer_id.clone(), secs);
+        }
+    }
+    if shadow.ephemeral_timers.len() > state.ephemeral_timers.len() {
+        shadow.ephemeral_timers.retain(|peer_id, _| {
+            let keep = state.ephemeral_timers.contains_key(peer_id);
+            if !keep {
+                ops.push(Op::SetConversationEphemeralTimer {
+                    peer_id: peer_id.clone(),
+                    expires_in_secs: None,
+                });
+            }
+            keep
+        });
+    }
+
+    // Emoji reactions.
+    for (key, r) in &state.reactions {
+        if shadow.reactions.get(key) != Some(r) {
+            ops.push(Op::AddReaction(reaction_record(r)));
+            shadow.reactions.insert(key.clone(), r.clone());
+        }
+    }
+    if shadow.reactions.len() > state.reactions.len() {
+        shadow.reactions.retain(|key, _| {
+            let keep = state.reactions.contains_key(key);
+            if !keep {
+                ops.push(Op::RemoveReaction {
+                    message_id: key.0.clone(),
+                    sender_peer_id: key.1.clone(),
+                    emoji: key.2.clone(),
+                });
+            }
+            keep
+        });
+    }
+
     // The sender queue.
     shadow.queue = diff_queue(std::mem::take(&mut shadow.queue), &state.queue, &mut ops)?;
 
@@ -881,6 +1033,20 @@ fn load(db: &Database) -> Result<(State, Vec<i64>), AppError> {
             .entry(m.peer_id.clone())
             .or_default()
             .push(message_from(m));
+    }
+    for (peer_id, secs) in db.conversation_ephemeral_timers()? {
+        state.ephemeral_timers.insert(peer_id, secs);
+    }
+    for r in db.all_reactions()? {
+        let reaction = reaction_from(r);
+        state.reactions.insert(
+            (
+                reaction.message_id.clone(),
+                reaction.sender_peer_id.clone(),
+                reaction.emoji.clone(),
+            ),
+            reaction,
+        );
     }
     state.next_message_id = db.next_message_id()?;
     Ok((state, queue_seqs))
@@ -963,6 +1129,14 @@ impl Store {
         Ok(state)
     }
 
+    /// Securely overwrite and delete all expired disappearing messages (`expires_at_ms <= now_ms`)
+    /// directly in the encrypted database.
+    pub fn purge_expired_messages(&self, now_ms: u64) -> Result<(), AppError> {
+        Ok(self
+            .writer
+            .submit(vec![Op::PurgeExpiredMessages { now_ms }])?)
+    }
+
     /// Persist what changed in `state` since the last save (or load). Returns without
     /// waiting for the commit; an error can also report that an earlier commit failed.
     pub fn save_state(&self, state: &State) -> Result<(), AppError> {
@@ -1042,6 +1216,9 @@ mod tests {
             text: text.into(),
             timestamp_ms: id,
             state: DeliveryState::Queued,
+            wire_id: None,
+            expires_at_ms: None,
+            reply_to_id: None,
         }
     }
 
@@ -1487,6 +1664,9 @@ mod tests {
                 text: String::new(),
                 timestamp_ms: i,
                 state: DeliveryState::Received,
+                wire_id: None,
+                expires_at_ms: None,
+                reply_to_id: None,
             });
         }
         assert_eq!(s.messages["p"].len(), HISTORY_MAX_PER_PEER);

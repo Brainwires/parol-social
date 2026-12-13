@@ -19,15 +19,29 @@ const PLACEHOLDER = {
 } as const;
 
 export function Composer(
-  { name, state, editingText = null, onSend, onSaveEdit, onCancelEdit, onAttach, preparing = [] }: {
+  {
+    name,
+    state,
+    editingText = null,
+    replyingText = null,
+    onSend,
+    onSaveEdit,
+    onCancelEdit,
+    onCancelReply,
+    onAttach,
+    preparing = [],
+  }: {
     name: string;
     state: ComposerState;
     /** The text of the waiting message being edited, or null when writing a new one. */
     editingText?: string | null;
+    /** Preview text of the message being replied to, or null. */
+    replyingText?: string | null;
     /** May reject: the text then stays in the field and the caller says why. */
     onSend: (text: string) => Promise<void> | void;
     onSaveEdit?: (text: string) => Promise<void> | void;
     onCancelEdit?: () => void;
+    onCancelReply?: () => void;
     /** The person chose files to send. Without it there is no attach button. */
     onAttach?: (files: File[]) => void;
     /** Names of the files being read before they are offered: "Preparing {name}…". */
@@ -96,6 +110,20 @@ export function Composer(
           <Button testId="composer-cancel-edit" onClick={cancel}>{t("composer.cancelEdit")}</Button>
         </div>
       )}
+      {!editing && replyingText !== null && (
+        <div className="composer__replying" data-testid="composer-replying">
+          <span className="composer__replying-text">
+            {t("composer.replying", { text: replyingText })}
+          </span>
+          <Button
+            testId="composer-cancel-reply"
+            onClick={() =>
+              onCancelReply?.()}
+          >
+            {t("composer.cancelReply")}
+          </Button>
+        </div>
+      )}
       {preparing.map((file, index) => (
         <p
           key={`${index}:${file}`}
@@ -152,6 +180,8 @@ export function Composer(
               void submit();
             } else if (event.key === "Escape" && editing) {
               cancel();
+            } else if (event.key === "Escape" && replyingText !== null) {
+              onCancelReply?.();
             }
           }}
         />

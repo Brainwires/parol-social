@@ -374,5 +374,21 @@
   "restore.error.newer": "أُنشئت هذه النسخة الاحتياطية بإصدار أحدث من RTCI Chat. حدّث التطبيق، ثم أعد المحاولة.",
   "restore.error.wrong": "عبارة المرور خاطئة، أو أن الملف تالف.",
   "restore.error.invalid": "لا يمكن استخدام هذه النسخة الاحتياطية. محتواها غير مكتمل.",
-  "restore.failed": "تعذّرت استعادة النسخة الاحتياطية. لم يتغيّر شيء على هذا الجهاز."
+  "restore.failed": "تعذّرت استعادة النسخة الاحتياطية. لم يتغيّر شيء على هذا الجهاز.",
+  "composer.replying": "الرد على: {text}",
+  "composer.cancelReply": "إلغاء",
+  "message.reply": "رد",
+  "message.react": "تفاعل",
+  "message.replyLabel": "الرد على {text}",
+  "message.disappearing": "رسالة مؤقتة",
+  "message.reactionsLabel": "التفاعلات",
+  "ephemeral.label": "الرسائل المؤقتة",
+  "ephemeral.off": "إيقاف",
+  "ephemeral.active": "مؤقتة: {duration}",
+  "ephemeral.preset.off": "إيقاف",
+  "ephemeral.preset.30s": "30 ث",
+  "ephemeral.preset.5m": "5 د",
+  "ephemeral.preset.1h": "1 س",
+  "ephemeral.preset.24h": "24 س",
+  "ephemeral.preset.7d": "7 ي"
 }

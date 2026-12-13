@@ -13,6 +13,7 @@ import type {
   ContactView,
   PairingCode,
   PathState,
+  Reaction,
   RelayState,
   SasCheck,
   TransferInfo,
@@ -93,15 +94,19 @@ function seedMessages(): Map<string, ChatMessage[]> {
   for (const [peer, lines] of Object.entries(SEED_MESSAGES)) {
     all.set(
       peer,
-      lines.map(([how, content], index): ChatMessage => ({
-        id: ++id,
-        peerId: peer,
-        direction: how === "in" ? "Received" : "Sent",
-        text: typeof content === "string" ? content : "",
-        ...(typeof content === "string" ? {} : { attachment: content }),
-        timestampMs: SEED_EPOCH_MS + index * 3 * MINUTE,
-        state: how === "in" ? "Received" : how === "out" ? "Sent" : "Queued",
-      })),
+      lines.map(([how, content], index): ChatMessage => {
+        const msgId = ++id;
+        return {
+          id: msgId,
+          peerId: peer,
+          direction: how === "in" ? "Received" : "Sent",
+          text: typeof content === "string" ? content : "",
+          ...(typeof content === "string" ? {} : { attachment: content }),
+          timestampMs: SEED_EPOCH_MS + index * 3 * MINUTE,
+          state: how === "in" ? "Received" : how === "out" ? "Sent" : "Queued",
+          wireId: msgId.toString(16).padStart(32, "0"),
+        };
+      }),
     );
   }
   return all;
@@ -229,6 +234,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
   const messages = signal<ReadonlyMap<string, readonly ChatMessage[]>>(
     options.empty ? new Map() : seedMessages(),
   );
+  const reactions = signal<ReadonlyMap<string, readonly Reaction[]>>(new Map());
+  const ephemeralTimers = signal<ReadonlyMap<string, number>>(new Map());
   const transfers = signal<ReadonlyMap<string, readonly TransferInfo[]>>(
     options.empty ? new Map() : seedTransfers(),
   );
@@ -251,12 +258,14 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
   function publish(): void {
     contacts.value = people.value.map((contact): ContactView => {
       const list = messages.value.get(contact.peerId) ?? [];
+      const ephemeralSecs = ephemeralTimers.value.get(contact.peerId);
       return {
         contact,
         path: pathOf(contact.peerId),
         queued: list.filter((m) => m.direction === "Sent" && m.state === "Queued").length,
         unread: 0,
         lastActivityMs: list.at(-1)?.timestampMs ?? contact.addedMs,
+        ...(ephemeralSecs !== undefined ? { ephemeralSecs } : {}),
       };
     });
   }
@@ -343,6 +352,7 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
     selfOnline,
     contacts,
     messages,
+    reactions,
     transfers,
     filesPersist,
     call,
@@ -402,16 +412,49 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
     },
     takeOver() {},
 
-    send(peer, text) {
+    send(peer, text, replyToId) {
+      const id = ++nextId;
+      const now = Date.now();
+      const ttl = ephemeralTimers.value.get(peer);
       const message: ChatMessage = {
-        id: ++nextId,
+        id,
         peerId: peer,
         direction: "Sent",
         text,
-        timestampMs: Date.now(),
+        timestampMs: now,
         state: lineOpen(peer) ? "Sent" : "Queued",
+        wireId: id.toString(16).padStart(32, "0"),
+        ...(ttl !== undefined ? { expiresAtMs: now + ttl * 1000 } : {}),
+        ...(replyToId ? { replyToId } : {}),
       };
       update(peer, (list) => [...list, message]);
+      return Promise.resolve();
+    },
+
+    sendReaction(peer, targetMessageId, emoji, remove) {
+      const next = new Map(reactions.value);
+      const list = (next.get(peer) ?? []).filter(
+        (r) => !(r.messageId === targetMessageId && r.senderPeerId === "self" && r.emoji === emoji),
+      );
+      if (!remove) {
+        list.push({
+          messageId: targetMessageId,
+          senderPeerId: "self",
+          emoji,
+          timestampMs: Date.now(),
+        });
+      }
+      next.set(peer, list);
+      reactions.value = next;
+      return Promise.resolve();
+    },
+
+    setEphemeralTimer(peer, expiresInSecs) {
+      const next = new Map(ephemeralTimers.value);
+      if (expiresInSecs === null) next.delete(peer);
+      else next.set(peer, expiresInSecs);
+      ephemeralTimers.value = next;
+      publish();
       return Promise.resolve();
     },
 
@@ -713,6 +756,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
         people.value = [];
         paths.value = new Map();
         messages.value = new Map();
+        reactions.value = new Map();
+        ephemeralTimers.value = new Map();
         transfers.value = new Map();
         call.value = null;
         publish();
@@ -726,6 +771,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
         people.value = options.empty ? [] : seedContacts();
         paths.value = new Map(options.empty ? [] : SEED_CONTACTS.map(([id, , path]) => [id, path]));
         messages.value = options.empty ? new Map() : seedMessages();
+        reactions.value = new Map();
+        ephemeralTimers.value = new Map();
         transfers.value = options.empty ? new Map() : seedTransfers();
         call.value = null;
         pairing.value = null;

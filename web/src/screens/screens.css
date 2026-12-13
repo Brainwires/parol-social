@@ -333,6 +333,134 @@
   .thread__caption--dropped {
     color: var(--flare);
   }
+  .conversation__ephemeral-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-4);
+    border-block-end: var(--border-hairline) solid var(--fog);
+  }
+  .ephemeral-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--target-min);
+    min-block-size: var(--target-min);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-3);
+    border-radius: var(--radius-control);
+    border: var(--border-hairline) solid var(--fog);
+    color: var(--ink-2);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .ephemeral-toggle--active {
+    border-color: var(--lamp-line);
+    color: var(--lamp);
+    font-weight: var(--weight-medium);
+  }
+  .ephemeral-presets {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+  }
+  .ephemeral-presets__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--target-min);
+    min-block-size: var(--target-min);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-2);
+    border-radius: var(--radius-control);
+    border: var(--border-hairline) solid var(--ink-2);
+    color: var(--ink);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .ephemeral-presets__btn[aria-pressed="true"] {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--on-ink);
+  }
+  .reactions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+    margin-block-start: var(--space-1);
+  }
+  .reaction-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    min-inline-size: var(--target-min);
+    min-block-size: var(--target-min);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-3);
+    border-radius: var(--radius-full);
+    border: var(--border-hairline) solid var(--ink-2);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .reaction-chip--mine {
+    border-color: var(--ink);
+    background: var(--fog);
+    font-weight: var(--weight-medium);
+  }
+  .reaction-chip__count {
+    font-variant-numeric: tabular-nums;
+  }
+  .message-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1);
+    margin-block-start: 0.125rem;
+  }
+  .message-actions__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--target-min);
+    min-block-size: var(--target-min);
+    padding-inline: var(--space-2);
+    border-radius: var(--radius-control);
+    color: var(--ink-2);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .message-actions__btn:hover,
+  .message-actions__btn:focus-visible {
+    color: var(--ink);
+    text-decoration: underline;
+  }
+  .reaction-picker {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1);
+    padding: var(--space-1);
+    border-radius: var(--radius-panel);
+    border: var(--border-hairline) solid var(--ink-2);
+    background: var(--surface);
+  }
+  .reaction-picker__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--target-min);
+    min-block-size: var(--target-min);
+    border-radius: var(--radius-control);
+    cursor: pointer;
+  }
+  .reaction-picker__btn[aria-pressed="true"] {
+    background: var(--fog);
+  }
 
   /* A screen beside the list: add a contact, settings. */
   .screen {

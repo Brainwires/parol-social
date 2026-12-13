@@ -333,6 +333,9 @@ mod tests {
             text: format!("m{id}"),
             timestamp_ms: ts,
             state: DeliveryState::Sent,
+            wire_id: None,
+            expires_at_ms: None,
+            reply_to_id: None,
         }
     }
 

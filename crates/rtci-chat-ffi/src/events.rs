@@ -91,6 +91,22 @@ pub(crate) enum FfiEvent {
         id: u64,
         state: DeliveryState,
     },
+    ReactionUpdated {
+        peer_id: String,
+        message_id: String,
+        sender_peer_id: String,
+        emoji: String,
+        remove: bool,
+        timestamp_ms: u64,
+    },
+    EphemeralTimerChanged {
+        peer_id: String,
+        expires_in_secs: Option<u32>,
+    },
+    MessagesExpired {
+        peer_id: String,
+        message_ids: Vec<u64>,
+    },
     Notice {
         message: String,
     },
@@ -204,6 +220,35 @@ impl From<AppEvent> for FfiEvent {
             AppEvent::MessageState { peer_id, id, state } => {
                 Self::MessageState { peer_id, id, state }
             }
+            AppEvent::ReactionUpdated {
+                peer_id,
+                message_id,
+                sender_peer_id,
+                emoji,
+                remove,
+                timestamp_ms,
+            } => Self::ReactionUpdated {
+                peer_id,
+                message_id,
+                sender_peer_id,
+                emoji,
+                remove,
+                timestamp_ms,
+            },
+            AppEvent::EphemeralTimerChanged {
+                peer_id,
+                expires_in_secs,
+            } => Self::EphemeralTimerChanged {
+                peer_id,
+                expires_in_secs,
+            },
+            AppEvent::MessagesExpired {
+                peer_id,
+                message_ids,
+            } => Self::MessagesExpired {
+                peer_id,
+                message_ids,
+            },
             AppEvent::Notice(message) => Self::Notice { message },
             AppEvent::Call(call) => Self::Call { call },
             AppEvent::CallElsewhere {

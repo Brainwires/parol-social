@@ -67,6 +67,38 @@ pub struct MessageRecord {
     pub timestamp_ms: u64,
     /// Its delivery state.
     pub state: DeliveryState,
+    /// Optional 128-bit logical wire message id (32 lowercase hex chars) shared across peers
+    /// and devices for replies and reactions.
+    #[serde(default)]
+    pub wire_id: Option<String>,
+    /// Optional Unix-millisecond expiration timestamp for disappearing messages.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// Optional logical wire message id (hex) of the message this one replies to.
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+/// One emoji reaction on a message, keyed by `(message_id, sender_peer_id, emoji)`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionRecord {
+    /// Logical 128-bit wire id of the target message (hex).
+    pub message_id: String,
+    /// PeerId of the sender who placed the reaction (hex).
+    pub sender_peer_id: String,
+    /// Reaction emoji (1..=32 UTF-8 bytes).
+    pub emoji: String,
+    /// When the reaction was created or updated, in Unix milliseconds.
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for ReactionRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the emoji or peer id.
+        f.debug_struct("ReactionRecord")
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for MessageRecord {
@@ -266,6 +298,29 @@ pub enum Op {
     /// (RCP-014-MUST-049, a device removed from its account). The tables are emptied by the
     /// other operations.
     WipeKeys,
+    /// Set or clear the per-conversation disappearing-messages timer (in seconds).
+    SetConversationEphemeralTimer {
+        /// The contact's PeerId (hex).
+        peer_id: String,
+        /// Timer duration in seconds, or `None` to disable disappearing messages.
+        expires_in_secs: Option<u32>,
+    },
+    /// Insert or replace an emoji reaction on a message.
+    AddReaction(ReactionRecord),
+    /// Remove an emoji reaction from a message.
+    RemoveReaction {
+        /// Logical 128-bit wire id of the target message (hex).
+        message_id: String,
+        /// PeerId of the sender who placed the reaction (hex).
+        sender_peer_id: String,
+        /// Reaction emoji to remove.
+        emoji: String,
+    },
+    /// Securely overwrite and delete all messages with `expires_at_ms <= now_ms`.
+    PurgeExpiredMessages {
+        /// Current wall-clock time in Unix milliseconds.
+        now_ms: u64,
+    },
 }
 
 impl fmt::Debug for Op {
@@ -292,6 +347,10 @@ impl fmt::Debug for Op {
             Op::PutOwnDevice(_) => "PutOwnDevice",
             Op::ReplaceIdentitySecret(_) => "ReplaceIdentitySecret",
             Op::WipeKeys => "WipeKeys",
+            Op::SetConversationEphemeralTimer { .. } => "SetConversationEphemeralTimer",
+            Op::AddReaction(_) => "AddReaction",
+            Op::RemoveReaction { .. } => "RemoveReaction",
+            Op::PurgeExpiredMessages { .. } => "PurgeExpiredMessages",
         })
     }
 }

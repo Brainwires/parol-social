@@ -2012,6 +2012,7 @@ fn dlv_sits_between_chain_and_flags_and_is_absent_when_unset() {
         flags: MessageFlags(0),
         pad: vec![],
         seq: 1,
+        ..PayloadContent::default()
     };
     let with = PayloadContent {
         dlv: Some(4),

@@ -288,3 +288,36 @@ Deno.test("helpers: initials and file sizes", () => {
   assertEquals(formatBytes(2_411_724, "en"), "2.4 MB");
   assertEquals(formatBytes(512, "en"), "512 byte");
 });
+
+Deno.test("Bubble and Composer: reply preview and disappearing indicator", async () => {
+  let cancelled = false;
+  const screen = await render(
+    <div>
+      <Bubble
+        kind="received"
+        content={{ text: "on my way" }}
+        replyPreview="Are you coming?"
+        ephemeral
+        testId="msg"
+      />
+      <Composer
+        name="Mira"
+        state="open"
+        replyingText="Are you coming?"
+        onSend={() => {}}
+        onCancelReply={() => {
+          cancelled = true;
+        }}
+      />
+    </div>,
+  );
+  assertEquals(screen.getByTestId("msg-reply").textContent, "Are you coming?");
+  assertEquals(screen.getByTestId("msg-ephemeral").textContent?.includes("Disappearing"), true);
+  assertEquals(
+    screen.getByTestId("composer-replying").textContent?.includes("Are you coming?"),
+    true,
+  );
+  await userEvent.click(screen.getByTestId("composer-cancel-reply"));
+  assertEquals(cancelled, true);
+  await screen.unmount();
+});

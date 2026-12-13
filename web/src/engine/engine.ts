@@ -54,6 +54,7 @@ import {
   type PathRoute,
   PathState,
   type PqPolicy,
+  type Reaction,
   type RelayState,
   type SasCheck,
   shortId,
@@ -126,6 +127,11 @@ export const QUEUE_MAX_PER_PEER = 500;
 export const QUEUE_MAX_ENTRIES = 2000;
 /** Longest text accepted, in UTF-8 bytes (the largest envelope bucket is 16384 bytes). */
 export const MAX_TEXT_BYTES = 15_000;
+/** Disappearing-messages TTL bounds (matches `crates/rtci-chat-protocol/src/ephemeral.rs`). */
+export const MIN_EPHEMERAL_SECS = 5;
+export const MAX_EPHEMERAL_SECS = 30 * 24 * 60 * 60;
+/** Maximum reaction emoji UTF-8 length (matches `MAX_REACTION_EMOJI_BYTES`). */
+export const MAX_REACTION_EMOJI_BYTES = 32;
 const FLUSH_CHUNK = 16;
 const SEND_BUFFER_HIGH = 1 << 20;
 
@@ -302,6 +308,13 @@ export class Engine {
   private turnNoticeAt: number | null = null;
   /** The `PQ_MAINTENANCE_MS` timer of the post-quantum sessions, while one is armed. */
   private pqTimer: unknown = null;
+  /** Per-conversation disappearing-messages duration in seconds (RCP-001 §3.3). */
+  private readonly ephemeralTimers = new Map<string, number>();
+  /** Emoji reactions by conversation peer id. */
+  private readonly reactionsByPeer = new Map<string, Reaction[]>();
+  /** Timer for the soonest expiring disappearing message, while one is armed. */
+  private expiryTimer: unknown = null;
+  private expiryWakeAt: number | null = null;
   /** The sessions as last saved: what a failed decrypt is rolled back to. Secret. */
   private sessionsJson = "";
 
@@ -477,6 +490,36 @@ export class Engine {
       : "required";
     // The core's setting is per page, not per identity: set it from what is stored, each time.
     wasm.set_pq_policy?.(this.pqPolicy === "allowed");
+    const timersRow = await storage.get<SettingRow>("settings", "ephemeralTimers");
+    if (timersRow && timersRow.value && typeof timersRow.value === "object") {
+      for (const [peer, secs] of Object.entries(timersRow.value as Record<string, unknown>)) {
+        if (
+          isPeerId(peer) && typeof secs === "number" && Number.isInteger(secs) &&
+          secs >= MIN_EPHEMERAL_SECS && secs <= MAX_EPHEMERAL_SECS
+        ) {
+          this.ephemeralTimers.set(peer, secs);
+        }
+      }
+    }
+    const reactionsRow = await storage.get<SettingRow>("settings", "reactions");
+    if (reactionsRow && reactionsRow.value && typeof reactionsRow.value === "object") {
+      for (const [peer, list] of Object.entries(reactionsRow.value as Record<string, unknown>)) {
+        if (!isPeerId(peer) || !Array.isArray(list)) continue;
+        const clean: Reaction[] = [];
+        for (const r of list) {
+          if (
+            r && typeof r === "object" &&
+            typeof (r as Reaction).messageId === "string" &&
+            typeof (r as Reaction).senderPeerId === "string" &&
+            typeof (r as Reaction).emoji === "string" &&
+            typeof (r as Reaction).timestampMs === "number"
+          ) {
+            clean.push(Object.freeze({ ...(r as Reaction) }));
+          }
+        }
+        if (clean.length > 0) this.reactionsByPeer.set(peer, clean);
+      }
+    }
     if (this.cfg.stunServers) this.stun = [...this.cfg.stunServers];
     await this.restorePairing();
     await this.files.load();
@@ -486,6 +529,8 @@ export class Engine {
     // Entries that outlived the queue's age limit while the app was closed.
     const ops = await this.dropOps(this.expired(clock.now()));
     if (ops.length > 0) await storage.write(ops);
+    // Disappearing messages that expired while the app was closed.
+    await this.sweepExpiredMessages(false);
   }
 
   /**
@@ -764,6 +809,7 @@ export class Engine {
     const contacts: ContactView[] = [...this.contacts.values()].map((c) => {
       const cs = this.contactState.get(c.peerId);
       const st = this.peers.get(c.peerId);
+      const ephemeralSecs = this.ephemeralTimers.get(c.peerId);
       return Object.freeze({
         contact: toContact(c),
         path: st?.path ?? "Unknown",
@@ -771,6 +817,7 @@ export class Engine {
         queued: this.queuedFor(c.peerId),
         unread: cs?.unread ?? 0,
         lastActivityMs: cs?.lastActivityMs ?? c.addedMs,
+        ...(ephemeralSecs !== undefined ? { ephemeralSecs } : {}),
       });
     });
     return Object.freeze({
@@ -794,6 +841,13 @@ export class Engine {
       (await this.p.storage.getAllByPeer<MessageRow>("messages", peerId)).map(
         toMessage,
       )
+    );
+  }
+
+  /** Emoji reactions for a conversation, oldest first. */
+  reactions(peerId: string): Promise<Reaction[]> {
+    return this.post(() =>
+      (this.reactionsByPeer.get(peerId) ?? []).map((r) => Object.freeze({ ...r }))
     );
   }
 
@@ -969,6 +1023,9 @@ export class Engine {
       for (const e of this.outbox) {
         if (e.peerId === peerId) ops.push({ op: "delete", store: "outbox", key: e.id });
       }
+      this.ephemeralTimers.delete(peerId);
+      this.reactionsByPeer.delete(peerId);
+      ops.push(this.ephemeralTimersOp(), this.reactionsOp());
       await this.save(ops);
 
       this.sessionsJson = sessionsJson;
@@ -1621,7 +1678,7 @@ export class Engine {
    * Send a text message: at once over a verified data channel, else it waits on this
    * device (`state: "Queued"`) and goes out, in order, when the channel next verifies.
    */
-  sendText(peerId: string, text: string): Promise<ChatMessage> {
+  sendText(peerId: string, text: string, replyToId?: string): Promise<ChatMessage> {
     return this.post(async () => {
       const { wasm, clock } = this.p;
       const contact = this.contactOrThrow(peerId);
@@ -1640,7 +1697,16 @@ export class Engine {
         );
       }
       this.checkText(text);
+      let normalizedReply: string | undefined;
+      if (replyToId !== undefined) {
+        normalizedReply = replyToId.trim().toLowerCase();
+        if (!/^[0-9a-f]{32}$/.test(normalizedReply)) {
+          throw new EngineError("Config", "reply target must be a 32-character hex message id");
+        }
+      }
       const now = clock.now();
+      const expiresInSecs = this.ephemeralTimers.get(peerId);
+      const expiresAtMs = expiresInSecs !== undefined ? now + expiresInSecs * 1000 : undefined;
       const row: MessageRow = {
         id: this.nextMessageId++,
         peerId,
@@ -1648,6 +1714,8 @@ export class Engine {
         text,
         timestampMs: now,
         state: "Queued",
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        ...(normalizedReply !== undefined ? { replyToId: normalizedReply } : {}),
       };
       const entry: OutboxRow = {
         id: this.nextOutboxId++,
@@ -1656,6 +1724,8 @@ export class Engine {
         messageId: row.id,
         text,
         createdMs: now,
+        ...(expiresInSecs !== undefined ? { expiresInSecs } : {}),
+        ...(normalizedReply !== undefined ? { replyToId: normalizedReply } : {}),
       };
       const dropped = this.overLimit(peerId, now);
       await this.save([
@@ -1668,16 +1738,249 @@ export class Engine {
       this.announceDropped(dropped);
       const sent = await this.flushQueue(peerId, row.id);
       const state: DeliveryState = sent.has(row.id) ? "Sent" : "Queued";
+      const wireId = sent.get(row.id);
       if (state === "Queued") {
         this.dial(peerId, false);
         // A soft-offline contact is now waited for: its next probe may be due sooner.
         this.armProbeWake();
       }
-      const message = toMessage({ ...row, state });
+      if (expiresAtMs !== undefined) this.armExpirySweep(expiresAtMs);
+      const message = toMessage({ ...row, state, ...(wireId ? { wireId } : {}) });
       this.emit({ kind: "Message", message });
       this.emitActivity(peerId);
       return message;
     });
+  }
+
+  /**
+   * Add or remove an emoji reaction on a message (`targetMessageId`: 32 hex chars). Updates
+   * local state immediately and sends an encrypted `CONTROL` envelope when a verified channel
+   * is open.
+   */
+  sendReaction(
+    peerId: string,
+    targetMessageId: string,
+    emoji: string,
+    remove: boolean,
+  ): Promise<void> {
+    return this.post(async () => {
+      const { wasm, clock } = this.p;
+      this.contactOrThrow(peerId);
+      if (!wasm.has_session(peerId)) {
+        throw new EngineError("NoSession", `no secure session with ${shortId(peerId)}`);
+      }
+      const target = targetMessageId.trim().toLowerCase();
+      if (!/^[0-9a-f]{32}$/.test(target)) {
+        throw new EngineError("Config", "reaction target must be a 32-character hex message id");
+      }
+      this.checkEmoji(emoji);
+      this.applyReactionLocal(peerId, target, this.peerId, emoji, remove, clock.now());
+      await this.save([this.reactionsOp()]);
+      this.emit({
+        kind: "ReactionUpdated",
+        peerId,
+        messageId: target,
+        senderPeerId: this.peerId,
+        emoji,
+        removed: remove,
+      });
+      if (typeof wasm.encode_reaction_control === "function") {
+        const body = wasm.encode_reaction_control(target, emoji, remove);
+        await this.sendControl(peerId, body);
+      }
+    });
+  }
+
+  /**
+   * Set or disable (`null`) the disappearing-messages timer for a conversation and notify the
+   * peer over the encrypted session when a verified channel is open.
+   */
+  setEphemeralTimer(peerId: string, expiresInSecs: number | null): Promise<void> {
+    return this.post(async () => {
+      const { wasm } = this.p;
+      this.contactOrThrow(peerId);
+      if (!wasm.has_session(peerId)) {
+        throw new EngineError("NoSession", `no secure session with ${shortId(peerId)}`);
+      }
+      if (expiresInSecs !== null) {
+        if (
+          !Number.isInteger(expiresInSecs) ||
+          expiresInSecs < MIN_EPHEMERAL_SECS ||
+          expiresInSecs > MAX_EPHEMERAL_SECS
+        ) {
+          throw new EngineError("Config", "disappearing timer out of range");
+        }
+        this.ephemeralTimers.set(peerId, expiresInSecs);
+      } else {
+        this.ephemeralTimers.delete(peerId);
+      }
+      await this.save([this.ephemeralTimersOp()]);
+      this.emit({ kind: "EphemeralTimerChanged", peerId, expiresInSecs });
+      if (typeof wasm.encode_ephemeral_timer_control === "function") {
+        const body = wasm.encode_ephemeral_timer_control(expiresInSecs);
+        await this.sendControl(peerId, body);
+      }
+    });
+  }
+
+  private checkEmoji(emoji: string): void {
+    if (typeof emoji !== "string" || emoji.length === 0) {
+      throw new EngineError("Config", "a reaction needs an emoji");
+    }
+    const bytes = utf8(emoji);
+    const tooLong = bytes.length > MAX_REACTION_EMOJI_BYTES;
+    wipe(bytes);
+    if (tooLong) {
+      throw new EngineError("Config", "reaction emoji is too long");
+    }
+    for (let i = 0; i < emoji.length; i++) {
+      const code = emoji.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        throw new EngineError("Config", "reaction emoji contains invalid characters");
+      }
+    }
+  }
+
+  private ephemeralTimersOp(): WriteOp {
+    return {
+      op: "put",
+      store: "settings",
+      value: {
+        key: "ephemeralTimers",
+        value: Object.fromEntries(this.ephemeralTimers),
+      } satisfies SettingRow,
+    };
+  }
+
+  private reactionsOp(): WriteOp {
+    return {
+      op: "put",
+      store: "settings",
+      value: {
+        key: "reactions",
+        value: Object.fromEntries(this.reactionsByPeer),
+      } satisfies SettingRow,
+    };
+  }
+
+  private applyReactionLocal(
+    peerId: string,
+    messageId: string,
+    senderPeerId: string,
+    emoji: string,
+    remove: boolean,
+    timestampMs: number,
+  ): void {
+    const existing = this.reactionsByPeer.get(peerId) ?? [];
+    const filtered = existing.filter(
+      (r) => !(r.messageId === messageId && r.senderPeerId === senderPeerId && r.emoji === emoji),
+    );
+    if (!remove) {
+      filtered.push(Object.freeze({ messageId, senderPeerId, emoji, timestampMs }));
+    }
+    if (filtered.length > 0) this.reactionsByPeer.set(peerId, filtered);
+    else this.reactionsByPeer.delete(peerId);
+  }
+
+  /** Send a non-empty `CONTROL` payload on a verified direct channel. */
+  private async sendControl(peer: string, body: Uint8Array): Promise<boolean> {
+    const conn = this.verifiedConn(peer);
+    if (!conn) return false;
+    let envelopes: string[];
+    try {
+      envelopes = this.p.wasm.envelope_seal(
+        peer,
+        MsgType.CONTROL,
+        body,
+        this.nowSecs(),
+        null,
+      );
+    } catch {
+      return false;
+    } finally {
+      wipe(body);
+    }
+    await this.save([this.sessionsOp()]);
+    if (this.verifiedConn(peer) !== conn) return false;
+    return envelopes.every((envelope) => this.sendRaw(conn, envelope));
+  }
+
+  private armExpirySweep(expiresAtMs: number): void {
+    if (
+      this.expiryTimer !== null &&
+      this.expiryWakeAt !== null &&
+      this.expiryWakeAt <= expiresAtMs
+    ) {
+      return;
+    }
+    if (this.expiryTimer !== null) {
+      this.cancel(this.expiryTimer);
+      this.expiryTimer = null;
+      this.expiryWakeAt = null;
+    }
+    const delay = Math.max(0, expiresAtMs - this.p.clock.now());
+    this.expiryWakeAt = expiresAtMs;
+    this.expiryTimer = this.after(delay, async () => {
+      this.expiryTimer = null;
+      this.expiryWakeAt = null;
+      await this.sweepExpiredMessages(true);
+    });
+  }
+
+  /** Purge disappearing messages whose `expiresAtMs <= now` from storage and emit events. */
+  private async sweepExpiredMessages(emitEvents: boolean): Promise<void> {
+    const now = this.p.clock.now();
+    const all = await this.p.storage.getAll<MessageRow>("messages");
+    const expiredByPeer = new Map<string, number[]>();
+    const expiredWireIds = new Set<string>();
+    const expiredMessageIds = new Set<number>();
+    let soonest: number | null = null;
+    for (const m of all) {
+      if (m.expiresAtMs === undefined) continue;
+      if (m.expiresAtMs <= now) {
+        expiredMessageIds.add(m.id);
+        if (m.wireId) expiredWireIds.add(m.wireId);
+        let list = expiredByPeer.get(m.peerId);
+        if (!list) expiredByPeer.set(m.peerId, list = []);
+        list.push(m.id);
+      } else if (soonest === null || m.expiresAtMs < soonest) {
+        soonest = m.expiresAtMs;
+      }
+    }
+    if (expiredMessageIds.size > 0) {
+      const ops: WriteOp[] = [];
+      for (const id of expiredMessageIds) {
+        ops.push({ op: "delete", store: "messages", key: id });
+      }
+      const remainingOutbox: OutboxRow[] = [];
+      for (const e of this.outbox) {
+        if (expiredMessageIds.has(e.messageId)) {
+          ops.push({ op: "delete", store: "outbox", key: e.id });
+        } else {
+          remainingOutbox.push(e);
+        }
+      }
+      this.outbox = remainingOutbox;
+      let reactionsChanged = false;
+      if (expiredWireIds.size > 0) {
+        for (const [peer, list] of [...this.reactionsByPeer.entries()]) {
+          const kept = list.filter((r) => !expiredWireIds.has(r.messageId));
+          if (kept.length !== list.length) {
+            reactionsChanged = true;
+            if (kept.length > 0) this.reactionsByPeer.set(peer, kept);
+            else this.reactionsByPeer.delete(peer);
+          }
+        }
+      }
+      if (reactionsChanged) ops.push(this.reactionsOp());
+      await this.save(ops);
+      if (emitEvents) {
+        for (const [peerId, ids] of expiredByPeer) {
+          this.emit({ kind: "MessagesExpired", peerId, ids: Object.freeze(ids) });
+        }
+      }
+    }
+    if (soonest !== null) this.armExpirySweep(soonest);
   }
 
   private checkText(text: string): void {
@@ -1846,8 +2149,8 @@ export class Engine {
    * twice, but never reuses a message key. Returns the ids of the messages sent; the one in
    * `quiet` gets no `MessageState` event (its caller reports it).
    */
-  private async flushQueue(peer: string, quiet?: number): Promise<Set<number>> {
-    const sent = new Set<number>();
+  private async flushQueue(peer: string, quiet?: number): Promise<Map<number, string | undefined>> {
+    const sent = new Map<number, string | undefined>();
     const { wasm } = this.p;
     for (;;) {
       const conn = this.verifiedConn(peer);
@@ -1856,21 +2159,34 @@ export class Engine {
       if (chunk.length === 0) return sent;
       // Each entry's envelopes in wire order: with a post-quantum key or ciphertext due and a
       // text near the limit, an empty CONTROL that carries it comes first (RCP-015 §5.7).
-      const ready: { entry: OutboxRow; envelopes: string[] }[] = [];
+      const ready: { entry: OutboxRow; envelopes: string[]; wireId?: string }[] = [];
       const failed: OutboxRow[] = [];
       for (const entry of chunk) {
-        const plaintext = utf8(entry.text);
+        const useRich = typeof wasm.encode_text_body === "function" &&
+          (entry.expiresInSecs !== undefined || entry.replyToId !== undefined);
+        const plaintext = useRich
+          ? wasm.encode_text_body!(
+            entry.text,
+            entry.expiresInSecs ?? null,
+            entry.replyToId ?? null,
+          )
+          : utf8(entry.text);
         try {
-          ready.push({
-            entry,
-            envelopes: wasm.envelope_seal(
-              peer,
-              MsgType.TEXT,
-              plaintext,
-              this.nowSecs(),
-              null,
-            ),
-          });
+          const envelopes = wasm.envelope_seal(
+            peer,
+            MsgType.TEXT,
+            plaintext,
+            this.nowSecs(),
+            null,
+          );
+          const contentEnv = envelopes.at(-1);
+          let wireId: string | undefined;
+          if (contentEnv && typeof wasm.envelope_message_id === "function") {
+            try {
+              wireId = wasm.envelope_message_id(contentEnv);
+            } catch { /* older core or fake */ }
+          }
+          ready.push({ entry, envelopes, wireId });
         } catch {
           // It can never be sent (too large for an envelope, or the session is gone): do
           // not let it block the queue.
@@ -1881,16 +2197,16 @@ export class Engine {
       }
       await this.save([this.sessionsOp(), ...(await this.dropOps(failed))]);
       this.announceDropped(failed);
-      const delivered: OutboxRow[] = [];
+      const delivered: { entry: OutboxRow; wireId?: string }[] = [];
       for (const r of ready) {
         if (
           this.verifiedConn(peer) !== conn ||
           !r.envelopes.every((envelope) => this.sendRaw(conn, envelope))
         ) break;
-        delivered.push(r.entry);
+        delivered.push({ entry: r.entry, wireId: r.wireId });
       }
       const ops: WriteOp[] = [];
-      for (const e of delivered) {
+      for (const { entry: e, wireId } of delivered) {
         ops.push({ op: "delete", store: "outbox", key: e.id });
         const row = await this.p.storage.get<MessageRow>(
           "messages",
@@ -1900,20 +2216,22 @@ export class Engine {
           ops.push({
             op: "put",
             store: "messages",
-            value: { ...row, state: "Sent" },
+            value: { ...row, state: "Sent", ...(wireId ? { wireId } : {}) },
           });
         }
       }
-      this.outbox = this.outbox.filter((e) => !delivered.includes(e));
+      const deliveredEntries = new Set(delivered.map((d) => d.entry));
+      this.outbox = this.outbox.filter((e) => !deliveredEntries.has(e));
       await this.save(ops);
-      for (const e of delivered) {
-        sent.add(e.messageId);
+      for (const { entry: e, wireId } of delivered) {
+        sent.set(e.messageId, wireId);
         if (e.messageId !== quiet) {
           this.emit({
             kind: "MessageState",
             peerId: peer,
             id: e.messageId,
             state: "Sent",
+            ...(wireId ? { wireId } : {}),
           });
         }
       }
@@ -2788,6 +3106,7 @@ export class Engine {
         await this.save(await this.dropOps(expired));
         this.announceDropped(expired);
       }
+      await this.sweepExpiredMessages(true);
       // The timeouts of RCP-003 §4 and of the RCP-002 handshake.
       for (const peer of this.p.wasm.pairing_timeouts(this.p.clock.now())) {
         await this.abortPairing(String(peer).toLowerCase(), "Timeout");
@@ -2841,6 +3160,7 @@ export class Engine {
     const { wasm, log, clock } = this.p;
     let msgType: number | null = null;
     let plaintextHex = "";
+    let wireId: string | undefined;
     let released: DecodedEnvelope[] = [];
 
     // Only the session of the channel's own peer may decrypt what arrives on it.
@@ -2856,6 +3176,9 @@ export class Engine {
         }
         msgType = d.msg_type;
         plaintextHex = d.plaintext_hex;
+        wireId = typeof d.message_id === "string" && d.message_id.length > 0
+          ? d.message_id
+          : undefined;
         released = d.released ?? [];
       } catch {
         log.debug(`[Engine] an envelope from ${shortId(peer)} did not decrypt`);
@@ -2885,12 +3208,12 @@ export class Engine {
       if (steps.length > 0) await this.applySteps(peer, steps);
     }
 
-    await this.onDecrypted(peer, conn, msgType, plaintextHex);
+    await this.onDecrypted(peer, conn, msgType, plaintextHex, wireId);
     // The envelopes that waited for this one's post-quantum epoch (RCP-015-MUST-019), each
     // as a newly arrived one.
     for (const r of released) {
       if (!this.live(peer, conn)) return;
-      await this.onDecrypted(peer, conn, r.msg_type, r.plaintext_hex);
+      await this.onDecrypted(peer, conn, r.msg_type, r.plaintext_hex, r.message_id);
     }
     // A pending RCP-015 ciphertext the peer showed it lacks goes out at once.
     await this.pqMaintenance();
@@ -2902,8 +3225,9 @@ export class Engine {
     conn: Conn,
     msgType: number,
     plaintextHex: string,
+    wireId?: string,
   ): Promise<void> {
-    const { log } = this.p;
+    const { log, wasm, clock } = this.p;
     const ops: WriteOp[] = [this.sessionsOp()];
     const events: AppEvent[] = [];
 
@@ -2929,13 +3253,38 @@ export class Engine {
         ops.push({ op: "put", store: "contacts", value: row });
         events.push({ kind: "ContactAdded", contact: toContact(row) });
       }
+      let text: string;
+      let expiresInSecs: number | undefined;
+      let replyToId: string | undefined;
+      if (typeof wasm.decode_text_body === "function") {
+        try {
+          const decoded = wasm.decode_text_body(bytes);
+          text = decoded.text;
+          if (typeof decoded.expires_in_secs === "number") {
+            expiresInSecs = decoded.expires_in_secs;
+          }
+          if (typeof decoded.reply_to_id === "string" && decoded.reply_to_id.length > 0) {
+            replyToId = decoded.reply_to_id;
+          }
+        } catch {
+          text = fromUtf8(bytes);
+        }
+      } else {
+        text = fromUtf8(bytes);
+      }
+      const now = clock.now();
+      const effectiveTtl = expiresInSecs ?? this.ephemeralTimers.get(peer);
+      const expiresAtMs = effectiveTtl !== undefined ? now + effectiveTtl * 1000 : undefined;
       received = {
         id: this.nextMessageId++,
         peerId: peer,
         direction: "Received",
-        text: fromUtf8(bytes),
-        timestampMs: this.p.clock.now(),
+        text,
+        timestampMs: now,
         state: "Received",
+        ...(wireId ? { wireId } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        ...(replyToId ? { replyToId } : {}),
       };
       wipe(bytes);
       ops.push(
@@ -2948,6 +3297,7 @@ export class Engine {
     for (const ev of events) this.emit(ev);
     if (events.length > 0) this.sendWatch();
     if (received) {
+      if (received.expiresAtMs !== undefined) this.armExpirySweep(received.expiresAtMs);
       this.emit({ kind: "Message", message: toMessage(received) });
       this.emitActivity(peer);
     }
@@ -2971,8 +3321,43 @@ export class Engine {
         // An offer carries the file key.
         wipe(body);
       }
+    } else if (
+      msgType === MsgType.CONTROL && content && plaintextHex.length > 0 &&
+      typeof wasm.decode_control_body === "function"
+    ) {
+      const body = fromHex(plaintextHex);
+      if (body && body.length > 0) {
+        try {
+          const decoded = wasm.decode_control_body(body);
+          if (decoded?.kind === "reaction") {
+            const target = decoded.target_message_id.toLowerCase();
+            this.applyReactionLocal(peer, target, peer, decoded.emoji, decoded.remove, clock.now());
+            await this.save([this.reactionsOp()]);
+            this.emit({
+              kind: "ReactionUpdated",
+              peerId: peer,
+              messageId: target,
+              senderPeerId: peer,
+              emoji: decoded.emoji,
+              removed: decoded.remove,
+            });
+          } else if (decoded?.kind === "ephemeral_timer") {
+            const secs = typeof decoded.expires_in_secs === "number"
+              ? decoded.expires_in_secs
+              : null;
+            if (secs !== null) this.ephemeralTimers.set(peer, secs);
+            else this.ephemeralTimers.delete(peer);
+            await this.save([this.ephemeralTimersOp()]);
+            this.emit({ kind: "EphemeralTimerChanged", peerId: peer, expiresInSecs: secs });
+          }
+        } catch {
+          log.debug(`[Engine] ignored malformed CONTROL payload from ${shortId(peer)}`);
+        } finally {
+          wipe(body);
+        }
+      }
     }
-    // CONTROL carries nothing (the first message of a new session, a post-quantum nudge or
+    // Empty CONTROL carries nothing (the first message of a new session, a post-quantum nudge or
     // repeat); DECOY and unknown types are discarded (RCP-001-MUST-008).
   }
 
@@ -3281,6 +3666,8 @@ export class Engine {
     this.contacts.clear();
     this.contactState.clear();
     this.pairings.clear();
+    this.ephemeralTimers.clear();
+    this.reactionsByPeer.clear();
     this.outbox = [];
     this.turn = null;
     await this.files.clear();

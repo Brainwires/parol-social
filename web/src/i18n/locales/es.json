@@ -374,5 +374,21 @@
   "restore.error.newer": "Esa copia de seguridad se hizo con una versión más reciente de RTCI Chat. Actualiza la aplicación y vuelve a intentarlo.",
   "restore.error.wrong": "La frase de contraseña es incorrecta, o el archivo está dañado.",
   "restore.error.invalid": "Esa copia de seguridad no se puede usar. Su contenido está incompleto.",
-  "restore.failed": "No se pudo restaurar la copia de seguridad. No se cambió nada en este dispositivo."
+  "restore.failed": "No se pudo restaurar la copia de seguridad. No se cambió nada en este dispositivo.",
+  "composer.replying": "Respondiendo a: {text}",
+  "composer.cancelReply": "Cancelar",
+  "message.reply": "Responder",
+  "message.react": "Reaccionar",
+  "message.replyLabel": "Respuesta a {text}",
+  "message.disappearing": "Mensaje temporal",
+  "message.reactionsLabel": "Reacciones",
+  "ephemeral.label": "Mensajes temporales",
+  "ephemeral.off": "Desactivado",
+  "ephemeral.active": "Temporales: {duration}",
+  "ephemeral.preset.off": "No",
+  "ephemeral.preset.30s": "30 s",
+  "ephemeral.preset.5m": "5 min",
+  "ephemeral.preset.1h": "1 h",
+  "ephemeral.preset.24h": "24 h",
+  "ephemeral.preset.7d": "7 d"
 }

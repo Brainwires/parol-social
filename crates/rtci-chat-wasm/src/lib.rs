@@ -660,6 +660,8 @@ struct DecodedJs {
     msg_type: u8,
     plaintext_hex: String,
     timestamp: u64,
+    /// The 128-bit wire message ID (32 lowercase hex chars); empty when `held`.
+    message_id: String,
     /// The envelope is under the next post-quantum epoch and is held in the session until
     /// its key arrives (RCP-015 §6.3): nothing else in the object means anything, and
     /// nothing changed.
@@ -677,6 +679,7 @@ impl DecodedJs {
             msg_type: 0,
             plaintext_hex: String::new(),
             timestamp: 0,
+            message_id: String::new(),
             held: true,
             released: Vec::new(),
         }
@@ -689,6 +692,7 @@ impl DecodedJs {
             msg_type: d.msg_type,
             plaintext_hex: hex::encode(&d.plaintext),
             timestamp: d.timestamp,
+            message_id: hex::encode(d.message_id),
             held: false,
             released: Vec::new(),
         }
@@ -738,6 +742,122 @@ pub fn envelope_decode(source_peer_id_hex: &str, envelope_hex: &str) -> Result<J
 
     serde_wasm_bindgen::to_value(&DecodedJs::from_receipt(&receipt))
         .map_err(|e| JsError::new(&format!("serialize: {e}")))
+}
+
+/// Extract the 128-bit wire `message_id` (32 lowercase hex chars) from a sealed RCP-001
+/// envelope's cleartext header.
+#[wasm_bindgen]
+pub fn envelope_message_id(envelope_hex: &str) -> Result<String, JsError> {
+    let bytes =
+        hex::decode(envelope_hex).map_err(|e| JsError::new(&format!("invalid hex: {e}")))?;
+    let header =
+        rtci_chat_core::envelope::peek_header(&bytes).map_err(|e| JsError::new(&format!("{e}")))?;
+    Ok(hex::encode(header.message_id))
+}
+
+/// Encode a `0x01 TEXT` body with optional disappearing-message TTL and 32-char hex
+/// `reply_to_id`. Bare UTF-8 when neither is set.
+#[wasm_bindgen]
+pub fn encode_text_body(
+    text: &str,
+    expires_in_secs: Option<u32>,
+    reply_to_id_hex: Option<String>,
+) -> Result<Vec<u8>, JsError> {
+    let reply_to_id = match reply_to_id_hex {
+        Some(h) => {
+            let bytes =
+                hex::decode(h.trim()).map_err(|e| JsError::new(&format!("invalid hex: {e}")))?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| JsError::new("reply_to_id must be 16 bytes (32 hex chars)"))?;
+            Some(arr)
+        }
+        None => None,
+    };
+    rtci_chat_protocol::envelope::encode_text_body(text, expires_in_secs, reply_to_id)
+        .map_err(|e| JsError::new(&format!("{e}")))
+}
+
+#[derive(serde::Serialize)]
+struct DecodedTextJs {
+    text: String,
+    expires_in_secs: Option<u32>,
+    reply_to_id: Option<String>,
+}
+
+/// Decode a `0x01 TEXT` body (plain UTF-8 or enriched CBOR).
+#[wasm_bindgen]
+pub fn decode_text_body(bytes: &[u8]) -> Result<JsValue, JsError> {
+    let decoded = rtci_chat_protocol::envelope::decode_text_body(bytes)
+        .map_err(|e| JsError::new(&format!("{e}")))?;
+    let out = DecodedTextJs {
+        text: decoded.text,
+        expires_in_secs: decoded.expires_in_secs,
+        reply_to_id: decoded.reply_to_id.map(hex::encode),
+    };
+    serde_wasm_bindgen::to_value(&out).map_err(|e| JsError::new(&format!("serialize: {e}")))
+}
+
+/// Encode an emoji reaction toggle for `0x03 CONTROL`.
+#[wasm_bindgen]
+pub fn encode_reaction_control(
+    target_message_id_hex: &str,
+    emoji: &str,
+    remove: bool,
+) -> Result<Vec<u8>, JsError> {
+    let bytes = hex::decode(target_message_id_hex.trim())
+        .map_err(|e| JsError::new(&format!("invalid hex: {e}")))?;
+    let target_message_id: [u8; 16] = bytes
+        .try_into()
+        .map_err(|_| JsError::new("target_message_id must be 16 bytes (32 hex chars)"))?;
+    rtci_chat_protocol::envelope::ControlMessage::Reaction(rtci_chat_protocol::envelope::Reaction {
+        target_message_id,
+        emoji: emoji.to_owned(),
+        remove,
+    })
+    .to_cbor()
+    .map_err(|e| JsError::new(&format!("{e}")))
+}
+
+/// Encode a per-conversation disappearing-messages timer update for `0x03 CONTROL`.
+#[wasm_bindgen]
+pub fn encode_ephemeral_timer_control(expires_in_secs: Option<u32>) -> Result<Vec<u8>, JsError> {
+    rtci_chat_protocol::envelope::ControlMessage::EphemeralTimerUpdate(
+        rtci_chat_protocol::envelope::EphemeralTimerUpdate { expires_in_secs },
+    )
+    .to_cbor()
+    .map_err(|e| JsError::new(&format!("{e}")))
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DecodedControlJs {
+    Reaction {
+        target_message_id: String,
+        emoji: String,
+        remove: bool,
+    },
+    EphemeralTimer {
+        expires_in_secs: Option<u32>,
+    },
+}
+
+/// Decode a `0x03 CONTROL` body. Returns `null` for empty/unrecognized control payloads.
+#[wasm_bindgen]
+pub fn decode_control_body(bytes: &[u8]) -> Result<JsValue, JsError> {
+    use rtci_chat_protocol::envelope::ControlMessage;
+    let parsed = ControlMessage::from_cbor(bytes).map_err(|e| JsError::new(&format!("{e}")))?;
+    let out = parsed.map(|msg| match msg {
+        ControlMessage::Reaction(r) => DecodedControlJs::Reaction {
+            target_message_id: hex::encode(r.target_message_id),
+            emoji: r.emoji,
+            remove: r.remove,
+        },
+        ControlMessage::EphemeralTimerUpdate(u) => DecodedControlJs::EphemeralTimer {
+            expires_in_secs: u.expires_in_secs,
+        },
+    });
+    serde_wasm_bindgen::to_value(&out).map_err(|e| JsError::new(&format!("serialize: {e}")))
 }
 
 /// Sealed-sender trial decrypt: try every committed session on the envelope.

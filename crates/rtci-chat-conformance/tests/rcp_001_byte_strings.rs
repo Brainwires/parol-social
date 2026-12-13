@@ -105,6 +105,7 @@ fn every_byte_field_of_the_wire_structs_is_a_cbor_byte_string() {
             flags: MessageFlags::default(),
             pad: Vec::new(),
             seq: 1,
+            ..PayloadContent::default()
         },
         &[(&["body"], 31)],
     );
@@ -396,6 +397,7 @@ fn a_text_body_costs_one_byte_per_byte_in_the_plaintext_map() {
                 flags: MessageFlags::default(),
                 pad: Vec::new(),
                 seq: 0,
+                ..PayloadContent::default()
             },
             &mut out,
         )
@@ -413,6 +415,7 @@ fn a_text_body_costs_one_byte_per_byte_in_the_plaintext_map() {
         flags: MessageFlags::default(),
         pad: Vec::new(),
         seq: 9,
+        ..PayloadContent::default()
     };
     ciborium::into_writer(&pc, &mut out).unwrap();
     let back: PayloadContent = ciborium::from_reader(out.as_slice()).unwrap();

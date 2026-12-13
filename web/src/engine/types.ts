@@ -91,6 +91,20 @@ export interface ChatMessage {
   readonly state: DeliveryState;
   /** Set when the text of a still-queued message was changed. */
   readonly editedMs?: number;
+  /** 16-byte wire message id (32 lower-case hex characters) for replies and reactions. */
+  readonly wireId?: string;
+  /** Unix epoch milliseconds when this disappearing message expires, if ephemeral. */
+  readonly expiresAtMs?: number;
+  /** Wire message id (32 lower-case hex characters) of the message being replied to. */
+  readonly replyToId?: string;
+}
+
+/** An emoji reaction attached to a message (`Reaction` in the native core). */
+export interface Reaction {
+  readonly messageId: string;
+  readonly senderPeerId: string;
+  readonly emoji: string;
+  readonly timestampMs: number;
 }
 
 /**
@@ -110,6 +124,8 @@ export interface ContactView {
   readonly queued: number;
   readonly unread: number;
   readonly lastActivityMs: number;
+  /** Active disappearing-messages duration in seconds, if enabled for this conversation. */
+  readonly ephemeralSecs?: number;
 }
 
 /** The pairing code this device is showing, while it can still be used. */
@@ -303,11 +319,24 @@ export type AppEvent =
   | { kind: "ContactUpdated"; contact: Contact }
   | { kind: "Path"; peerId: string; state: PathState; route?: PathRoute }
   | { kind: "Message"; message: ChatMessage }
-  | { kind: "MessageState"; peerId: string; id: number; state: DeliveryState }
+  | { kind: "MessageState"; peerId: string; id: number; state: DeliveryState; wireId?: string }
   /** Web-only: a queued message's text was changed (`editQueued`). */
   | { kind: "MessageEdited"; message: ChatMessage }
   /** Web-only: a queued message was taken back (`takeBack`). */
   | { kind: "MessageRemoved"; peerId: string; id: number }
+  /** An emoji reaction was added to or removed from a message. */
+  | {
+    kind: "ReactionUpdated";
+    peerId: string;
+    messageId: string;
+    senderPeerId: string;
+    emoji: string;
+    removed: boolean;
+  }
+  /** The disappearing-messages timer changed for a conversation. */
+  | { kind: "EphemeralTimerChanged"; peerId: string; expiresInSecs: number | null }
+  /** One or more disappearing messages expired and were purged locally. */
+  | { kind: "MessagesExpired"; peerId: string; ids: readonly number[] }
   /** Web-only: the pairing window opened or closed. */
   | { kind: "Pairing"; pairing: PairingCode | null }
   /** A pairing shows its verification code, or the user confirmed it (`SasVerification`). */

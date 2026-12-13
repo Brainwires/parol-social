@@ -404,6 +404,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "remote_candidate": quality.stats.remote_candidate.map(|k| format!("{k:?}")),
                         "weak": quality.summary(),
                     })),
+                    AppEvent::ReactionUpdated {
+                        peer_id,
+                        message_id,
+                        sender_peer_id,
+                        emoji,
+                        remove,
+                        timestamp_ms,
+                    } => out(json!({
+                        "event": "reaction_updated",
+                        "peer_id": peer_id,
+                        "message_id": message_id,
+                        "sender_peer_id": sender_peer_id,
+                        "emoji": emoji,
+                        "remove": remove,
+                        "timestamp_ms": timestamp_ms,
+                    })),
+                    AppEvent::EphemeralTimerChanged {
+                        peer_id,
+                        expires_in_secs,
+                    } => out(json!({
+                        "event": "ephemeral_timer_changed",
+                        "peer_id": peer_id,
+                        "expires_in_secs": expires_in_secs,
+                    })),
+                    AppEvent::MessagesExpired {
+                        peer_id,
+                        message_ids,
+                    } => out(json!({
+                        "event": "messages_expired",
+                        "peer_id": peer_id,
+                        "message_ids": message_ids,
+                    })),
                 }
             }
             line = stdin.next_line() => {

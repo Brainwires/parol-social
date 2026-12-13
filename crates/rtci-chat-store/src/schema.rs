@@ -122,6 +122,34 @@ const MIGRATIONS: &[Step] = &[
     ALTER TABLE contacts ADD COLUMN pq_seen INTEGER NOT NULL DEFAULT 0;
     ",
     ),
+    // 6 → 7: disappearing messages, replies, and emoji reactions (RCP-001 v0.27).
+    // `wire_id`: 128-bit logical message id (32 lowercase hex chars) shared across peers
+    // and devices for replies and reactions. `expires_at_ms`: Unix ms when the message
+    // disappears. `reply_to_id`: logical wire id of the message replied to.
+    // `conversation_ephemeral`: per-conversation disappearing timer in seconds.
+    // `reactions`: emoji reactions keyed by `(message_id, sender_peer_id, emoji)`.
+    Step::Sql(
+        "
+    ALTER TABLE messages ADD COLUMN wire_id TEXT;
+    ALTER TABLE messages ADD COLUMN expires_at_ms INTEGER;
+    ALTER TABLE messages ADD COLUMN reply_to_id TEXT;
+    CREATE INDEX messages_by_wire_id ON messages (peer_id, wire_id);
+    CREATE INDEX messages_by_expiry ON messages (expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+
+    CREATE TABLE conversation_ephemeral (
+        peer_id                     TEXT PRIMARY KEY,
+        conversation_ephemeral_secs INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE reactions (
+        message_id     TEXT NOT NULL,
+        sender_peer_id TEXT NOT NULL,
+        emoji          TEXT NOT NULL,
+        timestamp_ms   INTEGER NOT NULL,
+        PRIMARY KEY (message_id, sender_peer_id, emoji)
+    ) WITHOUT ROWID;
+    ",
+    ),
 ];
 
 /// Step 4: `data = 0xA0 || data` for every session row, byte for byte, as a BLOB. Not done
@@ -359,5 +387,51 @@ mod tests {
             want.extend_from_slice(data);
             assert_eq!(got, want, "case {i}");
         }
+    }
+
+    /// Migration 6 → 7 preserves existing messages and creates the ephemeral timer and
+    /// reactions tables with the expected primary keys and nullable message columns.
+    #[test]
+    fn v6_to_v7_migration_preserves_messages_and_adds_messaging_tables() {
+        let mut conn = database_at(6);
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, direction, state, timestamp_ms, text)
+             VALUES ('aa', 1, 0, 1, 1000, 'before migration')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 7);
+
+        let (text, wire_id, expires_at_ms, reply_to_id): (
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT text, wire_id, expires_at_ms, reply_to_id FROM messages WHERE peer_id = 'aa' AND id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "before migration");
+        assert_eq!(wire_id, None);
+        assert_eq!(expires_at_ms, None);
+        assert_eq!(reply_to_id, None);
+
+        conn.execute(
+            "INSERT INTO conversation_ephemeral (peer_id, conversation_ephemeral_secs) VALUES ('aa', 300)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reactions (message_id, sender_peer_id, emoji, timestamp_ms)
+             VALUES ('deadbeef', 'aa', '👍', 2000)",
+            [],
+        )
+        .unwrap();
     }
 }

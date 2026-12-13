@@ -69,13 +69,25 @@ function className(kind: BubbleKind, tail: "start" | "end" | null): string {
 /** The class names of a bubble of this kind (a file bubble draws its own). */
 export const bubbleClass = className;
 
-export function Bubble({ kind, content, tail = null, fill = false, testId }: {
+export function Bubble({
+  kind,
+  content,
+  tail = null,
+  fill = false,
+  replyPreview,
+  ephemeral = false,
+  testId,
+}: {
   kind: BubbleKind;
   content: BubbleContent;
   /** The corner that points at the sender, on the last bubble of a group. */
   tail?: "start" | "end" | null;
   /** This bubble takes part in the fill animation (it was waiting when the line opened). */
   fill?: boolean;
+  /** Preview of the message this bubble replies to, if any. */
+  replyPreview?: string;
+  /** Whether this message has a disappearing timer. */
+  ephemeral?: boolean;
   testId: string;
 }) {
   return (
@@ -85,7 +97,21 @@ export function Bubble({ kind, content, tail = null, fill = false, testId }: {
       data-testid={testId}
       data-kind={kind}
     >
+      {replyPreview && (
+        <span
+          className="bubble__reply"
+          aria-label={t("message.replyLabel", { text: replyPreview })}
+          data-testid={`${testId}-reply`}
+        >
+          <bdi>{replyPreview}</bdi>
+        </span>
+      )}
       <Body content={content} />
+      {ephemeral && (
+        <span className="bubble__meta bubble__ephemeral" data-testid={`${testId}-ephemeral`}>
+          ⏱ {t("message.disappearing")}
+        </span>
+      )}
     </div>
   );
 }
@@ -94,9 +120,19 @@ export function Bubble({ kind, content, tail = null, fill = false, testId }: {
  * A waiting message is a button: it opens a menu with "Take back" and "Edit" (edit only for
  * text). Arrow keys move in the menu, Escape closes it and returns to the bubble.
  */
-export function HeldBubble({ content, tail = null, onTakeBack, onEdit, testId }: {
+export function HeldBubble({
+  content,
+  tail = null,
+  replyPreview,
+  ephemeral = false,
+  onTakeBack,
+  onEdit,
+  testId,
+}: {
   content: BubbleContent;
   tail?: "start" | "end" | null;
+  replyPreview?: string;
+  ephemeral?: boolean;
   onTakeBack: () => void;
   onEdit?: () => void;
   testId: string;
@@ -155,7 +191,21 @@ export function HeldBubble({ content, tail = null, onTakeBack, onEdit, testId }:
         data-kind="held"
         onClick={() => setOpen(!open)}
       >
+        {replyPreview && (
+          <span
+            className="bubble__reply"
+            aria-label={t("message.replyLabel", { text: replyPreview })}
+            data-testid={`${testId}-reply`}
+          >
+            <bdi>{replyPreview}</bdi>
+          </span>
+        )}
         <Body content={content} />
+        {ephemeral && (
+          <span className="bubble__meta bubble__ephemeral" data-testid={`${testId}-ephemeral`}>
+            ⏱ {t("message.disappearing")}
+          </span>
+        )}
       </button>
       <span className="visually-hidden" id={hintId}>{t("message.heldHint")}</span>
       {open && (

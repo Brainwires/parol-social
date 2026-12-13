@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::key::{KEY_FILE, KeyProvider, StoreKey};
 use crate::model::{
     ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord, Op, OwnDeviceRecord,
-    QueuedRecord, SessionRecord,
+    QueuedRecord, ReactionRecord, SessionRecord,
 };
 use crate::{StoreError, fsutil, legacy, schema};
 
@@ -318,8 +318,8 @@ impl Database {
     /// Every message, by contact and then by id.
     pub fn messages(&self) -> Result<Vec<MessageRecord>, StoreError> {
         self.query_messages(
-            "SELECT peer_id, id, direction, state, timestamp_ms, text FROM messages
-             ORDER BY peer_id, id",
+            "SELECT peer_id, id, direction, state, timestamp_ms, text, wire_id, expires_at_ms, reply_to_id
+             FROM messages ORDER BY peer_id, id",
             params![],
         )
     }
@@ -327,8 +327,8 @@ impl Database {
     /// One contact's messages, by id.
     pub fn messages_for(&self, peer_id: &str) -> Result<Vec<MessageRecord>, StoreError> {
         self.query_messages(
-            "SELECT peer_id, id, direction, state, timestamp_ms, text FROM messages
-             WHERE peer_id = ?1 ORDER BY id",
+            "SELECT peer_id, id, direction, state, timestamp_ms, text, wire_id, expires_at_ms, reply_to_id
+             FROM messages WHERE peer_id = ?1 ORDER BY id",
             params![peer_id],
         )
     }
@@ -351,9 +351,136 @@ impl Database {
                     .ok_or(StoreError::Corrupt("messages.state"))?,
                 timestamp_ms: from_db(r.get(4)?),
                 text: r.get(5)?,
+                wire_id: r.get(6)?,
+                expires_at_ms: r.get::<_, Option<i64>>(7)?.map(from_db),
+                reply_to_id: r.get(8)?,
             });
         }
         Ok(out)
+    }
+
+    /// Set or clear the disappearing-messages timer (in seconds) for a conversation.
+    pub fn set_conversation_ephemeral_timer(
+        &mut self,
+        peer_id: &str,
+        expires_in_secs: Option<u32>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        set_conversation_ephemeral_timer_tx(&tx, peer_id, expires_in_secs)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the disappearing-messages timer (in seconds) for a conversation, if enabled.
+    pub fn conversation_ephemeral_timer(&self, peer_id: &str) -> Result<Option<u32>, StoreError> {
+        let v: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT conversation_ephemeral_secs FROM conversation_ephemeral WHERE peer_id = ?1",
+            )?
+            .query_row([peer_id], |r| r.get(0))
+            .optional()?;
+        match v {
+            None => Ok(None),
+            Some(secs) => u32::try_from(secs)
+                .map(Some)
+                .map_err(|_| StoreError::Corrupt("conversation_ephemeral.secs")),
+        }
+    }
+
+    /// Read all per-conversation disappearing-messages timers as `(peer_id, secs)`.
+    pub fn conversation_ephemeral_timers(&self) -> Result<Vec<(String, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, conversation_ephemeral_secs FROM conversation_ephemeral ORDER BY peer_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer_id, secs) = row?;
+            let secs = u32::try_from(secs)
+                .map_err(|_| StoreError::Corrupt("conversation_ephemeral.secs"))?;
+            out.push((peer_id, secs));
+        }
+        Ok(out)
+    }
+
+    /// Insert or replace an emoji reaction on a message.
+    pub fn add_reaction(&mut self, reaction: &ReactionRecord) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        add_reaction_tx(&tx, reaction)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove an emoji reaction from a message. Returns `true` if a row was deleted.
+    pub fn remove_reaction(
+        &mut self,
+        message_id: &str,
+        sender_peer_id: &str,
+        emoji: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = remove_reaction_tx(&tx, message_id, sender_peer_id, emoji)?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Fetch all reactions for the given logical message IDs, ordered by `(message_id, timestamp_ms, sender_peer_id, emoji)`.
+    pub fn reactions_for_messages(
+        &self,
+        message_ids: &[&str],
+    ) -> Result<Vec<ReactionRecord>, StoreError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT message_id, sender_peer_id, emoji, timestamp_ms
+             FROM reactions
+             WHERE message_id = ?1
+             ORDER BY timestamp_ms, sender_peer_id, emoji",
+        )?;
+        for id in message_ids {
+            let rows = stmt.query_map([id], |r| {
+                Ok(ReactionRecord {
+                    message_id: r.get(0)?,
+                    sender_peer_id: r.get(1)?,
+                    emoji: r.get(2)?,
+                    timestamp_ms: from_db(r.get(3)?),
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch every stored reaction, ordered by `(message_id, timestamp_ms, sender_peer_id, emoji)`.
+    pub fn all_reactions(&self) -> Result<Vec<ReactionRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, sender_peer_id, emoji, timestamp_ms
+             FROM reactions
+             ORDER BY message_id, timestamp_ms, sender_peer_id, emoji",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ReactionRecord {
+                message_id: r.get(0)?,
+                sender_peer_id: r.get(1)?,
+                emoji: r.get(2)?,
+                timestamp_ms: from_db(r.get(3)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Securely overwrite and delete all expired disappearing messages (`expires_at_ms <= now_ms`)
+    /// along with their reactions, returning the number of purged messages.
+    pub fn purge_expired_messages(&mut self, now_ms: u64) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let count = purge_expired_messages_tx(&tx, now_ms)?;
+        tx.commit()?;
+        Ok(count)
     }
 
     /// The sender queue in order: `(seq, record)`.
@@ -650,6 +777,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             Op::DeleteContact { peer_id } => {
                 tx.prepare_cached("DELETE FROM contacts WHERE peer_id = ?1")?
                     .execute([peer_id])?;
+                tx.prepare_cached("DELETE FROM conversation_ephemeral WHERE peer_id = ?1")?
+                    .execute([peer_id])?;
             }
             Op::PutSession(SessionRecord {
                 peer_id,
@@ -677,8 +806,8 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             Op::PutMessage(m) => {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO messages
-                     (peer_id, id, direction, state, timestamp_ms, text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     (peer_id, id, direction, state, timestamp_ms, text, wire_id, expires_at_ms, reply_to_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?
                 .execute(params![
                     m.peer_id,
@@ -686,14 +815,37 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                     m.direction.code(),
                     m.state.code(),
                     to_db(m.timestamp_ms),
-                    m.text
+                    m.text,
+                    m.wire_id,
+                    m.expires_at_ms.map(to_db),
+                    m.reply_to_id,
                 ])?;
             }
             Op::DeleteMessage { peer_id, id } => {
+                tx.prepare_cached(
+                    "DELETE FROM reactions WHERE message_id IN (
+                         SELECT wire_id FROM messages WHERE peer_id = ?1 AND id = ?2 AND wire_id IS NOT NULL
+                     )",
+                )?
+                .execute(params![peer_id, to_db(*id)])?;
+                tx.prepare_cached(
+                    "UPDATE messages SET text = '', reply_to_id = NULL WHERE peer_id = ?1 AND id = ?2",
+                )?
+                .execute(params![peer_id, to_db(*id)])?;
                 tx.prepare_cached("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?
                     .execute(params![peer_id, to_db(*id)])?;
             }
             Op::DeleteMessagesFor { peer_id } => {
+                tx.prepare_cached(
+                    "DELETE FROM reactions WHERE message_id IN (
+                         SELECT wire_id FROM messages WHERE peer_id = ?1 AND wire_id IS NOT NULL
+                     )",
+                )?
+                .execute([peer_id])?;
+                tx.prepare_cached(
+                    "UPDATE messages SET text = '', reply_to_id = NULL WHERE peer_id = ?1",
+                )?
+                .execute([peer_id])?;
                 tx.prepare_cached("DELETE FROM messages WHERE peer_id = ?1")?
                     .execute([peer_id])?;
             }
@@ -763,9 +915,109 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                         .execute([key])?;
                 }
             }
+            Op::SetConversationEphemeralTimer {
+                peer_id,
+                expires_in_secs,
+            } => {
+                set_conversation_ephemeral_timer_tx(tx, peer_id, *expires_in_secs)?;
+            }
+            Op::AddReaction(r) => {
+                add_reaction_tx(tx, r)?;
+            }
+            Op::RemoveReaction {
+                message_id,
+                sender_peer_id,
+                emoji,
+            } => {
+                remove_reaction_tx(tx, message_id, sender_peer_id, emoji)?;
+            }
+            Op::PurgeExpiredMessages { now_ms } => {
+                let _ = purge_expired_messages_tx(tx, *now_ms)?;
+            }
         }
     }
     Ok(())
+}
+
+fn set_conversation_ephemeral_timer_tx(
+    tx: &Transaction<'_>,
+    peer_id: &str,
+    expires_in_secs: Option<u32>,
+) -> Result<(), StoreError> {
+    match expires_in_secs {
+        Some(secs) => {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO conversation_ephemeral (peer_id, conversation_ephemeral_secs)
+                 VALUES (?1, ?2)",
+            )?
+            .execute(params![peer_id, i64::from(secs)])?;
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM conversation_ephemeral WHERE peer_id = ?1")?
+                .execute([peer_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn add_reaction_tx(tx: &Transaction<'_>, reaction: &ReactionRecord) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO reactions (message_id, sender_peer_id, emoji, timestamp_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        reaction.message_id,
+        reaction.sender_peer_id,
+        reaction.emoji,
+        to_db(reaction.timestamp_ms),
+    ])?;
+    Ok(())
+}
+
+fn remove_reaction_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    sender_peer_id: &str,
+    emoji: &str,
+) -> Result<usize, StoreError> {
+    Ok(tx
+        .prepare_cached(
+            "DELETE FROM reactions WHERE message_id = ?1 AND sender_peer_id = ?2 AND emoji = ?3",
+        )?
+        .execute(params![message_id, sender_peer_id, emoji])?)
+}
+
+/// Securely wipe and delete all expired messages (`expires_at_ms <= now_ms`) and their
+/// reactions inside `tx`. Overwrites message text and reply references before deletion as
+/// defense-in-depth alongside SQLite `PRAGMA secure_delete = ON`.
+fn purge_expired_messages_tx(tx: &Transaction<'_>, now_ms: u64) -> Result<usize, StoreError> {
+    let cutoff = to_db(now_ms);
+    let wire_ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT wire_id FROM messages
+             WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1 AND wire_id IS NOT NULL",
+        )?;
+        stmt.query_map([cutoff], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    if !wire_ids.is_empty() {
+        let mut del_react = tx.prepare_cached("DELETE FROM reactions WHERE message_id = ?1")?;
+        for wid in &wire_ids {
+            del_react.execute([wid])?;
+        }
+    }
+    // Overwrite sensitive columns in place before deleting (defense-in-depth with secure_delete).
+    tx.prepare_cached(
+        "UPDATE messages SET text = '', reply_to_id = NULL, wire_id = NULL
+         WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+    )?
+    .execute([cutoff])?;
+    let purged = tx
+        .prepare_cached(
+            "DELETE FROM messages WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+        )?
+        .execute([cutoff])?;
+    Ok(purged)
 }
 
 #[cfg(test)]

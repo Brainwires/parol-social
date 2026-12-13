@@ -28,6 +28,11 @@ use rtci_chat_protocol::PeerId;
 use rtci_chat_protocol::ProtocolCodec as _;
 use rtci_chat_protocol::channel_binding::{BindingError, ChannelBinding};
 use rtci_chat_protocol::codec::CborCodec;
+use rtci_chat_protocol::envelope::{
+    ControlMessage, EphemeralTimerUpdate, Reaction as ProtocolReaction, decode_text_body,
+    encode_text_body,
+};
+use rtci_chat_protocol::ephemeral::{expires_at_ms, validate_ttl_secs};
 use rtci_chat_protocol::shaping::{BandwidthMode, SendChoice, SendScheduler};
 use rtci_chat_rtc::rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use rtci_chat_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
@@ -55,7 +60,8 @@ use crate::wire::{
 };
 use crate::{
     AppConfig, AppError, AppEvent, AppHandle, ChatMessage, Command, Contact, ContactView,
-    DeliveryState, Direction, PathRoute, PathState, RelayState, Snapshot, TurnSettings, now_ms,
+    DeliveryState, Direction, PathRoute, PathState, Reaction, RelayState, Snapshot, TurnSettings,
+    now_ms,
 };
 
 /// What a data connection goes to (RCP-014 §9.1): a device of an account, or the one unnamed
@@ -298,6 +304,8 @@ pub(crate) enum Timer {
     /// The post-quantum ratchets' housekeeping (RCP-015-SHOULD-001): a nudge or a repeat
     /// that was due.
     PqMaintenance,
+    /// Disappearing-messages expiry sweeper.
+    ExpirySweep,
 }
 
 #[path = "pairing.rs"]
@@ -569,6 +577,8 @@ struct Engine {
     xfer: transfers::Transfers,
     /// A `Timer::PqMaintenance` is under way.
     pq_timer_armed: bool,
+    /// When the next scheduled `Timer::ExpirySweep` fires (Unix ms), if armed.
+    expiry_wake_ms: Option<u64>,
     /// The device link under way, in either role (RCP-014 §6, MUST-046: at most one).
     link: Option<link::LinkSlot>,
     /// The calls this account's other devices hold (RCP-014-MUST-078).
@@ -760,6 +770,7 @@ pub(crate) async fn start(
         turn_notice_at: None,
         xfer,
         pq_timer_armed: false,
+        expiry_wake_ms: None,
         sibling_calls: SiblingCalls::default(),
         link: None,
     };
@@ -782,6 +793,8 @@ pub(crate) async fn start(
             m.state = DeliveryState::Queued;
         }
     }
+    // Purge any messages that expired while the app was closed, and arm the next sweep.
+    engine.sweep_expired_messages();
     tokio::spawn(engine.run(input_rx));
     Ok((handle, events_rx))
 }
@@ -1025,6 +1038,9 @@ impl Engine {
         if !self.registered {
             return;
         }
+        if !self.state.pending_revocations.is_empty() {
+            self.flush_pending_revocations();
+        }
         let peer_ids = std::iter::once(self.me.clone())
             .chain(self.state.contacts.iter().map(|c| c.peer_id.clone()))
             .take(WATCH_MAX)
@@ -1075,11 +1091,36 @@ impl Engine {
                 let _ = reply.send(self.confirm_sas(&peer));
             }
             Command::RejectSas(peer) => self.reject_sas(&peer),
-            Command::SendText(peer, text, reply) => {
-                let _ = reply.send(self.send_text(&peer, &text));
+            Command::SendMessage {
+                peer_id,
+                text,
+                reply_to_id,
+                reply,
+            } => {
+                let _ = reply.send(self.send_message(&peer_id, &text, reply_to_id.as_deref()));
+            }
+            Command::SendReaction {
+                peer_id,
+                target_message_id,
+                emoji,
+                remove,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.send_reaction(&peer_id, &target_message_id, &emoji, remove));
+            }
+            Command::SetEphemeralTimer {
+                peer_id,
+                expires_in_secs,
+                reply,
+            } => {
+                let _ = reply.send(self.set_ephemeral_timer(&peer_id, expires_in_secs));
             }
             Command::Messages(peer, reply) => {
                 let _ = reply.send(self.state.messages.get(&peer).cloned().unwrap_or_default());
+            }
+            Command::Reactions(peer, reply) => {
+                let _ = reply.send(self.state.reactions_for_peer(&peer));
             }
             Command::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());
@@ -1175,6 +1216,12 @@ impl Engine {
                 let _ = reply.send(self.confirm_link_sas(label, link_capable));
             }
             Command::CancelLink(reason) => self.cancel_link(&reason),
+            Command::RemoveDevice { device_id, reply } => {
+                let _ = reply.send(self.remove_device(&device_id));
+            }
+            Command::MergeFork(reply) => {
+                let _ = reply.send(self.merge_fork());
+            }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -1227,6 +1274,7 @@ impl Engine {
                         .iter()
                         .any(|s| s.below_policy),
                     connected_devices: self.connected_devices(&c.peer_id),
+                    ephemeral_secs: self.state.ephemeral_timers.get(&c.peer_id).copied(),
                 })
                 .collect(),
             pairing_open: self.pairing_open(),
@@ -1419,7 +1467,12 @@ impl Engine {
         Ok(())
     }
 
-    fn send_text(&mut self, peer: &str, text: &str) -> Result<ChatMessage, AppError> {
+    fn send_message(
+        &mut self,
+        peer: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+    ) -> Result<ChatMessage, AppError> {
         crate::check_text_len(text)?;
         if self.read_only_via_sibling(peer) {
             return Err(AppError::ReadOnlyViaSibling(peer.to_owned()));
@@ -1427,28 +1480,216 @@ impl Engine {
         if !self.can_send_to(peer) {
             return Err(AppError::NoSession(peer.to_owned()));
         }
+        let reply_bytes: Option<[u8; 16]> = match reply_to_id {
+            Some(h) => {
+                let clean = h.trim().to_ascii_lowercase();
+                let decoded = hex::decode(&clean)
+                    .ok()
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                    .ok_or_else(|| {
+                        AppError::Config("invalid reply_to_id (expected 32 hex chars)".into())
+                    })?;
+                Some(decoded)
+            }
+            None => None,
+        };
         if self.pairings.contains_key(peer) {
             return Ok(self.defer_text(peer, text));
         }
+        let expires_in_secs = self.state.ephemeral_timers.get(peer).copied();
+        let body = encode_text_body(text, expires_in_secs, reply_bytes)
+            .map_err(|e| AppError::Config(e.to_string()))?;
+        let now = now_ms();
+        let exp_ms = expires_at_ms(now, expires_in_secs);
         let id = self.state.alloc_message_id();
-        let msg = ChatMessage {
-            id,
-            peer_id: peer.to_owned(),
-            direction: Direction::Sent,
-            text: text.to_owned(),
-            timestamp_ms: now_ms(),
-            state: DeliveryState::Queued,
-        };
         // RCP-014 §9.3, §9.4: one copy per device of the contact and per own sibling. Every
         // copy waits in the stored queue for its send slot (RCP-006-MUST-007 / MUST-008): on
         // a verified channel that is the next slot, otherwise the first slot of the next
         // channel; a copy for a device without a session waits as plaintext until there is
         // one.
-        self.queue_content(peer, msg_type::CHAT, text.as_bytes(), Some(id))?;
+        let wire_id = self.queue_content(peer, msg_type::CHAT, &body, Some(id))?;
+        let msg = ChatMessage {
+            id,
+            peer_id: peer.to_owned(),
+            direction: Direction::Sent,
+            text: text.to_owned(),
+            timestamp_ms: now,
+            state: DeliveryState::Queued,
+            wire_id: Some(hex::encode(wire_id)),
+            expires_at_ms: exp_ms,
+            reply_to_id: reply_bytes.map(hex::encode),
+        };
         self.state.push_message(msg.clone());
         self.persist_sessions();
         self.emit(AppEvent::Message(msg.clone()));
+        if exp_ms.is_some() {
+            self.arm_expiry_sweep();
+        }
         Ok(msg)
+    }
+
+    fn send_reaction(
+        &mut self,
+        peer: &str,
+        target_message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<(), AppError> {
+        crate::validate_reaction_emoji(emoji).map_err(|e| AppError::Config(e.to_string()))?;
+        if self.read_only_via_sibling(peer) {
+            return Err(AppError::ReadOnlyViaSibling(peer.to_owned()));
+        }
+        if !self.can_send_to(peer) {
+            return Err(AppError::NoSession(peer.to_owned()));
+        }
+        let target_clean = target_message_id.trim().to_ascii_lowercase();
+        let target_bytes: [u8; 16] = hex::decode(&target_clean)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| {
+                AppError::Config("invalid target_message_id (expected 32 hex chars)".into())
+            })?;
+        let body = ControlMessage::Reaction(ProtocolReaction {
+            target_message_id: target_bytes,
+            emoji: emoji.to_owned(),
+            remove,
+        })
+        .to_cbor()
+        .map_err(|e| AppError::Config(e.to_string()))?;
+        self.queue_content(peer, msg_type::SYSTEM, &body, None)?;
+        let sender = self.me.clone();
+        self.apply_reaction(peer, &target_clean, &sender, emoji, remove, now_ms());
+        self.persist_sessions();
+        Ok(())
+    }
+
+    fn set_ephemeral_timer(
+        &mut self,
+        peer: &str,
+        expires_in_secs: Option<u32>,
+    ) -> Result<(), AppError> {
+        let validated =
+            validate_ttl_secs(expires_in_secs).map_err(|e| AppError::Config(e.to_string()))?;
+        if self.read_only_via_sibling(peer) {
+            return Err(AppError::ReadOnlyViaSibling(peer.to_owned()));
+        }
+        if !self.can_send_to(peer) {
+            return Err(AppError::NoSession(peer.to_owned()));
+        }
+        let body = ControlMessage::EphemeralTimerUpdate(EphemeralTimerUpdate {
+            expires_in_secs: validated,
+        })
+        .to_cbor()
+        .map_err(|e| AppError::Config(e.to_string()))?;
+        self.queue_content(peer, msg_type::SYSTEM, &body, None)?;
+        self.apply_ephemeral_timer(peer, validated);
+        self.persist_sessions();
+        Ok(())
+    }
+
+    pub(super) fn on_control_message(&mut self, peer: &str, sender: &str, payload: &[u8]) {
+        match ControlMessage::from_cbor(payload) {
+            Ok(None) => {}
+            Ok(Some(ControlMessage::Reaction(r))) => {
+                let target_hex = hex::encode(r.target_message_id);
+                self.apply_reaction(peer, &target_hex, sender, &r.emoji, r.remove, now_ms());
+            }
+            Ok(Some(ControlMessage::EphemeralTimerUpdate(u))) => {
+                self.apply_ephemeral_timer(peer, u.expires_in_secs);
+            }
+            Err(e) => {
+                tracing::debug!(peer = %crate::short_id(peer), %e, "malformed control payload");
+            }
+        }
+    }
+
+    fn apply_reaction(
+        &mut self,
+        peer: &str,
+        message_id: &str,
+        sender_peer_id: &str,
+        emoji: &str,
+        remove: bool,
+        timestamp_ms: u64,
+    ) {
+        let key = (
+            message_id.to_owned(),
+            sender_peer_id.to_owned(),
+            emoji.to_owned(),
+        );
+        if remove {
+            self.state.reactions.remove(&key);
+        } else {
+            self.state.reactions.insert(
+                key,
+                Reaction {
+                    message_id: message_id.to_owned(),
+                    sender_peer_id: sender_peer_id.to_owned(),
+                    emoji: emoji.to_owned(),
+                    timestamp_ms,
+                },
+            );
+        }
+        self.save();
+        self.emit(AppEvent::ReactionUpdated {
+            peer_id: peer.to_owned(),
+            message_id: message_id.to_owned(),
+            sender_peer_id: sender_peer_id.to_owned(),
+            emoji: emoji.to_owned(),
+            remove,
+            timestamp_ms,
+        });
+    }
+
+    fn apply_ephemeral_timer(&mut self, peer: &str, expires_in_secs: Option<u32>) {
+        match expires_in_secs {
+            Some(secs) => {
+                self.state.ephemeral_timers.insert(peer.to_owned(), secs);
+            }
+            None => {
+                self.state.ephemeral_timers.remove(peer);
+            }
+        }
+        self.save();
+        self.emit(AppEvent::EphemeralTimerChanged {
+            peer_id: peer.to_owned(),
+            expires_in_secs,
+        });
+    }
+
+    /// Purge all expired disappearing messages from memory and encrypted SQLite storage,
+    /// emit [`AppEvent::MessagesExpired`], and schedule the next sweep if any expiring
+    /// messages remain.
+    pub(super) fn sweep_expired_messages(&mut self) {
+        let now = now_ms();
+        let expired = self.state.purge_expired(now);
+        if !expired.is_empty() {
+            if let Err(e) = self.store.purge_expired_messages(now) {
+                tracing::error!(%e, "purging expired messages failed");
+            }
+            self.save();
+            for (peer_id, message_ids) in expired {
+                self.emit(AppEvent::MessagesExpired {
+                    peer_id,
+                    message_ids,
+                });
+            }
+        }
+        self.arm_expiry_sweep();
+    }
+
+    /// Arm a one-shot timer for the earliest upcoming disappearing-message expiry.
+    pub(super) fn arm_expiry_sweep(&mut self) {
+        let Some(next_ms) = self.state.next_expiry_ms() else {
+            self.expiry_wake_ms = None;
+            return;
+        };
+        if self.expiry_wake_ms.is_some_and(|w| w <= next_ms) {
+            return;
+        }
+        self.expiry_wake_ms = Some(next_ms);
+        let delay_ms = next_ms.saturating_sub(now_ms()).max(50);
+        self.after(Duration::from_millis(delay_ms), Timer::ExpirySweep);
     }
 
     /// Whether content can be sent to `peer`: a contact with a session (a single-device
@@ -1937,6 +2178,7 @@ impl Engine {
                     self.connect(&route, true);
                 }
                 self.flush_unsent_descriptions();
+                self.flush_pending_revocations();
                 self.run_probes();
             }
             SigEvent::Disconnected { reason } => {
@@ -2002,8 +2244,29 @@ impl Engine {
                     self.signaling_backoff_until = Some(Instant::now() + wait);
                     tracing::warn!(?wait, "signaling rate-limited; pausing offers");
                 }
+                "device_revoked" => {
+                    // RCP-014-MUST-050: a relay refusal MUST NOT wipe the device; only an
+                    // AK-signed device list does. Inform the user.
+                    tracing::warn!("relay refused registration: device revoked");
+                    self.emit(AppEvent::Notice(
+                        "The relay rejected this device as revoked.".into(),
+                    ));
+                }
                 _ => tracing::debug!(%code, %message, "relay error"),
             },
+            ServerFrame::Revoked { peer_id, device_id } => {
+                let before = self.state.pending_revocations.len();
+                self.state
+                    .pending_revocations
+                    .retain(|r| !(r.peer_id == peer_id && r.device_id == device_id));
+                if self.state.pending_revocations.len() != before {
+                    self.save();
+                }
+                tracing::info!(
+                    device = %crate::short_id(&device_id),
+                    "relay confirmed device revocation"
+                );
+            }
             ServerFrame::Challenge { .. }
             | ServerFrame::Registered { .. }
             | ServerFrame::Pong
@@ -3101,6 +3364,10 @@ impl Engine {
                 self.pq_timer_armed = false;
                 self.pq_maintenance();
             }
+            Timer::ExpirySweep => {
+                self.expiry_wake_ms = None;
+                self.sweep_expired_messages();
+            }
         }
     }
 
@@ -3175,10 +3442,14 @@ impl Engine {
         self.tick_link();
         self.expire_transfers();
         self.expire_sibling_calls();
+        self.sweep_expired_messages();
         self.pq_maintenance();
         self.rotate_prekeys();
         if !self.registered {
             return;
+        }
+        if !self.state.pending_revocations.is_empty() {
+            self.flush_pending_revocations();
         }
         for route in self.waiting_routes() {
             let st = self.peer_mut(&route);
@@ -3407,25 +3678,39 @@ impl Engine {
         }
         match msg_type {
             msg_type::CHAT => {
-                let text = String::from_utf8_lossy(plaintext).into_owned();
+                let decoded = match decode_text_body(plaintext) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::debug!(peer = %route, %e, "malformed text body");
+                        return;
+                    }
+                };
                 if !self.is_contact(peer) {
                     let (contact, _) = self.upsert_contact(peer, None);
                     self.emit(AppEvent::ContactAdded(contact));
                     self.send_watch();
                 }
+                let now = now_ms();
+                let exp_ms = expires_at_ms(now, decoded.expires_in_secs);
                 let id = self.state.alloc_message_id();
                 let msg = ChatMessage {
                     id,
                     peer_id: peer.to_owned(),
                     direction: Direction::Received,
-                    text,
-                    timestamp_ms: now_ms(),
+                    text: decoded.text,
+                    timestamp_ms: now,
                     state: DeliveryState::Received,
+                    wire_id: Some(hex::encode(message_id)),
+                    expires_at_ms: exp_ms,
+                    reply_to_id: decoded.reply_to_id.map(hex::encode),
                 };
                 self.state.push_message(msg.clone());
                 self.emit(AppEvent::Message(msg));
+                if exp_ms.is_some() {
+                    self.arm_expiry_sweep();
+                }
             }
-            msg_type::SYSTEM => {}
+            msg_type::SYSTEM => self.on_control_message(peer, peer, plaintext),
             msg_type::HANDSHAKE => self.on_handshake(peer, plaintext),
             msg_type::CHANNEL_BINDING => self.on_binding(route, plaintext),
             rtci_chat_transfer::MSG_TYPE_FILE_TRANSFER => self.on_transfer_control(peer, plaintext),

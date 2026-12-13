@@ -1,12 +1,16 @@
 # RCP-001: RTCI Chat Wire Protocol
 
 ### Status: CANDIDATE
-### Version: 0.26
+### Version: 0.27
 ### Date: 2026-12-12
 
 ---
 
 ## Changelog
+
+**v0.27 (2026-12-12) — Encrypted messaging metadata: disappearing timers, reactions, and replies**
+
+- §3.3: optional keys `"ephemeral_timer_update"`, `"expires_in_secs"`, `"reaction"`, and `"reply_to_id"` are defined inside the encrypted plaintext CBOR map (lexicographic key order preserved, omitted when unset, all inside the AEAD ciphertext and §3.6 bucket padding — zero cleartext metadata leak, zero compression). For single-device peers and `DEVICE_SYNC` copies, enriched `0x01 TEXT` bodies carrying `expires_in_secs` or `reply_to_id` use a two-byte non-UTF-8 prefix `[0xFF, 0x01]` followed by deterministic CBOR (plain text without either field stays bare UTF-8), and reactions / timer updates travel in non-empty `0x03 CONTROL` CBOR maps (empty `0x03 CONTROL` remains the session first message / RCP-015 §5.7 carrier). Reaction emoji strings are bounded to 1–32 UTF-8 bytes; non-zero disappearing timers are bounded to 5 seconds through 30 days. No clause changes.
 
 **v0.26 (2026-12-12) — Message types 0x19–0x1D for RCP-012 (MLS Groups)**
 
@@ -264,6 +268,15 @@ Plaintext (before encryption) = CBOR Map (keys in lexicographic order):
 The plaintext CBOR map carries no `pad` key: the padding is not a key of the map but the length-prefixed framing of §3.6 around the whole plaintext (the map, or the raw body of the single-device form of RCP-014 §9.7), inside the AEAD.
 
 RCP-014 §4.6 adds an OPTIONAL key `"dlv"` (uint), the version of the recipient account's device list the sender used; it sorts between `"chain"` and `"flags"` (see RCP-014).
+
+Messaging UX extensions (v0.27) add four OPTIONAL keys inside the encrypted plaintext map (all omitted when unset, all inside the AEAD and §3.6 bucket padding, maintaining lexicographic order):
+
+- `"ephemeral_timer_update"` (`{ "expires_in_secs"?: uint32 }`): per-conversation disappearing timer update (valid TTL: absent for off, or 5–2,592,000 seconds); sorts between `"dlv"` and `"expires_in_secs"`.
+- `"expires_in_secs"` (`uint32`): per-message disappearing TTL in seconds (5–2,592,000); sorts between `"ephemeral_timer_update"` and `"flags"`.
+- `"reaction"` (`{ "emoji": tstr, "remove": bool, "target_message_id": bstr(16) }`): emoji reaction toggle (emoji bounded to 1–32 UTF-8 bytes, no control characters); sorts between `"pad"` and `"reply_to_id"`.
+- `"reply_to_id"` (`bstr(16)`): 128-bit logical message identifier that this message replies to; sorts between `"reaction"` and `"seq"`.
+
+For single-device envelopes (§9.7 of RCP-014) and `DEVICE_SYNC` copies where the plaintext is the raw application body: a `0x01 TEXT` message with neither `expires_in_secs` nor `reply_to_id` carries bare UTF-8 bytes; one with either field prefixes `[0xFF, 0x01]` followed by the deterministic CBOR map `{ "expires_in_secs"?, "reply_to_id"?, "text" }`. Reactions and ephemeral timer updates travel as non-empty `0x03 CONTROL` deterministic CBOR maps `{ "emoji", "remove", "t": "reaction", "target_message_id": bstr(16), "v": 1 }` and `{ "expires_in_secs"?, "t": "ephemeral_timer", "v": 1 }` (empty `0x03 CONTROL` remains reserved for session bootstrap and RCP-015 §5.7 carriers).
 
 Flags bitfield:
 

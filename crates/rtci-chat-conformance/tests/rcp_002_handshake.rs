@@ -783,6 +783,7 @@ fn identity_key_can_be_placed_inside_encrypted_envelope() {
         flags: MessageFlags(0),
         pad: vec![],
         seq: 0,
+        ..PayloadContent::default()
     };
     assert_eq!(inner.body.len(), 32);
 }

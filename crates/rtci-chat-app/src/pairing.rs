@@ -340,6 +340,9 @@ impl Engine {
             text: text.to_owned(),
             timestamp_ms: now_ms(),
             state: DeliveryState::Queued,
+            wire_id: None,
+            expires_at_ms: None,
+            reply_to_id: None,
         };
         if let Some(slot) = self.pairings.get_mut(peer) {
             slot.deferred.push((id, text.to_owned()));

@@ -374,5 +374,21 @@
   "restore.error.newer": "そのバックアップは新しいバージョンのRTCI Chatで作成されています。アプリを更新してから、もう一度試してください。",
   "restore.error.wrong": "パスフレーズが違うか、ファイルが壊れています。",
   "restore.error.invalid": "そのバックアップは使えません。中身が不完全です。",
-  "restore.failed": "バックアップを復元できませんでした。この端末では何も変更されていません。"
+  "restore.failed": "バックアップを復元できませんでした。この端末では何も変更されていません。",
+  "composer.replying": "返信先: {text}",
+  "composer.cancelReply": "キャンセル",
+  "message.reply": "返信",
+  "message.react": "リアクション",
+  "message.replyLabel": "{text} への返信",
+  "message.disappearing": "消えるメッセージ",
+  "message.reactionsLabel": "リアクション",
+  "ephemeral.label": "消えるメッセージ",
+  "ephemeral.off": "オフ",
+  "ephemeral.active": "消える: {duration}",
+  "ephemeral.preset.off": "オフ",
+  "ephemeral.preset.30s": "30秒",
+  "ephemeral.preset.5m": "5分",
+  "ephemeral.preset.1h": "1時間",
+  "ephemeral.preset.24h": "24時間",
+  "ephemeral.preset.7d": "7日"
 }

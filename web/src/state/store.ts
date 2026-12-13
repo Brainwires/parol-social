@@ -13,6 +13,7 @@ import type {
   PairingCode,
   PairingFailure,
   PathState,
+  Reaction,
   RelayState,
   SasCheck,
   TransferInfo,
@@ -83,6 +84,8 @@ export interface AppStore {
   readonly contacts: ReadonlySignal<readonly ContactView[]>;
   /** Messages by contact, oldest first. */
   readonly messages: ReadonlySignal<ReadonlyMap<string, readonly ChatMessage[]>>;
+  /** Emoji reactions by contact. */
+  readonly reactions: ReadonlySignal<ReadonlyMap<string, readonly Reaction[]>>;
   /** File transfers by contact, oldest first (by `createdMs`), finished ones included. */
   readonly transfers: ReadonlySignal<ReadonlyMap<string, readonly TransferInfo[]>>;
   /**
@@ -135,7 +138,16 @@ export interface AppStore {
   takeOver(): void;
 
   /** Send a text; it goes at once on an open line, otherwise it waits on this device. */
-  send(peerId: string, text: string): Promise<void>;
+  send(peerId: string, text: string, replyToId?: string): Promise<void>;
+  /** Add or remove an emoji reaction on a message (identified by its 32-hex wire id). */
+  sendReaction(
+    peerId: string,
+    targetMessageId: string,
+    emoji: string,
+    remove: boolean,
+  ): Promise<void>;
+  /** Set or disable (`null`) the disappearing-messages timer for a conversation. */
+  setEphemeralTimer(peerId: string, expiresInSecs: number | null): Promise<void>;
   /** Remove a message that is still on this device. */
   takeBack(messageId: number): Promise<void>;
   /** Change the text of a message that is still on this device. */
@@ -218,6 +230,10 @@ export interface FakeControls {
 
 export function messagesOf(store: AppStore, peerId: string): readonly ChatMessage[] {
   return store.messages.value.get(peerId) ?? [];
+}
+
+export function reactionsOf(store: AppStore, peerId: string): readonly Reaction[] {
+  return store.reactions.value.get(peerId) ?? [];
 }
 
 export function transfersOf(store: AppStore, peerId: string): readonly TransferInfo[] {
