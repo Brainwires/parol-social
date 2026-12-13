@@ -203,11 +203,11 @@ fn x3dh_header_carries_no_transcript_signature() {
 
 use rtci_chat_crypto::RatchetSession;
 use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
-use x25519_dalek::{PublicKey as X25519Pub, StaticSecret};
+use x25519_dalek::PublicKey as X25519Pub;
 
 fn establish_session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
     // Bob's ratchet keypair.
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *X25519Pub::from(&bob_sk).as_bytes();
 
     // Shared secret from a notional X3DH.
@@ -485,9 +485,8 @@ fn responder_generates_fresh_ephemeral_for_ratchet() {
     // Bob's initial Double Ratchet keypair is generated fresh per session.
     // Pin: initialize_responder creates a new ratchet state each call.
     use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
-    use x25519_dalek::StaticSecret;
-    let sk1 = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let sk2 = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let sk1 = rtci_chat_crypto::random_x25519_secret();
+    let sk2 = rtci_chat_crypto::random_x25519_secret();
     let _ = DoubleRatchetSession::initialize_responder([0u8; 32], sk1).unwrap();
     let _ = DoubleRatchetSession::initialize_responder([0u8; 32], sk2).unwrap();
     // Fresh keypair on each init — pin via two distinct StaticSecret generations.

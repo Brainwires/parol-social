@@ -17,7 +17,6 @@ use rtci_chat_transport::{Connection, TransportError};
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use x25519_dalek::StaticSecret;
 
 /// The three relays of a circuit behind one connection: CREATE and each RELAY_EARLY
 /// extension are answered as the hops would answer them (§3.4 to §3.6), every forward cell
@@ -67,7 +66,7 @@ impl Connection for Hops {
         let mut state = self.state.lock().unwrap();
         match cell.cell_type {
             CellType::Create => {
-                let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+                let secret = rtci_chat_crypto::random_x25519_secret();
                 let (created, keys) = CircuitHandshake::handle_create(&cell, &secret).unwrap();
                 state.keys.push(keys);
                 state.forward.push(0);
@@ -90,7 +89,7 @@ impl Connection for Hops {
                 let mut body = client_public.to_vec();
                 body.extend_from_slice(&extensions);
                 let create = RelayCell::new(cell.circuit_id, CellType::Create, &body).unwrap();
-                let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+                let secret = rtci_chat_crypto::random_x25519_secret();
                 let (created, keys) = CircuitHandshake::handle_create(&create, &secret).unwrap();
 
                 // Its CREATED payload comes back under every established hop's backward

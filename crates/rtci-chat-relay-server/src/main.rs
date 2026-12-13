@@ -2366,7 +2366,7 @@ fn handle_relay_cell(
                 return None;
             }
             // Generate ephemeral X25519 key, do DH, derive keys, respond CREATED
-            let relay_secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+            let relay_secret = rtci_chat_crypto::random_x25519_secret();
             match CircuitHandshake::handle_create(&cell, &relay_secret) {
                 Ok((created_cell, keys)) => {
                     let mut table = circuit_table.lock().unwrap();
@@ -2426,8 +2426,7 @@ fn handle_relay_cell(
                             let client_public = x25519_dalek::PublicKey::from(client_pub);
 
                             // Generate new DH keys for this sub-hop
-                            let hop_secret =
-                                x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+                            let hop_secret = rtci_chat_crypto::random_x25519_secret();
                             let hop_public = x25519_dalek::PublicKey::from(&hop_secret);
                             let shared = hop_secret.diffie_hellman(&client_public);
 

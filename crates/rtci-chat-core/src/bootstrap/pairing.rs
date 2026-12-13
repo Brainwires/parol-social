@@ -78,7 +78,7 @@ pub use rtci_chat_protocol::prekey::WireHandshakeInit as HandshakeInit;
 use rtci_chat_protocol::prekey::WirePreKeyBundle;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 use zeroize::{Zeroize, Zeroizing};
 
 /// `type` of a BootstrapHandshake sent by the peer that scanned the code.
@@ -618,7 +618,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 fn fresh_public_key() -> [u8; 32] {
-    *PublicKey::from(&StaticSecret::random_from_rng(rand::rngs::OsRng)).as_bytes()
+    *PublicKey::from(&rtci_chat_crypto::random_x25519_secret()).as_bytes()
 }
 
 fn verify_proof(
@@ -1469,7 +1469,7 @@ impl Pairing {
         self.opk = None;
         self.pqopk = None;
 
-        let ratchet_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let ratchet_secret = rtci_chat_crypto::random_x25519_secret();
         let ratchet_key = *PublicKey::from(&ratchet_secret).as_bytes();
         let ad_response = match (&pq_secret, &header) {
             (Some((_, pqpk)), Some(h)) => handshake_ad_response(

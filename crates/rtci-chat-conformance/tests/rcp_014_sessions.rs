@@ -908,7 +908,7 @@ fn a_new_list_is_pushed_in_every_device_session_and_forwarded_by_siblings() {
     let (a1, a2, b1, b2) = (alice[0].key(), alice[1].key(), bob[0].key(), bob[1].key());
     // Alice's first device also has a legacy contact Carol (§9.7): a PeerId-keyed session.
     let carol = PeerId([0xCA; 32]);
-    let carol_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let carol_sk = rtci_chat_crypto::random_x25519_secret();
     let carol_pk = *PublicKey::from(&carol_sk).as_bytes();
     alice[0].sessions.add_session(
         carol,
@@ -1341,7 +1341,7 @@ fn a_legacy_contact_keeps_its_one_session_and_the_old_envelope_form() {
     let a2 = alice[1].key();
     // Carol: one identity, one session keyed by PeerId, the ratchet as RCP-003 pairing made it.
     let carol = PeerId([0xCA; 32]);
-    let carol_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let carol_sk = rtci_chat_crypto::random_x25519_secret();
     let carol_pk = *PublicKey::from(&carol_sk).as_bytes();
     alice[0].sessions.add_session(
         carol,
@@ -1412,7 +1412,7 @@ fn a_single_device_contacts_message_is_copied_to_the_siblings_as_received() {
     let (a1, a2, b1) = (alice[0].key(), alice[1].key(), bob[0].key());
     // Carol: a single-device contact of Alice's first device (§9.7).
     let carol = PeerId([0xCA; 32]);
-    let carol_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let carol_sk = rtci_chat_crypto::random_x25519_secret();
     let carol_pk = *PublicKey::from(&carol_sk).as_bytes();
     alice[0].sessions.add_session(
         carol,
@@ -1940,7 +1940,7 @@ fn a_single_device_store_becomes_an_account_whose_first_device_issues_version_on
     let identity = IdentityKeyPair::from_secret_bytes(&identity_secret);
     let old_peer_id = PeerId(identity.peer_id());
     let carol = PeerId([0xCA; 32]);
-    let carol_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let carol_sk = rtci_chat_crypto::random_x25519_secret();
     let carol_pk = *PublicKey::from(&carol_sk).as_bytes();
     let ratchet = DoubleRatchetSession::initialize_initiator([0x42; 32], &carol_pk).unwrap();
     let mut carol_end = DoubleRatchetSession::initialize_responder([0x42; 32], carol_sk).unwrap();

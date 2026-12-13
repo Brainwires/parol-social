@@ -627,8 +627,8 @@ fn audio_and_video_use_separate_srtp_contexts_and_distinct_ssrc() {
 fn file_chunk_ratchet_advances_per_chunk() {
     use rtci_chat_crypto::RatchetSession;
     use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    use x25519_dalek::PublicKey;
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *PublicKey::from(&bob_sk).as_bytes();
     let mut alice = DoubleRatchetSession::initialize_initiator([1u8; 32], &bob_pub).unwrap();
     let (_, ct1) = alice.encrypt(b"chunk1", &[]).unwrap();
@@ -651,13 +651,13 @@ fn file_receiver_reassembles_and_verifies_sha256_on_final_chunk() {
 fn resume_requires_intact_ratchet_session() {
     use rtci_chat_crypto::RatchetSession;
     use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    use x25519_dalek::PublicKey;
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *PublicKey::from(&bob_sk).as_bytes();
     let mut alice = DoubleRatchetSession::initialize_initiator([2u8; 32], &bob_pub).unwrap();
     let (h, ct) = alice.encrypt(b"chunk", &[]).unwrap();
     drop(alice);
-    let bob_sk2 = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_sk2 = rtci_chat_crypto::random_x25519_secret();
     let mut fresh = DoubleRatchetSession::initialize_responder([2u8; 32], bob_sk2).unwrap();
     assert!(fresh.decrypt(&h, &ct, &[]).is_err());
 }

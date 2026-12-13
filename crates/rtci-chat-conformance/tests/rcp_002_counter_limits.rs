@@ -20,14 +20,14 @@ use rtci_chat_core::session::SessionManager;
 use rtci_chat_crypto::double_ratchet::{DoubleRatchetSession, MAX_CHAIN_LENGTH};
 use rtci_chat_crypto::{CryptoError, RatchetHeader, RatchetSession};
 use rtci_chat_protocol::address::PeerId;
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 
 const AAD: &[u8] = b"cleartext header";
 
 /// Initiator and responder over one shared secret.
 fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
     let shared_secret = [0x42u8; 32];
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let alice =
         DoubleRatchetSession::initialize_initiator(shared_secret, &bob_ratchet_pub).unwrap();

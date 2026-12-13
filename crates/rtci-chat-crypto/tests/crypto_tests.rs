@@ -248,11 +248,10 @@ fn setup_session_pair() -> (
     rtci_chat_crypto::double_ratchet::DoubleRatchetSession,
     rtci_chat_crypto::double_ratchet::DoubleRatchetSession,
 ) {
-    use rand::rngs::OsRng;
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use x25519_dalek::PublicKey;
 
     let shared_secret = [0x42u8; 32];
-    let bob_ratchet = StaticSecret::random_from_rng(OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *PublicKey::from(&bob_ratchet).as_bytes();
 
     let alice = rtci_chat_crypto::double_ratchet::DoubleRatchetSession::initialize_initiator(

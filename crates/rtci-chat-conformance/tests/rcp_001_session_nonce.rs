@@ -11,12 +11,12 @@ use rtci_chat_clause::clause;
 use rtci_chat_crypto::aead::ChaCha20Poly1305Cipher;
 use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
 use rtci_chat_crypto::{Aead, RatchetHeader, RatchetSession};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 
 const UPPER_AD: &[u8] = b"cbor(cleartext header)";
 
 fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
-    let bob_ratchet = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_pub = *PublicKey::from(&bob_ratchet).as_bytes();
     let alice = DoubleRatchetSession::initialize_initiator([0x42; 32], &bob_pub).unwrap();
     let bob = DoubleRatchetSession::initialize_responder([0x42; 32], bob_ratchet).unwrap();

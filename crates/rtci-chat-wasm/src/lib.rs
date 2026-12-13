@@ -2552,7 +2552,7 @@ mod tests {
     use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
     use rtci_chat_protocol::address::PeerId;
     use serial_test::serial;
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use x25519_dalek::PublicKey;
 
     const NOW: u64 = 1_700_000_000;
 
@@ -2567,7 +2567,7 @@ mod tests {
 
     /// Give the wasm client a session with a new peer; returns the peer's end.
     fn add_peer(n: u8) -> (PeerId, DoubleRatchetSession) {
-        let sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let sk = rtci_chat_crypto::random_x25519_secret();
         let pk = *PublicKey::from(&sk).as_bytes();
         let theirs = DoubleRatchetSession::initialize_initiator([n; 32], &pk).unwrap();
         let ours = DoubleRatchetSession::initialize_responder([n; 32], sk).unwrap();
@@ -2608,7 +2608,7 @@ mod tests {
         use rtci_chat_crypto::SharedSecret;
         use rtci_chat_crypto::pq_ratchet::PqRatchetSession;
         let pq_peer = |n: u8| {
-            let sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let sk = rtci_chat_crypto::random_x25519_secret();
             let pk = *PublicKey::from(&sk).as_bytes();
             let secret = SharedSecret([n; 32]);
             let theirs = PqRatchetSession::initialize_initiator(&secret, &pk, NOW).unwrap();
@@ -2667,8 +2667,7 @@ mod tests {
         let mut peers: Vec<_> = (1..=4).map(add_peer).collect();
 
         // An envelope from an identity we have no session with.
-        let stranger_pk =
-            *PublicKey::from(&StaticSecret::random_from_rng(rand::rngs::OsRng)).as_bytes();
+        let stranger_pk = *PublicKey::from(&rtci_chat_crypto::random_x25519_secret()).as_bytes();
         let mut stranger =
             DoubleRatchetSession::initialize_initiator([9; 32], &stranger_pk).unwrap();
         let before = sorted_sessions();

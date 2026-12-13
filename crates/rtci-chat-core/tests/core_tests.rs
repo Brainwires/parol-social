@@ -155,8 +155,7 @@ fn test_client_session_lifecycle() {
     let bob = RtciChat::new(RtciChatConfig::default());
 
     // Generate a ratchet key for Bob
-    use rand::rngs::OsRng;
-    let bob_ratchet = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let bob_ratchet = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *x25519_dalek::PublicKey::from(&bob_ratchet).as_bytes();
 
     // Alice establishes session with Bob
@@ -183,8 +182,7 @@ fn test_client_session_lifecycle() {
 fn test_panic_wipe_clears_sessions() {
     let mut client = RtciChat::new(RtciChatConfig::default());
 
-    use rand::rngs::OsRng;
-    let ratchet = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let ratchet = rtci_chat_crypto::random_x25519_secret();
     let ratchet_pub = *x25519_dalek::PublicKey::from(&ratchet).as_bytes();
 
     client
@@ -251,14 +249,12 @@ fn test_send_without_session_fails() {
 
 #[test]
 fn test_multiple_sessions() {
-    use rand::rngs::OsRng;
-
     let client = RtciChat::new(RtciChatConfig::default());
 
     for i in 0..3u8 {
         let peer_id = PeerId([i + 10; 32]);
         let shared_secret = SharedSecret([i + 1; 32]);
-        let ratchet_secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let ratchet_secret = rtci_chat_crypto::random_x25519_secret();
         let ratchet_pub = *x25519_dalek::PublicKey::from(&ratchet_secret).as_bytes();
 
         client
@@ -2012,7 +2008,6 @@ fn test_message_flags() {
 /// and that the receiver recovers the original plaintext.
 #[test]
 fn test_envelope_padding_roundtrip() {
-    use rand::rngs::OsRng;
     use rtci_chat_core::envelope::{decrypt_for_peer, encrypt_for_peer};
     use rtci_chat_protocol::BUCKET_SIZES;
 
@@ -2020,7 +2015,7 @@ fn test_envelope_padding_roundtrip() {
     let bob = RtciChat::new(RtciChatConfig::default());
 
     // Bob generates a ratchet keypair
-    let bob_ratchet_secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let bob_ratchet_secret = rtci_chat_crypto::random_x25519_secret();
     let bob_ratchet_pub = *x25519_dalek::PublicKey::from(&bob_ratchet_secret).as_bytes();
 
     // Alice establishes as initiator, Bob as responder

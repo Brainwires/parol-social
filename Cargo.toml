@@ -68,7 +68,7 @@ rtci-turn = { version = "0.8.3", default-features = false }
 rtci-video = { version = "0.8.3", default-features = false }
 
 # Crypto
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
@@ -138,7 +138,7 @@ codec2 = "0.3"
 
 # HMAC-SHA1 for TURN REST API credentials
 sha1 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 
 # HTTP Client
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }

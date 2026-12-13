@@ -5,7 +5,6 @@
 
 use crate::CryptoError;
 use ed25519_dalek::Signer;
-use rand::rngs::OsRng;
 use zeroize::Zeroize;
 
 /// A signed pre-key (medium-term X25519 keypair, signed by the identity key).
@@ -52,7 +51,7 @@ impl SignedPreKey {
     }
 
     fn generate_with(id: u32, signer: &ed25519_dalek::SigningKey) -> Result<Self, CryptoError> {
-        let private_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let private_key = crate::random_x25519_secret();
         let public_key = x25519_dalek::PublicKey::from(&private_key);
 
         // Sign (spk_public_bytes || id) with the Ed25519 key
@@ -110,7 +109,7 @@ impl Drop for OneTimePreKeyPair {
 impl OneTimePreKeyPair {
     /// Generate a new one-time pre-key.
     pub fn generate(id: u32) -> Self {
-        let private_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let private_key = crate::random_x25519_secret();
         let public_key = x25519_dalek::PublicKey::from(&private_key);
         Self {
             id,

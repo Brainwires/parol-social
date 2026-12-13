@@ -26,7 +26,6 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
-use x25519_dalek::StaticSecret;
 
 /// Maximum simultaneous circuits per relay node (RCP-004-MUST-039).
 pub const MAX_CIRCUITS: usize = 8192;
@@ -461,7 +460,7 @@ impl StandardRelayNode {
             return;
         }
         // A fresh ephemeral key pair for this CREATE alone (RCP-004-MUST-015).
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = rtci_chat_crypto::random_x25519_secret();
         let (created, keys, extensions) = match CircuitHandshake::handle_create_with(cell, &secret)
         {
             Ok(done) => done,

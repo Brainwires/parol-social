@@ -139,7 +139,7 @@ impl CircuitHandshake {
         extensions: &HandshakeExtensions,
     ) -> Result<(RelayCell, StaticSecret), RelayError> {
         extensions.validate()?;
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = rtci_chat_crypto::random_x25519_secret();
         let public = PublicKey::from(&secret);
         let mut body = public.as_bytes().to_vec();
         body.extend_from_slice(&extensions.encode()?);
@@ -249,7 +249,7 @@ impl CircuitHandshake {
         extensions: &HandshakeExtensions,
     ) -> Result<(Vec<u8>, StaticSecret), RelayError> {
         extensions.validate()?;
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = rtci_chat_crypto::random_x25519_secret();
         let public = PublicKey::from(&secret);
         let mut body = Vec::with_capacity(64);
         body.extend_from_slice(&target_peer.0);
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(create_cell.circuit_id, circuit_id);
 
         // Relay handles CREATE, produces CREATED + keys
-        let relay_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let relay_secret = rtci_chat_crypto::random_x25519_secret();
         let (created_cell, relay_keys) =
             CircuitHandshake::handle_create(&create_cell, &relay_secret).unwrap();
         assert_eq!(created_cell.cell_type, CellType::Created);
@@ -391,7 +391,7 @@ mod tests {
         let (_extend_cell, client_secret) = CircuitHandshake::extend_cell(circuit_id, target_peer);
 
         // Next-hop relay does CREATE/CREATED internally, gives us its public key
-        let relay_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let relay_secret = rtci_chat_crypto::random_x25519_secret();
         let relay_public = PublicKey::from(&relay_secret);
 
         // Middle relay wraps it as EXTENDED

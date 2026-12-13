@@ -32,7 +32,6 @@ use crate::{
     identity::SignedPreKey,
 };
 use ed25519_dalek::{Signer, Verifier};
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::StaticSecret;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -413,7 +412,7 @@ impl SignedPreKey {
         signer: &ed25519_dalek::SigningKey,
         pqspk: &PqSignedPreKey,
     ) -> Result<Self, CryptoError> {
-        let private_key = StaticSecret::random_from_rng(OsRng);
+        let private_key = crate::random_x25519_secret();
         let public_key = x25519_dalek::PublicKey::from(&private_key);
         let signature = sign_prekeys_v2(signer, public_key.as_bytes(), id, pqspk);
         Ok(Self {
@@ -820,7 +819,7 @@ impl PqxdhKeyAgreement {
             pick_one_time_prekey(&bundle.one_time_prekeys),
             &bundle.pq,
             PqPreKeys::choose,
-            StaticSecret::random_from_rng(OsRng),
+            crate::random_x25519_secret(),
             MlKemEncapsulationKey::encapsulate,
         )
     }
@@ -895,7 +894,7 @@ impl DevicePqxdhKeyAgreement {
             pick_one_time_prekey(&bundle.one_time_prekeys),
             &bundle.pq,
             PqPreKeys::choose,
-            StaticSecret::random_from_rng(OsRng),
+            crate::random_x25519_secret(),
             MlKemEncapsulationKey::encapsulate,
         )
     }

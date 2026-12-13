@@ -13,10 +13,10 @@ use rtci_chat_crypto::double_ratchet::DoubleRatchetSession;
 use rtci_chat_protocol::BUCKET_SIZES;
 use rtci_chat_protocol::address::PeerId;
 use rtci_chat_protocol::envelope::CleartextHeader;
-use x25519_dalek::{PublicKey as X25519Pub, StaticSecret};
+use x25519_dalek::PublicKey as X25519Pub;
 
 fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *X25519Pub::from(&bob_sk).as_bytes();
     let alice = DoubleRatchetSession::initialize_initiator([0x42u8; 32], &bob_pub).unwrap();
     let bob = DoubleRatchetSession::initialize_responder([0x42u8; 32], bob_sk).unwrap();
@@ -213,7 +213,7 @@ fn pq_session_pair() -> (
 ) {
     use rtci_chat_crypto::SharedSecret;
     use rtci_chat_crypto::pq_ratchet::PqRatchetSession;
-    let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let bob_sk = rtci_chat_crypto::random_x25519_secret();
     let bob_pub: [u8; 32] = *X25519Pub::from(&bob_sk).as_bytes();
     let sk = SharedSecret([0x42u8; 32]);
     let alice = PqRatchetSession::initialize_initiator(&sk, &bob_pub, 1_700_000_000).unwrap();

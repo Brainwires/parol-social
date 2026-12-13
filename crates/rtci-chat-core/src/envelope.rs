@@ -812,7 +812,7 @@ mod tests {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn session_pair() -> (DoubleRatchetSession, DoubleRatchetSession) {
-        let bob_sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_sk = rtci_chat_crypto::random_x25519_secret();
         let bob_pub = *PublicKey::from(&bob_sk).as_bytes();
         let alice = DoubleRatchetSession::initialize_initiator([0x42u8; 32], &bob_pub).unwrap();
         let bob = DoubleRatchetSession::initialize_responder([0x42u8; 32], bob_sk).unwrap();

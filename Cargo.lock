@@ -2600,7 +2600,7 @@ dependencies = [
  "sec1 0.8.1",
  "sha2 0.11.3",
  "thiserror 2.0.21",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -3761,7 +3761,7 @@ name = "rtci-chat-conformance"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "ciborium",
  "curve25519-dalek 4.1.3",
@@ -3806,7 +3806,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "voprf",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -3815,7 +3815,7 @@ name = "rtci-chat-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ciborium",
  "codec2",
  "ed25519-dalek 2.2.0",
@@ -3840,7 +3840,7 @@ dependencies = [
  "tokio-test",
  "tracing",
  "tracing-subscriber",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -3868,7 +3868,7 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -3876,7 +3876,7 @@ dependencies = [
 name = "rtci-chat-ffi"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305 0.10.1",
  "hex",
  "rand 0.8.8",
@@ -3967,7 +3967,7 @@ name = "rtci-chat-relay"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ciborium",
  "curve25519-dalek 4.1.3",
  "ed25519-dalek 2.2.0",
@@ -3989,7 +3989,7 @@ dependencies = [
  "tokio-test",
  "tracing",
  "voprf",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -3999,7 +3999,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ciborium",
  "ed25519-dalek 2.2.0",
  "futures-util",
@@ -4025,7 +4025,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "voprf",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -4193,7 +4193,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -6095,24 +6095,13 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x25519-dalek"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "rand_core 0.6.4",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "x25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -6168,7 +6157,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "walkdir",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
 ]
 
 [[package]]
