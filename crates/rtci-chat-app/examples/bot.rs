@@ -436,6 +436,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "peer_id": peer_id,
                         "message_ids": message_ids,
                     })),
+                    AppEvent::GroupCreated(group) => out(json!({
+                        "event": "group_created",
+                        "group": group,
+                    })),
+                    AppEvent::GroupUpdated(group) => out(json!({
+                        "event": "group_updated",
+                        "group": group,
+                    })),
+                    AppEvent::GroupRemoved { group_id } => out(json!({
+                        "event": "group_removed",
+                        "group_id": group_id,
+                    })),
+                    AppEvent::GroupMessage(msg) => out(json!({
+                        "event": "group_message",
+                        "message": msg,
+                    })),
+                    AppEvent::GroupForkDetected { group_id, epoch } => out(json!({
+                        "event": "group_fork_detected",
+                        "group_id": group_id,
+                        "epoch": epoch,
+                    })),
                 }
             }
             line = stdin.next_line() => {

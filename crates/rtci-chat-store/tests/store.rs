@@ -1034,3 +1034,143 @@ fn ephemeral_timers_reactions_replies_and_expiry_purge_roundtrip() {
     db.set_conversation_ephemeral_timer(ALICE, None).unwrap();
     assert_eq!(db.conversation_ephemeral_timer(ALICE).unwrap(), None);
 }
+
+#[test]
+fn mls_tables_round_trip_redacted_debug_and_wipe() {
+    use rtci_chat_store::{
+        MlsGroupMemberRecord, MlsGroupRecord, MlsKeyPackageRecord, MlsMessageRecord,
+    };
+
+    let dir = TempDir::new("mls");
+    let provider = Arc::new(MemoryKeyProvider::new());
+    let mut db = Database::open(dir.path(), provider.clone()).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 8);
+
+    let gid = "aa".repeat(32);
+    let secret_state = b"SUPER-SECRET-MLS-GROUP-SNAPSHOT-BYTES".to_vec();
+    let secret_kp = b"SUPER-SECRET-MLS-INIT-KEY-MATERIAL".to_vec();
+    let msg_text = "Confidential MLS group message payload";
+
+    let group = MlsGroupRecord {
+        group_id: gid.clone(),
+        name: "Core Team".into(),
+        epoch: 3,
+        state: Zeroizing::new(secret_state.clone()),
+        created_ms: 1_700_000_000_000,
+        updated_ms: 1_700_000_005_000,
+    };
+    let members = vec![
+        MlsGroupMemberRecord {
+            group_id: gid.clone(),
+            leaf_index: 0,
+            peer_id: ALICE.into(),
+            device_id: DEVICE_1.into(),
+            device_key: "11".repeat(32),
+        },
+        MlsGroupMemberRecord {
+            group_id: gid.clone(),
+            leaf_index: 1,
+            peer_id: BOB.into(),
+            device_id: DEVICE_2.into(),
+            device_key: "22".repeat(32),
+        },
+    ];
+    let msg = MlsMessageRecord {
+        group_id: gid.clone(),
+        id: 1,
+        epoch: 3,
+        sender_peer_id: ALICE.into(),
+        sender_device_id: DEVICE_1.into(),
+        direction: Direction::Sent,
+        state: DeliveryState::Sent,
+        timestamp_ms: 1_700_000_006_000,
+        text: msg_text.into(),
+        wire_id: Some("cc".repeat(16)),
+        expires_at_ms: None,
+        reply_to_id: None,
+    };
+    let kp1 = MlsKeyPackageRecord {
+        kp_id: "dd".repeat(32),
+        key_package: vec![0x01, 0x02, 0x03],
+        secret: Zeroizing::new(secret_kp.clone()),
+        created_secs: 1000,
+        expires_secs: 2000,
+        uploaded: false,
+    };
+    let kp2 = MlsKeyPackageRecord {
+        kp_id: "ee".repeat(32),
+        key_package: vec![0x04, 0x05],
+        secret: Zeroizing::new(vec![0x99; 32]),
+        created_secs: 1500,
+        expires_secs: 5000,
+        uploaded: false,
+    };
+
+    // Debug formatting must never leak sensitive state, secrets, or plaintext.
+    assert!(!format!("{group:?}").contains("Core Team"));
+    assert!(!format!("{group:?}").contains("SUPER-SECRET"));
+    assert!(!format!("{msg:?}").contains(msg_text));
+    assert!(!format!("{kp1:?}").contains("SUPER-SECRET"));
+
+    db.apply(&[
+        Op::PutMlsGroup(group.clone()),
+        Op::ReplaceMlsGroupMembers {
+            group_id: gid.clone(),
+            members: members.clone(),
+        },
+        Op::PutMlsMessage(msg.clone()),
+        Op::PutMlsKeyPackage(kp1.clone()),
+        Op::PutMlsKeyPackage(kp2.clone()),
+        Op::MarkMlsKeyPackageUploaded {
+            kp_id: kp2.kp_id.clone(),
+        },
+    ])
+    .unwrap();
+
+    // Reopen and verify everything survived encrypted persistence.
+    drop(db);
+    let raw_disk = all_bytes(dir.path());
+    assert!(!contains(&raw_disk, &secret_state));
+    assert!(!contains(&raw_disk, &secret_kp));
+    assert!(!contains(&raw_disk, msg_text.as_bytes()));
+
+    let mut db = Database::open(dir.path(), provider.clone()).unwrap();
+    assert_eq!(db.mls_groups().unwrap(), vec![group.clone()]);
+    assert_eq!(db.mls_group_members_for(&gid).unwrap(), members);
+    assert_eq!(db.mls_messages_for(&gid).unwrap(), vec![msg.clone()]);
+    let kps = db.mls_key_packages().unwrap();
+    assert_eq!(kps.len(), 2);
+    assert!(!kps[0].uploaded);
+    assert!(kps[1].uploaded);
+
+    // Prune expired KeyPackages at t = 2500 -> kp1 removed, kp2 kept.
+    db.apply(&[Op::PruneExpiredMlsKeyPackages { now_secs: 2500 }])
+        .unwrap();
+    let kps = db.mls_key_packages().unwrap();
+    assert_eq!(kps.len(), 1);
+    assert_eq!(kps[0].kp_id, kp2.kp_id);
+
+    // ReplaceMlsGroupMembers replaces the old roster atomically.
+    db.apply(&[Op::ReplaceMlsGroupMembers {
+        group_id: gid.clone(),
+        members: vec![members[0].clone()],
+    }])
+    .unwrap();
+    assert_eq!(db.mls_group_members_for(&gid).unwrap().len(), 1);
+
+    // DeleteMlsMessagesFor clears messages while keeping group.
+    db.apply(&[Op::DeleteMlsMessagesFor {
+        group_id: gid.clone(),
+    }])
+    .unwrap();
+    assert!(db.mls_messages_for(&gid).unwrap().is_empty());
+    assert_eq!(db.mls_groups().unwrap().len(), 1);
+
+    // Re-add a message and test Op::WipeKeys wipes all 4 MLS tables.
+    db.apply(&[Op::PutMlsMessage(msg)]).unwrap();
+    db.apply(&[Op::WipeKeys]).unwrap();
+    assert!(db.mls_groups().unwrap().is_empty());
+    assert!(db.mls_group_members().unwrap().is_empty());
+    assert!(db.mls_messages().unwrap().is_empty());
+    assert!(db.mls_key_packages().unwrap().is_empty());
+}

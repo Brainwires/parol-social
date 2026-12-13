@@ -110,6 +110,8 @@ pub const RELAY_PROFILE_ENDPOINTS: &[&str] = &[
     "/federation/v1",
     PEERS_PRESENCE_PATH,
     PEERS_LOOKUP_PATH,
+    "/v1/mls/key-packages",
+    "/v1/mls/groups",
 ];
 
 /// Effective relay configuration, read once at startup.

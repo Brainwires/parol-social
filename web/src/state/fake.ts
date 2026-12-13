@@ -11,6 +11,8 @@ import type {
   ChatMessage,
   Contact,
   ContactView,
+  GroupMessage,
+  GroupView,
   PairingCode,
   PathState,
   Reaction,
@@ -241,6 +243,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
   );
   const filesPersist = signal(true);
   const contacts = signal<readonly ContactView[]>([]);
+  const groups = signal<readonly GroupView[]>([]);
+  const groupMessages = signal<ReadonlyMap<string, readonly GroupMessage[]>>(new Map());
   const call = signal<CallInfo | null>(null);
   const callMedia = signal<CallMediaStreams>({ local: null, remote: null });
   const pairing = signal<PairingCode | null>(null);
@@ -351,6 +355,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
     relay,
     selfOnline,
     contacts,
+    groups,
+    groupMessages,
     messages,
     reactions,
     transfers,
@@ -702,6 +708,107 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
     dismissNotice() {
       notice.value = null;
     },
+    createGroup(name, memberPeerIds) {
+      const trimmed = name.trim();
+      if (!trimmed) return Promise.reject(new EngineError("Group", "group name cannot be empty"));
+      const now = Date.now();
+      const id = (++nextId).toString(16).padStart(64, "0");
+      const ownPeer = "ee".repeat(32);
+      const uniquePeers = [ownPeer, ...new Set(memberPeerIds.filter((p) => p !== ownPeer))];
+      const group: GroupView = {
+        groupId: id,
+        name: trimmed,
+        epoch: uniquePeers.length > 1 ? 1 : 0,
+        members: uniquePeers.map((peerId, leafIndex) => ({
+          leafIndex,
+          peerId,
+          deviceId: peerId,
+          deviceKey: peerId,
+        })),
+        forkDetected: false,
+        createdMs: now,
+        updatedMs: now,
+      };
+      groups.value = [...groups.value, group];
+      return Promise.resolve(group);
+    },
+    addGroupMember(groupId, peerId) {
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      if (found.members.some((m) => m.peerId === peerId)) return Promise.resolve(found);
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+        members: [
+          ...found.members,
+          { leafIndex: found.members.length, peerId, deviceId: peerId, deviceKey: peerId },
+        ],
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
+    },
+    removeGroupMember(groupId, peerId) {
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+        members: found.members.filter((m) => m.peerId !== peerId),
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
+    },
+    leaveGroup(groupId) {
+      groups.value = groups.value.filter((g) => g.groupId !== groupId);
+      const next = new Map(groupMessages.value);
+      next.delete(groupId);
+      groupMessages.value = next;
+      return Promise.resolve();
+    },
+    sendGroupMessage(groupId, text) {
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const msg: GroupMessage = {
+        id: ++nextId,
+        groupId,
+        epoch: found.epoch,
+        senderPeerId: "ee".repeat(32),
+        senderDeviceId: "ee".repeat(32),
+        direction: "Sent",
+        text,
+        timestampMs: Date.now(),
+        state: "Sent",
+      };
+      const next = new Map(groupMessages.value);
+      next.set(groupId, [...(next.get(groupId) ?? []), msg]);
+      groupMessages.value = next;
+      return Promise.resolve(msg);
+    },
+    rotateGroupKeys(groupId) {
+      const found = groups.value.find((g) => g.groupId === groupId);
+      if (!found) return Promise.reject(new EngineError("UnknownGroup", "unknown group"));
+      if (found.forkDetected) {
+        return Promise.reject(new EngineError("Group", "group halted due to fork"));
+      }
+      const next: GroupView = {
+        ...found,
+        epoch: found.epoch + 1,
+        updatedMs: Date.now(),
+      };
+      groups.value = groups.value.map((g) => (g.groupId === groupId ? next : g));
+      return Promise.resolve(next);
+    },
     wipe() {
       this.clear();
       return Promise.resolve();
@@ -756,6 +863,8 @@ export function createFakeStore(options: FakeStoreOptions = {}): AppStore & Fake
         people.value = [];
         paths.value = new Map();
         messages.value = new Map();
+        groups.value = [];
+        groupMessages.value = new Map();
         reactions.value = new Map();
         ephemeralTimers.value = new Map();
         transfers.value = new Map();

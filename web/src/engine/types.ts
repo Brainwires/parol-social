@@ -107,6 +107,41 @@ export interface Reaction {
   readonly timestampMs: number;
 }
 
+/** One verified device leaf in an MLS group's ratchet tree (RCP-012 §4.1). */
+export interface GroupMemberView {
+  readonly leafIndex: number;
+  readonly peerId: string;
+  readonly deviceId: string;
+  readonly deviceKey: string;
+}
+
+/** Summary view of an active RFC 9420 MLS group (RCP-012). */
+export interface GroupView {
+  readonly groupId: string;
+  readonly name: string;
+  readonly epoch: number;
+  readonly members: readonly GroupMemberView[];
+  readonly forkDetected: boolean;
+  readonly createdMs: number;
+  readonly updatedMs: number;
+}
+
+/** One encrypted chat message inside an MLS group (RCP-012). */
+export interface GroupMessage {
+  readonly id: number;
+  readonly groupId: string;
+  readonly epoch: number;
+  readonly senderPeerId: string;
+  readonly senderDeviceId: string;
+  readonly direction: Direction;
+  readonly text: string;
+  readonly timestampMs: number;
+  readonly state: DeliveryState;
+  readonly wireId?: string;
+  readonly expiresAtMs?: number;
+  readonly replyToId?: string;
+}
+
 /**
  * How a `Direct` path runs (`PathRoute` in the native core), from the connection's selected
  * candidate pair: between the two devices, through this user's TURN server (a relay candidate
@@ -365,7 +400,17 @@ export type AppEvent =
   /** Web-only: a finished transfer was removed from the conversation (`removeTransfer`). */
   | { kind: "TransferRemoved"; peerId: string; id: string }
   /** Web-only: the local or remote stream of a call changed (see `Engine.callMedia`). */
-  | { kind: "CallMedia"; callId: string };
+  | { kind: "CallMedia"; callId: string }
+  /** An MLS group was created locally or joined via Welcome (RCP-012). */
+  | { kind: "GroupCreated"; group: GroupView }
+  /** An MLS group advanced epoch, changed membership, or updated metadata. */
+  | { kind: "GroupUpdated"; group: GroupView }
+  /** This device left or was removed from an MLS group. */
+  | { kind: "GroupRemoved"; groupId: string }
+  /** An encrypted MLS group message was sent or received. */
+  | { kind: "GroupMessage"; message: GroupMessage }
+  /** A conflicting Commit was detected for an already-committed epoch (RCP-012-MUST-015). */
+  | { kind: "GroupForkDetected"; groupId: string; epoch: number };
 
 /**
  * What a `Notice` is about:
@@ -404,6 +449,8 @@ export type EngineErrorCode =
   | "UnknownTransfer"
   | "Transfer"
   | "UnknownMessage"
+  | "UnknownGroup"
+  | "Group"
   | "NotQueued"
   | "TooLong"
   | "Media"

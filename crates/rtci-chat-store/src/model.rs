@@ -207,6 +207,124 @@ impl fmt::Debug for OwnDeviceRecord {
     }
 }
 
+/// Persisted state of an RFC 9420 MLS group (RCP-012-MUST-026).
+///
+/// The serialized MLS snapshot `state` is zeroized on drop and never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlsGroupRecord {
+    /// 32-byte MLS `group_id` (lowercase hex).
+    pub group_id: String,
+    /// Local display name for the group.
+    pub name: String,
+    /// Current MLS epoch number.
+    pub epoch: u64,
+    /// Versioned serialized MLS group state (`MlsGroup::serialize_state`).
+    pub state: Zeroizing<Vec<u8>>,
+    /// When the group was created or joined, in Unix milliseconds.
+    pub created_ms: u64,
+    /// When the group state last advanced, in Unix milliseconds.
+    pub updated_ms: u64,
+}
+
+impl fmt::Debug for MlsGroupRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlsGroupRecord")
+            .field("epoch", &self.epoch)
+            .field("state_len", &self.state.len())
+            .field("created_ms", &self.created_ms)
+            .field("updated_ms", &self.updated_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One verified device leaf in an MLS group's ratchet tree (RCP-012 §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlsGroupMemberRecord {
+    /// 32-byte MLS `group_id` (lowercase hex).
+    pub group_id: String,
+    /// Ratchet-tree leaf index.
+    pub leaf_index: u32,
+    /// Account `PeerId` (lowercase hex).
+    pub peer_id: String,
+    /// Device `DeviceId` (lowercase hex).
+    pub device_id: String,
+    /// Certified Ed25519 device public key `DK_pub` (lowercase hex).
+    pub device_key: String,
+}
+
+/// One chat message inside an MLS group. `(group_id, id)` is its key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlsMessageRecord {
+    /// 32-byte MLS `group_id` (lowercase hex).
+    pub group_id: String,
+    /// Message id, unique within `group_id`.
+    pub id: u64,
+    /// MLS epoch in which the message was encrypted.
+    pub epoch: u64,
+    /// Verified sender account `PeerId` (lowercase hex).
+    pub sender_peer_id: String,
+    /// Verified sender `DeviceId` (lowercase hex).
+    pub sender_device_id: String,
+    /// Sent or received.
+    pub direction: Direction,
+    /// Delivery state.
+    pub state: DeliveryState,
+    /// Timestamp in Unix milliseconds.
+    pub timestamp_ms: u64,
+    /// Message plaintext.
+    pub text: String,
+    /// Optional 128-bit logical wire message id (32 lowercase hex chars).
+    #[serde(default)]
+    pub wire_id: Option<String>,
+    /// Optional Unix-millisecond expiration timestamp.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// Optional logical wire message id (hex) of the message replied to.
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+impl fmt::Debug for MlsMessageRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlsMessageRecord")
+            .field("id", &self.id)
+            .field("epoch", &self.epoch)
+            .field("direction", &self.direction)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An unconsumed single-use MLS KeyPackage and its private init/leaf-node keys
+/// (RCP-012-MUST-011).
+///
+/// The `secret` blob is zeroized on drop and never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlsKeyPackageRecord {
+    /// Hex-encoded RFC 9420 `KeyPackageRef`.
+    pub kp_id: String,
+    /// Serialized `MLSMessage(KeyPackage)` bytes published to the Delivery Service.
+    pub key_package: Vec<u8>,
+    /// Serialized secret key material exported by `MlsDevice::export_key_package_entry`.
+    pub secret: Zeroizing<Vec<u8>>,
+    /// Creation timestamp in Unix seconds.
+    pub created_secs: u64,
+    /// Expiration timestamp in Unix seconds.
+    pub expires_secs: u64,
+    /// Whether this KeyPackage has been uploaded to the Delivery Service.
+    pub uploaded: bool,
+}
+
+impl fmt::Debug for MlsKeyPackageRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlsKeyPackageRecord")
+            .field("created_secs", &self.created_secs)
+            .field("expires_secs", &self.expires_secs)
+            .field("uploaded", &self.uploaded)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One incremental write. A batch of them is applied in a single transaction
 /// ([`crate::Database::apply`], [`crate::Writer::submit`]).
 #[derive(Clone)]
@@ -321,6 +439,44 @@ pub enum Op {
         /// Current wall-clock time in Unix milliseconds.
         now_ms: u64,
     },
+    /// Insert or replace an MLS group's metadata and serialized cryptographic state.
+    PutMlsGroup(MlsGroupRecord),
+    /// Delete an MLS group along with its member roster and message history.
+    DeleteMlsGroup {
+        /// 32-byte MLS `group_id` (lowercase hex).
+        group_id: String,
+    },
+    /// Atomically replace the verified member roster for an MLS group.
+    ReplaceMlsGroupMembers {
+        /// 32-byte MLS `group_id` (lowercase hex).
+        group_id: String,
+        /// Full current member roster of `group_id`.
+        members: Vec<MlsGroupMemberRecord>,
+    },
+    /// Insert or replace an MLS group chat message.
+    PutMlsMessage(MlsMessageRecord),
+    /// Securely overwrite and delete all chat messages for an MLS group.
+    DeleteMlsMessagesFor {
+        /// 32-byte MLS `group_id` (lowercase hex).
+        group_id: String,
+    },
+    /// Insert or replace an unconsumed MLS KeyPackage and its init-key secret blob.
+    PutMlsKeyPackage(MlsKeyPackageRecord),
+    /// Mark an MLS KeyPackage as uploaded to the Delivery Service.
+    MarkMlsKeyPackageUploaded {
+        /// Hex-encoded `KeyPackageRef`.
+        kp_id: String,
+    },
+    /// Securely overwrite and delete a consumed or revoked MLS KeyPackage.
+    DeleteMlsKeyPackage {
+        /// Hex-encoded `KeyPackageRef`.
+        kp_id: String,
+    },
+    /// Securely overwrite and delete all MLS KeyPackages expired at or before `now_secs`.
+    PruneExpiredMlsKeyPackages {
+        /// Current wall-clock time in Unix seconds.
+        now_secs: u64,
+    },
 }
 
 impl fmt::Debug for Op {
@@ -351,6 +507,15 @@ impl fmt::Debug for Op {
             Op::AddReaction(_) => "AddReaction",
             Op::RemoveReaction { .. } => "RemoveReaction",
             Op::PurgeExpiredMessages { .. } => "PurgeExpiredMessages",
+            Op::PutMlsGroup(_) => "PutMlsGroup",
+            Op::DeleteMlsGroup { .. } => "DeleteMlsGroup",
+            Op::ReplaceMlsGroupMembers { .. } => "ReplaceMlsGroupMembers",
+            Op::PutMlsMessage(_) => "PutMlsMessage",
+            Op::DeleteMlsMessagesFor { .. } => "DeleteMlsMessagesFor",
+            Op::PutMlsKeyPackage(_) => "PutMlsKeyPackage",
+            Op::MarkMlsKeyPackageUploaded { .. } => "MarkMlsKeyPackageUploaded",
+            Op::DeleteMlsKeyPackage { .. } => "DeleteMlsKeyPackage",
+            Op::PruneExpiredMlsKeyPackages { .. } => "PruneExpiredMlsKeyPackages",
         })
     }
 }

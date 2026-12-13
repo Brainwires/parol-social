@@ -14,6 +14,8 @@ import { type ReadonlySignal, signal } from "denext/signals";
 export type Route =
   | { name: "list" }
   | { name: "conversation"; peerId: string }
+  | { name: "group"; groupId: string }
+  | { name: "new-group" }
   | { name: "add" }
   | { name: "settings" }
   | { name: "lab" };
@@ -32,6 +34,9 @@ export function parseRoute(hash: string): Route {
   if (path.startsWith(LAB + "/")) path = path.slice(LAB.length);
   const conversation = /^\/c\/([0-9a-f]{1,64})$/i.exec(path);
   if (conversation) return { name: "conversation", peerId: conversation[1].toLowerCase() };
+  const group = /^\/g\/([0-9a-f]{1,64})$/i.exec(path);
+  if (group) return { name: "group", groupId: group[1].toLowerCase() };
+  if (path === "/groups/new") return { name: "new-group" };
   if (path === "/add") return { name: "add" };
   if (path === "/settings") return { name: "settings" };
   return { name: "list" };
@@ -44,6 +49,10 @@ export function hrefOf(route: Route): string {
   switch (route.name) {
     case "conversation":
       return `#${prefix}/c/${route.peerId}`;
+    case "group":
+      return `#${prefix}/g/${route.groupId}`;
+    case "new-group":
+      return `#${prefix}/groups/new`;
     case "add":
       return `#${prefix}/add`;
     case "settings":

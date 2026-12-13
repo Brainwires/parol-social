@@ -19,6 +19,7 @@ doc = false
 [dependencies]
 zeroize.workspace = true
 rtci-chat-mesh.workspace = true
+rtci-chat-mls.workspace = true
 rtci-chat-protocol.workspace = true
 rtci-chat-transport.workspace = true
 axum = { workspace = true, features = ["ws"] }

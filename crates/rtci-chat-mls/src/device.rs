@@ -9,7 +9,7 @@ use crate::group::{MlsGroup, PersistedMlsGroup};
 use crate::rules::RtciChatMlsRules;
 use crate::wire::{
     GROUP_ID_LEN, MAX_KEY_PACKAGE_LIFETIME_SECS, MAX_KEY_PACKAGES_PER_DEVICE,
-    MAX_MLS_MESSAGE_BYTES, MLS_CIPHER_SUITE_ID, generate_group_id,
+    MAX_MLS_MESSAGE_BYTES, MLS_CIPHER_SUITE_ID, WIRE_VERSION, generate_group_id,
 };
 use mls_rs::client_builder::{
     BaseConfig, ClientBuilder, WithCryptoProvider, WithGroupStateStorage, WithIdentityProvider,
@@ -17,10 +17,11 @@ use mls_rs::client_builder::{
 };
 use mls_rs::identity::SigningIdentity;
 use mls_rs::storage_provider::in_memory::{InMemoryGroupStateStorage, InMemoryKeyPackageStorage};
-use mls_rs::{CipherSuite, Client, ExtensionList, MlsMessage, ProtocolVersion};
-use mls_rs_codec::MlsDecode;
+use mls_rs::{CipherSuite, Client, CryptoProvider, ExtensionList, MlsMessage, ProtocolVersion};
+use mls_rs_codec::{MlsDecode, MlsEncode};
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 use mls_rs_core::group::{GroupState, GroupStateStorage};
+use mls_rs_core::key_package::KeyPackageData;
 use mls_rs_core::time::MlsTime;
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
 use rtci_chat_crypto::device::{DeviceCertificate, DeviceKeyPair};
@@ -142,6 +143,102 @@ impl MlsDevice {
     /// Number of currently stored (unconsumed) KeyPackages on this device.
     pub fn active_key_package_count(&self) -> usize {
         self.key_package_storage.key_packages().len()
+    }
+
+    /// Identifiers (`KeyPackageRef` bytes) of all currently stored unconsumed KeyPackages.
+    pub fn active_key_package_ids(&self) -> Vec<Vec<u8>> {
+        self.key_package_storage
+            .key_packages()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Delete an unconsumed KeyPackage secret entry from this device's in-memory storage.
+    pub fn delete_key_package(&self, kp_id: &[u8]) {
+        self.key_package_storage.delete(kp_id);
+    }
+
+    /// Compute the RFC 9420 `KeyPackageRef` storage identifier (`kp_id`) of a serialized
+    /// `MLSMessage(KeyPackage)`.
+    pub fn key_package_id(kp_bytes: &[u8]) -> Result<Vec<u8>, MlsError> {
+        if kp_bytes.len() > MAX_MLS_MESSAGE_BYTES {
+            return Err(MlsError::ResourceLimitExceeded {
+                what: "key_package_bytes",
+                actual: kp_bytes.len(),
+                max: MAX_MLS_MESSAGE_BYTES,
+            });
+        }
+        let msg = MlsMessage::from_bytes(kp_bytes)?;
+        let kp = msg
+            .as_key_package()
+            .ok_or_else(|| MlsError::InvalidWireBody("MLSMessage is not a KeyPackage".into()))?;
+        let cs = u16::from(kp.cipher_suite());
+        if cs != MLS_CIPHER_SUITE_ID {
+            return Err(MlsError::UnsupportedCipherSuite(cs));
+        }
+        let crypto =
+            RustCryptoProvider::with_enabled_cipher_suites(vec![CipherSuite::CURVE25519_CHACHA]);
+        let provider = crypto
+            .cipher_suite_provider(CipherSuite::CURVE25519_CHACHA)
+            .ok_or(MlsError::UnsupportedCipherSuite(MLS_CIPHER_SUITE_ID))?;
+        let kp_ref = kp.to_reference(&provider).map_err(map_mls_error)?;
+        Ok(kp_ref.to_vec())
+    }
+
+    /// Export the serialized secret entry (init key + leaf node key + metadata) for an unconsumed
+    /// KeyPackage so it can be persisted in encrypted storage across restarts (RCP-012-MUST-002,
+    /// MUST-011).
+    pub fn export_key_package_entry(&self, kp_id: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let data = self.key_package_storage.get(kp_id)?;
+        let encoded = data.mls_encode_to_vec().ok()?;
+        let mut out = Zeroizing::new(Vec::with_capacity(1 + encoded.len()));
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&encoded);
+        Some(out)
+    }
+
+    /// Restore an unconsumed KeyPackage secret entry exported by
+    /// [`Self::export_key_package_entry`] back into this device's KeyPackage storage.
+    pub fn import_key_package_entry(
+        &self,
+        kp_id: Vec<u8>,
+        secret_blob: &[u8],
+    ) -> Result<(), MlsError> {
+        if kp_id.is_empty() {
+            return Err(MlsError::InvalidPersistedState(
+                "empty KeyPackage id".into(),
+            ));
+        }
+        let already_present = self.key_package_storage.get(&kp_id).is_some();
+        if !already_present {
+            let active = self.active_key_package_count();
+            if active >= MAX_KEY_PACKAGES_PER_DEVICE {
+                return Err(MlsError::ResourceLimitExceeded {
+                    what: "key_packages_per_device",
+                    actual: active + 1,
+                    max: MAX_KEY_PACKAGES_PER_DEVICE,
+                });
+            }
+        }
+        let (&version, mut rest) = secret_blob.split_first().ok_or_else(|| {
+            MlsError::InvalidPersistedState("empty KeyPackage secret blob".into())
+        })?;
+        if version != WIRE_VERSION {
+            return Err(MlsError::InvalidPersistedState(format!(
+                "unsupported KeyPackage secret blob version {version}"
+            )));
+        }
+        let data = KeyPackageData::mls_decode(&mut rest).map_err(|e| {
+            MlsError::InvalidPersistedState(format!("KeyPackageData decode failed: {e}"))
+        })?;
+        if !rest.is_empty() {
+            return Err(MlsError::InvalidPersistedState(
+                "trailing bytes in KeyPackage secret blob".into(),
+            ));
+        }
+        self.key_package_storage.insert(kp_id, data);
+        Ok(())
     }
 
     /// Generate a single-use RFC 9420 `KeyPackage` encoded as `MLSMessage` bytes

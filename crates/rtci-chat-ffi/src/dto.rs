@@ -6,8 +6,8 @@
 
 use rtci_chat_app::{
     BandwidthMode, CallQuality, CancelReason, CandidateKind, ConnectionQuality, Contact,
-    ContactView, DeviceView, Direction, PathRoute, PathState, PqPolicy, RelayState, SessionView,
-    Snapshot, TransferInfo, TransferState, VideoChange, Weakness,
+    ContactView, DeviceView, Direction, GroupView, PathRoute, PathState, PqPolicy, RelayState,
+    SessionView, Snapshot, TransferInfo, TransferState, VideoChange, Weakness,
 };
 use serde::Serialize;
 
@@ -53,6 +53,7 @@ pub(crate) struct FfiSnapshot {
     pub(crate) connected_siblings: Vec<String>,
     pub(crate) relay: RelayState,
     pub(crate) contacts: Vec<FfiContactView>,
+    pub(crate) groups: Vec<GroupView>,
     pub(crate) pairing_open: bool,
     pub(crate) pairing_code: Option<String>,
     pub(crate) pairing_expires_ms: Option<u64>,
@@ -72,6 +73,7 @@ impl FfiSnapshot {
             connected_siblings: s.connected_siblings,
             relay: s.relay,
             contacts: s.contacts.into_iter().map(FfiContactView::from).collect(),
+            groups: s.groups,
             pairing_open: s.pairing_open,
             pairing_code: s.pairing_code,
             pairing_expires_ms: s.pairing_expires_ms,

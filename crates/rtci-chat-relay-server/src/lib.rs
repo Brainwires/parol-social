@@ -10,6 +10,7 @@ pub mod devices;
 pub mod federation;
 pub mod frames;
 pub mod identity;
+pub mod mls_ds;
 pub mod outbound;
 pub mod peers_auth;
 pub mod policy;

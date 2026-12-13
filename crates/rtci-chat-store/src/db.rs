@@ -14,8 +14,9 @@ use zeroize::Zeroizing;
 
 use crate::key::{KEY_FILE, KeyProvider, StoreKey};
 use crate::model::{
-    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord, Op, OwnDeviceRecord,
-    QueuedRecord, ReactionRecord, SessionRecord,
+    ContactRecord, DeliveryState, DeviceListsRecord, Direction, MessageRecord,
+    MlsGroupMemberRecord, MlsGroupRecord, MlsKeyPackageRecord, MlsMessageRecord, Op,
+    OwnDeviceRecord, QueuedRecord, ReactionRecord, SessionRecord,
 };
 use crate::{StoreError, fsutil, legacy, schema};
 
@@ -524,6 +525,162 @@ impl Database {
         }
     }
 
+    // ── MLS Groups (RCP-012) ──────────────────────────────────────
+
+    /// Every stored MLS group, ordered by creation timestamp and group id.
+    pub fn mls_groups(&self) -> Result<Vec<MlsGroupRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, name, epoch, state, created_ms, updated_ms
+             FROM mls_groups ORDER BY created_ms, group_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MlsGroupRecord {
+                group_id: r.get(0)?,
+                name: r.get(1)?,
+                epoch: from_db(r.get(2)?),
+                state: Zeroizing::new(r.get(3)?),
+                created_ms: from_db(r.get(4)?),
+                updated_ms: from_db(r.get(5)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every stored MLS group member leaf across all groups, ordered by `(group_id, leaf_index)`.
+    pub fn mls_group_members(&self) -> Result<Vec<MlsGroupMemberRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, leaf_index, peer_id, device_id, device_key
+             FROM mls_group_members ORDER BY group_id, leaf_index",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let leaf: i64 = r.get(1)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                leaf,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (group_id, leaf, peer_id, device_id, device_key) = row?;
+            let leaf_index = u32::try_from(leaf)
+                .map_err(|_| StoreError::Corrupt("mls_group_members.leaf_index"))?;
+            out.push(MlsGroupMemberRecord {
+                group_id,
+                leaf_index,
+                peer_id,
+                device_id,
+                device_key,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stored member leaves for a single MLS group, ordered by `leaf_index`.
+    pub fn mls_group_members_for(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<MlsGroupMemberRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT group_id, leaf_index, peer_id, device_id, device_key
+             FROM mls_group_members WHERE group_id = ?1 ORDER BY leaf_index",
+        )?;
+        let rows = stmt.query_map([group_id], |r| {
+            let leaf: i64 = r.get(1)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                leaf,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (group_id, leaf, peer_id, device_id, device_key) = row?;
+            let leaf_index = u32::try_from(leaf)
+                .map_err(|_| StoreError::Corrupt("mls_group_members.leaf_index"))?;
+            out.push(MlsGroupMemberRecord {
+                group_id,
+                leaf_index,
+                peer_id,
+                device_id,
+                device_key,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every stored MLS group message across all groups, ordered by `(group_id, id)`.
+    pub fn mls_messages(&self) -> Result<Vec<MlsMessageRecord>, StoreError> {
+        self.query_mls_messages(
+            "SELECT group_id, id, epoch, sender_peer_id, sender_device_id, direction, state,
+                    timestamp_ms, text, wire_id, expires_at_ms, reply_to_id
+             FROM mls_messages ORDER BY group_id, id",
+            params![],
+        )
+    }
+
+    /// Stored MLS messages for a single group, ordered by `id`.
+    pub fn mls_messages_for(&self, group_id: &str) -> Result<Vec<MlsMessageRecord>, StoreError> {
+        self.query_mls_messages(
+            "SELECT group_id, id, epoch, sender_peer_id, sender_device_id, direction, state,
+                    timestamp_ms, text, wire_id, expires_at_ms, reply_to_id
+             FROM mls_messages WHERE group_id = ?1 ORDER BY id",
+            params![group_id],
+        )
+    }
+
+    fn query_mls_messages(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<MlsMessageRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MlsMessageRecord {
+                group_id: r.get(0)?,
+                id: from_db(r.get(1)?),
+                epoch: from_db(r.get(2)?),
+                sender_peer_id: r.get(3)?,
+                sender_device_id: r.get(4)?,
+                direction: Direction::from_code(r.get(5)?)
+                    .ok_or(StoreError::Corrupt("mls_messages.direction"))?,
+                state: DeliveryState::from_code(r.get(6)?)
+                    .ok_or(StoreError::Corrupt("mls_messages.state"))?,
+                timestamp_ms: from_db(r.get(7)?),
+                text: r.get(8)?,
+                wire_id: r.get(9)?,
+                expires_at_ms: r.get::<_, Option<i64>>(10)?.map(from_db),
+                reply_to_id: r.get(11)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every stored unconsumed MLS KeyPackage record, ordered by creation time.
+    pub fn mls_key_packages(&self) -> Result<Vec<MlsKeyPackageRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kp_id, key_package, secret, created_secs, expires_secs, uploaded
+             FROM mls_key_packages ORDER BY created_secs, kp_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MlsKeyPackageRecord {
+                kp_id: r.get(0)?,
+                key_package: r.get(1)?,
+                secret: Zeroizing::new(r.get(2)?),
+                created_secs: from_db(r.get(3)?),
+                expires_secs: from_db(r.get(4)?),
+                uploaded: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ── Writes ────────────────────────────────────────────────────
 
     /// Apply a batch of operations in one transaction: all of them or none.
@@ -914,6 +1071,14 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
                     tx.prepare_cached("DELETE FROM kv WHERE key = ?1")?
                         .execute([key])?;
                 }
+                // Also wipe all MLS secret material and group tables (RCP-012-MUST-002).
+                tx.execute("UPDATE mls_groups SET state = X''", [])?;
+                tx.execute("DELETE FROM mls_groups", [])?;
+                tx.execute("DELETE FROM mls_group_members", [])?;
+                tx.execute("UPDATE mls_messages SET text = '', reply_to_id = NULL", [])?;
+                tx.execute("DELETE FROM mls_messages", [])?;
+                tx.execute("UPDATE mls_key_packages SET secret = X''", [])?;
+                tx.execute("DELETE FROM mls_key_packages", [])?;
             }
             Op::SetConversationEphemeralTimer {
                 peer_id,
@@ -933,6 +1098,117 @@ pub(crate) fn apply_ops(tx: &Transaction<'_>, ops: &[Op]) -> Result<(), StoreErr
             }
             Op::PurgeExpiredMessages { now_ms } => {
                 let _ = purge_expired_messages_tx(tx, *now_ms)?;
+            }
+            Op::PutMlsGroup(g) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO mls_groups
+                     (group_id, name, epoch, state, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    g.group_id,
+                    g.name,
+                    to_db(g.epoch),
+                    g.state.as_slice(),
+                    to_db(g.created_ms),
+                    to_db(g.updated_ms),
+                ])?;
+            }
+            Op::DeleteMlsGroup { group_id } => {
+                tx.prepare_cached("UPDATE mls_groups SET state = X'' WHERE group_id = ?1")?
+                    .execute([group_id])?;
+                tx.prepare_cached("DELETE FROM mls_groups WHERE group_id = ?1")?
+                    .execute([group_id])?;
+                tx.prepare_cached("DELETE FROM mls_group_members WHERE group_id = ?1")?
+                    .execute([group_id])?;
+                tx.prepare_cached(
+                    "UPDATE mls_messages SET text = '', reply_to_id = NULL WHERE group_id = ?1",
+                )?
+                .execute([group_id])?;
+                tx.prepare_cached("DELETE FROM mls_messages WHERE group_id = ?1")?
+                    .execute([group_id])?;
+            }
+            Op::ReplaceMlsGroupMembers { group_id, members } => {
+                tx.prepare_cached("DELETE FROM mls_group_members WHERE group_id = ?1")?
+                    .execute([group_id])?;
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO mls_group_members
+                     (group_id, leaf_index, peer_id, device_id, device_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for m in members {
+                    stmt.execute(params![
+                        group_id,
+                        i64::from(m.leaf_index),
+                        m.peer_id,
+                        m.device_id,
+                        m.device_key,
+                    ])?;
+                }
+            }
+            Op::PutMlsMessage(m) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO mls_messages
+                     (group_id, id, epoch, sender_peer_id, sender_device_id, direction, state,
+                      timestamp_ms, text, wire_id, expires_at_ms, reply_to_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?
+                .execute(params![
+                    m.group_id,
+                    to_db(m.id),
+                    to_db(m.epoch),
+                    m.sender_peer_id,
+                    m.sender_device_id,
+                    m.direction.code(),
+                    m.state.code(),
+                    to_db(m.timestamp_ms),
+                    m.text,
+                    m.wire_id,
+                    m.expires_at_ms.map(to_db),
+                    m.reply_to_id,
+                ])?;
+            }
+            Op::DeleteMlsMessagesFor { group_id } => {
+                tx.prepare_cached(
+                    "UPDATE mls_messages SET text = '', reply_to_id = NULL WHERE group_id = ?1",
+                )?
+                .execute([group_id])?;
+                tx.prepare_cached("DELETE FROM mls_messages WHERE group_id = ?1")?
+                    .execute([group_id])?;
+            }
+            Op::PutMlsKeyPackage(kp) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO mls_key_packages
+                     (kp_id, key_package, secret, created_secs, expires_secs, uploaded)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    kp.kp_id,
+                    kp.key_package,
+                    kp.secret.as_slice(),
+                    to_db(kp.created_secs),
+                    to_db(kp.expires_secs),
+                    i64::from(kp.uploaded),
+                ])?;
+            }
+            Op::MarkMlsKeyPackageUploaded { kp_id } => {
+                tx.prepare_cached("UPDATE mls_key_packages SET uploaded = 1 WHERE kp_id = ?1")?
+                    .execute([kp_id])?;
+            }
+            Op::DeleteMlsKeyPackage { kp_id } => {
+                tx.prepare_cached("UPDATE mls_key_packages SET secret = X'' WHERE kp_id = ?1")?
+                    .execute([kp_id])?;
+                tx.prepare_cached("DELETE FROM mls_key_packages WHERE kp_id = ?1")?
+                    .execute([kp_id])?;
+            }
+            Op::PruneExpiredMlsKeyPackages { now_secs } => {
+                let cutoff = to_db(*now_secs);
+                tx.prepare_cached(
+                    "UPDATE mls_key_packages SET secret = X'' WHERE expires_secs <= ?1",
+                )?
+                .execute([cutoff])?;
+                tx.prepare_cached("DELETE FROM mls_key_packages WHERE expires_secs <= ?1")?
+                    .execute([cutoff])?;
             }
         }
     }

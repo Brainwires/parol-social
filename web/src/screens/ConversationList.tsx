@@ -126,6 +126,7 @@ function NoticePanel() {
 export function ConversationList({ current }: { current: Route }) {
   const store = useStore();
   const contacts = sortContacts(store.contacts.value);
+  const groups = store.groups.value;
   const online = contacts.filter((c) => isOnline(c.path));
   const away = contacts.filter((c) => !isOnline(c.path));
   const selfOnline = store.selfOnline.value;
@@ -162,6 +163,16 @@ export function ConversationList({ current }: { current: Route }) {
               <Icon name="plus" />
             </a>
           )}
+          <a
+            className="icon-btn"
+            href={hrefOf({ name: "new-group" })}
+            aria-label={t("groups.new")}
+            title={t("groups.new")}
+            aria-current={current.name === "new-group" ? "page" : undefined}
+            data-testid="new-group"
+          >
+            <Icon name="users" />
+          </a>
           <a
             className="icon-btn"
             href={hrefOf({ name: "settings" })}
@@ -209,6 +220,36 @@ export function ConversationList({ current }: { current: Route }) {
           <section>
             <SectionHeader>{t("list.away")}</SectionHeader>
             <ul data-testid="section-away">{away.map(row)}</ul>
+          </section>
+        )}
+        {groups.length > 0 && (
+          <section>
+            <SectionHeader>{t("groups.section")}</SectionHeader>
+            <ul data-testid="section-groups">
+              {groups.map((g) => {
+                const active = current.name === "group" && current.groupId === g.groupId;
+                return (
+                  <li key={g.groupId} data-testid="group-item" data-group-id={g.groupId}>
+                    <a
+                      className="row group-row"
+                      href={hrefOf({ name: "group", groupId: g.groupId })}
+                      aria-current={active ? "page" : undefined}
+                      data-testid={`group-row-${g.groupId.slice(0, 8)}`}
+                    >
+                      <span className="row__body">
+                        <span className="row__name">{g.name}</span>
+                        <span className="row__preview">
+                          {g.forkDetected ? t("groups.forkShort") : t("groups.summary", {
+                            members: g.members.length,
+                            epoch: g.epoch,
+                          })}
+                        </span>
+                      </span>
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
       </nav>

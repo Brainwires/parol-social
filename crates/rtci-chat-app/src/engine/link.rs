@@ -635,6 +635,7 @@ impl Engine {
             Err(e) => tracing::warn!(%e, "no Done to send"),
         }
         self.link = None;
+        self.mls.rebind_device(self.devices.own());
         self.restart_signaling();
         // The account's contacts, with their keys and lists (§6.5): connections to their
         // devices follow the registration.

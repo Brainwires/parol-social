@@ -211,6 +211,40 @@ pub enum ClientFrame {
         device_id: String,
         signature: String,
     },
+    /// Subscribe to opaque MLS group frames on the Delivery Service (RCP-012 §6.3).
+    MlsSubscribe {
+        group_ids: Vec<String>,
+    },
+    /// Submit an opaque MLS Commit (and optional Welcome) via WS.
+    MlsCommit {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        welcome: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        welcome_targets: Vec<MlsWelcomeTarget>,
+    },
+    /// Broadcast an opaque MLS `PrivateMessage` application ciphertext.
+    MlsApp {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+    },
+    /// Broadcast an opaque MLS `PrivateMessage` proposal.
+    MlsProposal {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+    },
+}
+
+/// Target recipient for an opaque MLS Welcome frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MlsWelcomeTarget {
+    pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 impl ClientFrame {
@@ -285,6 +319,36 @@ pub enum ServerFrame {
         peer_id: String,
         device_id: String,
     },
+    MlsCommitAck {
+        group_id: String,
+        epoch: u64,
+        commit_digest: Option<String>,
+    },
+    MlsCommitConflict {
+        group_id: String,
+        current_epoch: u64,
+    },
+    MlsCommit {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+        commit_digest: Option<String>,
+    },
+    MlsWelcome {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+    },
+    MlsApp {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+    },
+    MlsProposal {
+        group_id: String,
+        epoch: u64,
+        payload: String,
+    },
     Pong,
     Other(String),
 }
@@ -315,6 +379,14 @@ struct RawServerFrame {
     code: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    epoch: Option<u64>,
+    #[serde(default)]
+    current_epoch: Option<u64>,
+    #[serde(default)]
+    commit_digest: Option<String>,
 }
 
 impl ServerFrame {
@@ -359,6 +431,36 @@ impl ServerFrame {
             "revoked" => Some(ServerFrame::Revoked {
                 peer_id: raw.peer_id?,
                 device_id: raw.device_id?,
+            }),
+            "mls_commit_ack" => Some(ServerFrame::MlsCommitAck {
+                group_id: raw.group_id?,
+                epoch: raw.epoch?,
+                commit_digest: raw.commit_digest,
+            }),
+            "mls_commit_conflict" => Some(ServerFrame::MlsCommitConflict {
+                group_id: raw.group_id?,
+                current_epoch: raw.current_epoch.or(raw.epoch)?,
+            }),
+            "mls_commit" => Some(ServerFrame::MlsCommit {
+                group_id: raw.group_id?,
+                epoch: raw.epoch?,
+                payload: raw.payload?,
+                commit_digest: raw.commit_digest,
+            }),
+            "mls_welcome" => Some(ServerFrame::MlsWelcome {
+                group_id: raw.group_id?,
+                epoch: raw.epoch?,
+                payload: raw.payload?,
+            }),
+            "mls_app" => Some(ServerFrame::MlsApp {
+                group_id: raw.group_id?,
+                epoch: raw.epoch?,
+                payload: raw.payload?,
+            }),
+            "mls_proposal" => Some(ServerFrame::MlsProposal {
+                group_id: raw.group_id?,
+                epoch: raw.epoch?,
+                payload: raw.payload?,
             }),
             "pong" => Some(ServerFrame::Pong),
             other => Some(ServerFrame::Other(other.to_owned())),
