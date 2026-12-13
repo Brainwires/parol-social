@@ -332,6 +332,7 @@ fn full_lifecycle_commands_and_poll_wait_events() {
 
     // Wait/poll events and confirm we observe the Notice event from set_bandwidth_mode.
     let mut saw_notice = false;
+    let mut seen_types = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && !saw_notice {
         let mut ev_ptr: *mut c_char = ptr::null_mut();
@@ -341,6 +342,9 @@ fn full_lifecycle_commands_and_poll_wait_events() {
         );
         if !ev_ptr.is_null() {
             let ev: Value = serde_json::from_str(&unsafe { take_owned_string(ev_ptr) }).unwrap();
+            if let Some(ty) = ev["type"].as_str() {
+                seen_types.push(ty.to_owned());
+            }
             if ev["type"] == "notice" {
                 saw_notice = true;
             }
@@ -348,7 +352,7 @@ fn full_lifecycle_commands_and_poll_wait_events() {
     }
     assert!(
         saw_notice,
-        "expected a notice event from set_bandwidth_mode"
+        "expected a notice event from set_bandwidth_mode (saw: {seen_types:?})"
     );
 
     // Drain any remaining events via non-blocking poll, then check empty poll returns Ok + NULL.

@@ -43,10 +43,11 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use rtci::ice::NominationAcceptance;
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{
@@ -60,7 +61,7 @@ use rtci::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only,
 };
 use rtci::peer_connection::configuration::media_engine::{
-    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine, RTCPacketTime,
+    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine, RTCPacketTime,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
@@ -78,18 +79,22 @@ use rtci::peer_connection::turn_streams::RelayGathering;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtci::rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI;
+use rtci::rtp::codec::sframe::{SFramePayloadOrigin, SFramePayloader, SFrameReassembler};
 use rtci::rtp::packetizer::Packetizer;
 use rtci::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
-    RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
+    RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
 };
 use rtci::rtp_transceiver::{
     RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId,
     RTCRtpTransceiverInit,
 };
 use rtci::sansio::Protocol as _;
+use rtci::sdp::extmap::AUDIO_LEVEL_URI;
 use rtci::statistics::StatsSelector;
 use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
+use rtci_chat_sframe::{AUDIO_CONTEXT_ID, GroupMediaCipher, VIDEO_CONTEXT_ID};
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig, PeerDriverEvent};
 use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
 use rtci_stream_driver::sockets::{AddressFilter, AddressSelection, PortRange};
@@ -175,6 +180,9 @@ pub enum RtcError {
     /// No local address could be bound.
     #[error("no usable network interface")]
     NoInterface,
+    /// SFrame end-to-end media transform failed (RCP-013).
+    #[error("sframe: {0}")]
+    SFrame(#[from] rtci_chat_sframe::SFrameError),
 }
 
 /// Whether the `error` of [`RtcEvent::Closed`] is [`RtcError::Turn`]: a relay-only connection
@@ -216,10 +224,15 @@ pub enum Gather {
 pub struct MediaConfig {
     /// Receive VP8 video (a receive-only transceiver unless `send_vp8` is set too).
     pub recv_vp8: bool,
+    /// Receive VP9 video (a receive-only transceiver unless `send_vp9` is set too).
+    pub recv_vp9: bool,
     /// Receive Opus audio (a receive-only transceiver unless `send_opus` is set too).
     pub recv_opus: bool,
     /// Send a VP8 video track: encoded frames through [`RtcHandle::send_frame`].
     pub send_vp8: bool,
+    /// Send a VP9 video track (e.g. L3T3 SVC for SFU group calls): encoded frames through
+    /// [`RtcHandle::send_frame`].
+    pub send_vp9: bool,
     /// Send an Opus audio track: encoded packets through [`RtcHandle::send_frame`].
     pub send_opus: bool,
 }
@@ -386,6 +399,9 @@ pub struct RtcConfig {
     /// a peer known to have the hybrids: a call's callee whose caller listed `pq-dtls`
     /// (RCP-011 section 5.2).
     pub require_post_quantum: bool,
+    /// Optional RCP-013 RFC 9605 SFrame end-to-end media cipher shared with [`RtcHandle`] so
+    /// MLS epoch rotations update keys in place without restarting `PeerDriver`.
+    pub sframe: Option<Arc<Mutex<GroupMediaCipher>>>,
 }
 
 impl Default for RtcConfig {
@@ -413,8 +429,20 @@ impl Default for RtcConfig {
             quality_interval: None,
             srtp_key_lifetime: None,
             require_post_quantum: false,
+            sframe: None,
         }
     }
+}
+
+/// Snapshot of SFrame end-to-end media transform counters on a connection (RCP-013).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SFrameMediaStats {
+    /// Outbound frames encrypted by [`GroupMediaCipher::encrypt_frame`].
+    pub encrypted: u64,
+    /// Inbound frames decrypted and authenticated by [`GroupMediaCipher::decrypt_frame`].
+    pub decrypted: u64,
+    /// Inbound frames silently rejected due to authentication failure, replay, or stale epoch.
+    pub rejected: u64,
 }
 
 /// The type of one end of the selected candidate pair.
@@ -747,9 +775,37 @@ pub struct RtcHandle {
     commands: mpsc::UnboundedSender<Command>,
     /// In a mutex only so that the handle is `Sync` (shared in an `Arc` across tasks).
     task: std::sync::Mutex<Box<dyn rtci_stream_driver::runtime::JoinHandle>>,
+    /// Shared RCP-013 SFrame cipher handle so MLS epoch rotations update keys in place.
+    sframe: Option<Arc<Mutex<GroupMediaCipher>>>,
+    /// Shared count of inbound SFrame frames rejected (tampered, replayed, or wrong epoch).
+    sframe_rejected: Arc<AtomicU64>,
 }
 
 impl RtcHandle {
+    /// Access the shared RCP-013 SFrame cipher handle (if enabled on this connection) to
+    /// advance MLS epochs or retire prior epochs in place without restarting `PeerDriver`.
+    #[must_use]
+    pub fn sframe(&self) -> Option<Arc<Mutex<GroupMediaCipher>>> {
+        self.sframe.clone()
+    }
+
+    /// Snapshot of SFrame transform counters on this connection (`None` when SFrame is off).
+    #[must_use]
+    pub fn sframe_stats(&self) -> Option<SFrameMediaStats> {
+        let cipher = self.sframe.as_ref()?;
+        let stats = cipher.lock().unwrap_or_else(|e| e.into_inner()).stats();
+        Some(SFrameMediaStats {
+            encrypted: stats.encrypted,
+            decrypted: stats.decrypted,
+            rejected: self.sframe_rejected.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Number of inbound SFrame frames silently rejected (tampered, replayed, or stale epoch).
+    #[must_use]
+    pub fn sframe_rejected_frames(&self) -> u64 {
+        self.sframe_rejected.load(Ordering::Relaxed)
+    }
     /// The addresses of the connection's UDP sockets right now, in the order they were bound
     /// (none before its first description begins gathering: sockets are bound then).
     pub async fn local_addrs(&self) -> Result<Vec<SocketAddr>, RtcError> {
@@ -1004,6 +1060,8 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::channel(config.event_capacity.max(16));
+    let sframe_handle = config.sframe.clone();
+    let sframe_rejected = Arc::new(AtomicU64::new(0));
     let driver = Driver {
         driver,
         runtime: runtime.clone(),
@@ -1047,12 +1105,17 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
         rekey_warned: false,
         mdns_received: 0,
         last_keyframe_request: None,
+        sframe: sframe_handle.clone(),
+        sframe_reassemblers: BTreeMap::new(),
+        sframe_rejected: sframe_rejected.clone(),
     };
     let task = runtime.spawn(Box::pin(driver.run(cmd_rx)));
     Ok((
         RtcHandle {
             commands: cmd_tx,
             task: std::sync::Mutex::new(task),
+            sframe: sframe_handle,
+            sframe_rejected,
         },
         ev_rx,
     ))
@@ -1075,9 +1138,9 @@ fn video_feedback() -> Vec<RTCPFeedback> {
 
 type Senders = Vec<(MediaKind, RTCRtpSenderId)>;
 
-/// The two codecs a connection speaks.
+/// The codecs a connection speaks (Opus audio, VP8 and VP9 video).
 struct Codecs {
-    vp8: RTCRtpCodec,
+    video: RTCRtpCodec,
     opus: RTCRtpCodec,
 }
 
@@ -1085,7 +1148,7 @@ impl Codecs {
     fn of(&self, kind: MediaKind) -> &RTCRtpCodec {
         match kind {
             MediaKind::Audio => &self.opus,
-            MediaKind::Video => &self.vp8,
+            MediaKind::Video => &self.video,
         }
     }
 }
@@ -1159,6 +1222,13 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         sdp_fmtp_line: String::new(),
         rtcp_feedback: video_feedback(),
     };
+    let vp9 = RTCRtpCodec {
+        mime_type: MIME_TYPE_VP9.to_owned(),
+        clock_rate: 90_000,
+        channels: 0,
+        sdp_fmtp_line: "profile-id=0".to_owned(),
+        rtcp_feedback: video_feedback(),
+    };
     let opus = RTCRtpCodec {
         mime_type: MIME_TYPE_OPUS.to_owned(),
         clock_rate: 48_000,
@@ -1167,6 +1237,29 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         rtcp_feedback: vec![],
     };
     let mut media_engine = MediaEngine::default();
+    let prefer_vp9 = config.media.send_vp9 || (config.media.recv_vp9 && !config.media.recv_vp8);
+    if prefer_vp9 {
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: vp9.clone(),
+                payload_type: 98,
+            },
+            RtpCodecKind::Video,
+        )?;
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_RTX.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: "apt=98".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 99,
+            },
+            RtpCodecKind::Video,
+        )?;
+    }
     media_engine.register_codec(
         RTCRtpCodecParameters {
             rtp_codec: vp8.clone(),
@@ -1191,12 +1284,50 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         },
         RtpCodecKind::Video,
     )?;
+    if !prefer_vp9 {
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: vp9.clone(),
+                payload_type: 98,
+            },
+            RtpCodecKind::Video,
+        )?;
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_RTX.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: "apt=98".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 99,
+            },
+            RtpCodecKind::Video,
+        )?;
+    }
     media_engine.register_codec(
         RTCRtpCodecParameters {
             rtp_codec: opus.clone(),
             payload_type: 111,
         },
         RtpCodecKind::Audio,
+    )?;
+    // RCP-013 §7: cleartext RTP header extensions for SFU active-speaker detection
+    // (RFC 6464 AudioLevelExtension) and SVC/L3T3 layer routing (AOM DependencyDescriptor).
+    media_engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: AUDIO_LEVEL_URI.to_owned(),
+        },
+        RtpCodecKind::Audio,
+        None,
+    )?;
+    media_engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: DEPENDENCY_DESCRIPTOR_URI.to_owned(),
+        },
+        RtpCodecKind::Video,
+        None,
     )?;
     // Each audio section states the longest packet we take, `a=maxptime` (RFC 9429 sections
     // 5.2.1 and 5.3.1: an offer's and an answer's audio sections carry one; the engine
@@ -1331,16 +1462,20 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
     } else if config.media.recv_opus {
         pc.add_transceiver_from_kind(RtpCodecKind::Audio, recvonly())?;
     }
-    if config.media.send_vp8 {
+    if config.media.send_vp9 {
+        let id = pc.add_track(local_track(MediaKind::Video, &vp9))?;
+        senders.push((MediaKind::Video, id));
+    } else if config.media.send_vp8 {
         let id = pc.add_track(local_track(MediaKind::Video, &vp8))?;
         senders.push((MediaKind::Video, id));
-    } else if config.media.recv_vp8 {
+    } else if config.media.recv_vp8 || config.media.recv_vp9 {
         pc.add_transceiver_from_kind(RtpCodecKind::Video, recvonly())?;
     }
+    let video = if prefer_vp9 { vp9 } else { vp8 };
     Ok(Built {
         pc,
         senders,
-        codecs: Codecs { vp8, opus },
+        codecs: Codecs { video, opus },
         estimate,
     })
 }
@@ -1469,6 +1604,12 @@ struct Driver {
     mdns_received: u64,
     /// When the peer's last keyframe request was delivered ([`KEYFRAME_REQUEST_INTERVAL`]).
     last_keyframe_request: Option<Instant>,
+    /// Optional RCP-013 SFrame end-to-end media cipher (shared with [`RtcHandle`]).
+    sframe: Option<Arc<Mutex<GroupMediaCipher>>>,
+    /// Per-track `draft-ietf-avtcore-rtp-sframe-03` reassemblers used when SFrame is active.
+    sframe_reassemblers: BTreeMap<MediaStreamTrackId, SFrameReassembler>,
+    /// Count of inbound SFrame frames rejected (shared with [`RtcHandle`]).
+    sframe_rejected: Arc<AtomicU64>,
 }
 
 /// The longest the loop sleeps when nothing names a deadline.
@@ -1718,6 +1859,7 @@ impl Driver {
                 }
                 RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnClose(track_id)) => {
                     self.tracks.remove(&track_id);
+                    self.sframe_reassemblers.remove(&track_id);
                 }
                 RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
                     let label = self
@@ -1759,8 +1901,35 @@ impl Driver {
     async fn drain_reads(&mut self) {
         while let Some(TaggedRTCMessage { message, .. }) = self.driver.pc_mut().poll_read() {
             match message {
-                RTCMessage::RtpPacket(track_id, packet) => {
+                RTCMessage::RtpPacket(track_id, mut packet) => {
                     let kind = self.report_track(&track_id).await;
+                    if let Some(ref cipher) = self.sframe {
+                        let reassembler = self
+                            .sframe_reassemblers
+                            .entry(track_id.clone())
+                            .or_default();
+                        let Some(frame) = reassembler.push(&packet) else {
+                            continue;
+                        };
+                        let decrypted = {
+                            let mut guard = cipher.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.decrypt_frame(&[], &frame.payload)
+                        };
+                        match decrypted {
+                            Ok(dec) => {
+                                packet.payload = Bytes::copy_from_slice(&dec.plaintext);
+                                packet.header.marker = frame.marker;
+                            }
+                            Err(err) => {
+                                self.sframe_rejected.fetch_add(1, Ordering::Relaxed);
+                                tracing::debug!(
+                                    %err,
+                                    "silently rejected tampered/replayed/wrong-epoch SFrame RTP frame"
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     if kind == Some(RtpCodecKind::Audio)
                         && let Some(buffers) = self.audio_jitter.as_mut()
                     {
@@ -2439,20 +2608,40 @@ impl Driver {
             else {
                 return Ok(());
             };
+            let payloader: Box<dyn rtci::rtp::packetizer::Payloader> = if self.sframe.is_some() {
+                Box::new(SFramePayloader::new(SFramePayloadOrigin::Raw))
+            } else {
+                codec.rtp_codec.payloader()?
+            };
             local.packetizer = Some(Box::new(rtci::rtp::packetizer::new_packetizer(
                 now,
                 RTP_OUTBOUND_MTU,
                 codec.payload_type,
                 ssrc,
-                codec.rtp_codec.payloader()?,
+                payloader,
                 Box::new(rtci::rtp::sequence::new_random_sequencer()),
                 codec.rtp_codec.clock_rate,
             )));
         }
+        let encrypted_buf;
+        let payload_to_packetize = if let Some(ref cipher) = self.sframe {
+            let context_id = match kind {
+                MediaKind::Audio => AUDIO_CONTEXT_ID,
+                MediaKind::Video => VIDEO_CONTEXT_ID,
+            };
+            let ct = {
+                let mut guard = cipher.lock().unwrap_or_else(|e| e.into_inner());
+                guard.encrypt_frame(context_id, &[], data)?
+            };
+            encrypted_buf = Bytes::from(ct);
+            &encrypted_buf
+        } else {
+            data
+        };
         let Some(packetizer) = local.packetizer.as_mut() else {
             return Ok(());
         };
-        for packet in packetizer.packetize(now, data, samples)? {
+        for packet in packetizer.packetize(now, payload_to_packetize, samples)? {
             sender.write_rtp(now, packet)?;
         }
         Ok(())

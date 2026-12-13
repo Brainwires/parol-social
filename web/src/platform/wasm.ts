@@ -54,6 +54,52 @@ export interface MlsDecryptedMessage {
   plaintext_hex: string;
 }
 
+/** RFC 9605 SFrame group media cipher handle exported from `rtci-chat-wasm` (RCP-013). */
+export interface WasmSFrameCipherHandle {
+  advance_epoch(epoch: bigint, baseKey: Uint8Array): void;
+  advance_epoch_from_mls(groupIdHex: string): bigint;
+  retire_prior_epochs(): void;
+  encrypt_frame(contextId: bigint, metadata: Uint8Array, plaintext: Uint8Array): Uint8Array;
+  decrypt_frame(metadata: Uint8Array, ciphertext: Uint8Array): Uint8Array;
+  active_epoch(): bigint | undefined;
+  sender_leaf_index(): number;
+  free(): void;
+}
+
+/** Static constructors for `WasmSFrameCipher`. */
+export interface WasmSFrameCipherConstructor {
+  new_from_mls_group(groupIdHex: string, suiteId?: number): WasmSFrameCipherHandle;
+  new_with_base_key(
+    suiteId: number,
+    senderLeafIndex: number,
+    epoch: bigint,
+    baseKey: Uint8Array,
+  ): WasmSFrameCipherHandle;
+}
+
+/** Returned by `sealed_generate_delivery_key` (RCP-016). */
+export interface SealedDeliveryKeyInfo {
+  delivery_key_id: number;
+  x25519_secret_hex: string;
+  ml_kem_seed_hex: string;
+  public_key_hex: string;
+  bundle_cbor_hex: string;
+  mailbox_key_hex: string;
+  auth_key_hex: string;
+  blinded_id_hex: string;
+  auth_token_hex: string;
+  verifier_hex: string;
+}
+
+/** Returned by `sealed_unseal_envelope` (RCP-016). */
+export interface UnsealedEnvelopeInfo {
+  sender_peer_id: string;
+  sender_device_id: string;
+  delivery_key_id: number;
+  mailbox_target: string;
+  inner_envelope_hex: string;
+}
+
 /** The exports the app uses so far. The protocol port extends this (see the crate's lib.rs). */
 export interface RtciChatWasm {
   version(): string;
@@ -101,6 +147,35 @@ export interface RtciChatWasm {
   mls_restore_state?(stateHex: string): MlsGroupSummary;
   /** Export RFC 9605 §5.2 SFrame base key (hex). */
   mls_export_sframe_key?(groupIdHex: string, keyLen: number): string;
+  /** RFC 9605 SFrame group media cipher constructor (RCP-013). */
+  WasmSFrameCipher?: WasmSFrameCipherConstructor;
+  /** Generate a hybrid-PQ DeliveryKeyPair, MailboxKey, DeliveryAuthKey, and signed bundle (RCP-016). */
+  sealed_generate_delivery_key?(
+    deliveryKeyId: number,
+    accountSecretHex: string,
+    notAfterMs: bigint,
+  ): SealedDeliveryKeyInfo;
+  /** Derive a 32-byte blinded mailbox target ID (hex) (RCP-016 §7.1). */
+  sealed_derive_blinded_id?(mailboxKeyHex: string, destPeerIdHex: string): string;
+  /** Seal an inner RCP-001 envelope inside a hybrid-PQ SealedEnvelope (RCP-016). */
+  sealed_seal_envelope?(
+    recipientPublicKeyHex: string,
+    mailboxTargetHex: string,
+    senderAccountSecretHex: string,
+    senderDevicePubHex: string,
+    innerEnvelope: Uint8Array,
+    nowMs: bigint,
+    lifetimeMs: bigint,
+  ): Uint8Array;
+  /** Unseal a raw SealedEnvelope using a recipient DeliveryKeyPair (RCP-016). */
+  sealed_unseal_envelope?(
+    deliveryKeyId: number,
+    x25519SecretHex: string,
+    mlKemSeedHex: string,
+    expectedMailboxTargetHex: string,
+    envelopeBytes: Uint8Array,
+    nowMs: bigint,
+  ): UnsealedEnvelopeInfo;
 }
 
 interface WasmGlue extends RtciChatWasm {

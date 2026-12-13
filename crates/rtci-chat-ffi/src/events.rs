@@ -8,11 +8,11 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use rtci_chat_app::{
-    AppEvent, CallInfo, ChatMessage, Contact, DeliveryState, DeviceView, GroupMessage, GroupView,
-    PathRoute, PathState, RelayState,
+    AppEvent, CallInfo, ChatMessage, Contact, DeliveryState, DeviceView, GroupCallInfo,
+    GroupMessage, GroupView, PathRoute, PathState, RelayState,
 };
 use serde::Serialize;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::dto::{FfiCallQuality, FfiTransferInfo};
 
@@ -182,6 +182,13 @@ pub(crate) enum FfiEvent {
         group_id: String,
         epoch: u64,
     },
+    GroupCall {
+        call: GroupCallInfo,
+    },
+    GroupCallSpeaker {
+        call_id: String,
+        peer_id: String,
+    },
 }
 
 impl From<AppEvent> for FfiEvent {
@@ -332,6 +339,10 @@ impl From<AppEvent> for FfiEvent {
             AppEvent::GroupMessage(message) => Self::GroupMessage { message },
             AppEvent::GroupForkDetected { group_id, epoch } => {
                 Self::GroupForkDetected { group_id, epoch }
+            }
+            AppEvent::GroupCall(call) => Self::GroupCall { call },
+            AppEvent::GroupCallSpeaker { call_id, peer_id } => {
+                Self::GroupCallSpeaker { call_id, peer_id }
             }
         }
     }
@@ -509,12 +520,24 @@ impl EventHub {
 
 /// Spawn the background Tokio event pump that translates [`AppEvent`]s into JSON and delivers
 /// them into [`EventHub`].
+///
+/// Signals `ready` once the pump task is running on the Tokio runtime so callers never observe
+/// startup starvation before the first event wait.
 pub(crate) fn spawn_event_pump(
     handle: &tokio::runtime::Handle,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
     hub: Arc<EventHub>,
+    ready: oneshot::Sender<()>,
 ) -> tokio::task::JoinHandle<()> {
     handle.spawn(async move {
+        let _ = ready.send(());
+        let forward = |hub: &EventHub, event: AppEvent| {
+            let ffi_event = FfiEvent::from(event);
+            if let Ok(json) = serde_json::to_string(&ffi_event) {
+                hub.drain_buffered_to_callback();
+                hub.push_or_dispatch(json);
+            }
+        };
         loop {
             tokio::select! {
                 biased;
@@ -524,10 +547,9 @@ pub(crate) fn spawn_event_pump(
                 maybe_event = rx.recv() => {
                     match maybe_event {
                         Some(event) => {
-                            let ffi_event = FfiEvent::from(event);
-                            if let Ok(json) = serde_json::to_string(&ffi_event) {
-                                hub.drain_buffered_to_callback();
-                                hub.push_or_dispatch(json);
+                            forward(&hub, event);
+                            while let Ok(next) = rx.try_recv() {
+                                forward(&hub, next);
                             }
                         }
                         None => {

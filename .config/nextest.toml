@@ -11,5 +11,5 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 serial = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'package(rtci-chat-app) | package(rtci-chat-rtc) | package(rtci-chat-simnet) | binary(/_app$/) | binary(rcp_001_relay_binary) | binary(rcp_001_direct_channel) | binary(rcp_003_pairing) | binary(rcp_014_relay) | binary(rcp_014_link)'
+filter = 'package(rtci-chat-app) | package(rtci-chat-ffi) | package(rtci-chat-rtc) | package(rtci-chat-simnet) | binary(/_app$/) | binary(rcp_001_relay_binary) | binary(rcp_001_direct_channel) | binary(rcp_003_pairing) | binary(rcp_014_relay) | binary(rcp_014_link)'
 test-group = 'serial'

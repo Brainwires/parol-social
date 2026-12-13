@@ -112,6 +112,7 @@ pub const RELAY_PROFILE_ENDPOINTS: &[&str] = &[
     PEERS_LOOKUP_PATH,
     "/v1/mls/key-packages",
     "/v1/mls/groups",
+    "/v1/mailbox",
 ];
 
 /// Effective relay configuration, read once at startup.
@@ -134,6 +135,8 @@ pub struct RelayPolicy {
     pub max_revocations: usize,
     /// STUN URIs served by `/turn-credentials` on a signaling-only relay.
     pub stun_uris: Vec<String>,
+    /// Opt-in zero-plaintext SFU (RCP-013), enabled only via `--sfu` or `RELAY_SFU=1`.
+    pub sfu_enabled: bool,
 }
 
 fn parse_bool_default_true(v: Option<String>) -> bool {
@@ -142,6 +145,16 @@ fn parse_bool_default_true(v: Option<String>) -> bool {
         Some(s) => !matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+fn parse_bool_default_false(v: Option<String>) -> bool {
+    match v {
+        None => false,
+        Some(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
         ),
     }
 }
@@ -161,6 +174,7 @@ impl RelayPolicy {
     /// names the variable and the value.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let signaling_only = parse_bool_default_true(get("SIGNALING_ONLY"));
+        let sfu_enabled = parse_bool_default_false(get("RELAY_SFU"));
         let num = |k: &str, d: u64| -> Result<u64, String> {
             match get(k) {
                 None => Ok(d),
@@ -218,14 +232,16 @@ impl RelayPolicy {
                 crate::devices::MAX_REVOCATIONS_TOTAL as u64,
             )? as usize,
             stun_uris,
+            sfu_enabled,
         })
     }
 
     /// The effective limits as one line for the startup log.
     pub fn summary(&self) -> String {
         format!(
-            "profile={} ws_message_bytes={} conns_per_address={} conns_total={} new_conns_per_minute_per_address={} peers_per_address={} register_timeout_s={} frames_per_minute={} signal_per_minute={} signal_per_hour={} signal_per_pair_10min={} stun_uris=[{}]",
+            "profile={} sfu={} ws_message_bytes={} conns_per_address={} conns_total={} new_conns_per_minute_per_address={} peers_per_address={} register_timeout_s={} frames_per_minute={} signal_per_minute={} signal_per_hour={} signal_per_pair_10min={} stun_uris=[{}]",
             self.profile(),
+            self.sfu_enabled,
             self.max_ws_message_bytes,
             self.max_conns_per_ip,
             self.max_conns_global,

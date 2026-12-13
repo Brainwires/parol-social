@@ -307,12 +307,13 @@ impl Engine {
         // (`State::enqueue`). It carries no message of the user's, so it has no delivery state
         // of its own.
         let mut dropped = Vec::new();
-        if let Some(carrier) = out.carrier.take() {
+        let carrier_bytes = out.carrier.take();
+        if let Some(ref carrier) = carrier_bytes {
             dropped.extend(self.state.enqueue(
                 QueuedEnvelope {
                     peer_id: route.peer.clone(),
                     device_id: route.device.clone(),
-                    envelope: hex::encode(&carrier),
+                    envelope: hex::encode(carrier),
                     created_ms: now,
                     message_id: None,
                     carrier: true,
@@ -341,10 +342,25 @@ impl Engine {
             .get(&route)
             .and_then(|p| p.conn.as_ref())
             .is_some_and(super::Conn::is_verified);
-        if verified {
+        let offline = self
+            .peers
+            .get(&route)
+            .is_some_and(|p| p.online == Some(false));
+        if verified && !offline {
             self.pump(&route);
         } else {
-            self.connect(&route, false);
+            // RCP-016: when the contact is offline on a relay-profile server and we hold their
+            // verified DeliveryKeyBundle + blinded mailbox ID, submit sealed envelope(s) over
+            // unauthenticated HTTP in parallel with normal direct-path probing.
+            if route.peer != self.me && out.kind == OutboundKind::Content {
+                if let Some(ref carrier) = carrier_bytes {
+                    self.try_submit_sealed_offline(&route, carrier, None);
+                }
+                self.try_submit_sealed_offline(&route, &out.envelope, message_id);
+            }
+            if !verified {
+                self.connect(&route, false);
+            }
         }
     }
 
@@ -806,6 +822,8 @@ impl Engine {
         self.pairing_until = None;
         self.state = State::empty();
         self.mls.wipe();
+        self.group_calls.wipe();
+        self.mailbox.wipe();
         self.save();
         if let Err(e) = self.store.wipe_keys() {
             tracing::error!(%e, "erasing the keys failed");

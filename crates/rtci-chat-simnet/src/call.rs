@@ -598,6 +598,7 @@ async fn spawn_peer(
             send_opus: true,
             recv_vp8: video,
             send_vp8: video,
+            ..Default::default()
         },
         congestion: config.congestion,
         jitter_buffer: config.jitter_buffer,

@@ -93,6 +93,7 @@ pub fn connection_config(video: bool, incoming: bool, base: RtcConfig) -> RtcCon
             send_opus: true,
             recv_vp8: video,
             send_vp8: video,
+            ..Default::default()
         },
         data_channel: None,
         congestion: Some(CongestionConfig::default()),

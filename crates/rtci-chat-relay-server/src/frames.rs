@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::mailbox::MailboxEnvelopeJson;
+use crate::sfu::{AuthorizedMemberJson, SfuLayerSpec, SfuTrackSpec};
+
 #[derive(Deserialize)]
 pub struct IncomingMessage {
     #[serde(rename = "type")]
@@ -65,6 +68,38 @@ pub struct IncomingMessage {
     /// Batch of base64-encoded opaque RFC 9420 `KeyPackage`s for `mls_upload_key_packages`.
     #[serde(default)]
     pub key_packages: Vec<String>,
+    /// 32-byte blinded mailbox ID (64 hex chars) for `mailbox_fetch`, `mailbox_ack`,
+    /// `mailbox_set_verifiers` (RCP-016).
+    pub mailbox_id: Option<String>,
+    /// Optional atomic drain flag on `mailbox_fetch`.
+    pub drain: Option<bool>,
+    /// Receipt IDs to delete and zeroize on `mailbox_ack`.
+    #[serde(default)]
+    pub receipt_ids: Vec<u64>,
+    /// Up to 4 hex-encoded 32-byte `DeliveryAuthVerifier` digests on `mailbox_set_verifiers`.
+    #[serde(default)]
+    pub verifiers: Vec<String>,
+    /// 32-byte derived SFU room ID (64 hex chars) for `sfu_*` frames (RCP-013).
+    pub room_id: Option<String>,
+    /// Authorized MLS roster members on `sfu_roster` (public keys only; zero media secrets).
+    #[serde(default)]
+    pub members: Vec<AuthorizedMemberJson>,
+    /// Tracks to publish on `sfu_join`.
+    #[serde(default)]
+    pub tracks: Vec<SfuTrackSpec>,
+    /// SFU participant ID (`hex(device_id)`) on `sfu_leave` / `sfu_layers`.
+    pub participant_id: Option<String>,
+    /// Track ID on `sfu_rtp` / `sfu_layers`.
+    pub track_id: Option<String>,
+    /// Simulcast RID on `sfu_rtp`.
+    pub rid: Option<String>,
+    /// Keyframe start flag on `sfu_rtp`.
+    pub keyframe_start: Option<bool>,
+    /// Simulcast/SVC layer rates on `sfu_layers`.
+    #[serde(default)]
+    pub layers: Vec<SfuLayerSpec>,
+    /// Subscriber BWE estimate in bps on `sfu_layers`.
+    pub bwe_bps: Option<f64>,
 }
 
 /// Target account/device to receive an opaque `mls_welcome` frame.
@@ -141,9 +176,37 @@ pub struct OutgoingMessage {
     /// `SHA-256(commit_bytes)` (lowercase hex) on `mls_commit_ack` and `mls_commit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_digest: Option<String>,
-    /// Uploaded KeyPackage pool count on `mls_key_packages_ack`.
+    /// Uploaded KeyPackage pool count (`mls_key_packages_ack`) or verifier count
+    /// (`mailbox_verifiers_set`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
+    /// 32-byte blinded mailbox ID (hex) on `mailbox_*` responses (RCP-016).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<String>,
+    /// Queued sealed envelopes returned by `mailbox_envelopes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelopes: Option<Vec<MailboxEnvelopeJson>>,
+    /// Number of receipts acknowledged on `mailbox_acked`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acked: Option<usize>,
+    /// 32-byte SFU room ID (hex) on `sfu_*` responses/events (RCP-013).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    /// Admitted or active SFU participant ID (`hex(device_id)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participant_id: Option<String>,
+    /// Active SFU room participants on `sfu_joined`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants: Option<Vec<String>>,
+    /// Evicted participant IDs on `sfu_roster_updated`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evicted: Option<Vec<String>>,
+    /// Track ID on `sfu_rtp`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    /// Dominant active speaker participant ID on `sfu_speaker`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 impl OutgoingMessage {

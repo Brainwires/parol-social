@@ -156,7 +156,10 @@ pub unsafe extern "C" fn rtci_chat_open(
 
         let (app, event_rx) = runtime.block_on(rtci_chat_app::start(resolved.app))?;
         let hub = EventHub::new();
-        let pump_task = spawn_event_pump(runtime.handle(), event_rx, Arc::clone(&hub));
+        let (pump_ready_tx, pump_ready_rx) = tokio::sync::oneshot::channel();
+        let pump_task =
+            spawn_event_pump(runtime.handle(), event_rx, Arc::clone(&hub), pump_ready_tx);
+        let _ = runtime.block_on(pump_ready_rx);
 
         let boxed = Box::new(RtciChatHandle {
             runtime,

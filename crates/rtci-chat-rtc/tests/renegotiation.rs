@@ -319,6 +319,7 @@ async fn the_estimate_and_a_statistics_digest_are_reported() {
             send_opus: true,
             recv_vp8: true,
             send_vp8: true,
+            ..Default::default()
         },
         congestion: Some(CongestionConfig::default()),
         quality_interval: Some(Duration::from_millis(500)),

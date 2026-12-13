@@ -33,6 +33,19 @@ pub(crate) fn wipe_mls_state() {
     state.groups.clear();
 }
 
+/// Borrow an active MLS group inside `MLS_STATE` by hex `group_id` (used by `sframe.rs`).
+pub(crate) fn with_mls_group<R>(
+    group_id_hex: &str,
+    f: impl FnOnce(&MlsGroup) -> Result<R, JsError>,
+) -> Result<R, JsError> {
+    let state = MLS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let group = state
+        .groups
+        .get(group_id_hex)
+        .ok_or_else(|| JsError::new(&format!("unknown MLS group {group_id_hex}")))?;
+    f(group)
+}
+
 #[derive(Serialize)]
 struct MlsDeviceInfoJs {
     peer_id: String,

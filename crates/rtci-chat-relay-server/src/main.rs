@@ -4,6 +4,10 @@ use rtci_chat_relay_server::challenge::{
 };
 use rtci_chat_relay_server::devices::{DeviceSlot, Registry, RegistryError, RevocationStore};
 use rtci_chat_relay_server::frames::{IncomingMessage, MlsWelcomeTarget, OutgoingMessage};
+use rtci_chat_relay_server::mailbox::{
+    MAILBOX_SUBMIT_PER_MINUTE_PER_IP, MailboxEnvelopeJson, MailboxState, mailbox_router,
+    open_mailbox_store_from_env, parse_verifiers, unix_now_ms,
+};
 use rtci_chat_relay_server::mls_ds::{
     CommitConflictResponse, CommitEntryJson, FetchCommitsResponse, FetchKeyPackagesResponse,
     KeyPackageEntryJson, MlsDeliveryService, MlsDsError, SubmitCommitRequest, SubmitCommitResponse,
@@ -23,7 +27,10 @@ use rtci_chat_relay_server::rate_limit::{
     MSG_RATE_WINDOW_SECS, MsgRateLimiter, PUSH_RATE_LIMIT, PUSH_RATE_WINDOW_SECS, PushRateLimiter,
     RateLimiter, WS_CONN_RATE_WINDOW_SECS,
 };
-use rtci_chat_relay_server::storage::{RelayMessageStore, StoreOutcome};
+use rtci_chat_relay_server::sfu::{
+    SfuJoinRequest, SfuLayersRequest, SfuRosterRequest, SfuService, sfu_router,
+};
+use rtci_chat_relay_server::storage::{RelayMessageStore, SealedMailboxStore, StoreOutcome};
 use rtci_chat_relay_server::telemetry::{ClientStats, TelemetryBatch, handle_telemetry};
 use rtci_chat_relay_server::ws_conn::WsConnection;
 
@@ -1419,8 +1426,15 @@ async fn main() {
     // Operating profile. Signaling-only is the default; the relay profile
     // (mailbox, tokens, onion cells, gossip, TURN credentials, federation)
     // needs SIGNALING_ONLY=0. A malformed limit or STUN URI refuses to start.
+    // Opt-in SFU (RCP-013) is enabled only via `--sfu` or `RELAY_SFU=1`.
+    let cli_sfu = std::env::args().any(|a| a == "--sfu");
     let policy = match RelayPolicy::from_env() {
-        Ok(p) => Arc::new(p),
+        Ok(mut p) => {
+            if cli_sfu {
+                p.sfu_enabled = true;
+            }
+            Arc::new(p)
+        }
         Err(e) => {
             eprintln!("configuration error: {e}");
             std::process::exit(2);
@@ -1434,6 +1448,9 @@ async fn main() {
         );
     } else {
         info!("Relay profile: relay (SIGNALING_ONLY=0)");
+    }
+    if policy.sfu_enabled {
+        info!("Opt-in zero-plaintext SFU enabled (--sfu / RELAY_SFU=1)");
     }
 
     // The names clients dial this relay under. A register answer is accepted
@@ -1825,6 +1842,32 @@ async fn main() {
     } else {
         Some(Arc::new(Mutex::new(MlsDeliveryService::new())))
     };
+    let sealed_mailbox: Option<Arc<Mutex<SealedMailboxStore>>> = if policy.signaling_only {
+        None
+    } else {
+        let store = match open_mailbox_store_from_env(unix_now_ms()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("sealed mailbox configuration error: {e}");
+                std::process::exit(2);
+            }
+        };
+        let shared = Arc::new(Mutex::new(store));
+        let exp_store = shared.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let _ = exp_store.lock().await.expire(unix_now_ms());
+            }
+        });
+        Some(shared)
+    };
+    let sfu_service: Option<Arc<Mutex<SfuService>>> = if policy.sfu_enabled {
+        Some(Arc::new(Mutex::new(SfuService::new())))
+    } else {
+        None
+    };
     let ws_ctx = WsCtx {
         shutdown: shutdown_rx,
         policy: policy.clone(),
@@ -1842,6 +1885,8 @@ async fn main() {
         relay_names: relay_names.clone(),
         relay_pubkey: pubkey_bytes,
         mls_ds: mls_ds.clone(),
+        sealed_mailbox: sealed_mailbox.clone(),
+        sfu_service: sfu_service.clone(),
     };
 
     // Who may ask what over HTTP with a `RCP-Ed25519` signature (RCP-008 §10.8; TURN
@@ -2107,6 +2152,21 @@ async fn main() {
                     }
                 }),
             );
+    }
+
+    // Hardened RCP-016 Sealed Sender Mailbox endpoints (relay profile only).
+    if let Some(ref mbx) = sealed_mailbox {
+        let mbx_limiter = Arc::new(RateLimiter::new(MAILBOX_SUBMIT_PER_MINUTE_PER_IP, 60));
+        app = app.merge(mailbox_router(MailboxState::new(
+            mbx.clone(),
+            mbx_limiter,
+            trusted_proxies.clone(),
+        )));
+    }
+
+    // Opt-in RCP-013 zero-plaintext SFU endpoints (--sfu / RELAY_SFU=1 only).
+    if let Some(ref sfu) = sfu_service {
+        app = app.merge(sfu_router(sfu.clone()));
     }
 
     app = app.layer({
@@ -2623,6 +2683,10 @@ struct WsCtx {
     relay_pubkey: [u8; 32],
     /// Opaque MLS Delivery Service (RCP-012 §6.3). `None` on a signaling-only relay.
     mls_ds: Option<Arc<Mutex<MlsDeliveryService>>>,
+    /// Hardened RCP-016 Sealed Sender Mailbox store. `None` on a signaling-only relay.
+    sealed_mailbox: Option<Arc<Mutex<SealedMailboxStore>>>,
+    /// Opt-in RCP-013 zero-plaintext SFU service. `None` unless `--sfu` / `RELAY_SFU=1`.
+    sfu_service: Option<Arc<Mutex<SfuService>>>,
 }
 
 fn mls_ds_error_response(err: MlsDsError) -> axum::response::Response {
@@ -3009,6 +3073,8 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
         relay_names,
         relay_pubkey,
         mls_ds,
+        sealed_mailbox,
+        sfu_service,
     } = ctx;
 
     let (mut sender, mut receiver) = socket.split();
@@ -4069,6 +4135,394 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 stats.record_message_routed();
             }
 
+            "mailbox_fetch" => {
+                let Some(ref mbx) = sealed_mailbox else {
+                    continue;
+                };
+                let Some(mailbox_id_hex) = incoming.mailbox_id else {
+                    send_error(
+                        &tx,
+                        "invalid_mailbox_frame",
+                        "mailbox_fetch requires mailbox_id",
+                    );
+                    continue;
+                };
+                let Some(target) = parse_hex32(&mailbox_id_hex) else {
+                    send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
+                    continue;
+                };
+                let drain = incoming.drain.unwrap_or(false);
+                let now_ms = unix_now_ms();
+                let mut guard = mbx.lock().await;
+                let envelopes = if drain {
+                    match guard.fetch(&target, now_ms) {
+                        Ok(items) => items
+                            .into_iter()
+                            .map(|raw| MailboxEnvelopeJson {
+                                id: 0,
+                                envelope_b64: base64::Engine::encode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &*raw,
+                                ),
+                            })
+                            .collect(),
+                        Err(_) => {
+                            send_error(&tx, "mailbox_error", "failed to fetch mailbox");
+                            continue;
+                        }
+                    }
+                } else {
+                    match guard.peek_with_ids(&target, now_ms) {
+                        Ok(items) => items
+                            .into_iter()
+                            .map(|(id, raw)| MailboxEnvelopeJson {
+                                id,
+                                envelope_b64: base64::Engine::encode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &*raw,
+                                ),
+                            })
+                            .collect(),
+                        Err(_) => {
+                            send_error(&tx, "mailbox_error", "failed to peek mailbox");
+                            continue;
+                        }
+                    }
+                };
+                send_json(
+                    &tx,
+                    &OutgoingMessage {
+                        msg_type: "mailbox_envelopes".into(),
+                        mailbox_id: Some(mailbox_id_hex),
+                        envelopes: Some(envelopes),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            "mailbox_ack" => {
+                let Some(ref mbx) = sealed_mailbox else {
+                    continue;
+                };
+                let Some(mailbox_id_hex) = incoming.mailbox_id else {
+                    send_error(
+                        &tx,
+                        "invalid_mailbox_frame",
+                        "mailbox_ack requires mailbox_id",
+                    );
+                    continue;
+                };
+                let Some(target) = parse_hex32(&mailbox_id_hex) else {
+                    send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
+                    continue;
+                };
+                match mbx.lock().await.ack(&target, &incoming.receipt_ids) {
+                    Ok(acked) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "mailbox_acked".into(),
+                                mailbox_id: Some(mailbox_id_hex),
+                                acked: Some(acked),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(_) => send_error(&tx, "mailbox_error", "failed to ack mailbox receipts"),
+                }
+            }
+
+            "mailbox_set_verifiers" => {
+                let Some(ref mbx) = sealed_mailbox else {
+                    continue;
+                };
+                let Some(mailbox_id_hex) = incoming.mailbox_id else {
+                    send_error(
+                        &tx,
+                        "invalid_mailbox_frame",
+                        "mailbox_set_verifiers requires mailbox_id",
+                    );
+                    continue;
+                };
+                let Some(target) = parse_hex32(&mailbox_id_hex) else {
+                    send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
+                    continue;
+                };
+                let Some(verifiers) = parse_verifiers(&incoming.verifiers) else {
+                    send_error(&tx, "invalid_mailbox_frame", "invalid verifiers");
+                    continue;
+                };
+                let count = verifiers.len();
+                match mbx.lock().await.set_auth_verifiers(target, verifiers) {
+                    Ok(()) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "mailbox_verifiers_set".into(),
+                                mailbox_id: Some(mailbox_id_hex),
+                                count: Some(count),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(_) => send_error(&tx, "mailbox_error", "failed to set verifiers"),
+                }
+            }
+
+            "sfu_roster" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(group_id_hex), Some(epoch)) =
+                    (incoming.room_id, incoming.group_id, incoming.epoch)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_roster requires room_id, group_id, and epoch",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let req = SfuRosterRequest {
+                    group_id: group_id_hex,
+                    epoch,
+                    members: incoming.members,
+                };
+                let res = sfu.lock().await.upsert_roster(room_id, req);
+                match res {
+                    Ok((resp, evicted_conns)) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "sfu_roster_updated".into(),
+                                room_id: Some(resp.room_id.clone()),
+                                epoch: Some(resp.epoch),
+                                evicted: Some(resp.evicted),
+                                ..Default::default()
+                            },
+                        );
+                        if !evicted_conns.is_empty() {
+                            let reg = peers.lock().await;
+                            for (pid, conn_id) in evicted_conns {
+                                let ev_msg = OutgoingMessage {
+                                    msg_type: "sfu_evicted".into(),
+                                    room_id: Some(resp.room_id.clone()),
+                                    participant_id: Some(pid),
+                                    epoch: Some(resp.epoch),
+                                    ..Default::default()
+                                }
+                                .to_json();
+                                for (_, sockets) in reg.accounts() {
+                                    for sock in sockets {
+                                        if sock.conn == conn_id {
+                                            sock.send_text(&ev_msg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => send_error(&tx, "sfu_roster_failed", "SFU roster update rejected"),
+                }
+            }
+
+            "sfu_join" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(token_b64)) = (incoming.room_id, incoming.token)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_join requires room_id and token",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let req = SfuJoinRequest {
+                    token_cbor_b64: token_b64,
+                    tracks: incoming.tracks,
+                };
+                match sfu
+                    .lock()
+                    .await
+                    .join(room_id, req, unix_now(), Some(me.conn))
+                {
+                    Ok(resp) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "sfu_joined".into(),
+                                room_id: Some(resp.room_id),
+                                participant_id: Some(resp.participant_id),
+                                epoch: Some(resp.epoch),
+                                participants: Some(resp.participants),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(_) => send_error(&tx, "sfu_unauthorized", "SFU admission token rejected"),
+                }
+            }
+
+            "sfu_leave" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(pid)) = (incoming.room_id, incoming.participant_id)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_leave requires room_id and participant_id",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                sfu.lock().await.leave(room_id, &pid);
+                send_json(
+                    &tx,
+                    &OutgoingMessage {
+                        msg_type: "sfu_left".into(),
+                        room_id: Some(room_id_hex),
+                        participant_id: Some(pid),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            "sfu_layers" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let Some(room_id_hex) = incoming.room_id else {
+                    send_error(&tx, "invalid_sfu_frame", "sfu_layers requires room_id");
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let req = SfuLayersRequest {
+                    track_id: incoming.track_id,
+                    layers: incoming.layers,
+                    subscriber_id: incoming.participant_id,
+                    bwe_bps: incoming.bwe_bps,
+                };
+                match sfu.lock().await.update_layers(room_id, req) {
+                    Ok(_) => {
+                        send_json(
+                            &tx,
+                            &OutgoingMessage {
+                                msg_type: "sfu_layers_updated".into(),
+                                room_id: Some(room_id_hex),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(_) => send_error(&tx, "sfu_layers_failed", "SFU layers update rejected"),
+                }
+            }
+
+            "sfu_rtp" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(track_id), Some(payload_b64)) =
+                    (incoming.room_id, incoming.track_id, incoming.payload)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_rtp requires room_id, track_id, and payload",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let Ok(raw_rtp) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    payload_b64.as_bytes(),
+                ) else {
+                    send_error(&tx, "invalid_sfu_frame", "malformed sfu_rtp base64");
+                    continue;
+                };
+                let rid = incoming.rid.unwrap_or_default();
+                let kf = incoming.keyframe_start.unwrap_or(false);
+                let (fwd_res, room_conns) = {
+                    let mut guard = sfu.lock().await;
+                    let res = guard.ingest_rtp_bytes(room_id, &track_id, &rid, kf, &raw_rtp);
+                    let conns = guard.ws_connections_in_room(&room_id);
+                    (res, conns)
+                };
+                match fwd_res {
+                    Ok(fwd) => {
+                        let reg = peers.lock().await;
+                        for (sub_pid, conn_opt, rtp_bytes) in fwd.forwarded {
+                            let Some(conn_id) = conn_opt else {
+                                continue;
+                            };
+                            let msg = OutgoingMessage {
+                                msg_type: "sfu_rtp".into(),
+                                room_id: Some(room_id_hex.clone()),
+                                track_id: Some(track_id.clone()),
+                                participant_id: Some(sub_pid),
+                                payload: Some(base64::Engine::encode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &rtp_bytes,
+                                )),
+                                ..Default::default()
+                            }
+                            .to_json();
+                            for (_, sockets) in reg.accounts() {
+                                for sock in sockets {
+                                    if sock.conn == conn_id {
+                                        sock.send_text(&msg);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(speaker) = fwd.dominant_speaker {
+                            let spk_msg = OutgoingMessage {
+                                msg_type: "sfu_speaker".into(),
+                                room_id: Some(room_id_hex),
+                                speaker: Some(speaker),
+                                ..Default::default()
+                            }
+                            .to_json();
+                            for (_, conn_id) in room_conns {
+                                for (_, sockets) in reg.accounts() {
+                                    for sock in sockets {
+                                        if sock.conn == conn_id {
+                                            sock.send_text(&spk_msg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => send_error(&tx, "sfu_rtp_failed", "SFU RTP forward failed"),
+                }
+            }
+
             _ => {
                 send_error(&tx, "unknown_type", "unknown frame type");
             }
@@ -4116,6 +4570,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
     watches.lock().await.remove(&watch_key);
     if let Some(ref ds) = mls_ds {
         ds.lock().await.unsubscribe_conn(me.conn);
+    }
+    if let Some(ref sfu) = sfu_service {
+        sfu.lock().await.disconnect_ws(me.conn);
     }
 
     // Let a queued close frame go out before tearing down the writer.

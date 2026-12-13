@@ -749,6 +749,7 @@ impl Engine {
             .collect();
         for route in &verified {
             self.set_path(route, PathState::Direct);
+            self.exchange_sealed_bundle(route);
             self.flush_queue(route);
         }
         if !verified.is_empty() {

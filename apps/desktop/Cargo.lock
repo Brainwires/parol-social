@@ -153,6 +153,7 @@ dependencies = [
  "ctr 0.9.2",
  "ghash 0.5.1",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -7315,6 +7316,8 @@ dependencies = [
  "rtci-chat-mls",
  "rtci-chat-protocol",
  "rtci-chat-rtc",
+ "rtci-chat-sframe",
+ "rtci-chat-sfu",
  "rtci-chat-store",
  "rtci-chat-transfer",
  "rustls",
@@ -7451,11 +7454,51 @@ dependencies = [
  "bytes",
  "rtci",
  "rtci-audio",
+ "rtci-chat-sframe",
  "rtci-stream-driver",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-sframe"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "hmac 0.13.0",
+ "rand_core 0.6.4",
+ "rtci-chat-mls",
+ "rtci-sframe",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "rtci-chat-sfu"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand_core 0.6.4",
+ "rtci",
+ "rtci-chat-crypto",
+ "rtci-chat-mls",
+ "rtci-chat-protocol",
+ "rtci-sfu",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -7696,6 +7739,18 @@ dependencies = [
  "rtci-crypto",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "rtci-sfu"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f72ad44ee69ce9127190b5776e3785d6dae3c2e5480f8543bc8e4420953968b7"
+dependencies = [
+ "bytes",
+ "log",
+ "rand 0.10.4",
+ "rtci",
 ]
 
 [[package]]

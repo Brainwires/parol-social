@@ -63,7 +63,9 @@
 
 pub mod call;
 mod engine;
+mod group_call;
 pub mod ice;
+mod mailbox;
 mod mls;
 pub mod qr;
 pub mod reconnect;
@@ -714,6 +716,43 @@ pub enum AppEvent {
         group_id: String,
         epoch: u64,
     },
+    /// An SFrame + SFU group call started, advanced epoch, updated participants, or ended
+    /// (RCP-013).
+    GroupCall(GroupCallInfo),
+    /// The SFU reported a dominant active speaker in a group call via cleartext RFC 6464
+    /// `AudioLevelExtension` (RCP-013).
+    GroupCallSpeaker {
+        call_id: String,
+        peer_id: String,
+    },
+}
+
+/// Lifecycle state of an SFrame + SFU group call (RCP-013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupCallState {
+    Joining,
+    Active,
+    Ended,
+}
+
+/// Public view of an active or ended RCP-013 SFrame + SFU group call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCallInfo {
+    /// 16-byte random call nonce (32 lowercase hex chars).
+    pub call_id: String,
+    /// 32-byte RCP-012 MLS `group_id` (64 lowercase hex chars).
+    pub group_id: String,
+    /// 32-byte zero-identifying SFU `room_id = derive_room_id(group_id, call_nonce)` (hex).
+    pub room_id: String,
+    /// Current MLS / SFrame encryption epoch.
+    pub epoch: u64,
+    /// Whether video (VP9 L3T3 SVC) is enabled for this call.
+    pub video: bool,
+    /// Current call lifecycle state.
+    pub state: GroupCallState,
+    /// Admitted SFU participant IDs (`hex(device_id)`).
+    pub participants: Vec<String>,
 }
 
 /// A contact with its live state.
@@ -933,6 +972,36 @@ pub(crate) enum Command {
     RotateGroupKeys {
         group_id: String,
         reply: oneshot::Sender<Result<GroupView, AppError>>,
+    },
+    StartGroupCall {
+        group_id: String,
+        video: bool,
+        reply: oneshot::Sender<Result<GroupCallInfo, AppError>>,
+    },
+    JoinGroupCall {
+        group_id: String,
+        call_id: String,
+        video: bool,
+        reply: oneshot::Sender<Result<GroupCallInfo, AppError>>,
+    },
+    LeaveGroupCall {
+        call_id: String,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    SendGroupCallFrame {
+        call_id: String,
+        video: bool,
+        plaintext: Vec<u8>,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    GroupCallStats {
+        call_id: String,
+        reply: oneshot::Sender<Option<(u64, u64, u64)>>,
+    },
+    PollSealedMailbox(oneshot::Sender<()>),
+    HasSealedBundle {
+        peer_id: String,
+        reply: oneshot::Sender<bool>,
     },
     Shutdown(oneshot::Sender<()>),
 }
@@ -1438,6 +1507,85 @@ impl AppHandle {
         let group_id = group_id.to_owned();
         self.ask(|reply| Command::RotateGroupKeys { group_id, reply })
             .await?
+    }
+
+    /// Start a new RCP-013 SFrame + SFU group call for `group_id`.
+    pub async fn start_group_call(
+        &self,
+        group_id: &str,
+        video: bool,
+    ) -> Result<GroupCallInfo, AppError> {
+        let group_id = group_id.to_owned();
+        self.ask(|reply| Command::StartGroupCall {
+            group_id,
+            video,
+            reply,
+        })
+        .await?
+    }
+
+    /// Join an existing RCP-013 SFrame + SFU group call identified by `call_id`.
+    pub async fn join_group_call(
+        &self,
+        group_id: &str,
+        call_id: &str,
+        video: bool,
+    ) -> Result<GroupCallInfo, AppError> {
+        let group_id = group_id.to_owned();
+        let call_id = call_id.to_owned();
+        self.ask(|reply| Command::JoinGroupCall {
+            group_id,
+            call_id,
+            video,
+            reply,
+        })
+        .await?
+    }
+
+    /// Leave an active RCP-013 SFrame + SFU group call and wipe its SFrame cipher keys.
+    pub async fn leave_group_call(&self, call_id: &str) -> Result<(), AppError> {
+        let call_id = call_id.to_owned();
+        self.ask(|reply| Command::LeaveGroupCall { call_id, reply })
+            .await?
+    }
+
+    /// Encrypt and transmit a media frame through the active SFU group call's SFrame cipher.
+    pub async fn send_group_call_frame(
+        &self,
+        call_id: &str,
+        video: bool,
+        plaintext: Vec<u8>,
+    ) -> Result<(), AppError> {
+        let call_id = call_id.to_owned();
+        self.ask(|reply| Command::SendGroupCallFrame {
+            call_id,
+            video,
+            plaintext,
+            reply,
+        })
+        .await?
+    }
+
+    /// Inspect `(sframe_epoch, decrypted_frames, rejected_frames)` for an active group call.
+    pub async fn group_call_stats(
+        &self,
+        call_id: &str,
+    ) -> Result<Option<(u64, u64, u64)>, AppError> {
+        let call_id = call_id.to_owned();
+        self.ask(|reply| Command::GroupCallStats { call_id, reply })
+            .await
+    }
+
+    /// Trigger an immediate poll of our blinded RCP-016 sealed mailbox on the relay-profile server.
+    pub async fn poll_sealed_mailbox(&self) -> Result<(), AppError> {
+        self.ask(Command::PollSealedMailbox).await
+    }
+
+    /// Check whether we have received and verified a contact's RCP-016 `DeliveryKeyBundle`.
+    pub async fn has_sealed_bundle(&self, peer_id: &str) -> Result<bool, AppError> {
+        let peer_id = peer_id.to_owned();
+        self.ask(|reply| Command::HasSealedBundle { peer_id, reply })
+            .await
     }
 
     /// Close every connection, save state and stop the core.

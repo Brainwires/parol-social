@@ -36,8 +36,8 @@ use rtci_capture::{I420Frame, PatternPixel, PatternSource, VideoFormat, VideoSou
 use rtci_chat_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
 use rtci_chat_rtc::rtci::media::io::sample_builder::SampleBuilder;
 use rtci_chat_rtc::rtci::rtp::codec::vp8::Vp8Packet;
-use rtci_video::codec::libvpx::{VpxCodec, VpxEncoder};
-use rtci_video::encoder::VideoEncoder as _;
+use rtci_video::codec::libvpx::{SvcEncodedFrame, VpxCodec, VpxEncoder, VpxSvcEncoder};
+use rtci_video::encoder::{EncodeError, VideoEncoder as _};
 
 use crate::frame::{FrameSlot, Presentable, i420_view};
 use crate::receiver::{Stats, decode_loop};
@@ -879,6 +879,48 @@ async fn receive(
     }
 }
 
+/// VP9 L3T3 Scalable Video Coding (SVC) encoder wrapper for RCP-013 SFU group video calls.
+///
+/// 1:1 calls continue using single-layer VP8 ([`VpxEncoder`]); SFU group calls use VP9 L3T3
+/// (`VpxSvcEncoder::new_l3t3`) producing three spatial layers (`S0 = 1/4`, `S1 = 1/2`, `S2 = 1/1`)
+/// across a 3-layer temporal pyramid so the zero-plaintext SFU can forward layers via cleartext
+/// AOM `DependencyDescriptor` RTP header extensions without decrypting SFrame payloads.
+#[allow(dead_code)]
+pub struct GroupVideoSvcEncoder {
+    encoder: VpxSvcEncoder,
+    width: u32,
+    height: u32,
+}
+
+#[allow(dead_code)]
+impl GroupVideoSvcEncoder {
+    /// Initialize a VP9 L3T3 SVC encoder for `format` and total `bitrate_bps`.
+    pub fn new(format: VideoFormat, bitrate_bps: u32) -> Result<Self, EncodeError> {
+        let encoder =
+            VpxSvcEncoder::new_l3t3(format.width, format.height, format.fps, bitrate_bps)?;
+        Ok(Self {
+            encoder,
+            width: format.width,
+            height: format.height,
+        })
+    }
+
+    /// Encode one captured I420 frame into its three VP9 L3T3 spatial layer frames (`S0..=S2`).
+    pub fn encode_frame(
+        &mut self,
+        frame: &I420Frame,
+        keyframe: bool,
+    ) -> Result<Vec<SvcEncodedFrame>, EncodeError> {
+        let scaled = if frame.width != self.width || frame.height != self.height {
+            frame.scaled_to(self.width, self.height)
+        } else {
+            frame.clone()
+        };
+        let pic = i420_view(&scaled);
+        self.encoder.encode_l3t3(&pic, keyframe)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +955,34 @@ mod tests {
             assert_eq!((format.width, format.height, format.fps), (640, 360, 30));
             assert_eq!(kbps, 900);
         }
+    }
+
+    #[test]
+    fn vp9_l3t3_svc_encoder_initializes_and_encodes_three_spatial_layers() {
+        let format = VideoFormat::P360;
+        let mut svc = match GroupVideoSvcEncoder::new(format, 900_000) {
+            Ok(e) => e,
+            Err(EncodeError::InvalidConfig(msg)) if msg.contains("libvpx") => {
+                // Headless CI host without runtime libvpx shared library: API compiled & linked.
+                return;
+            }
+            Err(e) => panic!("unexpected VP9 L3T3 SVC init error: {e}"),
+        };
+        let frame = I420Frame::black(format.width, format.height);
+        let kf_layers = svc
+            .encode_frame(&frame, true)
+            .expect("encode L3T3 keyframe");
+        assert_eq!(kf_layers.len(), 3, "L3T3 must emit 3 spatial layers");
+        for (idx, layer) in kf_layers.iter().enumerate() {
+            assert_eq!(layer.spatial_id as usize, idx);
+            assert!(
+                !layer.data.is_empty(),
+                "spatial layer {idx} must be non-empty"
+            );
+        }
+        let delta_layers = svc
+            .encode_frame(&frame, false)
+            .expect("encode L3T3 delta frame");
+        assert_eq!(delta_layers.len(), 3);
     }
 }

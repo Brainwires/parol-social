@@ -132,6 +132,24 @@ pub(crate) enum FfiCommand {
     RotateGroupKeys {
         group_id: String,
     },
+    StartGroupCall {
+        group_id: String,
+        #[serde(default)]
+        video: bool,
+    },
+    JoinGroupCall {
+        group_id: String,
+        call_id: String,
+        #[serde(default)]
+        video: bool,
+    },
+    LeaveGroupCall {
+        call_id: String,
+    },
+    PollSealedMailbox,
+    HasSealedBundle {
+        peer_id: String,
+    },
     Shutdown,
 }
 
@@ -335,6 +353,30 @@ pub(crate) async fn dispatch_command(
         FfiCommand::RotateGroupKeys { group_id } => {
             let group = app.rotate_group_keys(&group_id).await?;
             serde_json::to_value(group).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::StartGroupCall { group_id, video } => {
+            let info = app.start_group_call(&group_id, video).await?;
+            serde_json::to_value(info).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::JoinGroupCall {
+            group_id,
+            call_id,
+            video,
+        } => {
+            let info = app.join_group_call(&group_id, &call_id, video).await?;
+            serde_json::to_value(info).map_err(|e| FfiError::Runtime(e.to_string()))?
+        }
+        FfiCommand::LeaveGroupCall { call_id } => {
+            app.leave_group_call(&call_id).await?;
+            json!({ "ok": true })
+        }
+        FfiCommand::PollSealedMailbox => {
+            app.poll_sealed_mailbox().await?;
+            json!({ "ok": true })
+        }
+        FfiCommand::HasSealedBundle { peer_id } => {
+            let ready = app.has_sealed_bundle(&peer_id).await?;
+            json!({ "ready": ready })
         }
         FfiCommand::Shutdown => {
             app.shutdown().await;

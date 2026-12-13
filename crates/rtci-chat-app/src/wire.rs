@@ -242,6 +242,76 @@ pub enum ClientFrame {
         device_id: String,
         key_packages: Vec<String>,
     },
+    /// Register `DeliveryAuthVerifier` digests for our blinded mailbox over existing WS (RCP-016).
+    MailboxSetVerifiers {
+        mailbox_id: String,
+        verifiers: Vec<String>,
+    },
+    /// Fetch queued sealed envelopes from our blinded mailbox over existing WS (RCP-016).
+    MailboxFetch {
+        mailbox_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain: Option<bool>,
+    },
+    /// Acknowledge and zeroize persisted sealed mailbox receipts over existing WS (RCP-016).
+    MailboxAck {
+        mailbox_id: String,
+        receipt_ids: Vec<u64>,
+    },
+    /// Push a zero-secret MLS authorized roster to an opt-in SFU room (RCP-013).
+    SfuRoster {
+        room_id: String,
+        group_id: String,
+        epoch: u64,
+        members: Vec<SfuMemberJson>,
+    },
+    /// Join an SFU room with a CBOR-encoded Ed25519-signed `RoomAdmissionToken`.
+    SfuJoin {
+        room_id: String,
+        token: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<SfuTrackJson>,
+    },
+    /// Leave an SFU room gracefully.
+    SfuLeave {
+        room_id: String,
+        participant_id: String,
+    },
+    /// Send an SFrame-encrypted RTP packet to an SFU room.
+    SfuRtp {
+        room_id: String,
+        track_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyframe_start: Option<bool>,
+        payload: String,
+    },
+}
+
+/// One queued sealed envelope returned over WS `mailbox_envelopes` (RCP-016).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MailboxEnvelopeJson {
+    pub id: u64,
+    pub envelope_b64: String,
+}
+
+/// Public MLS member entry for zero-secret SFU roster updates (RCP-013).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SfuMemberJson {
+    pub leaf_index: u32,
+    pub peer_id: String,
+    pub device_id: String,
+    pub device_key: String,
+}
+
+/// SFrame-safe SFU track publication descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SfuTrackJson {
+    pub track_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dd_ext_id: Option<u8>,
 }
 
 /// Target recipient for an opaque MLS Welcome frame.
@@ -357,6 +427,47 @@ pub enum ServerFrame {
     MlsKeyPackagesAck {
         count: usize,
     },
+    MailboxEnvelopes {
+        mailbox_id: String,
+        envelopes: Vec<MailboxEnvelopeJson>,
+    },
+    MailboxAcked {
+        mailbox_id: String,
+        acked: usize,
+    },
+    MailboxVerifiersSet {
+        mailbox_id: String,
+        count: usize,
+    },
+    SfuJoined {
+        room_id: String,
+        participant_id: String,
+        epoch: u64,
+        participants: Vec<String>,
+    },
+    SfuRosterUpdated {
+        room_id: String,
+        epoch: u64,
+        evicted: Vec<String>,
+    },
+    SfuEvicted {
+        room_id: String,
+        participant_id: String,
+        epoch: u64,
+    },
+    SfuLeft {
+        room_id: String,
+        participant_id: String,
+    },
+    SfuSpeaker {
+        room_id: String,
+        speaker: String,
+    },
+    SfuRtp {
+        room_id: String,
+        track_id: String,
+        payload: String,
+    },
     Pong,
     Other(String),
 }
@@ -397,6 +508,24 @@ struct RawServerFrame {
     commit_digest: Option<String>,
     #[serde(default)]
     count: Option<usize>,
+    #[serde(default)]
+    mailbox_id: Option<String>,
+    #[serde(default)]
+    envelopes: Option<Vec<MailboxEnvelopeJson>>,
+    #[serde(default)]
+    acked: Option<usize>,
+    #[serde(default)]
+    room_id: Option<String>,
+    #[serde(default)]
+    participant_id: Option<String>,
+    #[serde(default)]
+    participants: Option<Vec<String>>,
+    #[serde(default)]
+    evicted: Option<Vec<String>>,
+    #[serde(default)]
+    track_id: Option<String>,
+    #[serde(default)]
+    speaker: Option<String>,
 }
 
 impl ServerFrame {
@@ -474,6 +603,47 @@ impl ServerFrame {
             }),
             "mls_key_packages_ack" => Some(ServerFrame::MlsKeyPackagesAck {
                 count: raw.count.unwrap_or(0),
+            }),
+            "mailbox_envelopes" => Some(ServerFrame::MailboxEnvelopes {
+                mailbox_id: raw.mailbox_id?,
+                envelopes: raw.envelopes.unwrap_or_default(),
+            }),
+            "mailbox_acked" => Some(ServerFrame::MailboxAcked {
+                mailbox_id: raw.mailbox_id?,
+                acked: raw.acked.unwrap_or(0),
+            }),
+            "mailbox_verifiers_set" => Some(ServerFrame::MailboxVerifiersSet {
+                mailbox_id: raw.mailbox_id?,
+                count: raw.count.unwrap_or(0),
+            }),
+            "sfu_joined" => Some(ServerFrame::SfuJoined {
+                room_id: raw.room_id?,
+                participant_id: raw.participant_id?,
+                epoch: raw.epoch.unwrap_or(0),
+                participants: raw.participants.unwrap_or_default(),
+            }),
+            "sfu_roster_updated" => Some(ServerFrame::SfuRosterUpdated {
+                room_id: raw.room_id?,
+                epoch: raw.epoch.unwrap_or(0),
+                evicted: raw.evicted.unwrap_or_default(),
+            }),
+            "sfu_evicted" => Some(ServerFrame::SfuEvicted {
+                room_id: raw.room_id?,
+                participant_id: raw.participant_id?,
+                epoch: raw.epoch.unwrap_or(0),
+            }),
+            "sfu_left" => Some(ServerFrame::SfuLeft {
+                room_id: raw.room_id?,
+                participant_id: raw.participant_id?,
+            }),
+            "sfu_speaker" => Some(ServerFrame::SfuSpeaker {
+                room_id: raw.room_id?,
+                speaker: raw.speaker?,
+            }),
+            "sfu_rtp" => Some(ServerFrame::SfuRtp {
+                room_id: raw.room_id?,
+                track_id: raw.track_id?,
+                payload: raw.payload?,
             }),
             "pong" => Some(ServerFrame::Pong),
             other => Some(ServerFrame::Other(other.to_owned())),
