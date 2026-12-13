@@ -4,7 +4,7 @@
 //! permissions, channels, the data path and the release when the connection closes.
 //!
 //! Only `turn:host[:port][?transport=udp]` is accepted: TURN over TCP and TLS stay off
-//! (`SettingEngineBuilder::with_turn_over_streams(false)`).
+//! (`TurnSettings::with_over_streams(false)`).
 
 use rtci::peer_connection::transport::RTCIceServer;
 use zeroize::Zeroize;
