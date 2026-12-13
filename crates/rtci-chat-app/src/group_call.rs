@@ -74,7 +74,7 @@ struct ActiveGroupCall {
 /// Manages active RCP-013 SFrame + SFU group calls inside `Engine`.
 pub(crate) struct GroupCallManager {
     relay_url: String,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     calls: HashMap<String, ActiveGroupCall>,
     room_to_call: HashMap<String, String>,
 }
@@ -83,13 +83,21 @@ impl GroupCallManager {
     pub(crate) fn new(relay_url: String) -> Self {
         Self {
             relay_url,
-            http: reqwest::Client::builder()
-                .timeout(SFU_HTTP_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            http: None,
             calls: HashMap::new(),
             room_to_call: HashMap::new(),
         }
+    }
+
+    fn http_client(&mut self) -> reqwest::Client {
+        self.http
+            .get_or_insert_with(|| {
+                reqwest::Client::builder()
+                    .timeout(SFU_HTTP_TIMEOUT)
+                    .build()
+                    .unwrap_or_default()
+            })
+            .clone()
     }
 
     pub(crate) fn wipe(&mut self) {
@@ -269,7 +277,7 @@ impl GroupCallManager {
         );
         self.room_to_call.insert(room_hex.clone(), call_id.clone());
 
-        let http = self.http.clone();
+        let http = self.http_client();
         let url = format!("{base}/v1/sfu/rooms/{room_hex}/roster");
         let body = HttpRosterBody {
             group_id: group_hex,

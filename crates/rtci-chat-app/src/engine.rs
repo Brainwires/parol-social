@@ -1075,10 +1075,6 @@ impl Engine {
         if !self.registered {
             return;
         }
-        if self.relay_is_full_profile() {
-            let pid = self.devices.peer_id().0;
-            self.mailbox.send_ws_fetch(&pid, &self.sig);
-        }
         if !self.state.pending_revocations.is_empty() {
             self.flush_pending_revocations();
         }
@@ -1383,7 +1379,7 @@ impl Engine {
             Command::PollSealedMailbox(reply) => {
                 if self.registered && self.relay_is_full_profile() {
                     let pid = self.devices.peer_id().0;
-                    self.mailbox.send_ws_fetch(&pid, &self.sig);
+                    self.mailbox.send_ws_fetch(&pid, &self.store, &self.sig);
                 }
                 let _ = reply.send(());
             }
@@ -2354,8 +2350,9 @@ impl Engine {
                 self.explicit_relay_profile = explicit_profile.as_deref() == Some("relay");
                 if self.explicit_relay_profile {
                     let pid = self.devices.peer_id().0;
-                    self.mailbox.send_ws_set_verifiers(&pid, &self.sig);
-                    self.mailbox.send_ws_fetch(&pid, &self.sig);
+                    self.mailbox
+                        .send_ws_set_verifiers(&pid, &self.store, &self.sig);
+                    self.mailbox.send_ws_fetch(&pid, &self.store, &self.sig);
                 }
                 // Probe the devices we hold messages for (presence only comes from mutual
                 // watchers, so a fresh pairing gets no push, and the relay pushes none for
@@ -3672,7 +3669,7 @@ impl Engine {
         }
         if self.relay_is_full_profile() {
             let pid = self.devices.peer_id().0;
-            self.mailbox.send_ws_fetch(&pid, &self.sig);
+            self.mailbox.send_ws_fetch(&pid, &self.store, &self.sig);
         }
         if !self.state.pending_revocations.is_empty() {
             self.flush_pending_revocations();
@@ -4974,7 +4971,7 @@ impl Engine {
         let Some(ak) = self.devices.own().account_key() else {
             return;
         };
-        let Some(payload) = self.mailbox.encode_own_wire_bundle(ak) else {
+        let Some(payload) = self.mailbox.encode_own_wire_bundle(ak, &self.store) else {
             return;
         };
         let Some(key) = self.session_key_of(route) else {
@@ -5060,7 +5057,8 @@ impl Engine {
                 let now = now_ms();
                 let mut acked_ids = Vec::with_capacity(items.len());
                 for (receipt_id, raw) in items {
-                    let Some(unsealed) = self.mailbox.unseal(&own_pid, &raw, now) else {
+                    let Some(unsealed) = self.mailbox.unseal(&own_pid, &self.store, &raw, now)
+                    else {
                         tracing::debug!(receipt_id, "dropped un-unsealable RCP-016 envelope");
                         acked_ids.push(receipt_id);
                         continue;
@@ -5119,7 +5117,8 @@ impl Engine {
                 self.save();
                 self.persist_sessions();
                 if self.store.flush().is_ok() {
-                    self.mailbox.send_ws_ack(&own_pid, acked_ids, &self.sig);
+                    self.mailbox
+                        .send_ws_ack(&own_pid, &self.store, acked_ids, &self.sig);
                 }
             }
         }

@@ -107,70 +107,90 @@ pub(crate) fn decode_ws_envelopes(envelopes: Vec<MailboxEnvelopeJson>) -> Vec<(u
     items
 }
 
+struct OwnMailboxKeys {
+    delivery_key: DeliveryKeyPair,
+    mailbox_key: MailboxKey,
+    auth_key: DeliveryAuthKey,
+}
+
 /// Manages own RCP-016 delivery keys, verified contact bundles, unauthenticated offline sealed
 /// submissions, and two-phase mailbox fetch + ACK.
 pub(crate) struct SealedMailboxManager {
     relay_url: String,
-    http: reqwest::Client,
-    delivery_key: DeliveryKeyPair,
-    mailbox_key: MailboxKey,
-    auth_key: DeliveryAuthKey,
+    http: Option<reqwest::Client>,
+    own: Option<OwnMailboxKeys>,
     contacts: HashMap<String, ContactMailbox>,
     /// Contacts to whom we already sent our sealed bundle in this process lifetime.
     sent_bundle_to: HashMap<String, bool>,
 }
 
 impl SealedMailboxManager {
-    /// Load persisted own delivery keys & contact bundles from SQLCipher `kv` settings, or
-    /// generate fresh ones on first boot and persist immediately.
+    /// Load persisted own delivery keys & contact bundles from SQLCipher `kv` settings if present.
+    /// Fresh ML-KEM-1024 delivery key generation and HTTP client initialization are deferred until
+    /// first actual RCP-016 mailbox use on an explicit full-profile relay so `Engine::start`
+    /// stays fast and write-free on signaling-only / first-boot clients.
     pub(crate) fn boot(relay_url: String, store: &Store) -> Self {
-        let (delivery_key, mailbox_key, auth_key) = Self::load_or_create_own(store);
+        let own = Self::load_own_if_present(store);
         let contacts = Self::load_contacts(store);
         Self {
             relay_url,
-            http: reqwest::Client::builder()
-                .timeout(MAILBOX_HTTP_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
-            delivery_key,
-            mailbox_key,
-            auth_key,
+            http: None,
+            own,
             contacts,
             sent_bundle_to: HashMap::new(),
         }
     }
 
-    fn load_or_create_own(store: &Store) -> (DeliveryKeyPair, MailboxKey, DeliveryAuthKey) {
-        if let Ok(Some(json)) = store.load_setting(OWN_MAILBOX_SETTING)
-            && let Ok(p) = serde_json::from_str::<PersistedOwnMailbox>(&json)
-            && let (Some(x25519), Some(seed), Some(mbx), Some(auth)) = (
-                decode_32(&p.x25519_secret_hex),
-                decode_seed(&p.ml_kem_seed_hex),
-                decode_32(&p.mailbox_key_hex),
-                decode_32(&p.auth_key_hex),
-            )
-        {
-            return (
-                DeliveryKeyPair::from_secrets(p.delivery_key_id, x25519, seed),
-                MailboxKey::from_bytes(mbx),
-                DeliveryAuthKey::from_bytes(auth),
-            );
-        }
+    fn http_client(&mut self) -> reqwest::Client {
+        self.http
+            .get_or_insert_with(|| {
+                reqwest::Client::builder()
+                    .timeout(MAILBOX_HTTP_TIMEOUT)
+                    .build()
+                    .unwrap_or_default()
+            })
+            .clone()
+    }
 
-        let dk = DeliveryKeyPair::generate(1);
-        let mk = MailboxKey::generate();
-        let ak = DeliveryAuthKey::generate();
-        let persisted = PersistedOwnMailbox {
-            delivery_key_id: dk.delivery_key_id(),
-            x25519_secret_hex: hex::encode(*dk.x25519_secret_bytes()),
-            ml_kem_seed_hex: hex::encode(dk.ml_kem_seed()),
-            mailbox_key_hex: hex::encode(mk.as_bytes()),
-            auth_key_hex: hex::encode(ak.as_bytes()),
+    fn load_own_if_present(store: &Store) -> Option<OwnMailboxKeys> {
+        let json = store.load_setting(OWN_MAILBOX_SETTING).ok()??;
+        let p = serde_json::from_str::<PersistedOwnMailbox>(&json).ok()?;
+        let (Some(x25519), Some(seed), Some(mbx), Some(auth)) = (
+            decode_32(&p.x25519_secret_hex),
+            decode_seed(&p.ml_kem_seed_hex),
+            decode_32(&p.mailbox_key_hex),
+            decode_32(&p.auth_key_hex),
+        ) else {
+            return None;
         };
-        if let Ok(json) = serde_json::to_string(&persisted) {
-            let _ = store.put_setting(OWN_MAILBOX_SETTING, &json);
-        }
-        (dk, mk, ak)
+        Some(OwnMailboxKeys {
+            delivery_key: DeliveryKeyPair::from_secrets(p.delivery_key_id, x25519, seed),
+            mailbox_key: MailboxKey::from_bytes(mbx),
+            auth_key: DeliveryAuthKey::from_bytes(auth),
+        })
+    }
+
+    fn ensure_own(&mut self, store: &Store) -> &OwnMailboxKeys {
+        self.own.get_or_insert_with(|| {
+            let dk = DeliveryKeyPair::generate(1);
+            let mk = MailboxKey::generate();
+            let ak = DeliveryAuthKey::generate();
+            let persisted = PersistedOwnMailbox {
+                delivery_key_id: dk.delivery_key_id(),
+                x25519_secret_hex: hex::encode(*dk.x25519_secret_bytes()),
+                ml_kem_seed_hex: hex::encode(dk.ml_kem_seed()),
+                mailbox_key_hex: hex::encode(mk.as_bytes()),
+                auth_key_hex: hex::encode(ak.as_bytes()),
+            };
+            if let Ok(json) = serde_json::to_string(&persisted) {
+                let _ = store.put_setting(OWN_MAILBOX_SETTING, &json);
+            }
+            OwnMailboxKeys {
+                delivery_key: dk,
+                mailbox_key: mk,
+                auth_key: ak,
+            }
+        })
     }
 
     fn load_contacts(store: &Store) -> HashMap<String, ContactMailbox> {
@@ -238,19 +258,30 @@ impl SealedMailboxManager {
     }
 
     /// Derive our 32-byte blinded mailbox target for `own_peer_id`.
-    pub(crate) fn own_blinded_id(&self, own_peer_id: &[u8; 32]) -> [u8; 32] {
-        self.mailbox_key.derive_mailbox_id(own_peer_id)
+    pub(crate) fn own_blinded_id(&mut self, own_peer_id: &[u8; 32], store: &Store) -> [u8; 32] {
+        self.ensure_own(store)
+            .mailbox_key
+            .derive_mailbox_id(own_peer_id)
     }
 
     /// Derive the active `DeliveryAuthToken` for our blinded mailbox.
-    pub(crate) fn own_auth_token(&self, own_peer_id: &[u8; 32]) -> DeliveryAuthToken {
-        let target = self.own_blinded_id(own_peer_id);
-        self.auth_key.derive_token(&target, 1)
+    pub(crate) fn own_auth_token(
+        &mut self,
+        own_peer_id: &[u8; 32],
+        store: &Store,
+    ) -> DeliveryAuthToken {
+        let own = self.ensure_own(store);
+        let target = own.mailbox_key.derive_mailbox_id(own_peer_id);
+        own.auth_key.derive_token(&target, 1)
     }
 
     /// Derive the SHA-256 `DeliveryAuthVerifier` registered on the relay for our blinded mailbox.
-    pub(crate) fn own_verifier(&self, own_peer_id: &[u8; 32]) -> DeliveryAuthVerifier {
-        self.own_auth_token(own_peer_id).verifier()
+    pub(crate) fn own_verifier(
+        &mut self,
+        own_peer_id: &[u8; 32],
+        store: &Store,
+    ) -> DeliveryAuthVerifier {
+        self.own_auth_token(own_peer_id, store).verifier()
     }
 
     /// Whether we already hold a verified `DeliveryKeyBundle` + blinded ID for `peer_hex`.
@@ -269,16 +300,22 @@ impl SealedMailboxManager {
 
     /// Build a CBOR-encoded signed `DeliveryKeyBundle` + `MailboxKey` + `DeliveryAuthToken`
     /// payload to transmit inside an existing verified 1:1 E2EE session (`msg_type::SYSTEM`).
-    pub(crate) fn encode_own_wire_bundle(&self, account_key: &IdentityKeyPair) -> Option<Vec<u8>> {
+    pub(crate) fn encode_own_wire_bundle(
+        &mut self,
+        account_key: &IdentityKeyPair,
+        store: &Store,
+    ) -> Option<Vec<u8>> {
         let own_pid = account_key.peer_id();
-        let bundle = self
+        let own = self.ensure_own(store);
+        let bundle = own
             .delivery_key
             .sign_bundle(account_key, now_ms().saturating_add(BUNDLE_LIFETIME_MS));
-        let token = self.own_auth_token(&own_pid);
+        let target = own.mailbox_key.derive_mailbox_id(&own_pid);
+        let token = own.auth_key.derive_token(&target, 1);
         let wire = WireSealedBundle {
             t: WIRE_BUNDLE_TAG.to_owned(),
             bundle,
-            mailbox_key: self.mailbox_key.as_bytes().to_vec(),
+            mailbox_key: own.mailbox_key.as_bytes().to_vec(),
             auth_token: token.as_bytes().to_vec(),
         };
         let mut buf = Vec::new();
@@ -337,9 +374,14 @@ impl SealedMailboxManager {
 
     /// Register our `DeliveryAuthVerifier` digest on the relay-profile server over the existing
     /// WebSocket (`mailbox_set_verifiers`, zero extra TCP connections on connect).
-    pub(crate) fn send_ws_set_verifiers(&self, own_peer_id: &[u8; 32], sig: &SigHandle) {
-        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id));
-        let verifier_hex = hex::encode(self.own_verifier(own_peer_id).as_bytes());
+    pub(crate) fn send_ws_set_verifiers(
+        &mut self,
+        own_peer_id: &[u8; 32],
+        store: &Store,
+        sig: &SigHandle,
+    ) {
+        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
+        let verifier_hex = hex::encode(self.own_verifier(own_peer_id, store).as_bytes());
         sig.send(ClientFrame::MailboxSetVerifiers {
             mailbox_id: blinded_hex,
             verifiers: vec![verifier_hex],
@@ -350,7 +392,7 @@ impl SealedMailboxManager {
     /// over an **unauthenticated** HTTP `POST /v1/mailbox/{blinded_id}` (zero identity headers).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_seal_and_submit(
-        &self,
+        &mut self,
         contact_peer_hex: &str,
         contact_device_id: Option<String>,
         account_key: &IdentityKeyPair,
@@ -359,7 +401,7 @@ impl SealedMailboxManager {
         message_id: Option<u64>,
         input: &mpsc::UnboundedSender<Input>,
     ) -> bool {
-        let Some(contact) = self.contacts.get(contact_peer_hex) else {
+        let Some(contact) = self.contacts.get(contact_peer_hex).cloned() else {
             return false;
         };
         let Some(base) = http_base(&self.relay_url) else {
@@ -396,7 +438,7 @@ impl SealedMailboxManager {
         let blinded_hex = hex::encode(contact.blinded_id);
         let auth_tok_hex = hex::encode(contact.auth_token.as_bytes());
         let url = format!("{base}/v1/mailbox/{blinded_hex}");
-        let http = self.http.clone();
+        let http = self.http_client();
         let tx = input.clone();
         let peer_id = contact_peer_hex.to_owned();
         let envelope_hex = hex::encode(inner_envelope_bytes);
@@ -436,8 +478,8 @@ impl SealedMailboxManager {
 
     /// Two-phase receive (step 1): fetch queued sealed envelopes from our blinded mailbox over
     /// the existing WebSocket (`mailbox_fetch`, zero extra TCP connections).
-    pub(crate) fn send_ws_fetch(&self, own_peer_id: &[u8; 32], sig: &SigHandle) {
-        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id));
+    pub(crate) fn send_ws_fetch(&mut self, own_peer_id: &[u8; 32], store: &Store, sig: &SigHandle) {
+        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
         sig.send(ClientFrame::MailboxFetch {
             mailbox_id: blinded_hex,
             drain: Some(false),
@@ -446,11 +488,17 @@ impl SealedMailboxManager {
 
     /// Two-phase receive (step 2): ACK receipt IDs over the existing WebSocket (`mailbox_ack`)
     /// after decrypting & persisting to SQLCipher.
-    pub(crate) fn send_ws_ack(&self, own_peer_id: &[u8; 32], ids: Vec<u64>, sig: &SigHandle) {
+    pub(crate) fn send_ws_ack(
+        &mut self,
+        own_peer_id: &[u8; 32],
+        store: &Store,
+        ids: Vec<u64>,
+        sig: &SigHandle,
+    ) {
         if ids.is_empty() {
             return;
         }
-        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id));
+        let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
         sig.send(ClientFrame::MailboxAck {
             mailbox_id: blinded_hex,
             receipt_ids: ids,
@@ -460,18 +508,20 @@ impl SealedMailboxManager {
     /// Unseal a raw `SealedEnvelope` with our persisted `DeliveryKeyPair`, validating outer
     /// target binding, bucket padding, and `SenderCertificate` cryptography.
     pub(crate) fn unseal(
-        &self,
+        &mut self,
         own_peer_id: &[u8; 32],
+        store: &Store,
         raw_bytes: &[u8],
         now_ms: u64,
     ) -> Option<Zeroizing<UnsealedMessage>> {
-        let expected_target = self.own_blinded_id(own_peer_id);
+        let own = self.ensure_own(store);
+        let expected_target = own.mailbox_key.derive_mailbox_id(own_peer_id);
         let env = SealedEnvelope::from_bytes(raw_bytes).ok()?;
         if env.mailbox_target != expected_target {
             return None;
         }
         env.unseal(
-            &self.delivery_key,
+            &own.delivery_key,
             now_ms,
             &SenderTrustPolicy::AnyValidCertificate,
         )
