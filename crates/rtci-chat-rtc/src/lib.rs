@@ -161,7 +161,7 @@ pub enum RtcError {
     Io(#[from] std::io::Error),
     #[error("engine: {0}")]
     /// The engine refused an operation.
-    Engine(#[from] rtci::shared::error::Error),
+    Engine(#[from] rtci::Error),
     #[error("the bind address must name an interface, not {0}")]
     /// A bind address such as `0.0.0.0` that names no interface.
     UnspecifiedBind(SocketAddr),
@@ -350,7 +350,7 @@ pub struct RtcConfig {
     /// The allocation is refreshed at least this often (and at half its lifetime). Short
     /// enough to keep a NAT mapping towards the server alive while the relay carries no
     /// traffic because a direct pair is selected
-    /// (`SettingEngineBuilder::with_turn_allocation_refresh_interval_cap`).
+    /// (`TurnSettings::with_allocation_refresh_interval_cap`).
     pub turn_keepalive: Duration,
     /// Which candidates are gathered and used.
     pub ice_policy: IcePolicy,
@@ -394,7 +394,7 @@ pub struct RtcConfig {
     /// Require a hybrid post-quantum key exchange of the connection's DTLS (RFC 10024:
     /// `SecP384r1MLKEM1024` or `X25519MLKEM768`): DTLS 1.3 only with the two hybrids alone, so
     /// a handshake that would key with a classical curve, or fall back to DTLS 1.2, fails and
-    /// the connection with it (`SettingEngineBuilder::with_require_post_quantum_key_exchange`).
+    /// the connection with it (`DtlsSettings::with_require_post_quantum_key_exchange`).
     /// Off by default: every browser is DTLS 1.2 today and such a peer could not connect. For
     /// a peer known to have the hybrids: a call's callee whose caller listed `pq-dtls`
     /// (RCP-011 section 5.2).
@@ -1371,53 +1371,63 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
 
     let relay_only = config.ice_policy == IcePolicy::Relay;
     // A relay cannot reach a `.local` host on the peer's network: no mDNS when relay-only.
-    let mut settings = SettingEngineBuilder::new()
-        .with_multicast_dns_mode(if config.mdns && !relay_only {
-            MulticastDnsMode::QueryOnly
-        } else {
-            MulticastDnsMode::Disabled
+    let settings = SettingEngineBuilder::new()
+        .mdns(|m| {
+            m.with_mode(if config.mdns && !relay_only {
+                MulticastDnsMode::QueryOnly
+            } else {
+                MulticastDnsMode::Disabled
+            })
         })
         // The driver binds the host sockets; the engine gathers the rest from them
         // (`ReflexiveGathering::Engine` / `RelayGathering::Engine`, the defaults): Binding
         // requests to the STUN servers and the allocation on the user's TURN server, over UDP.
         // No TCP candidates or ICE-TCP listeners (`with_tcp_candidate_gathering`), no TURN
-        // over TCP / TLS (`with_turn_over_streams`, `with_turn_tcp_relay`): RtciChat accepts
+        // over TCP / TLS (`with_over_streams`, `with_tcp_relay`): RtciChat accepts
         // only `turn:` over UDP. A restart keeps its candidates until the driver re-gathers
         // (the engine's default; the driver then gathers on the addresses the host has now).
-        .with_tcp_candidate_gathering(false)
-        .with_turn_over_streams(false)
-        .with_turn_tcp_relay(false)
-        .with_server_reflexive_gathering(ReflexiveGathering::Engine)
-        .with_relay_gathering(RelayGathering::Engine)
-        // A refresh at least this often keeps the NAT mapping towards the TURN server alive
-        // while a direct pair carries the session.
-        .with_turn_allocation_refresh_interval_cap(config.turn_keepalive)
-        // Data-channel messages keep their size: RCP-010 records are up to 64 KiB and a chat
-        // frame carries a hex envelope of up to 16 KiB (about 32 KiB of text), so the RFC
-        // 8831 section 6.6 limit of 16 KB without interleaving, on by default since
-        // v0.22.0+brainwires.6, would refuse them towards every browser
-        // (`with_sctp_message_size_limit_without_interleaving(false)`: what browsers do).
-        // Interleaving (RFC 8260) is not announced, so two RTCI Chat peers keep sending DATA
-        // chunks as before (`with_sctp_message_interleaving(false)`).
-        .with_sctp_message_size_limit_without_interleaving(false)
-        .with_sctp_message_interleaving(false)
+        //
         // As controlled agent, follow the latest nomination (libwebrtc's rule) as the engine
         // did since v0.22.0+brainwires.5: Chromium moves to another pair a moment after
         // connecting and stops answering on the one it left, which under the RFC 8445
         // section 8.1.1 default (the highest-priority nominated pair) stopped the PWA's calls
-        // (`with_ice_nomination_acceptance`).
-        .with_ice_nomination_acceptance(NominationAcceptance::Latest)
+        // (`with_nomination_acceptance`).
+        //
         // No SOFTWARE attribute in any STUN message the engine sends: ICE connectivity
         // checks (nominations and consent checks included) and their success responses
         // (RFC 8489 section 14.14; engine default `rtci-ice <version>`). An implementation
         // fingerprint on the path is what THREAT_MODEL.md does not want. The same setting
         // keeps it out of the engine's Binding requests to STUN servers and its TURN requests.
-        .with_ice_software(None)
-        // Re-keying stays on (the engine's default, `with_srtp_automatic_rekeying`): when a
+        .ice(|ice| {
+            ice.with_tcp_candidate_gathering(false)
+                .with_server_reflexive_gathering(ReflexiveGathering::Engine)
+                .with_nomination_acceptance(NominationAcceptance::Latest)
+                .with_software(None)
+        })
+        // A refresh at least `turn_keepalive` often keeps the NAT mapping towards the TURN
+        // server alive while a direct pair carries the session.
+        .turn(|turn| {
+            turn.with_over_streams(false)
+                .with_tcp_relay(false)
+                .with_relay_gathering(RelayGathering::Engine)
+                .with_allocation_refresh_interval_cap(config.turn_keepalive)
+        })
+        // Data-channel messages keep their size: RCP-010 records are up to 64 KiB and a chat
+        // frame carries a hex envelope of up to 16 KiB (about 32 KiB of text), so the RFC
+        // 8831 section 6.6 limit of 16 KB without interleaving, on by default since
+        // v0.22.0+brainwires.6, would refuse them towards every browser
+        // (`with_message_size_limit_without_interleaving(false)`: what browsers do).
+        // Interleaving (RFC 8260) is not announced, so two RTCI Chat peers keep sending DATA
+        // chunks as before (`with_message_interleaving(false)`).
+        .sctp(|sctp| {
+            sctp.with_message_size_limit_without_interleaving(false)
+                .with_message_interleaving(false)
+        })
+        // Re-keying stays on (the engine's default, `with_automatic_rekeying`): when a
         // master key has a sixteenth of its lifetime left the engine raises negotiation-needed
         // and its next offer carries a new `a=tls-id` and new ICE credentials. The re-offer is
         // made here, on `OnSrtpKeyLifetimeExpiring` (`Driver::drain_events`).
-        .with_srtp_key_lifetime(config.srtp_key_lifetime)
+        .srtp(|srtp| srtp.with_key_lifetime(config.srtp_key_lifetime))
         // DTLS 1.3 keys with SecP384r1MLKEM1024 (RFC 10024, 0x11ED) first: as DTLS client the
         // engine sends its key share and keeps X25519MLKEM768's second, so two RTCI Chat peers
         // use SecP384r1MLKEM1024 and a browser server (X25519MLKEM768 only) selects the
@@ -1425,13 +1435,18 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         // of the client's groups it has a share for, so a browser client still gets
         // X25519MLKEM768. The ClientHello grows to three datagrams at the default MTU.
         // RCP-011 section 5.2.
-        .with_prefer_post_quantum_1024(true)
         // Only when the peer is known to have the hybrids (a callee whose caller listed
         // `pq-dtls`): the two hybrids alone, DTLS 1.3 only, no classical fallback.
-        .with_require_post_quantum_key_exchange(config.require_post_quantum);
-    if let Some(role) = config.answering_dtls_role {
-        settings = settings.with_answering_dtls_role(role);
-    }
+        .dtls(|dtls| {
+            let dtls = dtls
+                .with_prefer_post_quantum_1024(true)
+                .with_require_post_quantum_key_exchange(config.require_post_quantum);
+            if let Some(role) = config.answering_dtls_role {
+                dtls.with_answering_role(role)
+            } else {
+                dtls
+            }
+        });
     let rtc_config = RTCConfigurationBuilder::new()
         .with_ice_servers(ice_servers(config)?)
         .with_ice_transport_policy(if relay_only {
@@ -1448,12 +1463,7 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         .with_interceptor_registry(registry)
         .build(config.runtime.now())?;
 
-    let recvonly = || {
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            ..Default::default()
-        })
-    };
+    let recvonly = || Some(RTCRtpTransceiverInit::recvonly());
     // Audio before video, as browsers order getUserMedia's tracks.
     let mut senders = Vec::new();
     if config.media.send_opus {
@@ -1624,7 +1634,7 @@ const CLOSE_SERVE_LIMIT: Duration = Duration::from_secs(2);
 /// Why the loop woke.
 enum Wake {
     Command(Option<Command>),
-    Stepped(Result<(), rtci::shared::error::Error>),
+    Stepped(Result<(), rtci::Error>),
 }
 
 impl Driver {
@@ -2641,7 +2651,10 @@ impl Driver {
         let Some(packetizer) = local.packetizer.as_mut() else {
             return Ok(());
         };
-        for packet in packetizer.packetize(now, payload_to_packetize, samples)? {
+        for packet in packetizer
+            .packetize(now, payload_to_packetize, samples)
+            .map_err(rtci::Error::from)?
+        {
             sender.write_rtp(now, packet)?;
         }
         Ok(())

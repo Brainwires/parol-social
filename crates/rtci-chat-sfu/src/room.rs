@@ -306,6 +306,7 @@ impl RtciChatSfuManager {
             CodecRewriter::Vp8 => return Err(SfuError::ForbiddenPayloadRewriter("Vp8")),
             CodecRewriter::Vp9 => return Err(SfuError::ForbiddenPayloadRewriter("Vp9")),
             CodecRewriter::None | CodecRewriter::DependencyDescriptor { .. } => {}
+            _ => return Err(SfuError::ForbiddenPayloadRewriter("unknown")),
         }
 
         let policy = self

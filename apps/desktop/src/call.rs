@@ -745,6 +745,9 @@ impl AudioWorker {
                     self.shared
                         .set_status(|s| s.speaker = format!("Speakers lost: {e}"));
                 }
+                Err(e) => {
+                    tracing::warn!("audio duplex: {e}");
+                }
             }
             next += AUDIO_TICK;
             let now = Instant::now();

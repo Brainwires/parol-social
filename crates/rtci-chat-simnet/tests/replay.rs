@@ -340,6 +340,7 @@ fn fate(sent: &Sent) -> &'static str {
         SentFate::Unroutable => "  unroutable",
         SentFate::Foreign => "  foreign",
         SentFate::FirewallBlocked => "  firewall",
+        _ => "  other",
     }
 }
 
