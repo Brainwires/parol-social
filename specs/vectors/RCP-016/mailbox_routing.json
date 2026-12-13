@@ -1,0 +1,21 @@
+{
+  "clauses": [
+    "RCP-016-MUST-015",
+    "RCP-016-MUST-016"
+  ],
+  "description": "Blinded mailbox ID (HMAC-SHA256), DeliveryAuthToken (HMAC-SHA256), and SHA-256 verifier commitment for sender-anonymous relay spam gating (RCP-016 §7).",
+  "input": {
+    "mailbox_id_label_ascii": "RCP-016-mailbox-id-v1",
+    "delivery_token_label_ascii": "RCP-016-delivery-token-v1",
+    "delivery_verifier_label_ascii": "RCP-016-delivery-verifier-v1",
+    "dest_peer_id": "0101010101010101010101010101010101010101010101010101010101010101",
+    "mailbox_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "delivery_auth_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "token_epoch": 42
+  },
+  "expected": {
+    "blinded_mailbox_id": "e611c20537611790e9ec3d7d9a324cab30a429e2535ceab26c23439512631bf7",
+    "delivery_auth_token": "10c77cd5b6066f70378e5a280c89db405f46318f56b976b25fc911d35834a2fb",
+    "token_verifier": "29de91539e6c0ada565d9f172366aced80d28e193be6f73b84c65efc7a06ff82"
+  }
+}

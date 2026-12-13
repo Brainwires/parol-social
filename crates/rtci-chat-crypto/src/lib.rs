@@ -38,6 +38,7 @@ pub mod mlkem;
 mod mlkem_acvp_kat;
 pub mod pq_ratchet;
 pub mod pqxdh;
+pub mod sealed_sender;
 pub mod sender_key;
 pub mod wipe;
 pub mod x3dh;
@@ -49,6 +50,11 @@ pub use mlkem::KEM_ID;
 pub use mlkem::{KemSharedSecret, MlKemCiphertext, MlKemDecapsulationKey, MlKemEncapsulationKey};
 pub use pq_ratchet::{PqHeader, PqRatchetSession};
 pub use pqxdh::{PqPreKeyBundle, PqPreKeys, PqxdhHeader, SessionKind};
+pub use sealed_sender::{
+    DeliveryAuthKey, DeliveryAuthToken, DeliveryAuthVerifier, DeliveryKeyBundle, DeliveryKeyPair,
+    DeliveryPublicKey, MailboxKey, SealedEnvelope, SenderCertificate, SenderTrustPolicy,
+    UnsealedMessage,
+};
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 

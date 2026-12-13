@@ -190,6 +190,18 @@ Stated exactly, for the default mode:
   decoys under RCP-001 MAY-001), the coarsened timestamp, the TTL and hop count, and the
   `source_hint` when a sender sets one (the reference clients set it only on the bootstrap
   envelope, RCP-001 MUST-063).
+  **Sealed sender (RCP-016, draft; library & relay storage implemented, not yet wired into
+  default clients):** RCP-016 specifies a hybrid post-quantum (`X25519` + `ML-KEM-1024`,
+  `ChaCha20-Poly1305`) outer envelope (`rtci-chat-crypto::sealed_sender`) with mandatory bucket
+  padding (`[256, 1024, 4096, 16384]` bytes) and an account-signed `SenderCertificate` inside
+  the AEAD, paired with an opaque hardened mailbox (`rtci-chat-relay-server::storage::SealedMailboxStore`)
+  supporting blinded mailbox routing (`HMAC-SHA256`), sender-anonymous `DeliveryAuthToken` spam
+  gating, zero-on-pop/expire hygiene, and optional encrypted-at-rest persistence. When clients
+  and relay HTTP/WebSocket handlers adopt RCP-016 on relay-profile paths, the relay will see
+  only `mailbox_target`, `delivery_key_id`, ephemeral KEM material, bucketed ciphertext length,
+  timing, and an opaque delivery token — never `sender_peer_id`, `source_hint`, `msg_type`, or
+  unpadded length. Until wired into the reference clients, the default relay-profile statement
+  above still holds verbatim.
 - **A relay of either profile**, with multi-device accounts (RCP-014), also learns which devices
   of an account register (their device ids and public keys,
   so an upper bound on the device count), when each is online, and which device each frame it
@@ -417,3 +429,4 @@ are out of scope for RTCI Chat. If the mode is still partial at M4 it is removed
 | 1.0 (outline, M2) | 2026-12-07 | §8: `rtci` 0.6.9; a native callee requires the hybrid key exchange of a caller that lists `pq-dtls` (RCP-011 v0.7, SHOULD-009), so a call between two native clients can no longer key classically; the caller cannot know its peer before its offer and the web app's DTLS is 1.2, so a call with the web app keeps the fallback. 0.6.9 also drops forged unauthenticated DTLS 1.3 records after the hellos, caps a peer's KeyUpdates, and raises its rustls / rustls-webpki floors to 0.23.46 / 0.103.16 (both lock files already had 0.23.48 / 0.103.17, which the app's relay TLS runs on) |
 | 1.0 (outline, M2) | 2026-12-07 | §3.2, §5, §6: the relay's TLS edge (Cloudflare for rtci.chat) sees what the relay sees; a STUN server sees each asking device's address; what rtci.chat keeps is in PRIVACY.md (production-readiness B7) |
 | 1.0 (outline, M2) | 2026-12-07 | §3.5: what the desktop release path provides (tagged builds for Linux, macOS and Windows, `SHA256SUMS` and minisign signatures in a draft release, manual Developer ID signing and notarization on a Mac) and what it does not (updater, signed update manifest, client verification, reproducible desktop builds, Windows signing); the signing key is not yet offline (production-readiness B6) |
+| 1.0 (outline, M2) | 2026-12-12 | §5: notes RCP-016 (draft) hybrid-PQ sealed sender (`rtci-chat-crypto::sealed_sender`) and hardened opaque mailbox (`rtci-chat-relay-server::storage::SealedMailboxStore`) as implemented at the library/storage layer and not yet wired into default client relay paths |

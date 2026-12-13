@@ -62,6 +62,21 @@ pub enum CryptoError {
         reason: String,
     },
 
+    /// A sealed-sender `SenderCertificate` (RCP-016 §5) did not verify, is expired/not yet
+    /// valid, exceeds the 7-day lifetime limit, or does not match the trusted contact/device.
+    #[error("invalid sender certificate: {reason}")]
+    InvalidSenderCertificate {
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// A sealed-sender outer envelope or delivery key operation failed (RCP-016).
+    #[error("sealed sender error: {reason}")]
+    SealedSenderError {
+        /// What failed.
+        reason: String,
+    },
+
     /// The handshake's key agreement failed: a low-order point, a missing pre-key, a bad
     /// encapsulation (RCP-002 §6).
     #[error("X3DH key agreement failed: {reason}")]
