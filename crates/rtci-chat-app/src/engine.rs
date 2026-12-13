@@ -678,6 +678,20 @@ pub(crate) async fn start(
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (events_tx, events_rx) = mpsc::unbounded_channel();
 
+    let reconnect = cfg.reconnect.clone();
+    let xfer = transfers::Transfers::new(&cfg);
+    // Boot MLS, SFU group calls, and RCP-016 sealed mailbox BEFORE spawning the relay WebSocket
+    // so first-boot ML-KEM-1024 keygen and SQLCipher reads never delay returning `AppHandle`
+    // after `signaling::spawn` (preserves pre-registration command ordering in `two_peers`).
+    let mls = crate::mls::MlsEngine::boot(
+        devices.own(),
+        &store,
+        &cfg.relay_url,
+        &cfg.relay_trust_anchors,
+    )?;
+    let group_calls = crate::group_call::GroupCallManager::new(cfg.relay_url.clone());
+    let mailbox = crate::mailbox::SealedMailboxManager::boot(cfg.relay_url.clone(), &store);
+
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
     // RCP-014 §8.1: this device registers as (PeerId, device_id) with its certificate.
     let sig = signaling::spawn(
@@ -739,16 +753,6 @@ pub(crate) async fn start(
         });
     }
 
-    let reconnect = cfg.reconnect.clone();
-    let xfer = transfers::Transfers::new(&cfg);
-    let mls = crate::mls::MlsEngine::boot(
-        devices.own(),
-        &store,
-        &cfg.relay_url,
-        &cfg.relay_trust_anchors,
-    )?;
-    let group_calls = crate::group_call::GroupCallManager::new(cfg.relay_url.clone());
-    let mailbox = crate::mailbox::SealedMailboxManager::boot(cfg.relay_url.clone(), &store);
     let handle = AppHandle {
         tx: input_tx.clone(),
         peer_id: me.clone(),
@@ -4955,8 +4959,16 @@ impl Engine {
 
     /// Exchange our signed RCP-016 `DeliveryKeyBundle`, `MailboxKey`, and `DeliveryAuthToken`
     /// over a newly verified 1:1 E2EE session (`msg_type::SYSTEM`).
+    ///
+    /// Strictly gated on an explicit full-profile relay (`profile == "relay"`): signaling-only
+    /// relays have no mailbox, so sending a bundle there would be useless and would inject an
+    /// unsolicited frame onto idle/opening direct channels (`RCP-006-SHOULD-015`,
+    /// `RCP-014-MUST-021`).
     pub(super) fn exchange_sealed_bundle(&mut self, route: &Route) {
-        if route.peer == self.me || !self.mailbox.should_send_bundle(&route.peer) {
+        if !self.relay_is_full_profile()
+            || route.peer == self.me
+            || !self.mailbox.should_send_bundle(&route.peer)
+        {
             return;
         }
         let Some(ak) = self.devices.own().account_key() else {
